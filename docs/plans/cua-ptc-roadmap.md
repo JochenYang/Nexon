@@ -59,7 +59,7 @@
 | W22 | P1 | 代码内 `agent(prompt, opts)` / `llm(prompt, opts)`：可 await 的子代理与单次模型调用，复用现有 `agent` 工具路径与成本计量；子代理不提供这两个 helper（其 code 里调用报不可用），一次运行最多 2 次 `agent` 与 8 次 `llm`，超限报错；遇到用量/限流错误后本次运行后续调用直接失败；`llm` 支持 `system`（JSON `schema` 结构化输出留待后续） | [x] |
 | W23 | P1 | 脚本可调度：保存的脚本（sha256 白名单）可作为定时任务目标，与提示词二选一；复用现有 scheduler 与会话，运行时沿用 code 工具的权限门、allowlist、输出截断与超时，停止/watchdog 可中止；不新增持久化格式 | [x] |
 | W24 | P2 | 顶层变量隐式保留：不实现。顶层 `let/const` 每次运行重新声明，跨运行状态只走 `state`；理由：重复声明与命名冲突会让行为难以预测，且与 `resetState()` 语义冲突 | [–] |
-| W25 | P2 | 效果度量：真实网关下 standard 与 code_only 的步数/token 对比脚本，结果写入计划记录（不作为门禁） | [ ] |
+| W25 | P2 | 效果度量：真实网关下 standard 与 code_only 的步数/token 对比脚本，结果写入计划记录（不作为门禁） | [x] |
 
 ### 阶段 3：按应用会话授权
 
@@ -96,7 +96,7 @@
 |------|----------|------|
 | 1 | W1–W4 | 条目全 [x]，对应 Test plan 全 PASS，审查无阻塞发现 |
 | 2 | W5–W7 | 对应验收全 PASS，审查无阻塞发现 |
-| 2.5 | W17–W25 | W17–W22 全部 [x] 且验收 PASS；W23、W25 可分批，审查无阻塞发现 |
+| 2.5 | W17–W25 | W17–W23 全部 [x] 且验收 PASS；W25 为度量记录；W24 不实现；审查无阻塞发现 |
 | 3 | W8–W10 | 对应验收全 PASS，安全专项审查通过 |
 | 4 | W11–W12 | 对应验收全 PASS，真实窗口/多显示器检查通过 |
 | 5 | W13–W14 | 对应验收全 PASS，真实 Win32/WPF/UWP 控件验证通过 |
@@ -149,7 +149,7 @@
 | 26 (W22) | code 内 agent/llm | 脚本 `await agent("...")` 与 `await llm("...")` | 返回文本；无回调的子代理报不可用；每次运行限额 2/8，限流后熔断 | 同上 | PASS |
 | 27 (W23) | 脚本可调度 | 定时任务以保存脚本为目标 | 到点执行该脚本，结果进入任务记录；目标二选一、路径校验、停止可中止 | `npx tsx --test tests/schedule-script.test.ts tests/schedule-script-hardening.test.ts` | PASS |
 | 28 (W24) | 顶层变量保留 | 决定不实现 | 顶层声明不跨运行；跨运行状态只走 `state` | 计划记录 | N/A（不实现） |
-| 29 (W25) | 效果度量 | 真实网关跑 standard 与 code_only 同一任务 | 记录步数与 token 差值，写入阶段记录 | `.devflow/cua-ptc-roadmap/measure.mjs` | pending |
+| 29 (W25) | 效果度量 | 真实网关跑 standard 与 code_only 同一任务 | 记录步数与 token 差值，写入阶段记录 | `.devflow/cua-ptc-roadmap/measure.mjs` | PASS |
 
 ## Verification commands
 
@@ -191,4 +191,4 @@
 |------|------|------|------|
 | 1 | 2026-12-24 | `npx tsx --test tests/ptc-tool-surface.test.ts`：10/10 通过；相关回归 93/93；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；`npm test -- --test-force-exit`：2359 项，2349 通过、0 失败、10 跳过；两轮独立审查（第 1 轮 1 条 P1 已闭合，第 2 轮可合入） | 阶段 1 完成 |
 | 2 | 2026-12-24 | `npx tsx --test tests/code-repl.test.ts`：9/9 通过；code 相关回归 53/53 通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core` 退出 0；`npm test -- --test-force-exit --test-concurrency=4`：2368 项，2358 通过、0 失败、10 跳过（默认并发两次停在 skills.test.ts，降并发后通过）；两轮独立审查（第 1 轮 2 条 P1 已闭合，第 2 轮可合入） | 阶段 2 完成 |
-| 2.5 | 2026-12-24 | W17–W21：`tests/code-mode-ergonomics.test.ts` 14/14，code 回归 66/66，三轮独立审查后提交 d733d0d。W22：同文件 17/17，code 回归 70/70，`npm run build:core` 与 `npx tsc --noEmit` 退出 0，`npm test -- --test-force-exit --test-concurrency=4` 2385 项（2375 通过、0 失败、10 跳过），独立审查可合入并向 P2 收紧（agent 失败抛错、审批等待暂停超时、限流判定收紧、失败请求计 goal 用量、helper 输出封顶） | W17–W22 完成；W23、W25 待推进；W24 不实现 |
+| 2.5 | 2026-12-24 | W17–W21：`tests/code-mode-ergonomics.test.ts` 14/14，code 回归 66/66，三轮独立审查后提交 d733d0d。W22：同文件 17/17，code 回归 70/70，全量 2385 项通过，独立审查可合入并已收紧 P2，提交 0e196c4。W23：`tests/schedule-script.test.ts` 4/4 与 `tests/schedule-script-hardening.test.ts` 5/5，scheduler 回归 32/32，core/renderer tsc 与 build 退出 0，全量 2394 项（2384 通过、0 失败、10 跳过），审查两轮后 APPROVE，提交 de29b66。W25：真实网关（little-jochen-b92e34 / auto/deepseek-v4.1-flash）同一「统计 src 下导出声明数」任务各跑两轮，结果均正确 225；standard 平均 3 步 / 32,461 输入 token / 337 输出 token，code_only 平均 3.5 步 / 25,012 输入 token / 442 输出 token——code_only 输入 token 少约 23%，步数与输出 token 略高，样本小仅作记录 | W17–W23 完成；W24 不实现；W25 已记录 |
