@@ -542,6 +542,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       const pidBuf = Buffer.alloc(4);
       const cb = koffi.register((hwnd) => {
         if (!IsWindowVisible(hwnd)) return 1;
+        if (IsIconic(hwnd)) return 1;
         const exStyle = Number(GetWindowLongPtrW(hwnd, -20));
         if (exStyle & 0x00000080) return 1; // WS_EX_TOOLWINDOW
         if (exStyle & 0x08000000) return 1; // WS_EX_NOACTIVATE (IME / overlay pills)
@@ -691,7 +692,27 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     agentSeenTick = readLastInputTick() ?? (Number(GetTickCount()) >>> 0);
     agentWinStart = 0;
     agentWinEnd = 0;
-    onOverlay?.({ kind: "start", screenW, screenH, outW, outH, actionsCount: actions.length });
+    // The overlay draws the border around the window the batch works on; a batch with no
+    // resolvable window simply has none, and the overlay shows nothing for it.
+    const startTarget = targetWindow();
+    onOverlay?.({
+      kind: "start",
+      screenW,
+      screenH,
+      outW,
+      outH,
+      actionsCount: actions.length,
+      ...(startTarget && startTarget.width > 0 && startTarget.height > 0
+        ? {
+          target: {
+            x: startTarget.left,
+            y: startTarget.top,
+            w: startTarget.width,
+            h: startTarget.height,
+          },
+        }
+        : {}),
+    });
 
     const pointWindow = (sx, sy) => {
       const hitHwnd = WindowFromPoint({ x: sx, y: sy });

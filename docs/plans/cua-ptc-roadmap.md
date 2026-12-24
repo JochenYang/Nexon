@@ -73,8 +73,8 @@
 
 | # | 类目 | 内容 | 状态 |
 |---|------|------|------|
-| W11 | P1 | helper 上报目标窗口矩形；覆盖层在窗口四周围出带呼吸动画的边框，结束/接管时隐藏 | [ ] |
-| W12 | P1 | 多显示器与缩放坐标换算正确，内容保护保持开启 | [ ] |
+| W11 | P1 | helper 上报目标窗口矩形；覆盖层在窗口四周围出带呼吸动画的边框，结束/接管时隐藏 | [x] |
+| W12 | P1 | 多显示器与缩放坐标换算正确，内容保护保持开启 | [ ]（覆盖层跨屏并集、HUD 主屏居中、`screenToDipPoint` 换算与单测完成；混合 DPI 单窗口限制与 helper 仍按主屏截图/输入未解决，需多屏实机验证） |
 
 ### 阶段 5：后台窗口 UIA 操作
 
@@ -98,7 +98,7 @@
 | 2 | W5–W7 | 对应验收全 PASS，审查无阻塞发现 |
 | 2.5 | W17–W25 | W17–W23 全部 [x] 且验收 PASS；W25 为度量记录；W24 不实现；审查无阻塞发现 |
 | 3 | W8–W10 | 对应验收全 PASS，安全专项审查通过 |
-| 4 | W11–W12 | 对应验收全 PASS，真实窗口/多显示器检查通过 |
+| 4 | W11–W12 | 对应验收全 PASS，真实窗口/多显示器检查通过（多屏实机未具备，W12 保留部分状态） |
 | 5 | W13–W14 | 对应验收全 PASS，真实 Win32/WPF/UWP 控件验证通过 |
 | 6 | W15–W16 | 对应验收全 PASS，macOS 实机验证通过 |
 
@@ -154,6 +154,8 @@
 | 31 (W9) | 会话授权与身份变化 | 同一应用连续低风险批次、风险批次、`activate` 批次；应用重启换键 | 低风险已授权批次跳过审批卡，风险与切换应用批次仍询问且不提供会话授权；旧键批次被拒/重新询问，旧授权被清除；dispose 清空 | 同上 | PASS |
 | 32 (W9/W10) | 审批卡与设置清除 | controller gate `allow-scope`/`allow-once`；`GET/POST /api/computer/grants*`；审批项映射 | `allow-scope` 才记录授权，审批账本不记住电脑批次；卡带 `app`/`session_scope`；接口校验参数并清除 | 同上 | PASS |
 | 33 (W22) | llm 结构化输出与引导 | `llm(prompt, { schema, retries })`、非法/不支持 schema、重试耗尽与越界；SDK 文本 | 返回校验后的值；重试带回校验错误；非法/不支持 schema 与非法 `retries` 不花模型调用；每次尝试计入 token；SDK 含 schema 与使用引导 | `npx tsx --test tests/code-llm-schema.test.ts` | PASS |
+| 34 (W11) | 目标窗口边框 | 一次 `computer` 批次运行时读取覆盖层窗口的 `#frame` | 边框可见、覆盖目标窗口矩形（实测 164,60 1591×919）、左侧带 Nexon 标、HUD 同时可见；批次 end 隐藏边框，回复后边框与 HUD 自行消失 | `.devflow/cua-ptc-roadmap/frame-probe.mjs` | PASS（真实窗口） |
+| 35 (W12) | 多显示器与缩放 | 覆盖层窗口跨所有显示器；目标矩形经 Electron `screenToDipPoint` 换算 | 含左侧负坐标显示器时窗口覆盖并集；1.5x 显示器上的目标窗口落到正确 DIP；无 API 时退回主屏比例；HUD 在主屏居中；旧隐藏定时器不会隐藏新批次 | `npx tsx --test tests/overlay-geometry.test.ts` | 部分 PASS（5/5；混合 DPI 单窗口错位与 helper 仅主屏坐标未解决，多屏实机未验证） |
 
 ## Verification commands
 
@@ -177,6 +179,7 @@
 | `tests/schedule-script-hardening.test.ts` | 阶段 2.5 脚本调度审查修复的回归测试；同上 |
 | `tests/computer-app-auth.test.ts` | 阶段 3 按应用会话授权验收测试（含 `tree(window)` 切换应用与会话授权仍经 gate）；同上 |
 | `tests/code-llm-schema.test.ts` | 阶段 2.5 W22 `llm` schema（支持关键字、重试边界、token 计量）与引导验收测试；同上 |
+| `tests/overlay-geometry.test.ts` | 阶段 4 W12 多显示器与缩放换算验收测试；同上 |
 
 ## Deferred
 
@@ -198,4 +201,5 @@
 | 1 | 2026-12-24 | `npx tsx --test tests/ptc-tool-surface.test.ts`：10/10 通过；相关回归 93/93；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；`npm test -- --test-force-exit`：2359 项，2349 通过、0 失败、10 跳过；两轮独立审查（第 1 轮 1 条 P1 已闭合，第 2 轮可合入） | 阶段 1 完成 |
 | 2 | 2026-12-24 | `npx tsx --test tests/code-repl.test.ts`：9/9 通过；code 相关回归 53/53 通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core` 退出 0；`npm test -- --test-force-exit --test-concurrency=4`：2368 项，2358 通过、0 失败、10 跳过（默认并发两次停在 skills.test.ts，降并发后通过）；两轮独立审查（第 1 轮 2 条 P1 已闭合，第 2 轮可合入） | 阶段 2 完成 |
 | 2.5 | 2026-12-24 | W17–W21：`tests/code-mode-ergonomics.test.ts` 14/14，code 回归 66/66，三轮独立审查后提交 d733d0d。W22：同文件 17/17，code 回归 70/70，全量 2385 项通过，独立审查可合入并已收紧 P2，提交 0e196c4。W23：`tests/schedule-script.test.ts` 4/4 与 `tests/schedule-script-hardening.test.ts` 5/5，scheduler 回归 32/32，core/renderer tsc 与 build 退出 0，全量 2394 项（2384 通过、0 失败、10 跳过），审查两轮后 APPROVE，提交 de29b66。W25：真实网关（little-jochen-b92e34 / auto/deepseek-v4.1-flash）同一「统计 src 下导出声明数」任务各跑两轮，结果均正确 225；standard 平均 3 步 / 32,461 输入 token / 337 输出 token，code_only 平均 3.5 步 / 25,012 输入 token / 442 输出 token——code_only 输入 token 少约 23%，步数与输出 token 略高，样本小仅作记录。W22 追加：`llm` schema 与 SDK 引导（`tests/code-llm-schema.test.ts` 6/6） | W17–W23 完成；W24 不实现；W25 已记录 |
-| 3 | 2026-12-24 | `npx tsx --test --test-force-exit tests/computer-app-auth.test.ts tests/code-llm-schema.test.ts tests/computer.test.ts tests/computer-enhancements.test.ts tests/computer-helper.test.ts tests/settings-entries.test.ts tests/settings-strings.test.ts`：computer-app-auth 8/8、code-llm-schema 7/7、settings/computer 回归通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；真实窗口探针通过（审批卡显示前台应用（Weixin.exe）路径与三按钮，点击「本会话内允许」后第二次 `wait 1ms` 批次免卡执行，API/设置页列出授权并清除）；真实 Windows helper 探测返回应用路径/启动时间/键，错误 `expectedAppKey` 在动作前被拒；`npm test -- --test-force-exit` 全量 2412 项（2402 通过、0 失败、10 跳过）；独立 reviewer 两轮（第 1 轮 P1×2/P2 若干均已修复，第 2 轮 APPROVE 无阻塞）；独立 guard 安全审查（坐标落点/元素所属应用/普通 tree 绑定、围栏线性解析、llm 尝试预算、schema 深度等已修，无遗留阻塞） | 阶段 3 实现与实机验证完成，审查通过 |
+| 3 | 2026-12-24 | `npx tsx --test --test-force-exit tests/computer-app-auth.test.ts tests/code-llm-schema.test.ts tests/computer.test.ts tests/computer-enhancements.test.ts tests/computer-helper.test.ts tests/settings-entries.test.ts tests/settings-strings.test.ts`：computer-app-auth 8/8、code-llm-schema 7/7、settings/computer 回归通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；真实窗口探针通过（审批卡显示前台应用（Weixin.exe）路径与三按钮，点击「本会话内允许」后第二次 `wait 1ms` 批次免卡执行，API/设置页列出授权并清除）；真实 Windows helper 探测返回应用路径/启动时间/键，错误 `expectedAppKey` 在动作前被拒；`npm test -- --test-force-exit` 全量 2412 项（2402 通过、0 失败、10 跳过）；独立 reviewer 两轮（第 1 轮 P1×2/P2 若干均已修复，第 2 轮 APPROVE 无阻塞）；独立 guard 安全审查（坐标落点/元素所属应用/普通 tree 绑定、围栏线性解析、llm 尝试预算、schema 深度等已修，无遗留阻塞） | 阶段 3 实现与实机验证完成，审查通过，提交 8695075 |
+| 4 | 2026-12-24 | W11：`tests/overlay-geometry.test.ts` 5/5（并集、缩放、无 API 回退、handle 映射、隐藏定时器清理）、`tests/computer.test.ts`+`computer-enhancements.test.ts`+`computer-app-auth.test.ts` 35/35；`npx tsc --noEmit -p tsconfig.json` 退出 0；真实窗口探针 `.devflow/cua-ptc-roadmap/frame-probe.mjs`：`#frame` 可见并覆盖目标窗口（164,60 1591×919），带 `Nexon` 标，HUD 同时可见，批次 end 隐藏边框，回复后边框与 HUD 自行隐藏；独立审查 2 条 P1（旧隐藏 timer、HUD 跨屏居中）与 P2（最小化窗口、`end` 隐藏边框、连接测试）已修并复审 APPROVE。W12：跨屏并集、HUD 主屏居中与坐标换算单测完成；混合 DPI 单窗口错位、helper 仍按主屏截图/输入未解决，多屏实机未验证（本机单屏 100%）；`npm test -- --test-force-exit` 全量 2417 项（2407 通过、0 失败、10 跳过） | 阶段 4 W11 完成；W12 部分完成（需多屏实机） |

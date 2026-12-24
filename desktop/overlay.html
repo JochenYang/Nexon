@@ -98,6 +98,60 @@
     height: 100%;
     overflow: visible;
   }
+  /* The border around the window a batch is driving: a thin ring, never a filled box, so the
+     application's own content stays readable underneath. */
+  #frame {
+    position: fixed;
+    border-radius: 10px;
+    box-shadow:
+      0 0 0 2px var(--accent),
+      0 0 18px 2px var(--accent-ring),
+      inset 0 0 12px 1px var(--accent-ring);
+    opacity: 0;
+    transform: scale(0.995);
+    transition: opacity 0.22s ease, transform 0.22s ease, box-shadow 0.3s ease;
+    pointer-events: none;
+  }
+  #frame.visible {
+    opacity: 1;
+    transform: scale(1);
+    animation: breathe 2.6s ease-in-out infinite;
+  }
+  #frame.paused {
+    animation: none;
+    box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.9), 0 0 16px 2px rgba(148, 163, 184, 0.35);
+  }
+  #frame.paused::before { background: #94a3b8; }
+  #frame.takeover {
+    animation: none;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.95), 0 0 18px 2px rgba(245, 158, 11, 0.4);
+  }
+  #frame.takeover::before { background: var(--warn); }
+  #frame::before {
+    /* A small label on the top-left corner says whose border this is, so a ring around a
+       background window is not mistaken for the app drawing it. */
+    content: "Nexon";
+    position: absolute;
+    top: -9px;
+    left: 14px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #0b1220;
+    font: 600 10px/1.4 var(--sans);
+    letter-spacing: 0.02em;
+  }
+  @keyframes breathe {
+    0%, 100% {
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.92), 0 0 14px 1px rgba(56, 189, 248, 0.34), inset 0 0 10px 1px rgba(56, 189, 248, 0.22);
+    }
+    50% {
+      box-shadow: 0 0 0 2.5px rgba(56, 189, 248, 1), 0 0 26px 4px rgba(56, 189, 248, 0.55), inset 0 0 18px 2px rgba(56, 189, 248, 0.36);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #frame.visible { animation: none; }
+  }
   .reticle {
     position: fixed;
     width: 44px;
@@ -139,6 +193,7 @@
 </style>
 </head>
 <body>
+<div id="frame"></div>
 <svg id="stage"></svg>
 <div id="hud">
   <span class="dot"></span>
@@ -153,7 +208,47 @@ const label = document.getElementById("label");
 const tag = document.getElementById("tag");
 const hint = document.getElementById("hint");
 const stage = document.getElementById("stage");
+const frame = document.getElementById("frame");
 const zh = String(navigator.language || "").toLowerCase().startsWith("zh");
+// Delayed hide timers belong to the event that scheduled them: a new batch must cancel a
+// previous turn's timers, or a stale callback hides the border (or the HUD) of the new one.
+let hudHideTimer = null;
+let frameHideTimer = null;
+
+function clearHideTimers() {
+  if (hudHideTimer) { clearTimeout(hudHideTimer); hudHideTimer = null; }
+  if (frameHideTimer) { clearTimeout(frameHideTimer); frameHideTimer = null; }
+}
+
+function hideHudAfter(ms) {
+  if (hudHideTimer) clearTimeout(hudHideTimer);
+  hudHideTimer = setTimeout(() => {
+    hudHideTimer = null;
+    hud.classList.remove("visible");
+  }, ms);
+}
+
+function hideFrameAfter(ms) {
+  if (frameHideTimer) clearTimeout(frameHideTimer);
+  frameHideTimer = setTimeout(() => {
+    frameHideTimer = null;
+    frame?.classList.remove("visible");
+  }, ms);
+}
+
+/** Places the window border; null (no target) hides it, and the HUD alone says where we are. */
+function placeFrame(target) {
+  if (!frame) return;
+  if (!target || !(target.w > 0) || !(target.h > 0)) {
+    frame.classList.remove("visible");
+    return;
+  }
+  frame.style.left = `${Math.round(target.x)}px`;
+  frame.style.top = `${Math.round(target.y)}px`;
+  frame.style.width = `${Math.round(target.w)}px`;
+  frame.style.height = `${Math.round(target.h)}px`;
+  frame.classList.add("visible");
+}
 
 const TEXT = zh ? {
   active: "Nexon 前台操控中",
@@ -232,29 +327,39 @@ function drawDrag(x, y, x2, y2) {
 
 window.nexonOverlay?.onEvent((ev) => {
   if (!ev || typeof ev !== "object") return;
+  // The overlay window spans every display; the HUD belongs above the primary display only.
+  if (typeof ev.hudX === "number" && Number.isFinite(ev.hudX)) hud.style.left = `${Math.round(ev.hudX)}px`;
   if (ev.kind === "start") {
+    clearHideTimers();
     hud.classList.remove("takeover", "paused");
     label.textContent = TEXT.active;
     tag.textContent = "";
     hint.textContent = TEXT.hint;
     hud.classList.add("visible");
+    frame?.classList.remove("takeover", "paused");
+    placeFrame(ev.target);
     return;
   }
   if (ev.kind === "paused") {
+    if (frameHideTimer) { clearTimeout(frameHideTimer); frameHideTimer = null; }
     hud.classList.remove("takeover");
     hud.classList.add("paused");
     label.textContent = TEXT.paused;
     tag.textContent = "";
     hint.textContent = ev.reason === "question" ? TEXT.pauseQuestion : ev.reason === "plan" ? TEXT.pausePlan : TEXT.pauseApproval;
     hud.classList.add("visible");
+    frame?.classList.remove("takeover");
+    frame?.classList.add("paused");
     return;
   }
   if (ev.kind === "resumed") {
+    if (frameHideTimer) { clearTimeout(frameHideTimer); frameHideTimer = null; }
     hud.classList.remove("paused");
     label.textContent = TEXT.active;
     tag.textContent = TEXT.thinking;
     hint.textContent = TEXT.hint;
     hud.classList.add("visible");
+    frame?.classList.remove("paused", "takeover");
     return;
   }
   if (ev.kind === "action" && ev.action) {
@@ -279,9 +384,16 @@ window.nexonOverlay?.onEvent((ev) => {
     tag.textContent = "";
     hint.textContent = "";
     hud.classList.add("visible");
+    frame?.classList.remove("paused");
+    frame?.classList.add("takeover");
+    hideFrameAfter(1400);
     return;
   }
   if (ev.kind === "end") {
+    // Between batches the model is thinking, not driving the window: the border goes away and
+    // only the HUD stays; a new batch brings the border back with its own start event.
+    if (frameHideTimer) { clearTimeout(frameHideTimer); frameHideTimer = null; }
+    frame?.classList.remove("visible", "paused", "takeover");
     if (!hud.classList.contains("takeover")) {
       hud.classList.remove("paused");
       label.textContent = TEXT.active;
@@ -296,9 +408,11 @@ window.nexonOverlay?.onEvent((ev) => {
       hud.classList.remove("paused");
       label.textContent = TEXT.active;
       tag.textContent = TEXT.done;
-      setTimeout(() => hud.classList.remove("visible"), 450);
+      hideHudAfter(450);
+      hideFrameAfter(450);
     } else {
-      setTimeout(() => hud.classList.remove("visible"), 1050);
+      hideHudAfter(1050);
+      hideFrameAfter(1050);
     }
   }
 });

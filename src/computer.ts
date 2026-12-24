@@ -592,8 +592,25 @@ export interface ComputerOutcome {
   structured?: Record<string, unknown>;
 }
 
+/** A window rectangle in physical screen coordinates, as the helper reports the batch target. */
+export interface ComputerWindowRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export type ComputerOverlayEvent =
-  | { kind: "start"; screenW: number; screenH: number; outW: number; outH: number; actionsCount: number }
+  | {
+    kind: "start";
+    screenW: number;
+    screenH: number;
+    outW: number;
+    outH: number;
+    actionsCount: number;
+    /** The window the batch targets, in screen coordinates; absent when none was resolved. */
+    target?: ComputerWindowRect;
+  }
   | { kind: "action"; action: ComputerAction; screenW: number; screenH: number; outW: number; outH: number }
   | { kind: "takeover"; reason?: string }
   | { kind: "end" }

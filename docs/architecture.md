@@ -939,6 +939,18 @@ sandbox boundary so no host object enters the program's realm. While a turn that
 control waits on an approval, an `ask` question or an automatic plan review, the desktop HUD
 shows a paused state (cool gray, "等待你的确认/回答/正在评审方案") and freezes its hide timer
 until the last overlapping wait ends; a session with no foreground control never opens the HUD.
+The overlay window spans every display (`desktopBounds` unions the DIP bounds), and the helper
+reports the target window's rectangle with its `start` event (`target`, physical screen pixels):
+`rectToDip` converts it through Electron's `screenToDipPoint` (falling back to the primary
+display's ratio) into the overlay's own coordinates, and the overlay draws a breathing border
+there with a small "Nexon" badge, grey while paused and amber on takeover. The border is removed
+at each batch end (the HUD stays while the model thinks) and both hide when the turn ends; the
+HUD stays centred on the primary display rather than the union. Content protection stays on.
+Known limits: one overlay window spanning displays with different scale factors lays out DOM
+pixels at the window's own DPI, so a target on a differently scaled display can misalign (per-
+display windows would fix it); and the Windows helper still captures and injects in the primary
+display's coordinate space (`GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN)`), so actions on
+secondary displays are not yet supported.
 
 **Per-app session grants.** The Windows helper reports the target application's identity — the
 foreground window's executable path (fallback to the last target when nothing eligible is in

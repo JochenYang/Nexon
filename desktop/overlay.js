@@ -1,7 +1,71 @@
-// Click-through full-screen HUD overlay shown only while foreground computer batches run.
+// Click-through HUD overlay shown only while foreground computer batches run. It covers the
+// whole virtual desktop (every display) so a target window on a second monitor still gets its
+// border, and draws that border around the window the batch works on.
 // Content protection (WDA_EXCLUDEFROMCAPTURE on Windows) keeps it invisible to desktop captures
 // so the model sees the real underlying apps rather than its own annotations.
 const path = require("node:path");
+
+/**
+ * The union of every display, in DIP screen coordinates: a window on a second monitor needs the
+ * overlay to reach it, and each display's own bounds already carry its scale factor.
+ */
+function desktopBounds(screen) {
+  let displays = [];
+  try {
+    displays = screen.getAllDisplays();
+  } catch {
+    displays = [];
+  }
+  if (!Array.isArray(displays) || displays.length === 0) {
+    const primary = screen.getPrimaryDisplay();
+    return primary?.bounds ?? { x: 0, y: 0, width: 1920, height: 1080 };
+  }
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const display of displays) {
+    const b = display?.bounds;
+    if (!b || !(b.width > 0) || !(b.height > 0)) continue;
+    left = Math.min(left, b.x);
+    top = Math.min(top, b.y);
+    right = Math.max(right, b.x + b.width);
+    bottom = Math.max(bottom, b.y + b.height);
+  }
+  if (!Number.isFinite(left) || right <= left || bottom <= top) {
+    const primary = screen.getPrimaryDisplay();
+    return primary?.bounds ?? { x: 0, y: 0, width: 1920, height: 1080 };
+  }
+  return { x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top) };
+}
+
+/** Physical screen pixels (the helper's coordinates) to DIP where the overlay window lives. */
+function toDip(screen, point) {
+  if (typeof screen.screenToDipPoint === "function") {
+    try {
+      const dip = screen.screenToDipPoint({ x: point.x, y: point.y });
+      if (dip && Number.isFinite(dip.x) && Number.isFinite(dip.y)) return dip;
+    } catch { /* fall through to the ratio below */ }
+  }
+  // Older Electron without screenToDipPoint: the primary display's own ratio is the best
+  // available answer, and a single-display machine is exactly right.
+  const primary = screen.getPrimaryDisplay();
+  const bounds = primary?.bounds ?? { x: 0, y: 0, width: 1920, height: 1080 };
+  const size = primary?.size ?? bounds;
+  const ratio = size.width > 0 ? bounds.width / size.width : 1;
+  return { x: point.x * ratio, y: point.y * ratio };
+}
+
+/** A physical screen rectangle in the overlay's own (DIP) coordinates. */
+function rectToDip(screen, rect) {
+  if (!rect || !(rect.w > 0) || !(rect.h > 0)) return null;
+  const topLeft = toDip(screen, { x: rect.x, y: rect.y });
+  const bottomRight = toDip(screen, { x: rect.x + rect.w, y: rect.y + rect.h });
+  const width = bottomRight.x - topLeft.x;
+  const height = bottomRight.y - topLeft.y;
+  if (!(width > 0) || !(height > 0)) return null;
+  return { x: topLeft.x, y: topLeft.y, w: width, h: height };
+}
 
 function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
   let win = null;
@@ -9,8 +73,7 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
   let hideTimer = null;
 
   function primaryBounds() {
-    const primary = screen.getPrimaryDisplay();
-    return primary?.bounds ?? { x: 0, y: 0, width: 1920, height: 1080 };
+    return desktopBounds(screen);
   }
 
   function place() {
@@ -67,14 +130,26 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
     return ready;
   }
 
+  /**
+   * A screenshot pixel inside the overlay's window: the frame is the whole virtual desktop
+   * scaled to the screenshot, so the ratio is per axis and the overlay's own origin is removed.
+   */
   function mapPoint(event, x, y) {
     const b = primaryBounds();
     const outW = Number(event?.outW) > 0 ? Number(event.outW) : b.width;
     const outH = Number(event?.outH) > 0 ? Number(event.outH) : b.height;
-    return {
-      x: Math.round((Number(x) / outW) * b.width),
-      y: Math.round((Number(y) / outH) * b.height),
-    };
+    const scaleX = outW > 0 ? (Number(event?.screenW) > 0 ? Number(event.screenW) : b.width) / outW : 1;
+    const scaleY = outH > 0 ? (Number(event?.screenH) > 0 ? Number(event.screenH) : b.height) / outH : 1;
+    const physical = { x: Number(x) * scaleX, y: Number(y) * scaleY };
+    const dip = toDip(screen, physical);
+    return { x: Math.round(dip.x - b.x), y: Math.round(dip.y - b.y) };
+  }
+
+  /** The primary display's centre in the overlay window's own coordinates. */
+  function hudCenterX() {
+    const b = primaryBounds();
+    const primary = screen.getPrimaryDisplay()?.bounds ?? b;
+    return Math.round(primary.x + primary.width / 2 - b.x);
   }
 
   return {
@@ -100,10 +175,20 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
       if (kind === "paused") {
         place();
         if (!win.isVisible()) win.showInactive();
-        win.webContents.send("overlay-event", event);
+        win.webContents.send("overlay-event", { ...event, hudX: hudCenterX() });
         return;
       }
       let mapped = event;
+      if (kind === "start") {
+        // The border is drawn in the overlay window's own coordinates, inside a window that
+        // spans every display; a batch without a target hides any previous border.
+        const box = event.target && typeof event.target === "object" ? rectToDip(screen, event.target) : null;
+        const b = primaryBounds();
+        mapped = {
+          ...event,
+          target: box ? { x: box.x - b.x, y: box.y - b.y, w: box.w, h: box.h } : null,
+        };
+      }
       if (kind === "action" && event.action && typeof event.action === "object") {
         const a = { ...event.action };
         if (typeof a.x === "number" && typeof a.y === "number") {
@@ -122,7 +207,7 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
           win.showInactive();
         }
       }
-      win.webContents.send("overlay-event", mapped);
+      win.webContents.send("overlay-event", { ...mapped, hudX: hudCenterX() });
       if (kind === "resumed") {
         hideTimer = setTimeout(() => {
           hideTimer = null;
@@ -156,4 +241,4 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
   };
 }
 
-module.exports = { createOverlay };
+module.exports = { createOverlay, desktopBounds, rectToDip };
