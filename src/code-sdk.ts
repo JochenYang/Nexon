@@ -17,7 +17,7 @@ interface ToolSchemaNode {
   description?: string;
 }
 
-const MAX_DESCRIPTION_CHARS = 300;
+const MAX_DESCRIPTION_CHARS = 180;
 const MAX_SIGNATURE_CHARS = 900;
 
 function collapseProse(text: string): string {
@@ -84,7 +84,7 @@ function functionDefinition(entry: unknown): FunctionDefinition | null {
 }
 
 /** Renders the SDK block for the tools exposed inside `code`. `definitions` are OpenAI tool specs. */
-export function toolsSdkText(definitions: readonly unknown[]): string {
+export function toolsSdkText(definitions: readonly unknown[], options: { codeOnly?: boolean } = {}): string {
   const tools = definitions
     .map(functionDefinition)
     .filter((row): row is FunctionDefinition => row !== null && row.name !== "code")
@@ -94,6 +94,12 @@ export function toolsSdkText(definitions: readonly unknown[]): string {
     "## Writing code for `code`",
     "",
     "`code` runs one JavaScript program against the tools below. Call them as `await tools.<name>(args)` (quoted access for other names: `tools[\"my-tool\"](args)`); each returns its text result and rejects on failure. `tools.<name>.safe(args)` resolves `{ ok, text, facts }` instead of throwing, and `tools.<name>.json(args)` resolves the structured value when the tool provides one.",
+    ...(options.codeOnly === true
+      ? [
+        "",
+        "In this session only `code` and the interactive control tools are declared directly; call every `tools.<name>` below from inside a `code` program instead of as a top-level tool call.",
+      ]
+      : []),
     "",
     "```ts",
     "declare function inspect(...values: unknown[]): void;",
@@ -111,8 +117,7 @@ export function toolsSdkText(definitions: readonly unknown[]): string {
       : signature;
     const description = capProse(tool.description, MAX_DESCRIPTION_CHARS);
     return [
-      `### tools.${tool.name}`,
-      ...(description ? [description, ""] : []),
+      `### tools.${tool.name}${description ? ` — ${description}` : ""}`,
       "```ts",
       capped,
       "```",

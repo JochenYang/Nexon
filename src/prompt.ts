@@ -176,7 +176,7 @@ export function SKILL_SEARCH_TOOL(): Record<string, unknown> {
 }
 
 /** One JavaScript program that calls the session's file, search and authorized tools as functions. */
-export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean } = {}): Record<string, unknown> {
+export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean; codeOnly?: boolean } = {}): Record<string, unknown> {
   const extended = opts.extended === true;
   const scripts = opts.scripts !== false;
   const innerTools = extended
@@ -185,6 +185,9 @@ export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean } = {}):
   const scopeNote = extended
     ? "All tools exposed inside code follow the same permission, approval and hook path as direct calls. The program is not offered raw filesystem or network APIs; use the tools for every effect."
     : "Only these tools exist inside code; shell commands still go through bash. The program is not offered raw filesystem or network APIs; use the tools for every effect.";
+  const codeOnlyNote = opts.codeOnly === true
+    ? " In this session only `code` and the interactive control tools are declared directly; every other tool is called from inside this program as `tools.<name>` (declarations follow in the tools SDK section)."
+    : "";
   return {
     type: "function",
     function: {
@@ -198,7 +201,7 @@ export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean } = {}):
         + (scripts
           ? "Pass `path` instead of `code` to run a saved script from an allowlisted scripts directory (verified by sha256); `args` is then available to the program as JSON. "
           : "")
-        + scopeNote,
+        + scopeNote + codeOnlyNote,
       parameters: {
         type: "object",
         properties: {

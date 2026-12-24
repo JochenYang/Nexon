@@ -1687,6 +1687,7 @@ export class WebHub {
         native_search: s.native_search !== false,
         // Tool window freeze, summary model and inline result limit.
         tool_window_freeze: s.tool_window_freeze !== false,
+        tool_surface: s.tool_surface === "code_only" ? "code_only" : "standard",
         compact_model: typeof s.compact_model === "string" ? s.compact_model : "",
         tool_inline_limit: typeof s.tool_inline_limit === "number" && Number.isInteger(s.tool_inline_limit) && s.tool_inline_limit > 0
           ? s.tool_inline_limit
@@ -3640,7 +3641,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "file_opener_custom_app", "model_max_retries", "model_retry_budget_s",
       "loop_guard", "read_before_write", "native_search",
-      "tool_window_freeze", "compact_model", "tool_inline_limit",
+      "tool_window_freeze", "tool_surface", "compact_model", "tool_inline_limit",
       "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
       "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project",
@@ -4023,6 +4024,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "The default permission mode must be plan, confirm, autonomous, full, or null." });
       }
       saveSettings({ default_mode: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "tool_surface") {
+      if (value !== null && value !== "standard" && value !== "code_only") {
+        return json(res, 400, { error: "tool_surface must be standard, code_only, or null." });
+      }
+      saveSettings({ tool_surface: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });

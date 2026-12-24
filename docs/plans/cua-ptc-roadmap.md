@@ -1,0 +1,143 @@
+# CUA 与 PTC 后续路线（工具面、持久 REPL、应用授权、边框高亮、后台 UIA、macOS）
+
+- Status: in-review
+- Plan date: 2026-12-24
+- Risk: medium（阶段 3 涉及授权边界，单独按 high 审查）
+
+## Goal / Why
+
+把上一轮 deferred 的能力按优先级推进：先让 `code` 成为主工具面并收紧 `tools:sdk` 体积，再带来持久 REPL、按应用会话授权、目标窗口边框高亮、后台 UIA 操作与 macOS 执行器。成功标准：每个阶段有确定性测试与真实验证，既有审批、安全边界与工具行为不回归。
+
+## Scope
+
+按顺序推进，每阶段独立验收：
+
+1. 阶段 1：PTC-only 工具面与 SDK 收紧（本轮实现）
+2. 阶段 2：持久 REPL 运行时（待开始）
+3. 阶段 3：按应用会话授权（待开始，单独安全审查）
+4. 阶段 4：目标窗口边框高亮（待开始）
+5. 阶段 5：后台窗口 UIA 操作（待开始）
+6. 阶段 6：macOS 执行器（待开始，需 macOS 实机）
+
+## Ruled out
+
+| 方案 | 为什么排除 |
+|---|---|
+| 工具面默认切到 code_only | 现有标准链路与用户既有行为需要保持；只在显式开启后生效 |
+| code_only 下把控制/交互工具也塞进 code | 交互工具需要直接面向用户（提问、计划卡、步骤条、团队协调）；保持顶层直调，其余工具全部经 code 程序调用 |
+| 用修改其他应用窗口边框实现高亮 | 不可控且侵入其他进程；复用现有透明覆盖层，内容保护保持不变 |
+| macOS 执行器在没有 Mac 实机时宣称可用 | 权限与 AX/CGEvent 行为必须实机验证；未验证前保持明确不可用 |
+
+## Work items
+
+### 阶段 1：PTC-only 工具面与 SDK 收紧
+
+| # | 类目 | 内容 | 状态 |
+|---|------|------|------|
+| W1 | P0 | 新增 `tool_surface` 设置（`standard` 默认 / `code_only`），设置页「工具加载与输出」卡片提供选择，支持项目覆盖 | [x] |
+| W2 | P0 | `code_only` 在主会话且 `code` 可用（扩展模式）时生效：顶层只保留 `code` 与交互/控制工具（`ask`、`present_plan`、`update_steps`、`render_widget`、`goal`、`agent`、`send_message`、`task`、`skill_search`、`tool_search`、`review`、`plugin`、团队工具、协调者工具）；其余工具从顶层定义隐藏但仍可经 code 调用；直接调用被拒并提示改用 code | [x] |
+| W3 | P0 | `code_only` 下 `code` 内层工具集为全部可用工具（排除 `code` 本身与顶层直调控制工具）；`tools:sdk` 列出这些工具；`tool_search` 加载工具后 SDK 与系统提示词同步刷新；子代理、侧问分支与关闭扩展模式时回退标准工具面 | [x] |
+| W4 | P1 | 收紧 `tools:sdk`：每工具单行说明 + 单签名、描述上限收紧、`code_only` 增加路由说明 | [x] |
+
+### 阶段 2：持久 REPL 运行时
+
+| # | 类目 | 内容 | 状态 |
+|---|------|------|------|
+| W5 | P0 | 会话级常驻 worker 与持久沙箱内存状态，保留现有隔离与超时暂停语义 | [ ] |
+| W6 | P0 | 运行间切换工具集、空闲回收、超时/崩溃重启与显式 reset | [ ] |
+| W7 | P1 | 兼容既有 `store/load`、`inspect`、结构化结果与图片选择协议 | [ ] |
+
+### 阶段 3：按应用会话授权
+
+| # | 类目 | 内容 | 状态 |
+|---|------|------|------|
+| W8 | P0 | helper 返回目标应用身份（可执行文件路径 + 进程启动时间），审批卡展示并可授予本会话授权 | [ ] |
+| W9 | P0 | 授权仅保存在会话内存，身份变化/会话结束即失效；高风险动作始终重新询问 | [ ] |
+| W10 | P1 | 设置页提供清除会话授权入口与授权状态展示 | [ ] |
+
+### 阶段 4：目标窗口边框高亮
+
+| # | 类目 | 内容 | 状态 |
+|---|------|------|------|
+| W11 | P1 | helper 上报目标窗口矩形；覆盖层在窗口四周围出带呼吸动画的边框，结束/接管时隐藏 | [ ] |
+| W12 | P1 | 多显示器与缩放坐标换算正确，内容保护保持开启 | [ ] |
+
+### 阶段 5：后台窗口 UIA 操作
+
+| # | 类目 | 内容 | 状态 |
+|---|------|------|------|
+| W13 | P1 | UIA 支持 SelectionItem/Toggle/ExpandCollapse/ScrollItem/RangeValue/TextPattern 等不需前台焦点的模式 | [ ] |
+| W14 | P1 | 可选 `background: true` 仅对明确支持后台的控件生效，不支持时明确报错 | [ ] |
+
+### 阶段 6：macOS 执行器
+
+| # | 类目 | 内容 | 状态 |
+|---|------|------|------|
+| W15 | P1 | 原生 Swift helper 走同一 JSON-line 协议（AX/CGEvent/ScreenCaptureKit） | [ ] |
+| W16 | P1 | 打包、签名权限说明与平台能力声明 | [ ] |
+
+## Phases
+
+| 阶段 | 包含条目 | Gate |
+|------|----------|------|
+| 1 | W1–W4 | 条目全 [x]，对应 Test plan 全 PASS，审查无阻塞发现 |
+| 2 | W5–W7 | 对应验收全 PASS，审查无阻塞发现 |
+| 3 | W8–W10 | 对应验收全 PASS，安全专项审查通过 |
+| 4 | W11–W12 | 对应验收全 PASS，真实窗口/多显示器检查通过 |
+| 5 | W13–W14 | 对应验收全 PASS，真实 Win32/WPF/UWP 控件验证通过 |
+| 6 | W15–W16 | 对应验收全 PASS，macOS 实机验证通过 |
+
+## Affected behaviors
+
+| 行为 | 类型 | 位置 |
+|---|---|---|
+| 工具面可按会话/项目选择标准或 code_only | added | `src/settings-schema.ts`、`src/agent.ts`、`desktop/renderer/src/settings/pages/tools.tsx` |
+| code_only 下顶层只声明 `code` 与交互控制工具，操作类工具经 code 调用 | added | `src/agent.ts` |
+| `tools:sdk` 紧凑格式并按模式说明调用路径 | modified | `src/code-sdk.ts`、`src/prompt.ts` |
+| 工具加载后系统提示词随 SDK 刷新 | modified | `src/agent.ts` |
+
+## Test plan
+
+| # | 用例 | 输入/操作 | 预期 | 验证方式 | 结果 |
+|---|------|-----------|------|----------|------|
+| 1 (W1) | 设置契约 | 校验 `tool_surface` 默认值、合法值、非法值、项目覆盖 | 默认 `standard`；仅允许 `standard`/`code_only`；非法值被拒 | `npx tsx --test tests/ptc-tool-surface.test.ts` | PASS |
+| 2 (W2) | code_only 顶层工具面 | `saveSettings` 写入 `tool_surface: "code_only"`，新建 Agent 暴露工具列表 | 顶层有 `code` 与交互控制工具，无 `read`/`write`/`bash`/`computer` | 同上 | PASS |
+| 3 (W2) | 直接调用被拒 | 模型在 code_only 下直接调用 `read` | 工具返回被拒并提示经 `code` 调用 `tools.read`，文件未被读取 | 同上 | PASS |
+| 4 (W2/W3) | code 内层可用 | code_only 下模型调用 `code` 读取文件 | `tools.read` 成功，结果返回文件内容 | 同上 | PASS |
+| 5 (W3) | 标准模式不变 | 默认设置新建 Agent 并读取文件 | 顶层仍含 `read`/`bash` 等，直接调用正常 | 同上 | PASS |
+| 6 (W3) | 回退规则 | `codeExtendedTools: false` 或子代理 `allowedTools` 下启用 code_only | 顶层工具面保持标准，不隐藏工具 | 同上 | PASS |
+| 7 (W3) | tool_search 后 SDK 刷新 | code_only 下调用 `tool_search` 加载 `fetch`，随后系统消息 | 系统提示词 SDK 出现 `tools.fetch`，下一次 code 可调用 | 同上 | PASS |
+| 8 (W4) | SDK 紧凑格式 | 生成 SDK 文本 | 保留 `### tools.<name>`、说明与签名；描述被截断；单工具 3 行内；code_only 有路由说明 | 同上 | PASS |
+| 9 | 回归 | 定向与全量测试、类型检查、构建 | 既有 code/agent/settings 测试通过，全量通过 | 命令见下 | PASS |
+
+## Verification commands
+
+- `npx tsx --test tests/ptc-tool-surface.test.ts`
+- `npx tsx --test tests/code-tool.test.ts tests/code-enhancements.test.ts tests/computer.test.ts tests/settings-schema.test.ts tests/settings-strings.test.ts tests/settings-entries.test.ts`
+- `npx tsc --noEmit -p tsconfig.json`
+- `npm run build:core`
+- `npm run build:renderer`
+- `npm test -- --test-force-exit`
+
+## Frozen checks
+
+| 路径 | 为什么冻结 |
+|---|---|
+| `tests/ptc-tool-surface.test.ts` | 本计划阶段 1 验收测试；实现阶段只允许新增测试不改断言 |
+
+## Deferred
+
+| 项 | 为什么本轮不做 | 何时该回来 |
+|---|---|---|
+| 阶段 2–6 的具体实现 | 按优先级逐阶段推进，每阶段独立验收与审查 | 阶段 1 完成后依次开始 |
+
+## Rollback
+
+- `tool_surface` 默认 `standard`，不开启时行为与旧版完全一致；回滚设置键、页面控件与 Agent 过滤即可。
+- SDK 格式变更保留原有 `### tools.<name>` 与签名断言；回滚 `src/code-sdk.ts` 不影响运行协议。
+
+## Phase log
+
+| 阶段 | 日期 | 证据 | 结论 |
+|------|------|------|------|
+| 1 | 2026-12-24 | `npx tsx --test tests/ptc-tool-surface.test.ts`：10/10 通过；相关回归 93/93；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；`npm test -- --test-force-exit`：2359 项，2349 通过、0 失败、10 跳过；两轮独立审查（第 1 轮 1 条 P1 已闭合，第 2 轮可合入） | 阶段 1 完成 |

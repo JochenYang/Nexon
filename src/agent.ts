@@ -8,6 +8,7 @@ import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
 import {
+  CODE_INNER_TOOL_LIMIT,
   loadSavedScript,
   parseCodeArguments,
   runCodeProgram,
@@ -34,7 +35,7 @@ import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
-import { loadSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata } from "./session.js";
+import { loadSettings, loadEffectiveSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
@@ -506,6 +507,16 @@ const PROGRESS_MIN_BYTES = 256;
 const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "session_search", "schedule"]);
 /** Assistant sessions keep fetch and websearch on the first request so lookups do not fall back to shell scripts. */
 const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["session_search", "schedule"]);
+
+/**
+ * The tools that stay directly declared to the model in code-only mode: the program runner plus
+ * the controls the person interacts with (questions, plan cards, steps, widgets, goals, agents,
+ * teams and coordinator work). Every operational tool is called from inside a `code` program.
+ */
+const CODE_ONLY_TOP_LEVEL_TOOLS: ReadonlySet<string> = new Set([
+  CODE_TOOL_NAME, "ask", "present_plan", "update_steps", "render_widget", "goal",
+  "agent", "send_message", "task", "skill_search", "plugin", TOOL_SEARCH_NAME, REVIEW_TOOL_NAME,
+]);
 
 /**
  * The usage an automatic fold starts at: the default 90% of the window unless the person chose
@@ -1161,7 +1172,7 @@ export class Agent {
   /** The tool window: the definitions one window declares, kept until the tool set itself changes. */
   private toolWindowData: { id: string; snapshot: unknown[]; names: Set<string>; frozen: boolean } | null = null;
   /** Settings that decide which tools a turn offers, read once per turn; null until first read. */
-  private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number } | null = null;
+  private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number; surface: "standard" | "code_only" } | null = null;
   /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
   private toolsCache: { key: string; value: unknown[] } | null = null;
   /** The plan as of the last applied `update_steps` call or legacy ```todo block. */
@@ -1412,7 +1423,7 @@ export class Agent {
    * other per-turn settings. Reading `settings.json` on every `tools()`/`offers()` call was a
    * synchronous disk read for each tool round.
    */
-  private toolSettings(): { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number } {
+  private toolSettings(): { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number; surface: "standard" | "code_only" } {
     if (this.toolSettingsCache !== null) return this.toolSettingsCache;
     const s = loadSettings(this.home);
     const raw = s.disabled_tools;
@@ -1443,9 +1454,29 @@ export class Agent {
       inlineLimit: typeof s.tool_inline_limit === "number" && Number.isInteger(s.tool_inline_limit) && s.tool_inline_limit > 0
         ? s.tool_inline_limit
         : 0,
+      // This one is read through the effective settings: a trusted folder's
+      // `.nexon/settings.json` decides the tool surface its sessions run with, the same value
+      // the settings page shows. A folder file that cannot be read falls back to the global key.
+      surface: this.effectiveToolSurface(s.tool_surface),
     };
     this.toolSettingsCache = cache;
     return cache;
+  }
+
+  /**
+   * The tool surface this run uses: the trusted folder's override when it has one, else the
+   * global setting. A project file that is missing, damaged or holds an invalid value contributes
+   * nothing and the global `tool_surface` stands.
+   */
+  private effectiveToolSurface(globalValue: unknown): "standard" | "code_only" {
+    try {
+      const effective = loadEffectiveSettings(this.cfg.workdir, this.home).values;
+      const value = effective.tool_surface;
+      if (value === "code_only" || value === "standard") return value;
+    } catch {
+      // The project file could not be read; the global setting is the answer.
+    }
+    return globalValue === "code_only" ? "code_only" : "standard";
   }
 
   /** The names `settings.json` disables for this turn. */
@@ -1685,6 +1716,44 @@ export class Agent {
     return this.liveTools().some((definition) => toolDefinitionName(definition) === name);
   }
 
+  /** Whether the person asked for the code-only tool surface and this run is eligible for it. */
+  private codeOnlyRequested(): boolean {
+    return this.toolSettings().surface === "code_only"
+      && this.codeExtendedTools
+      && this.allowedTools === null
+      && !this.sideBranch
+      && this.depth === 0;
+  }
+
+  /** Whether the code-only surface is active: requested and `code` itself is actually offered. */
+  private codeOnlySurface(): boolean {
+    return this.codeOnlyRequested() && this.offers(CODE_TOOL_NAME);
+  }
+
+  /** Whether a tool stays directly declared in code-only mode (the runner, controls, teams). */
+  private codeOnlyTopLevelTool(name: string): boolean {
+    return CODE_ONLY_TOP_LEVEL_TOOLS.has(name) || isTeamToolName(name) || isCoordinatorTool(name);
+  }
+
+  /** Filters the model-facing tool list for the active surface; standard mode returns it as is. */
+  /** The filtered declaration list for the code-only surface, keyed by its source array. */
+  private toolSurfaceCache: { source: unknown[]; filtered: unknown[] } | null = null;
+
+  private applyToolSurface(list: unknown[]): unknown[] {
+    if (!this.codeOnlySurface()) return list;
+    // The request prefix is fingerprinted by array identity; reuse one filtered array so the
+    // same window keeps the same reference instead of rehashing a fresh copy each call.
+    if (this.toolSurfaceCache !== null && this.toolSurfaceCache.source === list) {
+      return this.toolSurfaceCache.filtered;
+    }
+    const filtered = list.filter((definition) => {
+      const name = toolDefinitionName(definition);
+      return name === null || this.codeOnlyTopLevelTool(name);
+    });
+    this.toolSurfaceCache = { source: list, filtered };
+    return filtered;
+  }
+
   /**
    * The request's tool list. With the freeze on, the array stays byte-identical while the tool set
    * is the one the window started with: a tool that disappears keeps its declaration slot, so the
@@ -1699,11 +1768,11 @@ export class Agent {
       if (this.toolWindowData === null || this.toolWindowData.frozen) {
         this.resetToolWindow(live, false);
       }
-      return live;
+      return this.applyToolSurface(live);
     }
     if (this.toolWindowData === null || !this.toolWindowData.frozen) {
       this.resetToolWindow(live, true);
-      return this.toolWindowData!.snapshot;
+      return this.applyToolSurface(this.toolWindowData!.snapshot);
     }
     const data = this.toolWindowData;
     const liveByName = new Map<string, unknown>();
@@ -1719,18 +1788,21 @@ export class Agent {
       const now = liveByName.get(name);
       if (now !== undefined && JSON.stringify(now) !== JSON.stringify(definition)) {
         this.resetToolWindow(live, true);
-        return this.toolWindowData!.snapshot;
+        return this.applyToolSurface(this.toolWindowData!.snapshot);
       }
     }
     // A tool that appeared since the window began has to be declared, or the model could never
     // call it: the window starts again with it (one cache miss) and the conversation is told.
-    const added = [...liveByName.keys()].filter((name) => !data.names.has(name));
+    // In code-only mode an operational tool appears inside `code` and the declarations do not
+    // change, so it updates the SDK without starting a new window or raising the notice.
+    const added = [...liveByName.keys()].filter((name) => !data.names.has(name)
+      && (!this.codeOnlySurface() || this.codeOnlyTopLevelTool(name)));
     if (added.length > 0) {
       this.resetToolWindow(live, true);
       this.observe("tool_window_changed", { windowId: this.toolWindowData!.id, available: added });
-      return this.toolWindowData!.snapshot;
+      return this.applyToolSurface(this.toolWindowData!.snapshot);
     }
-    return data.snapshot;
+    return this.applyToolSurface(data.snapshot);
   }
 
   /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
@@ -1753,7 +1825,7 @@ export class Agent {
       GOAL_TOOL(),
       this.bashTool,
       ...(this.backgroundTasks ? [TASK_TOOL()] : []),
-      CODE_TOOL({ extended: this.codeExtendedTools, scripts: true }),
+      CODE_TOOL({ extended: this.codeExtendedTools, scripts: true, codeOnly: this.codeOnlyRequested() }),
       ...(this.skillSearch ? [SKILL_SEARCH_TOOL()] : []),
       ...(reviewOnDemand ? [REVIEW_TOOL()] : []),
       ...this.builtinDefinitions().filter((definition) => {
@@ -1798,9 +1870,9 @@ export class Agent {
     return value;
   }
 
-  /** Whether this session offers the model a built-in tool by this name. */
+  /** Whether this session offers a tool by this name, directly or through `code`. */
   private offers(name: string): boolean {
-    return this.tools().some((definition) => toolDefinitionName(definition) === name);
+    return this.liveOffers(name);
   }
 
   /** The session model's current context window in tokens (0 when unknown). */
@@ -1842,7 +1914,10 @@ export class Agent {
   }
 
   private promptToolNames(): string[] {
-    const names = new Set(this.tools().map(toolDefinitionName).filter((name): name is string => name !== null));
+    // In code-only mode the prompt guidance still names the operational tools (they are what
+    // `code` calls), while the request's declarations carry only the direct surface.
+    const source = this.codeOnlySurface() ? this.liveTools() : this.tools();
+    const names = new Set(source.map(toolDefinitionName).filter((name): name is string => name !== null));
     for (const name of this.promptOnDemandNames()) names.add(name);
     const order = [
       "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "computer", "browser", "bash", "code", "read", "write", "edit",
@@ -3424,6 +3499,19 @@ export class Agent {
   private codeInnerToolNames(): string[] {
     const names = new Set<string>(["read", "grep", "find", "write", "edit"]);
     if (!this.codeExtendedTools) return [...names];
+    // Code-only mode routes every operational tool through a program; interactive controls
+    // stay directly callable, so they are not repeated inside the sandbox.
+    if (this.codeOnlySurface()) {
+      // Exactly what the live set offers (lazy and disabled tools are already left out), minus
+      // the controls that stay directly callable. Trimmed to the sandbox's own limit after
+      // sorting, and the SDK shows this same trimmed list, so a declaration never names a tool
+      // the program cannot call.
+      for (const definition of this.liveTools()) {
+        const name = toolDefinitionName(definition);
+        if (name !== null && name !== CODE_TOOL_NAME && !this.codeOnlyTopLevelTool(name)) names.add(name);
+      }
+      return [...names].sort().slice(0, CODE_INNER_TOOL_LIMIT);
+    }
     names.add("bash");
     names.add("computer");
     for (const definition of this.extraTools) {
@@ -3677,6 +3765,9 @@ export class Agent {
     if (plan.toLoad.length > 0) {
       for (const name of plan.toLoad) this.loadedTools.add(name);
       this.persistLoadedTools();
+      // The tools SDK inside the system prompt lists what `code` can call now; refresh it so
+      // the next model call in this same turn sees the newly loaded declarations.
+      this.syncSystemPrompt();
     }
     const groupMcp = (names: readonly string[]): Array<{ namespace: string; tools: string[] }> => {
       const groups = new Map<string, string[]>();
@@ -5033,6 +5124,20 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
+    // Code-only mode declares only `code` and the interactive controls at top level. An inner
+    // tool a model calls directly is refused there and told how to reach it from a program; a
+    // call coming from inside a program (subcall scope) is the supported path.
+    if (!this.subcallScope.getStore()
+      && this.codeOnlySurface()
+      && this.liveOffers(tc.name)
+      && !this.codeOnlyTopLevelTool(tc.name)) {
+      const why = `"${tc.name}" is called through code in this session`;
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      const text = `[nexon] tool not run: ${why}; run a code program and call it as await tools.${tc.name}(args)`;
+      this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    }
     if (this.sideBranch && !SIDE_QUESTION_TOOL_NAMES.has(tc.name)) {
       const why = "this side question is read-only; only read, grep and find may run";
       const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
@@ -6031,6 +6136,8 @@ export class Agent {
     const key = JSON.stringify([
       this.promptToolNames(), this.promptOnDemandNames(), this.loadingOn(), this.hasLazyMcpTools(),
       this.reviewOffered(), this.memoryTrusted(), this.teamKey(),
+      // The SDK block changes when tool_search loads a tool available inside `code`.
+      this.codeOnlySurface() ? this.codeInnerToolNames().sort() : [],
     ]);
     const changed = this.promptDirty || (this.promptToolsKey !== null && this.promptToolsKey !== key);
     this.promptToolsKey = key;
@@ -6058,19 +6165,29 @@ export class Agent {
   /** The generated `tools:sdk` declarations for the tools `code` can call right now, or "". */
   private codeSdkSection(): string {
     if (!this.offers(CODE_TOOL_NAME)) return "";
+    const codeOnly = this.codeOnlySurface();
     const names = new Set(this.codeInnerToolNames());
     const byName = new Map<string, unknown>();
-    for (const definition of this.tools()) {
-      const name = toolDefinitionName(definition);
-      if (name !== null && name !== CODE_TOOL_NAME && names.has(name)) byName.set(name, definition);
-    }
-    for (const definition of this.builtinDefinitions()) {
+    for (const definition of this.liveTools()) {
       const name = toolDefinitionName(definition);
       if (name !== null && name !== CODE_TOOL_NAME && names.has(name) && !byName.has(name)) {
         byName.set(name, definition);
       }
     }
-    return toolsSdkText([...byName.values()]);
+    if (byName.size < names.size) {
+      const disabled = this.disabledToolNames();
+      const denied = this.toolSettings().wholeDenied;
+      const suppressed = this.suppressedToolNames();
+      for (const definition of this.builtinDefinitions()) {
+        const name = toolDefinitionName(definition);
+        if (name === null || name === CODE_TOOL_NAME || !names.has(name) || byName.has(name)) continue;
+        if (disabled.has(name) || denied.has(name.toLowerCase()) || suppressed.has(name)) continue;
+        if (this.allowedTools !== null && !this.allowedTools.has(name)) continue;
+        if (this.loadingOn() && this.isLazyToolName(name) && !this.loadedTools.has(name)) continue;
+        byName.set(name, definition);
+      }
+    }
+    return toolsSdkText([...byName.values()], { codeOnly });
   }
 
   private buildSystemMessage(transcriptPath: string, sshNow = this.sshTarget()): ChatMessage {

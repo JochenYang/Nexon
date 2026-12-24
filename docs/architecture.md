@@ -874,6 +874,15 @@ inner images (`images` array) explicitly; once a program calls `inspect`, only t
 images are attached to the outer result, while a program that never calls it keeps the automatic
 attachment. `tools.<name>.json(args)` resolves the structured value a tool returns (for example a
 computer batch's elements and tree) instead of its text.
+`tool_surface` (Settings → Tools, project-overridable) can be set to `code_only`: in the main
+conversation with extended code tools available, only `code` and the interactive control tools
+(`ask`, `present_plan`, `update_steps`, `render_widget`, `goal`, `agent`, `send_message`, `task`,
+`skill_search`, `plugin`, `tool_search`, `review`, team and coordinator tools) are declared at top
+level, and every operational tool is called inside a program as `tools.<name>`. A direct call to
+a hidden operational tool is refused with that instruction. The SDK lists the callable inner set,
+adds a routing note, refreshes after `tool_search` loads a tool, and keeps each tool compact (one
+line description and one signature). Sub-agents, side questions and sessions with extended code
+tools off keep the standard surface.
 
 **Desktop control.** `src/computer.ts` and its resident helpers (`computer-helper.mjs` for
 Windows, `computer-helper-linux.mjs` for X11) drive the visible desktop in batches with the same

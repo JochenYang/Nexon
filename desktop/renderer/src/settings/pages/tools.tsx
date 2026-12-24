@@ -691,6 +691,20 @@ function ToolRuntimeCard({ settings, change, session }: {
   };
   return (
     <Card title={t("cardToolRuntime")}>
+      <Row label={t("toolSurface")} hint={t("toolSurfaceHint")}>
+        <Select
+          value={settings.tool_surface === "code_only" ? "code_only" : "standard"}
+          onValueChange={(value) => change("tool_surface", value)}
+        >
+          <SelectTrigger compact className="w-40" data-testid="tool-surface" aria-label={t("toolSurface")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="standard" label={t("toolSurfaceStandard")}>{t("toolSurfaceStandard")}</SelectItem>
+            <SelectItem value="code_only" label={t("toolSurfaceCodeOnly")}>{t("toolSurfaceCodeOnly")}</SelectItem>
+          </SelectContent>
+        </Select>
+      </Row>
       {/* The window this conversation's requests are declared from; a loaded tool starts a new one. */}
       {session?.toolWindow ? (
         <Row label={t("toolWindowCurrent")}>

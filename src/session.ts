@@ -1430,6 +1430,8 @@ export interface Settings {
   read_before_write?: boolean | null;
   /** Keep the tool definitions and catalog frozen between compactions; absent or true means on. */
   tool_window_freeze?: boolean | null;
+  /** Which tools are declared to the model: standard direct calls, or code_only with operational tools inside `code`. */
+  tool_surface?: "standard" | "code_only" | null;
   /** Model that writes compaction summaries; absent or empty means follow the session model. */
   compact_model?: string | null;
   /** Positive byte limit for one inline tool result; 0 means each tool's own default. */

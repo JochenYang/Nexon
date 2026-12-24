@@ -72,6 +72,9 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   media_max_request_body_bytes: { kind: "number", integer: true, min: 1, project: true },
 
   // Tools and extensions
+  // standard: the model calls every tool directly; code_only: only `code` and the interactive
+  // controls are declared at top level and the other tools are called from inside a program.
+  tool_surface: { kind: "string", values: ["standard", "code_only"], default: "standard", project: true },
   disabled_tools: { kind: "array", incremental: true, project: true },
   enabled_skills: { kind: "array", incremental: true, project: true },
   computer_enabled: { kind: "boolean", default: true, project: true },

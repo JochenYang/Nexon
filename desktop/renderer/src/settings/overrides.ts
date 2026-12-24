@@ -34,6 +34,7 @@ const SETTING_LABELS: Readonly<Record<string, SettingsStringKey>> = {
   browser_enabled: "browserEnabled",
   computer_enabled: "computerEnabled",
   native_search: "nativeSearch",
+  tool_surface: "toolSurface",
   working_ledger: "workingLedger",
   read_before_write: "readBeforeWrite",
   loop_guard: "loopGuard",

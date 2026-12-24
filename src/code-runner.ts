@@ -19,6 +19,12 @@ import path from "node:path";
 const ALLOWED_TOOLS = new Set(["read", "grep", "find", "write", "edit"]);
 const LEGACY_ALLOWED_TOOLS: readonly string[] = ["read", "grep", "find", "write", "edit"];
 const MAX_ALLOWED_TOOLS = 64;
+/**
+ * How many tool names the sandbox actually mounts. The caller's prompt lists the same names, so
+ * a set larger than this is trimmed identically on both sides instead of declaring tools the
+ * program cannot call.
+ */
+export const CODE_INNER_TOOL_LIMIT = MAX_ALLOWED_TOOLS;
 const TOOL_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 /** Reads and searches may overlap; writes, edits, bash and unknown tools run one at a time. */
 const PARALLEL_TOOLS = new Set(["read", "grep", "find"]);

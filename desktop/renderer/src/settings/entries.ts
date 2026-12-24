@@ -245,6 +245,10 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ...page("tools", "tools.tsx", [
     ["cardTools", ["tool", "disable", "enable", "工具"]],
     ["cardToolRuntime", ["tool", "load", "window", "output", "工具", "加载", "输出"]],
+    ["toolSurface", ["surface", "code", "route", "ptc", "工具", "调用", "方式"]],
+    ["toolSurfaceHint", ["surface", "code", "route", "ptc", "工具", "调用", "方式"]],
+    ["toolSurfaceStandard", ["surface", "standard", "direct", "工具", "标准"]],
+    ["toolSurfaceCodeOnly", ["surface", "code", "program", "工具", "程序"]],
     ["toolWindowFreeze", ["freeze", "window", "cache", "tool", "冻结", "窗口", "缓存"]],
     ["toolWindowFreezeHint", ["freeze", "window", "cache", "tool", "冻结", "窗口", "缓存"]],
     ["toolInlineLimit", ["inline", "limit", "bytes", "output", "内联", "上限", "字节"]],
