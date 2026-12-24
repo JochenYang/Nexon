@@ -866,7 +866,30 @@ A result larger than the inline cap is shortened by shape — long strings keep 
 omitted count, arrays keep their first and last items, objects their first and last keys, and deep
 nesting is folded — while the full value goes through the artifact path (receipt included) for
 bounded reading; a result within the cap is unchanged. The tool row shows how many sub-calls were
-already done.
+already done. The system prompt carries a generated `tools:sdk` block (`src/code-sdk.ts`) listing
+the tools `code` can call in lexicographic order with one-line descriptions and TypeScript-style
+parameter/return signatures, so the model programs against the actual schema and the block stays
+byte-stable while the tool set is unchanged. `inspect(...values)` shows selected text/objects and
+inner images (`images` array) explicitly; once a program calls `inspect`, only the inspected
+images are attached to the outer result, while a program that never calls it keeps the automatic
+attachment. `tools.<name>.json(args)` resolves the structured value a tool returns (for example a
+computer batch's elements and tree) instead of its text.
+
+**Desktop control.** `src/computer.ts` and its resident helpers (`computer-helper.mjs` for
+Windows, `computer-helper-linux.mjs` for X11) drive the visible desktop in batches with the same
+approval, takeover and forbidden-action boundaries described on the tool. `move` accepts either
+screenshot pixels or a relative `dx`/`dy` displacement; key chords share one alias normalizer
+(`src/computer-keys.mjs`) for numpad/keypad/KP names, arrow names, page keys, minus/plus and
+common spellings. On Windows, `activate` brings a visible window matched by title (or the last
+target) to the foreground and reports `foregroundChanged`, and `tree` with `show_diff: true`
+returns a line-level diff keyed by runtime id against the previous read of the same window,
+falling back to the full tree on the first read, truncation, window or limit changes; other
+platforms refuse both actions. A batch also returns a structured object (`width`, `height`,
+`elements`, `tree`, `changed`, `activated`, …) for `code` programs, serialized as JSON across the
+sandbox boundary so no host object enters the program's realm. While a turn that used foreground
+control waits on an approval, an `ask` question or an automatic plan review, the desktop HUD
+shows a paused state (cool gray, "等待你的确认/回答/正在评审方案") and freezes its hide timer
+until the last overlapping wait ends; a session with no foreground control never opens the HUD.
 
 **What a summary keeps.** A compaction's summary carries the commands worth reusing and the dead
 ends already ruled out as their own sections, with credential values redacted and images reduced

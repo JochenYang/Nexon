@@ -52,6 +52,9 @@
   #hud.takeover {
     border-color: rgba(245, 158, 11, 0.55);
   }
+  #hud.paused {
+    border-color: rgba(148, 163, 184, 0.6);
+  }
   .dot {
     width: 8px;
     height: 8px;
@@ -60,6 +63,11 @@
     box-shadow: 0 0 0 0 var(--accent-ring);
     animation: pulse 1.5s infinite;
     flex: none;
+  }
+  #hud.paused .dot {
+    background: #94a3b8;
+    animation: none;
+    box-shadow: 0 0 8px rgba(148, 163, 184, 0.7);
   }
   #hud.takeover .dot {
     background: var(--warn);
@@ -153,6 +161,10 @@ const TEXT = zh ? {
   takeover: "已停止 · 控制权已交还给你",
   thinking: "等待下一步操作…",
   done: "本次操控完成",
+  paused: "Nexon 已暂停",
+  pauseApproval: "等待你的确认",
+  pauseQuestion: "等待你的回答",
+  pausePlan: "正在评审方案",
   click: "点击",
   double_click: "双击",
   move: "移动光标",
@@ -170,6 +182,10 @@ const TEXT = zh ? {
   takeover: "Stopped · Control returned to you",
   thinking: "Thinking next step…",
   done: "Session complete",
+  paused: "Nexon paused",
+  pauseApproval: "Waiting for your confirmation",
+  pauseQuestion: "Waiting for your answer",
+  pausePlan: "Reviewing the plan",
   click: "Click",
   double_click: "Double click",
   move: "Move cursor",
@@ -217,15 +233,32 @@ function drawDrag(x, y, x2, y2) {
 window.nexonOverlay?.onEvent((ev) => {
   if (!ev || typeof ev !== "object") return;
   if (ev.kind === "start") {
-    hud.classList.remove("takeover");
+    hud.classList.remove("takeover", "paused");
     label.textContent = TEXT.active;
     tag.textContent = "";
     hint.textContent = TEXT.hint;
     hud.classList.add("visible");
     return;
   }
-  if (ev.kind === "action" && ev.action) {
+  if (ev.kind === "paused") {
     hud.classList.remove("takeover");
+    hud.classList.add("paused");
+    label.textContent = TEXT.paused;
+    tag.textContent = "";
+    hint.textContent = ev.reason === "question" ? TEXT.pauseQuestion : ev.reason === "plan" ? TEXT.pausePlan : TEXT.pauseApproval;
+    hud.classList.add("visible");
+    return;
+  }
+  if (ev.kind === "resumed") {
+    hud.classList.remove("paused");
+    label.textContent = TEXT.active;
+    tag.textContent = TEXT.thinking;
+    hint.textContent = TEXT.hint;
+    hud.classList.add("visible");
+    return;
+  }
+  if (ev.kind === "action" && ev.action) {
+    hud.classList.remove("takeover", "paused");
     label.textContent = TEXT.active;
     hint.textContent = TEXT.hint;
     hud.classList.add("visible");
@@ -240,6 +273,7 @@ window.nexonOverlay?.onEvent((ev) => {
     return;
   }
   if (ev.kind === "takeover") {
+    hud.classList.remove("paused");
     hud.classList.add("takeover");
     label.textContent = TEXT.takeover;
     tag.textContent = "";
@@ -249,6 +283,7 @@ window.nexonOverlay?.onEvent((ev) => {
   }
   if (ev.kind === "end") {
     if (!hud.classList.contains("takeover")) {
+      hud.classList.remove("paused");
       label.textContent = TEXT.active;
       tag.textContent = TEXT.thinking;
       hint.textContent = TEXT.hint;
@@ -258,6 +293,8 @@ window.nexonOverlay?.onEvent((ev) => {
   }
   if (ev.kind === "session_end") {
     if (!hud.classList.contains("takeover")) {
+      hud.classList.remove("paused");
+      label.textContent = TEXT.active;
       tag.textContent = TEXT.done;
       setTimeout(() => hud.classList.remove("visible"), 450);
     } else {

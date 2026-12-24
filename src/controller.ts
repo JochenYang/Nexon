@@ -2835,7 +2835,8 @@ export class SessionController {
       ssh_first_connect: alias,
     };
     this.emit(request, approvalForPage(request));
-    const outcome = await answer;
+    this.agent.setComputerPaused(true, "approval");
+    const outcome = await answer.finally(() => this.agent.setComputerPaused(false));
     const allowed = approvalOutcomeAllows(outcome);
     this.emit({ type: "approval_result", id, allow: allowed, outcome });
     return allowed;
@@ -4786,7 +4787,8 @@ export class SessionController {
       ...(preview ? { preview } : {}),
     };
     this.emit(request, approvalForPage(request));
-    const outcome = await answer;
+    this.agent.setComputerPaused(true, "approval");
+    const outcome = await answer.finally(() => this.agent.setComputerPaused(false));
     const allowed = approvalOutcomeAllows(outcome);
     if (allowed) {
       // Re-run the policy after the approval: a rule, mode or tool-policy change while the card
@@ -4863,7 +4865,8 @@ export class SessionController {
       }
     });
     this.emit({ type: "ask_request", id, questions: req.questions });
-    const res = await answer;
+    this.agent.setComputerPaused(true, "question");
+    const res = await answer.finally(() => this.agent.setComputerPaused(false));
     this.emit({
       type: "ask_result",
       id,

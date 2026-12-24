@@ -416,6 +416,8 @@ export interface BuiltinToolOutcome {
   plan?: PlanCardPayload;
   /** For websearch/fetch: external pages this call read, shown as the turn's sources. */
   sources?: ToolSource[];
+  /** Machine-readable tool result for `code` programs (for example a computer batch). */
+  structured?: unknown;
 }
 
 function missingWorkdir(name: string): BuiltinToolOutcome {
@@ -570,6 +572,7 @@ export async function runBuiltinTool(
     return {
       ok: outcome.ok,
       text: outcome.text,
+      ...(outcome.structured !== undefined ? { structured: outcome.structured } : {}),
       // The text part carries the context header, element table and warnings: a result whose parts
       // are only the image would drop all of that from what the model sees.
       ...(outcome.image

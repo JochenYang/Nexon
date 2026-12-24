@@ -97,6 +97,12 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
         place();
         if (!win.isVisible()) win.showInactive();
       }
+      if (kind === "paused") {
+        place();
+        if (!win.isVisible()) win.showInactive();
+        win.webContents.send("overlay-event", event);
+        return;
+      }
       let mapped = event;
       if (kind === "action" && event.action && typeof event.action === "object") {
         const a = { ...event.action };
@@ -117,7 +123,13 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
         }
       }
       win.webContents.send("overlay-event", mapped);
-      if (kind === "end") {
+      if (kind === "resumed") {
+        hideTimer = setTimeout(() => {
+          hideTimer = null;
+          if (win && !win.isDestroyed()) win.hide();
+        }, 90_000);
+        hideTimer.unref?.();
+      } else if (kind === "end") {
         // Keep the top HUD visible while the model thinks between batches; safety timeout only
         // clears it if a turn crashes before emitting `session_end`.
         hideTimer = setTimeout(() => {

@@ -13,6 +13,7 @@
 
 import fs from "node:fs";
 import { encodePng } from "./computer-helper.mjs";
+import { normalizeKeyChord, normalizeKeyName, unknownKeyError } from "./computer-keys.mjs";
 
 const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 
@@ -45,6 +46,7 @@ async function main() {
   const XStringToKeysym = x11.func("uint64_t XStringToKeysym(const char* name)");
   const XFlush = x11.func("int XFlush(void* display)");
   const XTestFakeMotionEvent = xtest.func("int XTestFakeMotionEvent(void* display, int screenNumber, int x, int y, uint32_t delay)");
+  const XTestFakeRelativeMotionEvent = xtest.func("int XTestFakeRelativeMotionEvent(void* display, int screenNumber, int dx, int dy, uint32_t delay)");
   const XTestFakeButtonEvent = xtest.func("int XTestFakeButtonEvent(void* display, uint32_t button, int isPress, uint32_t delay)");
   const XTestFakeKeyEvent = xtest.func("int XTestFakeKeyEvent(void* display, uint32_t keycode, int isPress, uint32_t delay)");
 
@@ -64,20 +66,39 @@ async function main() {
     redMask: "uint64_t", greenMask: "uint64_t", blueMask: "uint64_t",
   });
 
-  const keycodeFor = (name) => {
-    const lower = name.toLowerCase();
-    const keysymName = /^[a-z0-9]$/.test(lower) ? lower
-      : lower === "space" ? "space"
-      : lower === "enter" || lower === "return" ? "Return"
-      : lower === "tab" ? "Tab"
-      : lower === "escape" ? "Escape"
-      : lower === "backspace" ? "BackSpace"
-      : lower === "shift" ? "Shift_L"
-      : lower === "ctrl" ? "Control_L"
-      : lower === "alt" ? "Alt_L"
-      : /^[f]([1-9]|1[0-2])$/.test(lower) ? lower.toUpperCase().replace("F", "F")
+  const KEY_SYM = {
+    pageup: "Prior", pagedown: "Next", left: "Left", up: "Up", right: "Right", down: "Down",
+    esc: "Escape", back: "BackSpace", enter: "Return", tab: "Tab", space: "space",
+    shift: "Shift_L", ctrl: "Control_L", alt: "Alt_L", del: "Delete", home: "Home", end: "End",
+    num0: "KP_0", num1: "KP_1", num2: "KP_2", num3: "KP_3", num4: "KP_4",
+    num5: "KP_5", num6: "KP_6", num7: "KP_7", num8: "KP_8", num9: "KP_9",
+    numadd: "KP_Add", numsubtract: "KP_Subtract", nummultiply: "KP_Multiply", numdivide: "KP_Divide", numdecimal: "KP_Decimal",
+    "-": "minus", "=": "equal", ",": "comma", ".": "period", "/": "slash", ";": "semicolon",
+    "'": "apostrophe", "[": "bracketleft", "]": "bracketright", "\\": "backslash", "`": "grave",
+  };
+  const keycodeFor = (rawName) => {
+    const lower = normalizeKeyName(rawName);
+    const keysymName = KEY_SYM[lower] !== undefined ? KEY_SYM[lower]
+      : /^[a-z0-9]$/.test(lower) ? lower
+      : /^f([1-9]|1[0-2])$/.test(lower) ? lower.toUpperCase()
       : lower;
     const keysym = XStringToKeysym(keysymName);
+    return keysym ? Number(XKeysymToKeycode(display, keysym)) : 0;
+  };
+  // `type` receives literal characters rather than chord names: keep spaces and symbols exact,
+  // and hold shift for the upper half of a US layout.
+  const SHIFTED_CHARS = {
+    "~": "`", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+    "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'", "<": ",", ">": ".", "?": "/",
+  };
+  const typeKeysymName = (ch) => {
+    if (ch === " ") return "space";
+    if (KEY_SYM[ch] !== undefined) return KEY_SYM[ch];
+    if (/^[a-z0-9]$/.test(ch)) return ch;
+    return ch;
+  };
+  const typeKeycode = (ch) => {
+    const keysym = XStringToKeysym(typeKeysymName(ch));
     return keysym ? Number(XKeysymToKeycode(display, keysym)) : 0;
   };
 
@@ -94,6 +115,7 @@ async function main() {
 
   async function runBatch(actions, maxWidth) {
     const ran = [];
+    const frameScale = Math.min(1, maxWidth / Math.max(1, screenW));
     const buttonNumber = (button) => (button === "right" ? 3 : button === "middle" ? 2 : 1);
     const toScreen = (x, y) => ({
       x: Math.round(Math.max(0, Math.min(x, screenW - 1))),
@@ -111,8 +133,12 @@ async function main() {
           XTestFakeButtonEvent(display, buttonNumber(action.button), 0, 0);
         }
       } else if (kind === "move") {
-        const p = toScreen(action.x, action.y);
-        XTestFakeMotionEvent(display, 0, p.x, p.y, 0);
+        if (typeof action.dx === "number" && typeof action.dy === "number") {
+          XTestFakeRelativeMotionEvent(display, 0, Math.round(action.dx / frameScale), Math.round(action.dy / frameScale), 0);
+        } else {
+          const p = toScreen(action.x, action.y);
+          XTestFakeMotionEvent(display, 0, p.x, p.y, 0);
+        }
       } else if (kind === "drag") {
         const from = toScreen(action.x, action.y);
         const to = toScreen(action.x2, action.y2);
@@ -150,19 +176,22 @@ async function main() {
         }
       } else if (kind === "type") {
         for (const ch of String(action.text ?? "")) {
-          const code = keycodeFor(ch);
-          if (!code) return { ok: false, error: `type cannot press ${JSON.stringify(ch)} on this keyboard`, ran };
+          const shifted = SHIFTED_CHARS[ch];
           const upper = ch >= "A" && ch <= "Z";
-          if (upper) XTestFakeKeyEvent(display, keycodeFor("shift"), 1, 0);
+          const base = shifted ?? (upper ? ch.toLowerCase() : ch);
+          const code = typeKeycode(base);
+          if (!code) return { ok: false, error: `type cannot press ${JSON.stringify(ch)} on this keyboard`, ran };
+          const needShift = Boolean(shifted) || upper;
+          if (needShift) XTestFakeKeyEvent(display, keycodeFor("shift"), 1, 0);
           XTestFakeKeyEvent(display, code, 1, 0);
           XTestFakeKeyEvent(display, code, 0, 0);
-          if (upper) XTestFakeKeyEvent(display, keycodeFor("shift"), 0, 0);
+          if (needShift) XTestFakeKeyEvent(display, keycodeFor("shift"), 0, 0);
         }
       } else if (kind === "key") {
-        const parts = String(action.keys ?? "").toLowerCase().split("+").map((s) => s.trim()).filter(Boolean);
-        const codes = parts.map((p) => keycodeFor(p === "return" ? "enter" : p));
-        if (codes.some((c) => c === 0)) {
-          return { ok: false, error: `key action names a key this helper does not know: ${action.keys}`, ran };
+        const parts = normalizeKeyChord(action.keys);
+        const codes = parts.map(keycodeFor);
+        if (parts.length === 0 || codes.some((c) => c === 0)) {
+          return { ok: false, error: unknownKeyError(action.keys), ran };
         }
         for (const code of codes) XTestFakeKeyEvent(display, code, 1, 0);
         for (const code of [...codes].reverse()) XTestFakeKeyEvent(display, code, 0, 0);
@@ -177,7 +206,7 @@ async function main() {
         });
         child.on("error", () => { /* reported by the next screenshot being unchanged */ });
         child.unref();
-      } else if (kind === "tree" || kind === "invoke" || kind === "set_value") {
+      } else if (kind === "tree" || kind === "invoke" || kind === "set_value" || kind === "activate") {
         return { ok: false, error: `${kind} is currently supported on Windows only; use screenshot + coordinates on Linux`, ran };
       } else {
         return { ok: false, error: `unknown action kind: ${String(kind)}`, ran };

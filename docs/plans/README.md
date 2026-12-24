@@ -36,6 +36,7 @@
 | [chromium-extension-bridge.md](chromium-extension-bridge.md) | Chrome / Edge 扩展桥接（默认不安装） | done |
 | [command-policy-reads.md](command-policy-reads.md) | 命令策略：重定向、只读的 git config、关键字后面的命令 | active |
 | [conversation-turns.md](conversation-turns.md) | 会话区按轮组装、显示真实推理、已归档会话的管理 | in-review |
+| [cua-code-polish.md](cua-code-polish.md) | CUA 与 code 工具增强（相对位移、暂停态、SDK 提示词与结构化结果） | done |
 | [desktop-chrome-and-parity.md](desktop-chrome-and-parity.md) | 桌面外壳修复与功能对齐（beUI 组件 + 外部参考差距项） | draft |
 | [desktop-harness-followup.md](desktop-harness-followup.md) | 桌面体验与 Harness 后续优化（压缩状态、缓存、旁路提问、性能） | in-review |
 | [desktop-layout-terminal.md](desktop-layout-terminal.md) | 桌面布局：设置页铺满、终端重设计、区域可拖拽 | active |

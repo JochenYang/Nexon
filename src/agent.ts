@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
+import { toolsSdkText } from "./code-sdk.js";
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
@@ -996,6 +997,8 @@ export class Agent {
   private turnFailures: TurnFailure[] = [];
   /** Tracks whether this turn invoked foreground computer control so its overlay stays up until turn end. */
   private foregroundOverlayUsed = false;
+  private computerPauseDepth = 0;
+  private computerOverlayChain: Promise<unknown> = Promise.resolve();
   /** Computer calls spent this run; the budget box the tool reads, zeroed when a run starts. */
   private computerBudget = { used: 0 };
   /**
@@ -1084,6 +1087,8 @@ export class Agent {
   private readonly toolCallScope = new AsyncLocalStorage<ToolCallScope>();
   /** Success verdicts for the current turn's tool result messages, without touching saved JSON. */
   private readonly toolResultOk = new WeakMap<ChatMessage, boolean>();
+  /** Machine-readable values of the current turn's tool results, read by `code`'s `.json()`. */
+  private readonly toolResultStructured = new WeakMap<ChatMessage, unknown>();
   private readonly scheduler: Scheduler | undefined;
   private readonly coordinatorTasks: import("./coordinator-tasks.js").CoordinatorTaskService | undefined;
   /** Coordinator tool calls spent in the current turn; reset with the computer budget. */
@@ -1210,6 +1215,43 @@ export class Agent {
   /** The page's permission modes answer here before a command runs. */
   setGate(gate: ToolGate | null): void {
     this.gate = gate;
+  }
+
+  /**
+   * Tell the desktop HUD whether the agent is paused waiting for the person (an approval, an
+   * interactive question or a plan review). Only sent once this turn has used foreground control,
+   * so a session that never drove the desktop never opens the overlay.
+   */
+  setComputerPaused(paused: boolean, reason?: "approval" | "question" | "plan"): void {
+    if (!this.foregroundOverlayUsed) return;
+    if (paused) {
+      this.computerPauseDepth += 1;
+      if (this.computerPauseDepth === 1) {
+        this.postComputerOverlay({ kind: "paused", ...(reason ? { reason } : {}) });
+      }
+      return;
+    }
+    if (this.computerPauseDepth === 0) return;
+    this.computerPauseDepth -= 1;
+    if (this.computerPauseDepth === 0) this.postComputerOverlay({ kind: "resumed" });
+  }
+
+  private postComputerOverlay(event: Record<string, unknown>): void {
+    const bridge = this.browser.bridge;
+    if (!bridge) return;
+    // Overlay events must arrive in the order they were raised: a late resumed must not land
+    // after session_end and leave the HUD visible.
+    const run = async () => {
+      try {
+        await (this.browser.fetch ?? fetch)(`${bridge.url}/api/browser`, {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: `Bearer ${bridge.token}` },
+          body: JSON.stringify({ action: "computer_overlay", event }),
+          signal: AbortSignal.timeout(1500),
+        });
+      } catch { /* the desktop may be closed or busy */ }
+    };
+    this.computerOverlayChain = this.computerOverlayChain.then(run, run);
   }
 
   /** Changes whether this session offers `skill_search`; the offered tool list follows at once. */
@@ -3185,7 +3227,7 @@ export class Agent {
         ...(fileTarget ? { target: fileTarget.canonical } : {}),
       })
       : args;
-    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload; plan?: PlanCardPayload; sources?: Array<{ title: string; url?: string; path?: string }> };
+    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload; plan?: PlanCardPayload; sources?: Array<{ title: string; url?: string; path?: string }>; structured?: unknown };
     try {
       // The SSH target is read once per call: two reads (for the check and the value) could
       // disagree, and each one touches the session store and the connection record.
@@ -3307,7 +3349,9 @@ export class Agent {
         });
       }
     }
-    return { role: "tool", tool_call_id: tc.id, content };
+    const message: ChatMessage = { role: "tool", tool_call_id: tc.id, content };
+    if (result.structured !== undefined) this.toolResultStructured.set(message, result.structured);
+    return message;
   }
 
   /** Search this session's skills and return the matching instructions (read-only). */
@@ -3381,6 +3425,7 @@ export class Agent {
     const names = new Set<string>(["read", "grep", "find", "write", "edit"]);
     if (!this.codeExtendedTools) return [...names];
     names.add("bash");
+    names.add("computer");
     for (const definition of this.extraTools) {
       const name = toolDefinitionName(definition);
       if (name !== null && name !== CODE_TOOL_NAME) names.add(name);
@@ -3449,7 +3494,7 @@ export class Agent {
     await this.beforeWrite?.();
     // Images returned by inner calls travel with the outer code result: the program only sees
     // their text headers, while the model and the page get the pictures the inner reads returned.
-    const innerImages: Array<{ part: Extract<ContentPart, { type: "image_url" }>; path?: string }> = [];
+    const innerImages: Array<{ id: string; part: Extract<ContentPart, { type: "image_url" }>; path?: string }> = [];
     const outcome = await runCodeProgram(codeText, {
       workdir: this.cfg.workdir,
       signal,
@@ -3498,19 +3543,29 @@ export class Agent {
             facts.errorCode = "tool-failed";
             return { ok: false, text: `[nexon] ${name} failed: ${err instanceof Error ? err.message : String(err)}`, facts };
           }
+          const subImages: Array<{ id: string; name?: string; path?: string }> = [];
           if (Array.isArray(message.content)) {
             const argPath = args && typeof args === "object" && !Array.isArray(args)
               && typeof (args as { path?: unknown }).path === "string"
               ? (args as { path: string }).path
               : undefined;
+            const argName = argPath ? argPath.split(/[\\/]/).pop() ?? argPath : undefined;
             for (const part of message.content) {
-              if (part.type === "image_url") innerImages.push({ part, ...(argPath ? { path: argPath } : {}) });
+              if (part.type !== "image_url") continue;
+              const id = `${callId}:img:${subImages.length + 1}`;
+              innerImages.push({ id, part, ...(argPath ? { path: argPath } : {}) });
+              subImages.push({ id, ...(argName ? { name: argName } : {}), ...(argPath ? { path: argPath } : {}) });
             }
           }
           const text = chatContentText(message.content);
           const ok = subcall.ok === true;
           if (!ok && !facts.errorCode) facts.errorCode = "tool-failed";
-          return { ok, text, facts };
+          const structured = this.toolResultStructured.get(message);
+          return {
+            ok, text, facts,
+            ...(subImages.length > 0 ? { images: subImages } : {}),
+            ...(structured !== undefined ? { structured } : {}),
+          };
         });
       },
     });
@@ -3522,7 +3577,10 @@ export class Agent {
     const cut = this.cutToolOutput(stored, tc.id, "code");
     const outputText = cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText;
     const limits = this.mediaLimits();
-    const attachableImages = innerImages.slice(-Math.max(1, limits.maxImagesPerRequest));
+    const chosenImages = outcome.inspected === true
+      ? innerImages.filter((row) => (outcome.inspectedImages ?? []).includes(row.id))
+      : innerImages;
+    const attachableImages = chosenImages.slice(-Math.max(1, limits.maxImagesPerRequest));
     let content: ChatMessage["content"] = outputText;
     if (attachableImages.length > 0) {
       const firstPath = attachableImages[0].path;
@@ -4693,7 +4751,12 @@ export class Agent {
   private async reviewPlanChange(signal?: AbortSignal): Promise<ReviewResult | null> {
     if (signal?.aborted) return null;
     if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return null;
-    return this.runAutomaticReviewer("final", { description: "automatic review of a plan change" }, signal);
+    this.setComputerPaused(true, "plan");
+    try {
+      return await this.runAutomaticReviewer("final", { description: "automatic review of a plan change" }, signal);
+    } finally {
+      this.setComputerPaused(false);
+    }
   }
 
   /** One automatic reviewer call shared by the optional final/periodic gate and plan changes. */
@@ -5992,8 +6055,27 @@ export class Agent {
     return one ? [{ ...one, isDefault: true }] : [];
   }
 
+  /** The generated `tools:sdk` declarations for the tools `code` can call right now, or "". */
+  private codeSdkSection(): string {
+    if (!this.offers(CODE_TOOL_NAME)) return "";
+    const names = new Set(this.codeInnerToolNames());
+    const byName = new Map<string, unknown>();
+    for (const definition of this.tools()) {
+      const name = toolDefinitionName(definition);
+      if (name !== null && name !== CODE_TOOL_NAME && names.has(name)) byName.set(name, definition);
+    }
+    for (const definition of this.builtinDefinitions()) {
+      const name = toolDefinitionName(definition);
+      if (name !== null && name !== CODE_TOOL_NAME && names.has(name) && !byName.has(name)) {
+        byName.set(name, definition);
+      }
+    }
+    return toolsSdkText([...byName.values()]);
+  }
+
   private buildSystemMessage(transcriptPath: string, sshNow = this.sshTarget()): ChatMessage {
     const bindings = this.sshTargetsNow();
+    const sdk = this.codeSdkSection();
     return {
       role: "system",
       content: withSshBindings(RUNTIME_PROMPT(
@@ -6007,7 +6089,7 @@ export class Agent {
         this.promptToolNames(),
         this.promptOnDemandNames(),
         this.hasLazyMcpTools(),
-      ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
+      ) + (sdk ? `\n\n${sdk}` : "") + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
         + this.teamPromptBlock() + (this.sideBranch ? `\n\n${SIDE_QUESTION_NOTE}` : ""), bindings),
     };
   }
@@ -6930,17 +7012,10 @@ export class Agent {
     } finally {
       external?.removeEventListener("abort", onAbort);
       if (this.abort === controller) this.abort = null;
+      this.computerPauseDepth = 0;
       if (this.foregroundOverlayUsed) {
         this.foregroundOverlayUsed = false;
-        const bridge = this.browser.bridge;
-        if (bridge) {
-          void (this.browser.fetch ?? fetch)(`${bridge.url}/api/browser`, {
-            method: "POST",
-            headers: { "content-type": "application/json", Authorization: `Bearer ${bridge.token}` },
-            body: JSON.stringify({ action: "computer_overlay", event: { kind: "session_end" } }),
-            signal: AbortSignal.timeout(1500),
-          }).catch(() => {});
-        }
+        this.postComputerOverlay({ kind: "session_end" });
       }
     }
   }

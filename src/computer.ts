@@ -31,7 +31,7 @@ import { fileURLToPath } from "node:url";
 
 export type ComputerActionKind =
   | "click" | "double_click" | "move" | "drag" | "stroke" | "scroll"
-  | "type" | "key" | "wait" | "screenshot" | "launch"
+  | "type" | "key" | "wait" | "screenshot" | "launch" | "activate"
   | "tree" | "invoke" | "set_value";
 
 export type ComputerInvokeAction = "invoke" | "toggle" | "select" | "expand" | "collapse" | "focus";
@@ -44,6 +44,9 @@ export interface ComputerAction {
   /** Drag end point, in screenshot pixels. */
   x2?: number;
   y2?: number;
+  /** Relative pointer displacement in screenshot pixels for `move` (alternative to x/y). */
+  dx?: number;
+  dy?: number;
   /** Ordered points in screenshot pixels for a continuous `stroke` path. */
   points?: Array<{ x: number; y: number }>;
   /** Mouse button for click/drag/scroll: left (default), right or middle. */
@@ -72,6 +75,8 @@ export interface ComputerAction {
   max_elements?: number;
   /** Maximum depth traversed by `tree` (1..30, default 14). */
   max_depth?: number;
+  /** For `tree`: return only lines that changed since the previous read of the same window. */
+  show_diff?: boolean;
 }
 
 export interface ComputerBatch {
@@ -109,9 +114,11 @@ export const MAX_COMPUTER_ACTIONS = 100;
 export const MAX_COMPUTER_CALLS_PER_TURN = 25;
 /** Screenshots come back at most this wide; the model reads coordinates against the image it got. */
 export const SCREENSHOT_MAX_WIDTH = 1280;
+/** Largest relative mouse displacement one `move` action may request, in screenshot pixels. */
+export const MAX_RELATIVE_MOVE = 4000;
 
 const KINDS: ReadonlySet<string> = new Set([
-  "click", "double_click", "move", "drag", "stroke", "scroll", "type", "key", "wait", "screenshot", "launch",
+  "click", "double_click", "move", "drag", "stroke", "scroll", "type", "key", "wait", "screenshot", "launch", "activate",
   "tree", "invoke", "set_value",
 ]);
 
@@ -209,9 +216,36 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
         action.x = x; action.y = y;
       }
     }
-    if (kind === "move" || kind === "scroll") {
+    if (kind === "move") {
+      const hasAbsolute = entry.x !== undefined || entry.y !== undefined;
+      const hasRelative = entry.dx !== undefined || entry.dy !== undefined;
+      if (hasAbsolute && hasRelative) {
+        return { ok: false, reason: "move takes either x/y or dx/dy, not both" };
+      }
+      if (hasRelative) {
+        const integer = (value: unknown): number | null =>
+          typeof value === "number" && Number.isInteger(value) ? value : null;
+        const dx = integer(entry.dx);
+        const dy = integer(entry.dy);
+        if (dx === null || dy === null) {
+          return { ok: false, reason: "move needs both dx and dy as integers for a relative move" };
+        }
+        if (Math.abs(dx) > MAX_RELATIVE_MOVE || Math.abs(dy) > MAX_RELATIVE_MOVE) {
+          return { ok: false, reason: `move dx and dy must be between -${MAX_RELATIVE_MOVE} and ${MAX_RELATIVE_MOVE} screenshot pixels` };
+        }
+        action.dx = dx;
+        action.dy = dy;
+      } else {
+        const x = point("x"); const y = point("y");
+        if (x < 0 || y < 0) {
+          return { ok: false, reason: "move needs x and y in screenshot pixels, or dx and dy for a relative move" };
+        }
+        action.x = x; action.y = y;
+      }
+    }
+    if (kind === "scroll") {
       const x = point("x"); const y = point("y");
-      if (x < 0 || y < 0) return { ok: false, reason: `${kind} needs x and y in screenshot pixels` };
+      if (x < 0 || y < 0) return { ok: false, reason: "scroll needs x and y in screenshot pixels" };
       action.x = x; action.y = y;
     }
     if (kind === "drag") {
@@ -277,6 +311,12 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
       if (maxElements !== null) action.max_elements = Math.max(1, Math.min(500, maxElements));
       const maxDepth = finiteInt(entry.max_depth);
       if (maxDepth !== null) action.max_depth = Math.max(1, Math.min(30, maxDepth));
+      if (entry.show_diff === true) action.show_diff = true;
+    }
+    if (kind === "activate") {
+      if (typeof entry.window === "string" && entry.window.trim()) {
+        action.window = entry.window.trim().slice(0, 200);
+      }
     }
     if (kind === "key") {
       if (typeof entry.keys !== "string" || !entry.keys.trim()) return { ok: false, reason: "key needs a chord such as ctrl+s" };
@@ -344,7 +384,7 @@ export function computerBatchForbidden(batch: ComputerBatch): string | null {
 export function describeComputerBatch(batch: ComputerBatch): string {
   const first = batch.actions[0];
   const what = first
-    ? `${first.kind}${first.element_id ? ` ${first.element_id}` : ""}${first.text ? ` ${JSON.stringify(first.text.slice(0, 40))}` : ""}${first.keys ? ` ${first.keys}` : ""}`
+    ? `${first.kind}${first.element_id ? ` ${first.element_id}` : ""}${first.dx !== undefined && first.dy !== undefined ? ` dx=${first.dx},dy=${first.dy}` : ""}${first.text ? ` ${JSON.stringify(first.text.slice(0, 40))}` : ""}${first.keys ? ` ${first.keys}` : ""}`
     : "";
   return `computer: ${batch.actions.length} action(s)${what ? `, first ${what}` : ""}${batch.rationale ? ` — ${batch.rationale}` : ""}`;
 }
@@ -519,6 +559,8 @@ export interface ComputerOutcome {
   image?: { mime: string; base64: string; width: number; height: number };
   /** The desktop the actions ran on, for the record. */
   desktop?: string;
+  /** The batch's machine-readable result, for programs that filter UI observations in code. */
+  structured?: Record<string, unknown>;
 }
 
 export type ComputerOverlayEvent =
@@ -526,6 +568,8 @@ export type ComputerOverlayEvent =
   | { kind: "action"; action: ComputerAction; screenW: number; screenH: number; outW: number; outH: number }
   | { kind: "takeover"; reason?: string }
   | { kind: "end" }
+  | { kind: "paused"; reason?: "approval" | "question" | "plan" }
+  | { kind: "resumed" }
   | { kind: "session_end" };
 
 export interface ComputerExecutorOptions {
@@ -543,9 +587,13 @@ export interface ComputerExecutorOptions {
 /** One action in a few words, for the "what ran / what was skipped" lines and the recent list. */
 function briefAction(action: ComputerAction): string {
   const kind = action.kind;
+  if (kind === "move" && action.dx !== undefined && action.dy !== undefined) {
+    return `move (dx ${action.dx}, dy ${action.dy})`;
+  }
   if (kind === "click" || kind === "double_click" || kind === "move") {
     return action.element_id ? `${kind} ${action.element_id}` : `${kind} (${action.x},${action.y})`;
   }
+  if (kind === "activate") return `activate ${action.window ? JSON.stringify(action.window) : "last window"}`;
   if (kind === "drag") return `drag (${action.x},${action.y})->(${action.x2},${action.y2})`;
   if (kind === "stroke") {
     const pts = action.points ?? [];
@@ -679,11 +727,26 @@ export async function runComputerBatch(
   const elements = asElementTable(parsed.elements);
   if (elements) scopeState(scope).table = elements;
   const changed = parsed.changed === true ? true : parsed.changed === false ? false : null;
-  const mutatingKinds = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch"]);
+  const contextRaw = parsed.context && typeof parsed.context === "object" && !Array.isArray(parsed.context)
+    ? parsed.context as Record<string, unknown>
+    : null;
+  const activatedRaw = parsed.activated && typeof parsed.activated === "object" && !Array.isArray(parsed.activated)
+    ? parsed.activated as Record<string, unknown>
+    : null;
+  const activated = activatedRaw
+    ? {
+      window: typeof activatedRaw.window === "string" ? activatedRaw.window.slice(0, 200) : "",
+      foregroundChanged: activatedRaw.foregroundChanged === true,
+    }
+    : null;
+  const mutatingKinds = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch", "activate"]);
   const lastMutating = [...batch.actions].reverse().find((action) => mutatingKinds.has(action.kind));
   let text = contextHeader(parsed, scope)
     + `[computer] ${batch.actions.length} action(s) ran on ${desktop ?? "the desktop"}; the screenshot shows where they ended (${width}x${height})`
     + `${drawn === 0 ? ", with no window drawn: launch an app first if the frame is black" : ""}.`;
+  if (activated) {
+    text += `\n[computer] activated window ${JSON.stringify(activated.window || "(unknown)")} (${activated.foregroundChanged ? "foreground changed" : "already in foreground"}).`;
+  }
   if (changed === false && lastMutating !== undefined && lastMutating.kind !== "launch") {
     text += lastMutating.element_id
       ? "\n[computer] no visible change on screen after the last action; check the element table or try another control instead of repeating it."
@@ -695,9 +758,21 @@ export async function runComputerBatch(
   if (elements && elements.items.length > 0) text += `\n\n${elementTableText(elements)}`;
   if (tree) text += `\n\n[ui-tree]\n${tree}${treeTruncated ? "\n[tree truncated: increase max_elements/max_depth or filter by window]" : ""}`;
   rememberActions(scope, batch.actions);
+  const structured: Record<string, unknown> = {
+    width,
+    height,
+    ...(desktop ? { desktop } : {}),
+    ...(drawn !== null ? { windows: drawn } : {}),
+    ...(contextRaw ? { context: contextRaw } : {}),
+    ...(changed !== null ? { changed, settled: parsed.settled === true } : {}),
+    ...(elements ? { elements } : {}),
+    ...(tree ? { tree, treeTruncated } : {}),
+    ...(activated ? { activated } : {}),
+  };
   return {
     ok: true,
     text,
+    structured,
     ...(png ? { image: { mime: "image/png", base64: png, width, height } } : {}),
     ...(desktop ? { desktop } : {}),
   };
@@ -891,7 +966,10 @@ export const COMPUTER_TOOL = {
       + "Prefer `tree` followed by `invoke` / `set_value` on Windows UI controls before falling back to raw pixel clicks; `tree` also reports `@(x,y)` coordinates in screenshot pixels from the last frame. "
       + "A batch runs whole or not at all, is approved by the person before anything moves, "
       + "and one call carries at most 100 actions; one turn makes at most 25 computer calls. "
-      + "Batches drive the live desktop, so the cursor and keyboard belong to the batch while it runs: the helper refuses input while the person is using the mouse or keyboard, stops the batch if physical input or Esc arrives (takeover), and never touches Nexon's own window. It does not switch apps or windows on its own — use `launch` or the app's own UI. "
+      + "Batches drive the live desktop, so the cursor and keyboard belong to the batch while it runs: the helper refuses input while the person is using the mouse or keyboard, stops the batch if physical input or Esc arrives (takeover), and never touches Nexon's own window. It does not switch apps or windows on its own — use `launch`, the explicit `activate` action, or the app's own UI. "
+      + "`move` takes either screenshot pixels `x`/`y` or a relative displacement `dx`/`dy` in screenshot pixels (negative moves left/up). "
+      + "`activate` (Windows only) brings a visible window whose title contains `window` (or the last target window when omitted) to the foreground and reports whether the foreground changed. "
+      + "`tree` with `show_diff: true` (Windows only) returns only the lines that changed since the previous read of the same window; the first read, a truncated tree, a different window or changed limits returns the full tree. "
       + "After an action that changes the screen the helper waits briefly for it to react and settle; if nothing visibly changed the result says so — check the target and try another control instead of repeating the same action. "
       + "Each result opens with a `[context]` line: the front window, the pointer position and the actions this conversation ran before. A batch that stops partway says which actions ran and which were skipped. "
       + "For `wait` after clicks/launches, set `until_stable: true` (with `ms` as max timeout, e.g. 2000) to return early once the UI finishes repainting. "
@@ -907,14 +985,17 @@ export const COMPUTER_TOOL = {
           items: {
             type: "object",
             properties: {
-              kind: { type: "string", enum: ["tree", "invoke", "set_value", "click", "double_click", "move", "drag", "stroke", "scroll", "type", "key", "wait", "screenshot", "launch"] },
+              kind: { type: "string", enum: ["tree", "invoke", "set_value", "click", "double_click", "move", "drag", "stroke", "scroll", "type", "key", "wait", "screenshot", "launch", "activate"] },
               element_id: { type: "string", description: "Element id from the batch's `[ui-elements]` table (`#3`) or a `tree` runtime id, for `click`, `double_click`, `type`, `invoke` or `set_value`." },
               action: { type: "string", enum: ["invoke", "toggle", "select", "expand", "collapse", "focus"], description: "Pattern action for `invoke` (defaults to invoke)." },
-              window: { type: "string", description: "Optional window title substring for `tree`." },
+              window: { type: "string", description: "Optional window title substring for `tree` or (Windows only) the window to bring to the front with `activate`." },
               max_elements: { type: "number", description: "Max elements returned by `tree` (1..500, default 120)." },
               max_depth: { type: "number", description: "Max traversal depth for `tree` (1..30, default 14)." },
-              x: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start (omit when click/double_click uses element_id)." },
-              y: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start (omit when click/double_click uses element_id)." },
+              show_diff: { type: "boolean", description: "For `tree` (Windows only): return only changed lines since the previous read of the same window; falls back to the full tree on the first read, after truncation, or when the window/limits change." },
+              x: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start (omit when click/double_click uses element_id or move uses dx/dy)." },
+              y: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start (omit when click/double_click uses element_id or move uses dx/dy)." },
+              dx: { type: "number", description: "Relative horizontal pointer move in screenshot pixels for `move` (negative moves left; use instead of x/y)." },
+              dy: { type: "number", description: "Relative vertical pointer move in screenshot pixels for `move` (negative moves up; use instead of x/y)." },
               x2: { type: "number", description: "Screenshot pixel, for drag end." },
               y2: { type: "number", description: "Screenshot pixel, for drag end." },
               points: {

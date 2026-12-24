@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-for (const name of ["computer-helper.mjs", "computer-helper-linux.mjs", "computer-uia.cs"]) {
+for (const name of ["computer-helper.mjs", "computer-helper-linux.mjs", "computer-keys.mjs", "computer-uia.cs"]) {
   const from = path.join(root, "src", name);
   const to = path.join(root, "dist", name);
   fs.mkdirSync(path.dirname(to), { recursive: true });

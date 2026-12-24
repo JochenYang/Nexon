@@ -76,7 +76,11 @@ const setup = new vm.Script(\`
   "use strict";
   const fmt = (value) => {
     if (typeof value === "string") return value;
-    try { return JSON.stringify(value); } catch { return String(value); }
+    try {
+      const json = JSON.stringify(value);
+      if (json !== undefined) return json;
+    } catch { /* fall through to String */ }
+    return String(value);
   };
   const makeError = (message, factsJson) => {
     const err = new Error(String(message));
@@ -96,6 +100,51 @@ const setup = new vm.Script(\`
     console[level] = (...args) => { hostLog(args.map(fmt).join(" ")); };
   }
   const tools = {};
+  const images = [];
+  const inspections = [];
+  const inspectedImages = [];
+  let inspected = false;
+  const resetInspect = () => {
+    images.length = 0;
+    inspections.length = 0;
+    inspectedImages.length = 0;
+    inspected = false;
+  };
+  const registerImages = (listJson) => {
+    if (!listJson) return;
+    let list;
+    try { list = JSON.parse(String(listJson)); } catch { return; }
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (item && typeof item === "object" && typeof item.id === "string") {
+        images.push({
+          __nexonImage: true,
+          id: item.id,
+          name: typeof item.name === "string" ? item.name : "",
+          path: typeof item.path === "string" ? item.path : "",
+        });
+      }
+    }
+  };
+  const inspect = (...values) => {
+    inspected = true;
+    for (const value of values) {
+      if (inspections.length >= ${MAX_LOG_LINES}) break;
+      if (value && typeof value === "object" && value.__nexonImage === true) {
+        if (!inspectedImages.includes(value.id)) inspectedImages.push(value.id);
+        inspections.push("[image] " + (value.name || value.id));
+      } else if (typeof value === "string") {
+        inspections.push(value.slice(0, 2000));
+      } else {
+        inspections.push(String(fmt(value) ?? value).slice(0, 2000));
+      }
+    }
+  };
+  const inspectReport = () => ({
+    inspected,
+    inspectedImages: inspectedImages.slice(),
+    inspections: inspections.slice(),
+  });
   const parseFacts = (factsJson) => {
     if (!factsJson) return {};
     try {
@@ -106,31 +155,54 @@ const setup = new vm.Script(\`
     }
   };
   const makeTool = (name) => {
-    const call = (args) => new Promise((resolve, reject) => {
+    const callRaw = (args, onOk, onErr) => {
       let text;
       try {
         text = JSON.stringify(args === undefined ? {} : args);
       } catch (err) {
-        reject(err);
+        onErr(String(err && err.message ? err.message : err), "");
         return;
       }
-      hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson)));
+      // The callbacks receive only primitive strings: any host object (even a parsed message
+      // object) would carry the host realm's prototypes into this sandbox.
+      hostCall(
+        name,
+        text,
+        (output, imagesJson, structuredJson) => {
+          registerImages(imagesJson || "");
+          onOk(output, structuredJson);
+        },
+        onErr,
+      );
+    };
+    const call = (args) => new Promise((resolve, reject) => {
+      callRaw(args, (output) => resolve(output), (message, factsJson) => reject(makeError(message, factsJson)));
     });
     // safe(args) resolves to { ok, text, facts } instead of throwing, so a loop over many
     // calls can keep going after one fails without wrapping every call in try/catch.
     call.safe = (args) => new Promise((resolve) => {
-      let text;
-      try {
-        text = JSON.stringify(args === undefined ? {} : args);
-      } catch (err) {
-        resolve({ ok: false, text: String(err && err.message ? err.message : err), facts: {} });
-        return;
-      }
-      hostCall(
-        name,
-        text,
+      callRaw(
+        args,
         (output) => resolve({ ok: true, text: String(output), facts: {} }),
         (message, factsJson) => resolve({ ok: false, text: String(message), facts: parseFacts(factsJson) }),
+      );
+    });
+    // json(args) resolves the structured value when the tool provides one, else { ok, text, facts }.
+    call.json = (args) => new Promise((resolve, reject) => {
+      callRaw(
+        args,
+        (output, structuredJson) => {
+          if (typeof structuredJson !== "string") {
+            resolve({ ok: true, text: String(output), facts: {} });
+            return;
+          }
+          try {
+            resolve(JSON.parse(structuredJson));
+          } catch {
+            resolve({ ok: true, text: String(output), facts: {} });
+          }
+        },
+        (message, factsJson) => reject(makeError(message, factsJson)),
       );
     });
     return call;
@@ -173,13 +245,16 @@ const setup = new vm.Script(\`
     return text.length > ${MAX_VALUE_CHARS} ? text.slice(0, ${MAX_VALUE_CHARS}) + " … (output truncated)" : text;
   };
   globalThis.__nexonFormatError = (err) => (err && err.stack ? String(err.stack).slice(0, 4000) : String(err));
-  return { tools, define, parseArgs, console, store, load };
+  return { tools, define, parseArgs, console, store, load, inspect, images, resetInspect, inspectReport };
 })\`);
 const bridge = setup.runInContext(context)(hostCall, hostLog);
 
 let running = false;
 function run(code, argsJson, toolNames) {
   running = true;
+  try {
+    bridge.resetInspect();
+  } catch { /* a fresh context has nothing to reset */ }
   try {
     bridge.define(JSON.stringify(Array.isArray(toolNames) ? toolNames : []));
   } catch { /* the host validates names before sending them */ }
@@ -194,7 +269,7 @@ function run(code, argsJson, toolNames) {
   let program;
   try {
     program = new vm.Script(
-      "(async function (tools, console, store, load, args) {\\n"
+      "(async function (tools, console, store, load, args, inspect, images) {\\n"
       + "try {\\n"
       + "const __value = await (async function () {\\nlet result;\\n"
       + code
@@ -212,7 +287,9 @@ function run(code, argsJson, toolNames) {
   }
   let pendingProgram;
   try {
-    pendingProgram = program.runInContext(context)(bridge.tools, bridge.console, bridge.store, bridge.load, parsedArgs);
+    pendingProgram = program.runInContext(context)(
+      bridge.tools, bridge.console, bridge.store, bridge.load, parsedArgs, bridge.inspect, bridge.images,
+    );
   } catch (err) {
     write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs });
     setTimeout(() => process.exit(0), 10);
@@ -225,11 +302,12 @@ function run(code, argsJson, toolNames) {
     } catch {
       parsed = { ok: false, error: "the program returned an unreadable result" };
     }
-    if (parsed && parsed.ok === true) write({ type: "result", ok: true, value: String(parsed.value === undefined ? "" : parsed.value), logs });
-    else write({ type: "result", ok: false, error: String((parsed && parsed.error) || "the program failed"), logs });
+    const report = bridge.inspectReport();
+    if (parsed && parsed.ok === true) write({ type: "result", ok: true, value: String(parsed.value === undefined ? "" : parsed.value), logs, ...report });
+    else write({ type: "result", ok: false, error: String((parsed && parsed.error) || "the program failed"), logs, ...report });
     setTimeout(() => process.exit(0), 10);
   }, (err) => {
-    write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs });
+    write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs, ...bridge.inspectReport() });
     setTimeout(() => process.exit(0), 10);
   });
 }
@@ -251,8 +329,25 @@ rl.on("line", (line) => {
   const waiter = pending.get(msg.id);
   if (!waiter) return;
   pending.delete(msg.id);
-  if (msg.ok) waiter.resolveText(String(msg.text === undefined ? "" : msg.text));
-  else waiter.rejectText(String(msg.error || "tool failed"), msg.facts ? JSON.stringify(msg.facts) : "");
+  if (msg.ok) {
+    // Serialize on the host and pass strings only; a structured value must never cross realms
+    // as an object reference, or the program can reach the host realm through its constructor.
+    let structuredJson;
+    if (msg.structured !== undefined) {
+      try {
+        const encoded = JSON.stringify(msg.structured);
+        if (typeof encoded === "string") structuredJson = encoded;
+      } catch { /* the text result still comes back */ }
+    }
+    const imagesJson = Array.isArray(msg.images) ? JSON.stringify(msg.images) : "";
+    waiter.resolveText(
+      String(msg.text === undefined ? "" : msg.text),
+      imagesJson,
+      structuredJson,
+    );
+  } else {
+    waiter.rejectText(String(msg.error || "tool failed"), msg.facts ? JSON.stringify(msg.facts) : "");
+  }
 });
 `;
 
@@ -332,6 +427,10 @@ export interface CodeToolOutcome {
   ok: boolean;
   text: string;
   facts?: CodeToolFacts;
+  /** Image descriptors this call produced, for programs that select them with `inspect`. */
+  images?: Array<{ id: string; name?: string; path?: string }>;
+  /** Machine-readable value for `tools.<name>.json(args)`. */
+  structured?: unknown;
 }
 
 /** One sub-call recorded on the program's result, ordered by its bridge id. */
@@ -378,6 +477,10 @@ export interface CodeRunResult {
   full?: string;
   /** Structured facts for every sub-call, ordered by bridge sub-call id. */
   facts?: SubcallFact[];
+  /** True when the program called `inspect(...)` at least once. */
+  inspected?: boolean;
+  /** Ids of the inner images the program selected with `inspect(...)`. */
+  inspectedImages?: string[];
   /** Stable error classification when the run itself stopped (for example a bridge budget overrun). */
   errorCode?: string;
 }
@@ -752,6 +855,9 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     let buffer = "";
     let stderr = "";
     let logs: string[] = [];
+    let inspections: string[] = [];
+    let inspected = false;
+    let inspectedImages: string[] = [];
     let result: { ok: boolean; value?: string; error?: string } | null = null;
     /** Values written by this program; committed only when the program reports its own result. */
     const staged = new Map<string, string>();
@@ -853,6 +959,7 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       if (result?.ok) head.push("[code] done");
       else head.push(`[code] failed: ${result?.error ?? "the program ended without a result"}`);
       if (logs.length > 0) head.push(`[console]\n${logs.join("\n")}`);
+      if (inspections.length > 0) head.push(`[inspect]\n${inspections.join("\n")}`);
       const facts = orderedFacts();
       if (facts.length > 0) head.push(`[subcalls]\n${JSON.stringify(facts)}`);
       const tail = result?.ok ? [] : [completedText().trim()].filter(Boolean);
@@ -866,7 +973,13 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
         text = build(value ? shortenStructured(value, room) : "");
         if (text.length > MAX_OUTPUT_CHARS) text = keepEnds(text, MAX_OUTPUT_CHARS);
       }
-      return { ok: Boolean(result?.ok), text, ...(full ? { full } : {}), ...(facts.length > 0 ? { facts } : {}) };
+      return {
+        ok: Boolean(result?.ok),
+        text,
+        ...(full ? { full } : {}),
+        ...(facts.length > 0 ? { facts } : {}),
+        ...(inspected ? { inspected: true, inspectedImages: inspectedImages.slice() } : {}),
+      };
     };
 
     const handleLine = (line: string): void => {
@@ -964,6 +1077,8 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
               id,
               ok: outcome.ok,
               text: outcome.text,
+              ...(outcome.images && outcome.images.length > 0 ? { images: outcome.images } : {}),
+              ...(outcome.structured !== undefined ? { structured: outcome.structured } : {}),
               ...(outcome.ok ? {} : { error: outcome.text, facts: reported }),
             });
           }).catch((err: unknown) => {
@@ -990,6 +1105,13 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
           ...(typeof msg.error === "string" ? { error: msg.error } : {}),
         };
         if (Array.isArray(msg.logs)) logs = msg.logs.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
+        if (Array.isArray(msg.inspections)) {
+          inspections = msg.inspections.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
+        }
+        inspected = msg.inspected === true;
+        inspectedImages = Array.isArray(msg.inspectedImages)
+          ? msg.inspectedImages.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES)
+          : [];
         // The program reached its own result (returned or threw): keep what it stored. A stop,
         // timeout or crash never gets here, so partial state is discarded.
         if (options.store && staged.size > 0) {

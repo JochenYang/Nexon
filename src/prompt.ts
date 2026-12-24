@@ -180,7 +180,7 @@ export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean } = {}):
   const extended = opts.extended === true;
   const scripts = opts.scripts !== false;
   const innerTools = extended
-    ? "`tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit`; `tools.bash` runs shell commands through the same permission gate and approval as a direct call, and any MCP or plugin tool this session offers is available as `tools.<name>`"
+    ? "`tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit`; `tools.bash` runs shell commands through the same permission gate and approval as a direct call, `tools.computer` drives the desktop through the same batch rules, and any MCP or plugin tool this session offers is available as `tools.<name>`"
     : "`tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit`";
   const scopeNote = extended
     ? "All tools exposed inside code follow the same permission, approval and hook path as direct calls. The program is not offered raw filesystem or network APIs; use the tools for every effect."

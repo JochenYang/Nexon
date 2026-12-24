@@ -9,12 +9,22 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ### 中文
 
+#### Added
+- 桌面操控（`computer`）：`move` 支持相对位移 `dx`/`dy`（按截图比例换算、单步限幅）；按键支持 `Numpad/Keypad/KP`、`Arrow*`、`Page_Up/Page_Down`、`minus/plus` 等别名并在未知键名时给出可用写法；新增 `activate` 动作（Windows）把指定标题窗口置前并返回 `foregroundChanged`；`tree` 支持 `show_diff: true`（Windows）按元素行增量返回变化；批次结果为 `code` 程序提供结构化对象与 `tools.<name>.json(args)`（`computer` 在扩展工具集的 `code` 程序中可用）。
+- 审批、`ask` 提问或自动方案评审等待期间，桌面 HUD 显示暂停态（冷灰、等待你的确认/回答/正在评审方案）并冻结隐藏计时，重叠等待在最后一个结束前保持暂停；本轮未用过前台操控的会话不会弹出 HUD。
+- `code` 的系统提示词加入 `tools:sdk`：按工具名字典序列出可用工具的一句话说明与 TypeScript 参数/返回签名，工具集不变时文本稳定；新增 `inspect(...values)` 显式选择文字/图片，调用后只附带被选中的内层图片，未调用时保持原自动附带行为。
+
 #### Fixed
 - 窗口在页面首帧之前画出的背景色改为跟随已保存的主题，只有主题设为「跟随系统」时才跟随系统；此前一律按系统深浅色取值，浅色主题在深色模式的机器上启动会先闪一下深色。
 - 标题栏 → 帮助 → 检测更新，以及设置 → 更新页本身已在卡片里显示「已下载 / 安装并重启」时，不再在其上叠一条「更新已就绪」的顶部 toast；关掉这些界面后，新版本仍会照常弹出。
 - 启动时新会话页面的项目范围改为记录在 `settings.json` 的 `recent_project`（随启动脚本送达，首帧即生效），不再依赖随端口变化的 `localStorage`：上次打开过项目（或选择了项目）时，启动后默认停在那个项目下的新会话页面；上次明确选择「无项目（临时工作区）」时则保持临时工作区。
 
 ### English
+
+#### Added
+- Desktop control (`computer`): `move` accepts relative `dx`/`dy` displacement (converted by the screenshot scale and bounded per step); key chords accept `Numpad/Keypad/KP`, `Arrow*`, `Page_Up/Page_Down`, `minus/plus` and other common aliases and name available forms on an unknown key; `activate` (Windows) brings a window matched by title to the front and reports `foregroundChanged`; `tree` with `show_diff: true` (Windows) returns line-level changes keyed by runtime id; batch results expose a structured object and `tools.<name>.json(args)` for `code` programs (`computer` is available inside `code` when extended tools are on).
+- While waiting on an approval, an `ask` question or an automatic plan review, the desktop HUD shows a paused state (cool gray, waiting for your confirmation/answer/reviewing the plan) and freezes its hide timer, staying paused until the last overlapping wait ends; a session that never used foreground control does not open the HUD.
+- The `code` system prompt now carries `tools:sdk`: lexicographically sorted one-line descriptions and TypeScript-style parameter/return signatures for every tool `code` can call, byte-stable while the tool set is unchanged; `inspect(...values)` selects text/images explicitly, and once called only the inspected inner images are attached while a program that never calls it keeps the automatic attachment behavior.
 
 #### Fixed
 - The colour a window paints before its page's first frame now follows the saved theme and follows the system only when the theme does ("system"); it used to follow the system unconditionally, so a light theme flashed dark at start on a machine set to dark mode.

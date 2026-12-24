@@ -25,6 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { normalizeKeyChord, unknownKeyError } from "./computer-keys.mjs";
 
 const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 
@@ -85,6 +86,49 @@ export function settleRegion(point, screenW, screenH, regionW = SETTLE_REGION_W,
   const x = Math.max(0, Math.min(screenW - w, Math.round(point.x - w / 2)));
   const y = Math.max(0, Math.min(screenH - h, Math.round(point.y - h / 2)));
   return { x, y, w, h };
+}
+
+/**
+ * Line-level difference between two UI Automation tree texts. Lines are keyed by their runtime id
+ * (`[id]`), so an unchanged control keeps its line even when its position in the tree moves; lines
+ * are marked `+` added, `~` changed and `-` removed. Unchanged lines are omitted.
+ */
+export function diffTreeLines(previous, current) {
+  const parse = (text) => {
+    const rows = [];
+    for (const line of String(text ?? "").split("\n")) {
+      if (!line.trim()) continue;
+      const match = line.match(/^(\s*)\[([^\]]+)\]\s?(.*)$/);
+      rows.push(match
+        ? { key: match[2], line }
+        : { key: `line:${rows.length}:${line}`, line });
+    }
+    return rows;
+  };
+  const before = new Map(parse(previous).map((row) => [row.key, row.line]));
+  const after = new Map(parse(current).map((row) => [row.key, row.line]));
+  const out = [];
+  let added = 0;
+  let changed = 0;
+  let removed = 0;
+  for (const row of parse(current)) {
+    const old = before.get(row.key);
+    if (old === undefined) {
+      out.push(`+ ${row.line}`);
+      added += 1;
+    } else if (old !== row.line) {
+      out.push(`~ ${row.line}`);
+      changed += 1;
+    }
+  }
+  for (const row of parse(previous)) {
+    if (!after.has(row.key)) {
+      out.push(`- ${row.line}`);
+      removed += 1;
+    }
+  }
+  if (out.length === 0) return "no changes";
+  return `${added} added, ${changed} changed, ${removed} removed\n${out.join("\n")}`;
 }
 
 /** Creates a persistent batch runner bound to the active (foreground) desktop. */
@@ -179,8 +223,11 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     shift: 0x10, ctrl: 0x11, control: 0x11, alt: 0x12, esc: 0x1b, escape: 0x1b,
     space: 0x20, pageup: 0x21, pagedown: 0x22, end: 0x23, home: 0x24,
     left: 0x25, up: 0x26, right: 0x27, down: 0x28, delete: 0x2e, del: 0x2e,
+    num0: 0x60, num1: 0x61, num2: 0x62, num3: 0x63, num4: 0x64,
+    num5: 0x65, num6: 0x66, num7: 0x67, num8: 0x68, num9: 0x69,
+    nummultiply: 0x6a, numadd: 0x6b, numsubtract: 0x6d, numdecimal: 0x6e, numdivide: 0x6f,
     ";": 0xba, "=": 0xbb, ",": 0xbc, "-": 0xbd, ".": 0xbe, "/": 0xbf,
-    "[": 0xdb, "\\": 0xdc, "]": 0xdd, "'": 0xde,
+    "`": 0xc0, "[": 0xdb, "\\": 0xdc, "]": 0xdd, "'": 0xde,
   };
   for (let i = 0; i < 12; i += 1) VK[`f${i + 1}`] = 0x70 + i;
   const keyCode = (namePart) => {
@@ -198,6 +245,8 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   let lastLaunchedPid = 0;
   // The last element table this runner returned: element ids in a new batch resolve against it.
   let lastTable = null;
+  // The last full tree read for each window, for `show_diff` incremental reads.
+  const treeSnapshots = new Map();
 
   // Persistent UIA child process compiled on demand via Windows' built-in .NET Framework csc.exe.
   let uiaProc = null;
@@ -419,6 +468,30 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const moveTo = (x, y) => {
       const p = absolute(x, y);
       return mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, p.dx, p.dy);
+    };
+    const isRelativeMove = (action) =>
+      action?.kind === "move" && typeof action.dx === "number" && typeof action.dy === "number";
+    const relativeDelta = (dx, dy) => ({
+      dx: Math.round((Number(dx) || 0) / scale),
+      dy: Math.round((Number(dy) || 0) / scale),
+    });
+    const moveBy = (dx, dy) => {
+      const d = relativeDelta(dx, dy);
+      return mouse(MOUSEEVENTF_MOVE, d.dx, d.dy);
+    };
+    const relativeTarget = (action) => {
+      const current = cursorPoint();
+      if (!current) return null;
+      const d = relativeDelta(action.dx, action.dy);
+      // cursorPoint() and d are already physical screen pixels; clamp without scaling again.
+      return {
+        x: Math.max(0, Math.min(Math.round(current.x + d.dx), screenW - 1)),
+        y: Math.max(0, Math.min(Math.round(current.y + d.dy), screenH - 1)),
+      };
+    };
+    const actionScreenPoint = (action) => {
+      if (isRelativeMove(action)) return relativeTarget(action);
+      return toScreen(action?.x ?? 0, action?.y ?? 0);
     };
     const buttonFlag = (button, down) => {
       if (button === "right") return down ? 0x0008 : 0x0010;
@@ -649,13 +722,14 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const trees = [];
     let treeTruncated = false;
     let overlayClosed = false;
+    let activated = null;
     const closeOverlay = (event) => {
       if (!foreground || overlayClosed) return;
       overlayClosed = true;
       onOverlay?.(event ?? { kind: "end" });
     };
 
-    const MUTATING_KINDS = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch"]);
+    const MUTATING_KINDS = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch", "activate"]);
     let lastMutatingIndex = -1;
     actions.forEach((entry, index) => { if (MUTATING_KINDS.has(entry?.kind)) lastMutatingIndex = index; });
     let settleBaseline = null;
@@ -665,6 +739,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     /** The screen point of the last mutating action, so the settle check watches around it. */
     const actionPoint = (action) => {
       const kind = action?.kind;
+      if (isRelativeMove(action)) return relativeTarget(action) ?? cursorPoint();
       if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "stroke" || kind === "scroll") {
         if (typeof action.x === "number" && typeof action.y === "number") return toScreen(action.x, action.y);
       }
@@ -724,7 +799,14 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           settleBaseline = captureThumb(settleRegionBox);
         }
         if (foreground && kind !== "screenshot") {
-          onOverlay?.({ kind: "action", action, screenW, screenH, outW, outH });
+          let overlayAction = action;
+          if (isRelativeMove(action)) {
+            const target = relativeTarget(action);
+            if (target) {
+              overlayAction = { ...action, x: Math.round(target.x * scale), y: Math.round(target.y * scale) };
+            }
+          }
+          onOverlay?.({ kind: "action", action: overlayAction, screenW, screenH, outW, outH });
         }
         let inputs = [];
         if (kind === "click" || kind === "double_click") {
@@ -735,7 +817,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           ];
           if (kind === "double_click") inputs.push(mouse(buttonFlag(action.button, true)), mouse(buttonFlag(action.button, false)));
         } else if (kind === "move") {
-          inputs = [moveTo(action.x, action.y)];
+          inputs = [isRelativeMove(action) ? moveBy(action.dx, action.dy) : moveTo(action.x, action.y)];
         } else if (kind === "drag") {
           inputs = [
             moveTo(action.x, action.y),
@@ -773,10 +855,10 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         } else if (kind === "type") {
           for (const ch of String(action.text ?? "")) inputs.push(unicode(ch, false), unicode(ch, true));
         } else if (kind === "key") {
-          const parts = String(action.keys ?? "").toLowerCase().split("+").map((s) => s.trim()).filter(Boolean);
+          const parts = normalizeKeyChord(action.keys);
           const codes = parts.map(keyCode).filter((code) => code > 0);
-          if (codes.length !== parts.length) {
-            return { ok: false, error: `key action names a key this helper does not know: ${action.keys}`, ran };
+          if (parts.length === 0 || codes.length !== parts.length) {
+            return { ok: false, error: unknownKeyError(action.keys), ran };
           }
           inputs = [...codes.map((code) => key(code)), ...[...codes].reverse().map((code) => key(code, KEYEVENTF_KEYUP))];
         } else if (kind === "wait") {
@@ -844,6 +926,50 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           lastTargetHwnd = null;
           try { if (pi.hThread) CloseHandle(pi.hThread); } catch { /* closed */ }
           try { if (pi.hProcess) CloseHandle(pi.hProcess); } catch { /* closed */ }
+        } else if (kind === "activate") {
+          const wins = listTopWindows();
+          if (wins.length === 0) {
+            return { ok: false, error: "no visible window exists on the desktop yet", ran };
+          }
+          let targetWin = null;
+          if (typeof action.window === "string" && action.window.trim()) {
+            const wanted = action.window.trim().toLowerCase();
+            targetWin = wins.find((w) => w.title.toLowerCase().includes(wanted)) ?? null;
+            if (!targetWin) {
+              const titles = wins.map((w) => w.title || "(untitled)").slice(0, 8).join(", ");
+              return { ok: false, error: `no visible window matched "${action.window}"; visible windows: ${titles}`, ran };
+            }
+          } else {
+            const lastAddr = lastTopHwnd ? hwndAddress(lastTopHwnd) : null;
+            const eligible = wins.filter((w) => !isOwnNexonWindow(w));
+            targetWin = (lastAddr ? eligible.find((w) => hwndAddress(w.hwnd) === lastAddr) : null)
+              ?? eligible.find((w) => w.title.length > 0)
+              ?? eligible[0]
+              ?? null;
+          }
+          if (!targetWin) {
+            return { ok: false, error: "no window is available to activate", ran };
+          }
+          if (isOwnNexonWindow(targetWin)) {
+            return { ok: false, error: "refused: computer use cannot activate Nexon's own window", ran };
+          }
+          const quiet = await waitInputQuiet();
+          if (!quiet.ok) {
+            if (quiet.reason?.includes("Esc")) {
+              closeOverlay({ kind: "takeover", reason: quiet.reason });
+              return { ok: false, error: `interrupted: user took over control (${quiet.reason}); stopped remaining actions`, ran };
+            }
+            return { ok: false, error: "the user is actively using the mouse or keyboard; computer input stepped aside so nothing was hijacked", ran };
+          }
+          const beforeFg = hwndAddress(GetForegroundWindow());
+          focusWindow(targetWin.hwnd, targetWin.hwnd);
+          const afterFg = hwndAddress(GetForegroundWindow());
+          lastTopHwnd = targetWin.hwnd;
+          lastTargetHwnd = targetWin.hwnd;
+          activated = {
+            window: targetWin.title || targetWin.className || "(untitled)",
+            foregroundChanged: beforeFg !== afterFg,
+          };
         } else if (kind === "tree") {
           const wins = listTopWindows();
           if (wins.length === 0) {
@@ -907,9 +1033,23 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             return { ok: false, error: res.error || "failed to read UI Automation tree", ran };
           }
           if (res.truncated) treeTruncated = true;
+          const treeHwnd = hwndAddress(targetWin.hwnd);
+          const treeFull = res.tree || "";
+          const treeLimits = { maxElements: action.max_elements ?? 120, maxDepth: action.max_depth ?? 14 };
+          let treeText = treeFull;
+          if (action.show_diff === true) {
+            const previous = treeSnapshots.get(treeHwnd);
+            if (previous && !previous.truncated && !res.truncated
+              && previous.maxElements === treeLimits.maxElements && previous.maxDepth === treeLimits.maxDepth) {
+              treeText = diffTreeLines(previous.text, treeFull);
+            }
+          }
+          treeSnapshots.delete(treeHwnd);
+          treeSnapshots.set(treeHwnd, { text: treeFull, truncated: res.truncated === true, ...treeLimits });
+          while (treeSnapshots.size > 8) treeSnapshots.delete(treeSnapshots.keys().next().value);
           const visibleList = wins.map((w, idx) => `[${idx}] "${w.title || w.className || "(untitled)"}" (${w.width}x${w.height})`).slice(0, 20).join(", ");
           const winHeader = `Window "${targetWin.title || targetWin.className || "(untitled)"}" (visible z-order: ${visibleList})`;
-          trees.push(res.tree ? `${winHeader}\n${res.tree}` : `${winHeader}\n(no readable UI elements)`);
+          trees.push(treeFull ? `${winHeader}\n${treeText}` : `${winHeader}\n(no readable UI elements)`);
         } else if (kind === "invoke") {
           const res = await requestUia({ op: "invoke", elementId: action.element_id, action: action.action ?? "invoke" });
           if (!res.ok) return { ok: false, error: res.error || "UI invoke failed", ran };
@@ -927,7 +1067,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             // On the live desktop, use native OS hit-testing (WindowFromPoint) solely
             // to protect Nexon's own window — never focusWindow() before SendInput, or clicking
             // the taskbar, tray, or popup menus would activate a background window underneath.
-            const pt = toScreen(action.x ?? 0, action.y ?? 0);
+            const pt = actionScreenPoint(action);
             const pw = pointWindow(pt.x, pt.y);
             if (pw && isOwnNexonWindow(pw)) {
               return { ok: false, error: "refused: computer use cannot click Nexon's own window", ran };
@@ -1130,6 +1270,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       windows: drawn,
       ...(trees.length > 0 ? { tree: trees.join("\n\n"), treeTruncated } : {}),
       ...(elements ? { elements } : {}),
+      ...(activated ? { activated } : {}),
       ...(settleChanged !== null ? { changed: settleChanged, settled: settleSettled === true } : {}),
     };
   };
