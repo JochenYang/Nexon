@@ -276,10 +276,16 @@ function redactArgs(name: string, args: unknown): unknown {
         ...(Array.isArray(row.args) ? row.args.filter((v): v is string => typeof v === "string") : [])].join(" ");
       return [shown.slice(0, 200)];
     });
+    const windows = actions.flatMap((a) => {
+      if (!a || typeof a !== "object" || (a as { kind?: unknown }).kind !== "tree") return [];
+      const row = a as { window?: unknown };
+      return typeof row.window === "string" && row.window.trim() ? [row.window.trim().slice(0, 120)] : [];
+    });
     return {
       actions: actions.length,
       kinds: actions.map((a) => (a && typeof a === "object" && "kind" in a ? String((a as { kind?: unknown }).kind) : "?")).join(","),
       ...(launches.length ? { launches } : {}),
+      ...(windows.length ? { windows } : {}),
       ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
     };
   }
@@ -556,7 +562,12 @@ export async function runBuiltinTool(
     const forbidden = computerBatchForbidden(parsed.batch);
     if (forbidden) return { ok: false, text: `[computer] refused: ${forbidden}.` };
     if (budget) budget.used += 1;
-    const { budget: _box, ...executor } = options.computer ?? {};
+    const { budget: _box, expectedAppKey: rawExpectedAppKey, ...executor } = options.computer ?? {};
+    // The approved app key travels beside the tool arguments (options), never inside the
+    // model-supplied batch object, so a model cannot set or alter it.
+    const expectedAppKey = typeof rawExpectedAppKey === "string" && /^[a-f0-9]{16,64}$/.test(rawExpectedAppKey)
+      ? rawExpectedAppKey
+      : undefined;
     const bridge = options.browser?.bridge;
     const onOverlay = executor.onOverlay ?? (bridge
       ? (event: ComputerOverlayEvent) => {
@@ -568,7 +579,12 @@ export async function runBuiltinTool(
           }).catch(() => {});
         }
       : undefined);
-    const outcome = await runComputerBatch(parsed.batch, { ...executor, ...(onOverlay ? { onOverlay } : {}), signal });
+    const outcome = await runComputerBatch(parsed.batch, {
+      ...executor,
+      ...(expectedAppKey ? { expectedAppKey } : {}),
+      ...(onOverlay ? { onOverlay } : {}),
+      signal,
+    });
     return {
       ok: outcome.ok,
       text: outcome.text,

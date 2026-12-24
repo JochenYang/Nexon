@@ -55,6 +55,8 @@ const CODE_AGENT_CALL = "__nexon_code_agent";
 const CODE_LLM_CALL = "__nexon_code_llm";
 const MAX_CODE_AGENT_CALLS = 2;
 const MAX_CODE_LLM_CALLS = 8;
+/** Most provider calls `llm()` may make in one code run, including schema retries. */
+export const MAX_CODE_LLM_ATTEMPTS = 16;
 
 /** Whether a helper failure is a provider usage/quota/rate limit rather than any error mentioning it. */
 function isRateLimitFailure(err: unknown, message: string): boolean {
@@ -397,6 +399,10 @@ const setup = new vm.Script(\`
   const llm = (prompt, options) => call("${CODE_LLM_CALL}", {
     prompt: String(prompt),
     ...(options && typeof options === "object" ? { options } : {}),
+  }).then((text) => {
+    // With a schema the host validates and returns JSON; the script gets the value, not a string.
+    if (options && typeof options === "object" && options.schema !== undefined) return JSON.parse(String(text));
+    return text;
   });
   globalThis.__nexonFormat = (value) => (value === undefined ? "" : fmt(value));
   globalThis.__nexonClip = (value) => {
@@ -622,6 +628,8 @@ export function shortenStructured(value: string, maxChars = MAX_OUTPUT_CHARS): s
 export interface CodeRunControl {
   /** Pauses the program's wall clock while an approval or hook waits; call the returned function to resume. */
   pause: () => () => void;
+  /** Spends one provider call from the run's `llm()` attempt budget; false when it is exhausted. */
+  spendLlmAttempt?: () => boolean;
 }
 
 export type CodeApprovalStatus = "not-required" | "allowed" | "denied";
@@ -1233,6 +1241,7 @@ export class CodeWorker {
     let searches: string[] = [];
     let agentCalls = 0;
     let llmCalls = 0;
+    let llmAttempts = 0;
     let helperStopped = "";
     let inspected = false;
     let inspectedImages: string[] = [];
@@ -1283,6 +1292,11 @@ export class CodeWorker {
             else armTimer();
           }
         };
+      },
+      spendLlmAttempt: () => {
+        if (llmAttempts >= MAX_CODE_LLM_ATTEMPTS) return false;
+        llmAttempts += 1;
+        return true;
       },
     };
     const scheduler = new SubcallScheduler(control, maxConcurrent);

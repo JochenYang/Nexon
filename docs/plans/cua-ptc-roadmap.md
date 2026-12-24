@@ -56,7 +56,7 @@
 | W19 | P0 | SDK 分组：`mcp__*` 按服务器收成一行摘要（服务器名 + 工具名列表 + 一个代表签名），内置工具保留完整签名；摘要注明用 `tools.<server>.<tool>` 调用 | [x] |
 | W20 | P1 | 调用错误纠错提示：`tools.X is not a function` / `undefined` 时在错误尾部列出可用工具名与最近似的 1–2 个名字，附一行用法示例 | [x] |
 | W21 | P1 | 运行中搜索工具：脚本内 `search(query)` 当场扩容本次运行的工具集，下一句即可调用；结果进入 `[search]` 段落，受同一 allowlist 与审批约束（`load` 保持 store 读取语义，不复用） | [x] |
-| W22 | P1 | 代码内 `agent(prompt, opts)` / `llm(prompt, opts)`：可 await 的子代理与单次模型调用，复用现有 `agent` 工具路径与成本计量；子代理不提供这两个 helper（其 code 里调用报不可用），一次运行最多 2 次 `agent` 与 8 次 `llm`，超限报错；遇到用量/限流错误后本次运行后续调用直接失败；`llm` 支持 `system`（JSON `schema` 结构化输出留待后续） | [x] |
+| W22 | P1 | 代码内 `agent(prompt, opts)` / `llm(prompt, opts)`：可 await 的子代理与单次模型调用，复用现有 `agent` 工具路径与成本计量；子代理不提供这两个 helper（其 code 里调用报不可用），一次运行最多 2 次 `agent` 与 8 次 `llm`，超限报错；遇到用量/限流错误后本次运行后续调用直接失败；`llm` 支持 `system` 与 `schema`（JSON Schema 本地校验、失败按 `retries` 0–3 默认 1 带回错误重试、返回校验后的值）；`tools:sdk` 增加使用引导（并行子代理/多代理流程才用 `agent()`，分类/提取/总结/校验用 `llm()`） | [x] |
 | W23 | P1 | 脚本可调度：保存的脚本（sha256 白名单）可作为定时任务目标，与提示词二选一；复用现有 scheduler 与会话，运行时沿用 code 工具的权限门、allowlist、输出截断与超时，停止/watchdog 可中止；不新增持久化格式 | [x] |
 | W24 | P2 | 顶层变量隐式保留：不实现。顶层 `let/const` 每次运行重新声明，跨运行状态只走 `state`；理由：重复声明与命名冲突会让行为难以预测，且与 `resetState()` 语义冲突 | [–] |
 | W25 | P2 | 效果度量：真实网关下 standard 与 code_only 的步数/token 对比脚本，结果写入计划记录（不作为门禁） | [x] |
@@ -65,9 +65,9 @@
 
 | # | 类目 | 内容 | 状态 |
 |---|------|------|------|
-| W8 | P0 | helper 返回目标应用身份（可执行文件路径 + 进程启动时间），审批卡展示并可授予本会话授权 | [ ] |
-| W9 | P0 | 授权仅保存在会话内存，身份变化/会话结束即失效；高风险动作始终重新询问 | [ ] |
-| W10 | P1 | 设置页提供清除会话授权入口与授权状态展示 | [ ] |
+| W8 | P0 | helper 返回目标应用身份（可执行文件路径 + 进程启动时间摘要），审批卡展示目标应用并可授予本会话授权 | [x] |
+| W9 | P0 | 授权仅保存在会话内存，按应用实例区分，身份变化/切换到其它应用/会话结束即失效；高风险动作与切换应用的 `launch`/`activate`/带 `window` 的 `tree` 批次始终重新询问；批次携带已批准应用键由 helper 在批次开始与动作前（含 `element_id` 所属应用）核对，会话授权仍经权限门校验 | [x] |
+| W10 | P1 | 设置 → 电脑提供「会话应用授权」卡片，展示活动会话授权并可单个或全部清除 | [x] |
 
 ### 阶段 4：目标窗口边框高亮
 
@@ -150,6 +150,10 @@
 | 27 (W23) | 脚本可调度 | 定时任务以保存脚本为目标 | 到点执行该脚本，结果进入任务记录；目标二选一、路径校验、停止可中止 | `npx tsx --test tests/schedule-script.test.ts tests/schedule-script-hardening.test.ts` | PASS |
 | 28 (W24) | 顶层变量保留 | 决定不实现 | 顶层声明不跨运行；跨运行状态只走 `state` | 计划记录 | N/A（不实现） |
 | 29 (W25) | 效果度量 | 真实网关跑 standard 与 code_only 同一任务 | 记录步数与 token 差值，写入阶段记录 | `.devflow/cua-ptc-roadmap/measure.mjs` | PASS |
+| 30 (W8) | 应用身份探测 | `probeComputerTarget` 与 `runComputerBatch` 带正确/错误的 `expectedAppKey` | 返回可执行文件路径、启动时间与键；不匹配的批次在动作前被拒；畸形身份明确报错 | `npx tsx --test tests/computer-app-auth.test.ts` | PASS |
+| 31 (W9) | 会话授权与身份变化 | 同一应用连续低风险批次、风险批次、`activate` 批次；应用重启换键 | 低风险已授权批次跳过审批卡，风险与切换应用批次仍询问且不提供会话授权；旧键批次被拒/重新询问，旧授权被清除；dispose 清空 | 同上 | PASS |
+| 32 (W9/W10) | 审批卡与设置清除 | controller gate `allow-scope`/`allow-once`；`GET/POST /api/computer/grants*`；审批项映射 | `allow-scope` 才记录授权，审批账本不记住电脑批次；卡带 `app`/`session_scope`；接口校验参数并清除 | 同上 | PASS |
+| 33 (W22) | llm 结构化输出与引导 | `llm(prompt, { schema, retries })`、非法/不支持 schema、重试耗尽与越界；SDK 文本 | 返回校验后的值；重试带回校验错误；非法/不支持 schema 与非法 `retries` 不花模型调用；每次尝试计入 token；SDK 含 schema 与使用引导 | `npx tsx --test tests/code-llm-schema.test.ts` | PASS |
 
 ## Verification commands
 
@@ -171,6 +175,8 @@
 | `tests/code-mode-ergonomics.test.ts` | 本计划阶段 2.5 验收测试；同上 |
 | `tests/schedule-script.test.ts` | 本计划阶段 2.5 脚本调度验收测试；同上 |
 | `tests/schedule-script-hardening.test.ts` | 阶段 2.5 脚本调度审查修复的回归测试；同上 |
+| `tests/computer-app-auth.test.ts` | 阶段 3 按应用会话授权验收测试（含 `tree(window)` 切换应用与会话授权仍经 gate）；同上 |
+| `tests/code-llm-schema.test.ts` | 阶段 2.5 W22 `llm` schema（支持关键字、重试边界、token 计量）与引导验收测试；同上 |
 
 ## Deferred
 
@@ -191,4 +197,5 @@
 |------|------|------|------|
 | 1 | 2026-12-24 | `npx tsx --test tests/ptc-tool-surface.test.ts`：10/10 通过；相关回归 93/93；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；`npm test -- --test-force-exit`：2359 项，2349 通过、0 失败、10 跳过；两轮独立审查（第 1 轮 1 条 P1 已闭合，第 2 轮可合入） | 阶段 1 完成 |
 | 2 | 2026-12-24 | `npx tsx --test tests/code-repl.test.ts`：9/9 通过；code 相关回归 53/53 通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core` 退出 0；`npm test -- --test-force-exit --test-concurrency=4`：2368 项，2358 通过、0 失败、10 跳过（默认并发两次停在 skills.test.ts，降并发后通过）；两轮独立审查（第 1 轮 2 条 P1 已闭合，第 2 轮可合入） | 阶段 2 完成 |
-| 2.5 | 2026-12-24 | W17–W21：`tests/code-mode-ergonomics.test.ts` 14/14，code 回归 66/66，三轮独立审查后提交 d733d0d。W22：同文件 17/17，code 回归 70/70，全量 2385 项通过，独立审查可合入并已收紧 P2，提交 0e196c4。W23：`tests/schedule-script.test.ts` 4/4 与 `tests/schedule-script-hardening.test.ts` 5/5，scheduler 回归 32/32，core/renderer tsc 与 build 退出 0，全量 2394 项（2384 通过、0 失败、10 跳过），审查两轮后 APPROVE，提交 de29b66。W25：真实网关（little-jochen-b92e34 / auto/deepseek-v4.1-flash）同一「统计 src 下导出声明数」任务各跑两轮，结果均正确 225；standard 平均 3 步 / 32,461 输入 token / 337 输出 token，code_only 平均 3.5 步 / 25,012 输入 token / 442 输出 token——code_only 输入 token 少约 23%，步数与输出 token 略高，样本小仅作记录 | W17–W23 完成；W24 不实现；W25 已记录 |
+| 2.5 | 2026-12-24 | W17–W21：`tests/code-mode-ergonomics.test.ts` 14/14，code 回归 66/66，三轮独立审查后提交 d733d0d。W22：同文件 17/17，code 回归 70/70，全量 2385 项通过，独立审查可合入并已收紧 P2，提交 0e196c4。W23：`tests/schedule-script.test.ts` 4/4 与 `tests/schedule-script-hardening.test.ts` 5/5，scheduler 回归 32/32，core/renderer tsc 与 build 退出 0，全量 2394 项（2384 通过、0 失败、10 跳过），审查两轮后 APPROVE，提交 de29b66。W25：真实网关（little-jochen-b92e34 / auto/deepseek-v4.1-flash）同一「统计 src 下导出声明数」任务各跑两轮，结果均正确 225；standard 平均 3 步 / 32,461 输入 token / 337 输出 token，code_only 平均 3.5 步 / 25,012 输入 token / 442 输出 token——code_only 输入 token 少约 23%，步数与输出 token 略高，样本小仅作记录。W22 追加：`llm` schema 与 SDK 引导（`tests/code-llm-schema.test.ts` 6/6） | W17–W23 完成；W24 不实现；W25 已记录 |
+| 3 | 2026-12-24 | `npx tsx --test --test-force-exit tests/computer-app-auth.test.ts tests/code-llm-schema.test.ts tests/computer.test.ts tests/computer-enhancements.test.ts tests/computer-helper.test.ts tests/settings-entries.test.ts tests/settings-strings.test.ts`：computer-app-auth 8/8、code-llm-schema 7/7、settings/computer 回归通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；真实窗口探针通过（审批卡显示前台应用（Weixin.exe）路径与三按钮，点击「本会话内允许」后第二次 `wait 1ms` 批次免卡执行，API/设置页列出授权并清除）；真实 Windows helper 探测返回应用路径/启动时间/键，错误 `expectedAppKey` 在动作前被拒；`npm test -- --test-force-exit` 全量 2412 项（2402 通过、0 失败、10 跳过）；独立 reviewer 两轮（第 1 轮 P1×2/P2 若干均已修复，第 2 轮 APPROVE 无阻塞）；独立 guard 安全审查（坐标落点/元素所属应用/普通 tree 绑定、围栏线性解析、llm 尝试预算、schema 深度等已修，无遗留阻塞） | 阶段 3 实现与实机验证完成，审查通过 |

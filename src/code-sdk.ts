@@ -178,7 +178,7 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
     ...(options.codeHelpers === true
       ? [
         "declare function agent(prompt: string, options?: { description?: string; subagent_type?: string }): Promise<string>;",
-        "declare function llm(prompt: string, options?: { system?: string }): Promise<string>;",
+        "declare function llm(prompt: string, options?: { system?: string; schema?: object; retries?: number }): Promise<unknown>;",
       ]
       : []),
     "```",
@@ -188,7 +188,9 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
     "`await search(query)` finds tools that are not loaded yet; the names it returns are callable right away (also under their MCP namespace, `tools.<server>.<tool>`).",
     ...(options.codeHelpers === true
       ? [
-        "`await agent(prompt, opts)` runs a foreground sub-agent and returns its report; one code run may call it at most 2 times. `await llm(prompt, opts)` makes one model call with no tools or history and returns its text; at most 8 per run. After a usage or rate-limit error, further agent()/llm() calls fail immediately.",
+        "`await agent(prompt, opts)` runs a foreground sub-agent and returns its report; one code run may call it at most 2 times. `await llm(prompt, opts)` makes a model call (with `schema`, one per attempt) with no tools or history and returns its text or the checked value; at most 8 `llm()` calls (16 model attempts including schema retries) per run. After a usage or rate-limit error, further agent()/llm() calls fail immediately.",
+        "Use `agent()` only when the person asks for parallel sub-agents or the task clearly needs several independent workers; use `llm()` to classify, extract, summarize or verify text the script already has.",
+        "With `schema` (a JSON Schema object) `llm()` returns the checked value instead of text: the reply is parsed, validated, retried up to `retries` times (0-3, default 1) with the validation errors, and then throws if it still does not match. Supported keywords: type, enum, const, properties, required, additionalProperties, items, prefixItems, additionalItems, contains, length/size/item/property bounds, uniqueItems, numeric bounds/multipleOf, allOf/anyOf/oneOf/not, local $ref/$defs; any other keyword is refused before a call.",
       ]
       : []),
     "MCP tools can also be called by full name: `tools[\"mcp__<server>__<tool>\"](args)`.",

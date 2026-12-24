@@ -62,7 +62,7 @@ interface BranchRowProps {
   row: Item;
   t: Translate;
   /** The branch's own answers to what it asked for: an approval or a question. */
-  onApprove: (approvalId: string, allow: boolean) => void;
+  onApprove: (approvalId: string, allow: boolean | "scope") => void;
   onAnswer: (askId: string, answers: AskCardAnswer[], cancelled?: boolean) => void;
 }
 
@@ -294,7 +294,7 @@ export function SideQuestionPanel({
 
   // What the branch stops for is answered on the branch itself, never on the conversation it was
   // asked beside.
-  const approve = useCallback(async (approvalId: string, allow: boolean) => {
+  const approve = useCallback(async (approvalId: string, allow: boolean | "scope") => {
     if (!branchId) return;
     try { await api.approve(branchId, approvalId, allow); } catch { /* the card keeps what it shows; the stream settles it */ }
   }, [branchId]);
@@ -401,7 +401,7 @@ export function SideQuestionPanel({
   // and approvals is one StepGroup; the rest are rows of their own.
   const turns = useMemo(() => threadTurns(rows), [rows]);
   const lastTurn = turns.length - 1;
-  const onApprove = useCallback(async (id: string, allow: boolean) => { await approve(id, allow); }, [approve]);
+  const onApprove = useCallback(async (id: string, allow: boolean | "scope") => { await approve(id, allow); }, [approve]);
 
   const branchContext = useMemo(() => ({
     picture: (src: string, alt: string) => setPicture({ src, alt }),

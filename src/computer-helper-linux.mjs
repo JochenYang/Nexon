@@ -266,6 +266,16 @@ async function main() {
         let request;
         try { request = JSON.parse(line); } catch { reply({ ok: false, error: "the batch was not readable JSON" }); return; }
         try {
+          // Target application identity is not implemented on X11: a probe says so, and a batch
+          // that requires an approved app key fails closed instead of running unchecked.
+          if (request.target === true) {
+            reply({ ok: true, target: null });
+            return;
+          }
+          if (typeof request.expectedAppKey === "string" && request.expectedAppKey) {
+            reply({ ok: false, error: "the target application identity is not available on this platform; the batch was not run", ran: [] });
+            return;
+          }
           const result = await runBatch(Array.isArray(request.actions) ? request.actions : [], request.maxWidth || 1280);
           reply({ ...result, desktop: "X11" });
         } catch (error) {

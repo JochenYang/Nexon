@@ -85,6 +85,23 @@ export interface ComputerBatch {
   rationale?: string;
 }
 
+/**
+ * The application a batch is aimed at, as the helper reports it: the executable path and process
+ * start time identify one running application instance, and `key` is a digest of both. A grant
+ * for one app is checked against this key, so a different program or a relaunched one needs a new
+ * approval.
+ */
+export interface ComputerAppIdentity {
+  /** Title of the target window, when there is one. */
+  title: string;
+  pid: number;
+  exePath: string;
+  /** Process creation time, milliseconds since the Unix epoch. */
+  startedAt: number;
+  /** Digest of the executable path and start time, used as the grant key. */
+  key: string;
+}
+
 /** One interactive control from the window a batch worked on, as the batch result lists it. */
 export interface ComputerElement {
   id: string;
@@ -384,7 +401,7 @@ export function computerBatchForbidden(batch: ComputerBatch): string | null {
 export function describeComputerBatch(batch: ComputerBatch): string {
   const first = batch.actions[0];
   const what = first
-    ? `${first.kind}${first.element_id ? ` ${first.element_id}` : ""}${first.dx !== undefined && first.dy !== undefined ? ` dx=${first.dx},dy=${first.dy}` : ""}${first.text ? ` ${JSON.stringify(first.text.slice(0, 40))}` : ""}${first.keys ? ` ${first.keys}` : ""}`
+    ? `${first.kind}${first.element_id ? ` ${first.element_id}` : ""}${first.dx !== undefined && first.dy !== undefined ? ` dx=${first.dx},dy=${first.dy}` : ""}${first.text ? ` ${JSON.stringify(first.text.slice(0, 40))}` : ""}${first.keys ? ` ${first.keys}` : ""}${first.window ? ` window=${JSON.stringify(first.window.slice(0, 80))}` : ""}${first.path ? ` path=${JSON.stringify(first.path.slice(0, 160))}` : ""}`
     : "";
   return `computer: ${batch.actions.length} action(s)${what ? `, first ${what}` : ""}${batch.rationale ? ` — ${batch.rationale}` : ""}`;
 }
@@ -552,6 +569,18 @@ export function computerBatchRisk(args: unknown, scope = ""): string | null {
   return computerRisk(parsed.batch, scopeStates.get(scope)?.table ?? null);
 }
 
+/**
+ * Whether a batch can switch the desktop to another application mid-way (`launch` starts one,
+ * `activate` brings another window forward). A session grant covers the app it was given for at
+ * batch start, so a batch that retargets the desktop still asks every time.
+ */
+export function computerBatchRetargets(batch: ComputerBatch): boolean {
+  return batch.actions.some((action) =>
+    action.kind === "launch"
+    || action.kind === "activate"
+    || (action.kind === "tree" && typeof action.window === "string" && action.window.trim() !== ""));
+}
+
 export interface ComputerOutcome {
   ok: boolean;
   text: string;
@@ -582,6 +611,58 @@ export interface ComputerExecutorOptions {
   onOverlay?: (event: ComputerOverlayEvent) => void;
   /** Which conversation this batch belongs to (its session directory): keeps element tables apart. */
   scope?: string;
+  /** The approved app instance key; the helper refuses the batch if the target app changed. */
+  expectedAppKey?: string;
+}
+
+/**
+ * Asks the helper which application instance is the current desktop target (the window a batch
+ * would work on). The answer names the executable and its start time, for the approval card and
+ * for session-scoped grants; a platform or helper without identity support returns an error and
+ * the caller simply asks for every batch as before.
+ */
+export async function probeComputerTarget(
+  options: { helperPath?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ ok: true; target: ComputerAppIdentity | null } | { ok: false; text: string }> {
+  if (process.platform !== "win32" && process.platform !== "linux") {
+    return { ok: false, text: `[computer] target identity is not available on this platform (${process.platform})` };
+  }
+  if (options.signal?.aborted) return { ok: false, text: "[computer] target probe was cancelled" };
+  const helper = options.helperPath ?? defaultHelperPath();
+  if (!fs.existsSync(helper)) return { ok: false, text: `[computer] the desktop helper is not installed (${helper})` };
+  const timeoutMs = clampTimeout(options.timeoutMs ?? 5_000);
+  const line = await helperSession(helper).request(JSON.stringify({ target: true }), timeoutMs, options.signal);
+  if (!line.ok) return { ok: false, text: line.text };
+  const answer = line.answer;
+  if (answer.ok !== true) {
+    const why = typeof answer.error === "string" && answer.error ? answer.error : "the helper refused the target probe";
+    return { ok: false, text: `[computer] target probe not run: ${why}` };
+  }
+  if (answer.target === null || answer.target === undefined) return { ok: true, target: null };
+  const target = answer.target;
+  if (!target || typeof target !== "object" || Array.isArray(target)) {
+    return { ok: false, text: "[computer] the desktop helper returned an unusable target identity" };
+  }
+  const row = target as Record<string, unknown>;
+  const exePath = typeof row.exePath === "string" ? row.exePath.trim() : "";
+  const key = typeof row.key === "string" ? row.key.trim() : "";
+  const pid = typeof row.pid === "number" && Number.isInteger(row.pid) && row.pid > 0 ? row.pid : 0;
+  const startedAt = typeof row.startedAt === "number" && Number.isFinite(row.startedAt) && row.startedAt >= 0
+    ? row.startedAt
+    : -1;
+  if (!exePath || exePath.length > 4096 || exePath.includes("\u0000") || !/^[a-f0-9]{16,64}$/.test(key) || pid === 0 || startedAt < 0) {
+    return { ok: false, text: "[computer] the desktop helper returned an unusable target identity" };
+  }
+  return {
+    ok: true,
+    target: {
+      title: typeof row.title === "string" ? row.title.slice(0, 512) : "",
+      pid,
+      exePath,
+      startedAt,
+      key,
+    },
+  };
 }
 
 /** One action in a few words, for the "what ran / what was skipped" lines and the recent list. */
@@ -687,6 +768,7 @@ export async function runComputerBatch(
     actions: batch.actions,
     maxWidth: SCREENSHOT_MAX_WIDTH,
     deadlineMs: helperDeadlineMs,
+    ...(options.expectedAppKey ? { expectedAppKey: options.expectedAppKey } : {}),
   });
   const line = await helperSession(helper).request(request, timeoutMs, options.signal, options.onOverlay);
   if (!line.ok) {

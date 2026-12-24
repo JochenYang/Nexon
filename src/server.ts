@@ -1595,6 +1595,25 @@ export class WebHub {
     };
   }
 
+  /** Desktop app grants given for live sessions; memory-only, so released sessions hold none. */
+  computerGrants(): Array<{ session_id: string; key: string; name: string; path: string; startedAt: number }> {
+    const rows: Array<{ session_id: string; key: string; name: string; path: string; startedAt: number }> = [];
+    for (const [sessionId, controller] of this.controllers) {
+      for (const grant of controller.computerGrants()) rows.push({ session_id: sessionId, ...grant });
+    }
+    return rows;
+  }
+
+  /** Clears desktop app grants for one session (or every live session) and/or one app key. */
+  clearComputerGrants(sessionId?: string, key?: string): number {
+    let removed = 0;
+    for (const [id, controller] of this.controllers) {
+      if (sessionId !== undefined && id !== sessionId) continue;
+      removed += key !== undefined ? controller.clearComputerGrants(key) : controller.clearComputerGrants();
+    }
+    return removed;
+  }
+
   settings(): Record<string, unknown> {
     const effective = loadEffectiveSettings(this.cwd, this.store.home);
     const s = effective.values;
@@ -2743,6 +2762,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       throw err;
     }
   }
+  if (parts.join("/") === "api/computer/grants") return json(res, 200, { grants: hub.computerGrants() });
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
   if (parts.join("/") === "api/personalization") return json(res, 200, readGlobalInstructions(hub.store.home));
   if (parts.join("/") === "api/permission-rules") {
@@ -3632,6 +3652,21 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     } catch (err) {
       return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
     }
+  }
+  if (parts.join("/") === "api/computer/grants/clear") {
+    const sessionId = data.session_id;
+    const grantKey = data.key;
+    if (sessionId !== undefined && (typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 300)) {
+      return json(res, 400, { error: "session_id must be a non-empty string." });
+    }
+    if (grantKey !== undefined && (typeof grantKey !== "string" || !/^[a-f0-9]{16,64}$/.test(grantKey))) {
+      return json(res, 400, { error: "key must be an app grant key." });
+    }
+    const removed = hub.clearComputerGrants(
+      typeof sessionId === "string" ? sessionId : undefined,
+      typeof grantKey === "string" ? grantKey : undefined,
+    );
+    return json(res, 200, { ok: true, removed, grants: hub.computerGrants() });
   }
   if (parts.join("/") === "api/settings") {
     const key = String(data.key ?? "");

@@ -124,7 +124,11 @@ export type Item =
       /** The person had allowed this operation before, but what it covered has changed since. */
       stale?: true;
       /** A category that is refused in every mode: the card offers no way to allow it for good. */
-      terminal?: true }
+      terminal?: true;
+      /** The desktop app a computer batch targets, when the helper identified it. */
+      app?: { name: string; path: string };
+      /** The card offers a session-scoped grant for this app. */
+      sessionScope?: true }
   | { id: string; kind: "ask"; askId: string; questions: AskCardQuestion[];
       status: "pending" | "answered" | "dismissed"; answers?: AskCardAnswer[] }
   | { id: string; kind: "widget"; title: string; html: string; height?: number }
@@ -815,6 +819,12 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         ...(typeof ev.redacted === "number" && ev.redacted > 0 ? { redacted: ev.redacted } : {}),
         ...(ev.stale === true ? { stale: true as const } : {}),
         ...(ev.terminal === true ? { terminal: true as const } : {}),
+        ...(ev.app && typeof ev.app === "object" && !Array.isArray(ev.app)
+          && typeof (ev.app as { name?: unknown }).name === "string"
+          && typeof (ev.app as { path?: unknown }).path === "string"
+          ? { app: { name: (ev.app as { name: string }).name, path: (ev.app as { path: string }).path } }
+          : {}),
+        ...(ev.session_scope === true ? { sessionScope: true as const } : {}),
       }];
     case "scheduled_run":
       // A task that ran on its own: it is drawn where it happened, with the prompt it was given

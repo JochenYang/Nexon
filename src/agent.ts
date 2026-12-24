@@ -9,6 +9,7 @@ import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
 import {
   CODE_INNER_TOOL_LIMIT,
+  MAX_CODE_LLM_ATTEMPTS,
   CodeWorker,
   loadSavedScript,
   parseCodeArguments,
@@ -88,6 +89,8 @@ import { classifyToolFailure, runToolPipeline } from "./harness-contracts.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import { isReadOnlyToolCall } from "./policy.js";
+import { computerBatchRetargets, computerBatchRisk, parseComputerBatch, probeComputerTarget, type ComputerAppIdentity } from "./computer.js";
+import { compileJsonSchema, parseJsonReply } from "./json-schema.js";
 import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall, Usage } from "./types.js";
 import { approvedPlanContextText, readPlanSnapshot } from "./plan-snapshot.js";
@@ -235,6 +238,8 @@ export interface AgentOptions {
   codeMaxConcurrent?: number;
   /** Total bytes allowed across the `code` bridge in both directions; defaults to 8 MB. */
   codeBridgeBytes?: number;
+  /** Desktop helper program override for the computer tool; absent uses the bundled helper. */
+  computerHelperPath?: string;
   /** Optional content review port for tool arguments and results; absent is a no-op. */
   toolReview?: ToolReviewPort;
   /** Optional explicit telemetry context; absent disables recording with no global state. */
@@ -440,10 +445,33 @@ export interface SendOptions {
 /** What the session answers before a tool runs: allowed, refused, or refused with a reason of its own. */
 export type GateVerdict = "allow" | "deny" | { deny: string };
 
+/** The desktop application a batch will act on, for the approval card and a session grant. */
+export interface GateAppContext {
+  name: string;
+  path: string;
+  /** The app instance key; the page never receives it, the session stores its grant under it. */
+  key: string;
+}
+
+/** Extra facts the gate may show or act on beyond the command itself. */
+export interface GateContext {
+  /** The target app when the helper identified it; absent means unknown. */
+  app?: GateAppContext;
+  /** Records a session-scoped grant; present only when app identity is known and the batch is not risky. */
+  allowScope?: () => void;
+  /**
+   * This session already holds a grant for the exact app named above. The gate still runs: a
+   * deny rule, a tool policy that always asks, folder trust and every other check stand; only
+   * the mode's ordinary confirmation question is answered by the grant.
+   */
+  sessionGranted?: boolean;
+}
+
 /** Asks the session whether a command may run; the page's approval card answers it. */
 export type ToolGate = (
   command: string,
   tool?: { name: string; args: unknown },
+  context?: GateContext,
 ) => Promise<GateVerdict>;
 
 /** State carried across awaits of one `code` sub-call: events stay quiet and facts accumulate. */
@@ -1183,6 +1211,10 @@ export class Agent {
   private toolCallsSinceStepUpdate = 0;
   /** The session's permission mode, asked at turn time; defaults to a mode that is not plan. */
   private readonly permissionMode: () => string;
+  /** Desktop app grants the person gave for this session only; cleared on dispose. */
+  private computerAppGrants = new Map<string, { name: string; path: string; startedAt: number }>();
+  /** Optional helper program override (tests or a custom build); absent uses the bundled helper. */
+  private readonly computerHelperPath?: string;
   /** Whether the current plan-mode turn changed the plan block and called `present_plan`. */
   private planChangedThisTurn = false;
   private presentPlanCalledThisTurn = false;
@@ -2312,6 +2344,9 @@ export class Agent {
     this.renderWidgetEnabled = opts.renderWidget === true;
     this.backgroundTasks = opts.tasks;
     this.permissionMode = opts.permissionMode ?? (() => "confirm");
+    this.computerHelperPath = typeof opts.computerHelperPath === "string" && opts.computerHelperPath.trim()
+      ? opts.computerHelperPath.trim()
+      : undefined;
     this.injectionBaseline = opts.injectionBaseline ?? null;
     this.onInjectionBaseline = opts.onInjectionBaseline;
     this.skillSearch = opts.skillSearch ?? null;
@@ -3250,6 +3285,49 @@ export class Agent {
     // The checkpoint that makes this turn's writes undoable starts as the call arrives, while the
     // person reads the approval card; it is awaited before anything is written.
     if (!builtin || !isReadOnlyToolCall(tc.name, args)) this.beforeCall?.();
+    // A computer batch is aimed at one running application. In the two modes that may show a card,
+    // the helper is asked which app is the target: a session grant for that exact app instance skips
+    // a non-risky card, and otherwise the card can name the app and offer a session-scoped grant.
+    let computerAppKey: string | undefined;
+    let computerGateContext: GateContext | undefined;
+    if (builtin && tc.name === "computer" && this.gate && this.toolSettings().computer !== false) {
+      const mode = this.permissionMode();
+      const parsedBatch = parseComputerBatch(args);
+      if (parsedBatch.ok && parsedBatch.batch && (mode === "confirm" || mode === "autonomous")) {
+        const risk = computerBatchRisk(args, this.sessionDir);
+        const retargets = computerBatchRetargets(parsedBatch.batch);
+        if (mode === "confirm" || risk !== null) {
+          // Getting the helper's answer is a wait like an approval card: a `code` program's
+          // wall clock pauses while it runs.
+          const identity = await this.waitForSubcall(() => this.probeComputerApp(signal));
+          if (identity) {
+            computerAppKey = identity.key;
+            // A grant for the same executable but an earlier process is stale: the app was
+            // relaunched, so its identity changed and the old grant no longer stands.
+            for (const [key, grant] of this.computerAppGrants) {
+              if (key !== identity.key && grant.path.toLowerCase() === identity.exePath.toLowerCase()) {
+                this.computerAppGrants.delete(key);
+              }
+            }
+            const grantable = risk === null && !retargets;
+            const granted = grantable && mode === "confirm" ? this.computerAppGrants.get(identity.key) : undefined;
+            const name = this.computerAppName(identity);
+            computerGateContext = {
+              app: { name, path: identity.exePath, key: identity.key },
+              // A risky batch or one that switches apps always asks again, so neither offers a
+              // standing grant for the app named here; a batch already covered by a grant does
+              // not offer a second one.
+              ...(grantable && !granted ? {
+                allowScope: () => {
+                  this.computerAppGrants.set(identity.key, { name, path: identity.exePath, startedAt: identity.startedAt });
+                },
+              } : {}),
+              ...(granted ? { sessionGranted: true } : {}),
+            };
+          }
+        }
+      }
+    }
     if (this.gate) {
       // The label itself goes to the gate: the policy decides whether a network read needs an
       // approval card, and the folder-trust check lives there too. An MCP tool's name comes from
@@ -3259,6 +3337,7 @@ export class Agent {
       const verdict = await this.gateForSubcall(
         builtin ? label : `mcp:${label}`,
         { name: tc.name, args },
+        computerGateContext,
       );
       if (verdict !== "allow") {
         return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
@@ -3350,6 +3429,8 @@ export class Agent {
               budget: this.computerBudget,
               enabled: this.toolSettings().computer,
               scope: this.sessionDir,
+              ...(this.computerHelperPath ? { helperPath: this.computerHelperPath } : {}),
+              ...(computerAppKey ? { expectedAppKey: computerAppKey } : {}),
             },
             ...(this.askHandler ? { ask: this.askHandler } : {}),
             renderWidget: this.renderWidgetEnabled,
@@ -3583,40 +3664,96 @@ export class Agent {
     prompt: string,
     options: Record<string, unknown>,
     signal?: AbortSignal,
-    _control?: CodeRunControl,
+    control?: CodeRunControl,
   ): Promise<string> {
     const system = typeof options.system === "string" ? options.system.trim().slice(0, 8000) : "";
-    const messages: ChatMessage[] = [];
-    if (system) messages.push({ role: "system", content: system });
-    messages.push({ role: "user", content: prompt.slice(0, 60_000) });
-    const startedAt = Date.now();
-    let reply: Awaited<ReturnType<typeof this.provider.chat>>;
-    try {
-      reply = await this.provider.chat(messages, [], this.cfg, undefined, {
-        signal,
-        ...this.sideCallOpts(),
-        ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
-      });
-    } catch (err) {
-      // A failed request still spends the goal's request budget, like the prefix summary call.
-      addGoalUsage(this.sessionDir, 0, Date.now() - startedAt);
-      throw err;
+    let schema: ReturnType<typeof compileJsonSchema> | null = null;
+    let retries = 1;
+    if (options.schema !== undefined) {
+      schema = compileJsonSchema(options.schema);
+      if (options.retries !== undefined) {
+        if (typeof options.retries !== "number" || !Number.isInteger(options.retries) || options.retries < 0 || options.retries > 3) {
+          throw new Error("[llm] retries must be an integer from 0 to 3");
+        }
+        retries = options.retries;
+      }
     }
-    this.meta.modelCalls += 1;
-    this.meta.inputTokens += reply.usage.promptTokens;
-    this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
-    this.meta.outputTokens += reply.usage.completionTokens;
-    this.meta.costUsd += costOf(
-      reply.usage.promptTokens,
-      reply.usage.completionTokens,
-      reply.usage.cachedPromptTokens ?? 0,
-      this.cfg.pricing,
-    );
-    addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
-    const text = typeof reply.content === "string" ? reply.content : "";
-    const cut = reply.cut ? "\n[output cut at the model's token limit]" : "";
-    const full = text + cut;
-    return full.length > 120_000 ? `${full.slice(0, 120_000)} … [output truncated]` : full;
+    const base: ChatMessage[] = [];
+    if (system) base.push({ role: "system", content: system });
+    const ask = schema
+      ? [
+        prompt.slice(0, 60_000),
+        "",
+        "Return only a JSON value that matches this JSON Schema. No prose and no code fences.",
+        schema.text,
+      ].join("\n")
+      : prompt.slice(0, 60_000);
+    base.push({ role: "user", content: ask });
+    const chat = async (messages: ChatMessage[]): Promise<string> => {
+      if (control?.spendLlmAttempt && !control.spendLlmAttempt()) {
+        throw new Error(`[llm] this code run reached its model-call attempt budget (${MAX_CODE_LLM_ATTEMPTS} attempts)`);
+      }
+      const startedAt = Date.now();
+      let reply: Awaited<ReturnType<typeof this.provider.chat>>;
+      try {
+        reply = await this.provider.chat(messages, [], this.cfg, undefined, {
+          signal,
+          ...this.sideCallOpts(),
+          ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
+        });
+      } catch (err) {
+        // A failed request still spends the goal's request budget, like the prefix summary call.
+        addGoalUsage(this.sessionDir, 0, Date.now() - startedAt);
+        throw err;
+      }
+      this.meta.modelCalls += 1;
+      this.meta.inputTokens += reply.usage.promptTokens;
+      this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
+      this.meta.outputTokens += reply.usage.completionTokens;
+      this.meta.costUsd += costOf(
+        reply.usage.promptTokens,
+        reply.usage.completionTokens,
+        reply.usage.cachedPromptTokens ?? 0,
+        this.cfg.pricing,
+      );
+      addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
+      const text = typeof reply.content === "string" ? reply.content : "";
+      const cut = reply.cut ? "\n[output cut at the model's token limit]" : "";
+      return text + cut;
+    };
+    if (!schema) {
+      const full = await chat(base);
+      return full.length > 120_000 ? `${full.slice(0, 120_000)} … [output truncated]` : full;
+    }
+    // Structured output: parse and validate, feeding the validation errors back on a retry. Every
+    // attempt is a real model call and is accounted in modelCalls, tokens and goal usage.
+    let messages = base;
+    let problems: string[] = [];
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      const text = await chat(messages);
+      const parsed = parseJsonReply(text);
+      if (parsed.ok) {
+        problems = schema.validate(parsed.value);
+        if (problems.length === 0) {
+          const encoded = JSON.stringify(parsed.value);
+          if (encoded.length > 120_000) throw new Error("[llm] structured output exceeds 120000 characters");
+          return encoded;
+        }
+      } else {
+        problems = [parsed.reason.includes("cut at the model's token limit") ? "the reply was cut at the token limit" : "the reply is not valid JSON"];
+      }
+      if (attempt < retries) {
+        messages = [
+          ...messages,
+          { role: "assistant", content: text },
+          {
+            role: "user",
+            content: `Your reply did not match the JSON Schema. Fix these problems and reply with only the JSON value:\n- ${problems.slice(0, 8).join("\n- ")}`,
+          },
+        ];
+      }
+    }
+    throw new Error(`[llm] the reply did not match the schema after ${retries + 1} attempt(s): ${problems.slice(0, 5).join("; ")}`);
   }
 
   /** Whether a name may be called inside `code` (and therefore loaded by a program's search). */
@@ -3686,6 +3823,8 @@ export class Agent {
   dispose(): void {
     this.codeWorker?.close();
     this.codeWorker = null;
+    // Session-scoped desktop grants live in memory only: ending the session drops them.
+    this.computerAppGrants.clear();
   }
 
   /**
@@ -4202,10 +4341,42 @@ export class Agent {
     }
   }
 
+  /** Identifies the desktop target app for the approval card and session-scoped grants. */
+  private async probeComputerApp(signal?: AbortSignal): Promise<ComputerAppIdentity | null> {
+    try {
+      const result = await probeComputerTarget({
+        ...(this.computerHelperPath ? { helperPath: this.computerHelperPath } : {}),
+        signal,
+      });
+      return result.ok ? result.target : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The name the approval card and settings page show for a target application. */
+  private computerAppName(target: ComputerAppIdentity): string {
+    const base = path.basename(target.exePath);
+    return (base || target.title || "application").slice(0, 120);
+  }
+
+  /** Desktop app grants the person gave for this session, for the settings page and tests. */
+  computerGrants(): Array<{ key: string; name: string; path: string; startedAt: number }> {
+    return [...this.computerAppGrants.entries()].map(([key, grant]) => ({ key, ...grant }));
+  }
+
+  /** Clears one desktop app grant, or every grant when key is absent; returns how many were removed. */
+  clearComputerGrants(key?: string): number {
+    if (key !== undefined) return this.computerAppGrants.delete(key) ? 1 : 0;
+    const count = this.computerAppGrants.size;
+    this.computerAppGrants.clear();
+    return count;
+  }
+
   /** The session gate with sub-call pausing and approval facts recorded for `code`. */
-  private async gateForSubcall(command: string, tool?: { name: string; args: unknown }): Promise<GateVerdict> {
+  private async gateForSubcall(command: string, tool?: { name: string; args: unknown }, context?: GateContext): Promise<GateVerdict> {
     const subcall = this.subcallScope.getStore();
-    const verdict = await this.waitForSubcall(() => this.gate!(command, tool));
+    const verdict = await this.waitForSubcall(() => this.gate!(command, tool, context));
     if (subcall) {
       if (verdict === "allow") {
         if (subcall.facts.approval !== "denied") subcall.facts.approval = "allowed";
@@ -4680,6 +4851,7 @@ export class Agent {
       ...(ownProvider ? { providerId: profile.provider } : { provider: this.provider, maxOutput: this.modelMaxOutput }),
       ...(childSuffix ? { promptSuffix: childSuffix } : {}),
       ...(effectiveTools !== null ? { allowedTools: effectiveTools } : {}),
+      ...(this.computerHelperPath ? { computerHelperPath: this.computerHelperPath } : {}),
       hooks: this.hooks,
       ...(this.concurrentAllowed ? { concurrentAllowed: this.concurrentAllowed } : {}),
       progressUpdates: true,

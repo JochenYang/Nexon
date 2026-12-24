@@ -439,7 +439,7 @@ export type StepRowRenderer = (item: Item, live: boolean) => ReactNode;
  */
 export function StepGroup({ rows, onApprove, showThinking, active = false, renderRow }: {
   rows: { item: Item }[];
-  onApprove: (id: string, allow: boolean) => Promise<void>;
+  onApprove: (id: string, allow: boolean | "scope") => Promise<void>;
   /** A thought inside the stretch is drawn in its panel, and folds with it like every other row. */
   showThinking: boolean;
   /** True while the enclosing turn is still executing this trailing stretch of work. */
@@ -646,7 +646,7 @@ export function ThoughtRow({ item, current, show }: { item: ReasoningRow; curren
 }
 
 /** One approval request as a card, with the same reason wording wherever a row draws it. */
-export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "approval" }>; onApprove: (id: string, allow: boolean) => void }) {
+export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "approval" }>; onApprove: (id: string, allow: boolean | "scope") => void }) {
   const { t } = useI18n();
   return (
     <ToolApproval
@@ -657,6 +657,12 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
       title={item.stale ? t("approvalStaleTitle") : t("approvalTitle")}
       description={
         <div className="grid min-w-0 grid-cols-1 gap-0.5">
+          {/* A computer batch names the application it will drive, so the grant is given for it. */}
+          {item.app ? (
+            <span data-testid="approval-app" className="break-all font-mono text-[11px] text-muted-foreground">
+              {t("approvalApp", { name: item.app.name, path: item.app.path })}
+            </span>
+          ) : null}
           {/* A grant the person gave before no longer covers what this command would touch now:
               the card says so instead of asking as if it had never been allowed. */}
           {item.stale ? (
@@ -700,7 +706,9 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
       ) : undefined}
       status={item.terminal ? "denied" : item.status === "pending" ? "pending" : item.status === "approved" ? "approved" : "denied"}
       terminal={item.terminal === true}
+      labels={item.sessionScope ? { alwaysAllow: t("approvalSessionAllow") } : undefined}
       onApprove={() => onApprove(item.approvalId, true)}
+      onAlwaysAllow={item.sessionScope ? () => onApprove(item.approvalId, "scope") : undefined}
       onDeny={() => onApprove(item.approvalId, false)}
     />
   );

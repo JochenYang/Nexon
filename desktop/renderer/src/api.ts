@@ -1334,6 +1334,15 @@ export interface SpaceBundle {
   artifacts: SpaceArtifact[];
 }
 
+/** One desktop app grant the person gave for a live session (memory-only). */
+export interface ComputerGrantRow {
+  session_id: string;
+  key: string;
+  name: string;
+  path: string;
+  startedAt: number;
+}
+
 export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
@@ -1474,8 +1483,13 @@ export const api = {
       `/api/sessions/${id}/queue/promote`,
       { queue_id: queueId },
     ),
-  approve: (id: string, approvalId: string, allow: boolean) =>
-    request<{ ok: true }>(`/api/sessions/${id}/approve`, { id: approvalId, allow }),
+  approve: (id: string, approvalId: string, allow: boolean | "scope") =>
+    request<{ ok: true }>(`/api/sessions/${id}/approve`, allow === "scope"
+      ? { id: approvalId, outcome: "allow-scope" }
+      : { id: approvalId, allow }),
+  computerGrants: () => request<{ grants: ComputerGrantRow[] }>("/api/computer/grants"),
+  clearComputerGrants: (filter: { session_id?: string; key?: string } = {}) =>
+    request<{ ok: true; removed: number; grants: ComputerGrantRow[] }>("/api/computer/grants/clear", filter),
   ask: (
     id: string,
     askId: string,

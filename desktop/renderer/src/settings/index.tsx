@@ -487,7 +487,7 @@ export function SettingsWindow({
               {page === "hooks" ? <ToolsPage session={session} settings={settings} change={change} section="hooks" /> : null}
               {page === "permissions" ? <ToolsPage session={session} settings={settings} change={change} section="permissions" /> : null}
               {page === "remote" ? <RemotePage /> : null}
-              {page === "computer" ? <ComputerPage settings={settings} change={change} /> : null}
+              {page === "computer" ? <ComputerPage settings={settings} change={change} session={session} /> : null}
               {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
               {page === "web" ? <WebNetworkPage /> : null}
               {page === "plugins" ? <ExtensionsPage /> : null}

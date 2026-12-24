@@ -131,6 +131,15 @@ export function diffTreeLines(previous, current) {
   return `${added} added, ${changed} changed, ${removed} removed\n${out.join("\n")}`;
 }
 
+/**
+ * The key that identifies one running application instance: executable path (case-insensitive on
+ * Windows) together with the process start time. A relaunched program or a different one gets a
+ * different key, so a session grant for it is no longer matched.
+ */
+export function appIdentityKey(exePath, startedAt) {
+  return crypto.createHash("sha256").update(`${String(exePath).toLowerCase()}|${String(startedAt)}`).digest("hex").slice(0, 32);
+}
+
 /** Creates a persistent batch runner bound to the active (foreground) desktop. */
 function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}) {
   const user32 = koffi.load("user32.dll");
@@ -190,6 +199,9 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   const GetWindowThreadProcessId = user32.func("uint32_t GetWindowThreadProcessId(void* hWnd, void* lpdwProcessId)");
   const CreateProcessW = kernel32.func("int CreateProcessW(const wchar_t* lpApplicationName, wchar_t* lpCommandLine, void* lpProcessAttributes, void* lpThreadAttributes, int bInheritHandles, uint32_t dwCreationFlags, void* lpEnvironment, const wchar_t* lpCurrentDirectory, void* lpStartupInfo, void* lpProcessInformation)");
   const CloseHandle = kernel32.func("int CloseHandle(void* hObject)");
+  const OpenProcess = kernel32.func("void* OpenProcess(uint32_t dwDesiredAccess, int bInheritHandle, uint32_t dwProcessId)");
+  const QueryFullProcessImageNameW = kernel32.func("int QueryFullProcessImageNameW(void* hProcess, uint32_t dwFlags, void* lpExeName, void* lpdwSize)");
+  const GetProcessTimes = kernel32.func("int GetProcessTimes(void* hProcess, void* lpCreationTime, void* lpExitTime, void* lpKernelTime, void* lpUserTime)");
 
   const MouseInput = types.MouseInput;
   const KeyboardInput = types.KeyboardInput;
@@ -245,6 +257,11 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   let lastLaunchedPid = 0;
   // The last element table this runner returned: element ids in a new batch resolve against it.
   let lastTable = null;
+  // The app instances that own the element ids most recently read: the numbered `#N` table
+  // and the tree's runtime ids are separate registries in the UIA worker, so one cannot wash
+  // the other's ownership while an approved app key is in force.
+  let lastTableOwnerKey = "";
+  let lastTreeOwnerKey = "";
   // The last full tree read for each window, for `show_diff` incremental reads.
   const treeSnapshots = new Map();
 
@@ -437,18 +454,12 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     try { koffi.free(liiPtr); } catch { /* freed */ }
   };
 
-  const runBatch = async (actions, maxWidth) => {
+  const runBatch = async (actions, maxWidth, options = {}) => {
     const screenW = GetSystemMetrics(0) || 1920;
     const screenH = GetSystemMetrics(1) || 1080;
     const scale = Math.min(1, maxWidth / Math.max(1, screenW));
     const outW = Math.max(1, Math.round(screenW * scale));
     const outH = Math.max(1, Math.round(screenH * scale));
-    // Clear any stale Esc press toggle from before this batch started.
-    GetAsyncKeyState(0x1b);
-    agentSeenTick = readLastInputTick() ?? (Number(GetTickCount()) >>> 0);
-    agentWinStart = 0;
-    agentWinEnd = 0;
-    onOverlay?.({ kind: "start", screenW, screenH, outW, outH, actionsCount: actions.length });
 
     const toScreen = (x, y) => ({
       x: Math.max(0, Math.min(Math.round((Number(x) || 0) / scale), screenW - 1)),
@@ -592,6 +603,96 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           || title === "Nexon notice" || title === "Nexon overlay");
     };
 
+    /**
+     * The window whose application a batch will act on. The foreground window comes first:
+     * coordinate actions hit whatever is in front, so an app grant must match what the person
+     * sees, not the window an earlier batch left behind.
+     */
+    const targetWindow = () => {
+      const wins = listTopWindows().filter((w) => !isOwnNexonWindow(w));
+      if (wins.length === 0) return null;
+      let target = null;
+      const fg = GetForegroundWindow();
+      if (fg) target = wins.find((w) => hwndAddress(w.hwnd) === hwndAddress(fg)) ?? null;
+      if (!target && lastTopHwnd) target = wins.find((w) => hwndAddress(w.hwnd) === hwndAddress(lastTopHwnd)) ?? null;
+      if (!target && lastLaunchedPid) target = wins.find((w) => w.pid === lastLaunchedPid) ?? null;
+      if (!target) target = wins.find((w) => w.title) ?? null;
+      return target;
+    };
+
+    /** Executable path and process start time of a window, or null when the process cannot be read. */
+    const windowIdentity = (win) => {
+      if (!win || !win.pid) return null;
+      let handle = null;
+      try {
+        handle = OpenProcess(0x1000, 0, win.pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (!handle) return null;
+        const size = Buffer.alloc(4);
+        size.writeUInt32LE(1024, 0);
+        const pathBuf = Buffer.alloc(1024 * 2);
+        if (!QueryFullProcessImageNameW(handle, 0, pathBuf, size)) return null;
+        const length = size.readUInt32LE(0);
+        if (length <= 0 || length > 1024) return null;
+        const exePath = pathBuf.subarray(0, length * 2).toString("utf16le");
+        const creation = Buffer.alloc(8);
+        const exit = Buffer.alloc(8);
+        const kernel = Buffer.alloc(8);
+        const user = Buffer.alloc(8);
+        if (!GetProcessTimes(handle, creation, exit, kernel, user)) return null;
+        const startedAt = Number(creation.readBigUInt64LE(0) / 10000n) - 11644473600000;
+        if (!exePath || !Number.isFinite(startedAt) || startedAt < 0) return null;
+        return {
+          title: win.title || "",
+          pid: win.pid,
+          exePath,
+          startedAt,
+          key: appIdentityKey(exePath, startedAt),
+        };
+      } catch {
+        return null;
+      } finally {
+        if (handle) {
+          try { CloseHandle(handle); } catch { /* already closed */ }
+        }
+      }
+    };
+
+    /** The app instance key of the window under a screen point, or "" when unknown. */
+    const keyAtPoint = (sx, sy) => {
+      const hit = WindowFromPoint({ x: sx, y: sy });
+      if (!hit) return "";
+      const root = GetAncestor(hit, 2) || hit;
+      const pidBuf = Buffer.alloc(4);
+      GetWindowThreadProcessId(root, pidBuf);
+      const pid = pidBuf.readUInt32LE(0);
+      return pid ? windowIdentity({ pid, title: "" })?.key ?? "" : "";
+    };
+
+    // Identity probe and the pre-batch grant check run before anything touches the desktop.
+    if (options.targetOnly) {
+      const win = targetWindow();
+      const target = win ? windowIdentity(win) : null;
+      if (!target) return { ok: false, error: "no visible application window is available to target", ran: [] };
+      return { ok: true, target };
+    }
+    const expectedAppKey = typeof options.expectedAppKey === "string" && options.expectedAppKey ? options.expectedAppKey : "";
+    const targetMismatch = () => {
+      if (!expectedAppKey) return null;
+      const win = targetWindow();
+      const target = win ? windowIdentity(win) : null;
+      return !target || target.key !== expectedAppKey
+        ? "the target application changed since it was approved; the batch was not run"
+        : null;
+    };
+    const startMismatch = targetMismatch();
+    if (startMismatch) return { ok: false, error: startMismatch, ran: [] };
+    // Clear any stale Esc press toggle from before this batch started.
+    GetAsyncKeyState(0x1b);
+    agentSeenTick = readLastInputTick() ?? (Number(GetTickCount()) >>> 0);
+    agentWinStart = 0;
+    agentWinEnd = 0;
+    onOverlay?.({ kind: "start", screenW, screenH, outW, outH, actionsCount: actions.length });
+
     const pointWindow = (sx, sy) => {
       const hitHwnd = WindowFromPoint({ x: sx, y: sy });
       if (!hitHwnd) return null;
@@ -730,6 +831,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     };
 
     const MUTATING_KINDS = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch", "activate"]);
+    let explicitlyRetargeted = false;
     let lastMutatingIndex = -1;
     actions.forEach((entry, index) => { if (MUTATING_KINDS.has(entry?.kind)) lastMutatingIndex = index; });
     let settleBaseline = null;
@@ -773,6 +875,32 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           return { ok: false, error: `interrupted: user took over control (${midTakeover}); stopped remaining actions`, ran };
         }
         const kind = action?.kind;
+        const explicitRetarget = kind === "launch" || kind === "activate"
+          || (kind === "tree" && typeof action.window === "string" && action.window.trim() !== "");
+        // An approved app key is checked again before every action that sends input or can
+        // move focus: a batch that switches to another window mid-way stops there instead of
+        // driving an application the person never approved. A launch/activate/tree-window the
+        // batch itself carries is the approved switch and the actions after it may drive the
+        // window it selected.
+        if (!explicitlyRetargeted && (MUTATING_KINDS.has(kind) || explicitRetarget)) {
+          const mismatch = targetMismatch();
+          if (mismatch) return { ok: false, error: mismatch, ran };
+        }
+        if (expectedAppKey && !explicitlyRetargeted
+          && MUTATING_KINDS.has(kind)
+          && typeof action.element_id === "string" && action.element_id.trim()) {
+          const elementId = action.element_id.trim();
+          const owner = elementId.startsWith("#") ? lastTableOwnerKey : lastTreeOwnerKey;
+          if (owner !== expectedAppKey) {
+            return {
+              ok: false,
+              error: owner
+                ? "the target application changed since it was approved; the element belongs to another application"
+                : "the element's application could not be verified against the approved app; read the screen again",
+              ran,
+            };
+          }
+        }
         if ((kind === "click" || kind === "double_click") && typeof action.element_id === "string" && action.element_id.trim()) {
           // An element click resolves the control's live centre: the check refuses an element that
           // moved, changed or disappeared since the table was read (stale_target).
@@ -787,6 +915,33 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         if (kind === "type" && typeof action.element_id === "string" && action.element_id.trim()) {
           const res = await requestUia({ op: "focus", elementId: action.element_id.trim() });
           if (!res.ok) return { ok: false, error: res.error || `element ${action.element_id} could not be focused`, ran };
+        }
+        // Pointer actions land on the window under their screen point, not necessarily the
+        // foreground one: with an approved app key in force every point they touch must belong
+        // to that same app instance.
+        if (expectedAppKey && !explicitlyRetargeted) {
+          const belongs = (x, y) => {
+            const p = toScreen(x, y);
+            return keyAtPoint(p.x, p.y) === expectedAppKey;
+          };
+          let offTarget = false;
+          if (kind === "click" || kind === "double_click" || kind === "scroll") {
+            offTarget = typeof action.x === "number" && typeof action.y === "number" && !belongs(action.x, action.y);
+          } else if (kind === "drag") {
+            offTarget = (typeof action.x === "number" && typeof action.y === "number" && !belongs(action.x, action.y))
+              || (typeof action.x2 === "number" && typeof action.y2 === "number" && !belongs(action.x2, action.y2));
+          } else if (kind === "stroke") {
+            const pts = Array.isArray(action.points) ? action.points : [];
+            offTarget = pts.some((pt) => pt && typeof pt === "object"
+              && typeof pt.x === "number" && typeof pt.y === "number" && !belongs(pt.x, pt.y));
+          }
+          if (offTarget) {
+            return {
+              ok: false,
+              error: "the target application changed since it was approved; the action would land on another application",
+              ran,
+            };
+          }
         }
         if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "stroke" || kind === "scroll") {
           // Remember which window the pointer was sent to, so the element table returned with
@@ -1015,6 +1170,15 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           if (isOwnNexonWindow(targetWin)) {
             return { ok: false, error: "refused: computer use cannot target Nexon's own window", ran };
           }
+          const treeExplicitWindow = typeof action.window === "string" && action.window.trim() !== "";
+          if (expectedAppKey && !explicitlyRetargeted && !treeExplicitWindow
+            && (windowIdentity(targetWin)?.key ?? "") !== expectedAppKey) {
+            return {
+              ok: false,
+              error: "the target application changed since it was approved; the tree window belongs to another application",
+              ran,
+            };
+          }
           lastTopHwnd = targetWin.hwnd;
           lastTargetHwnd = targetWin.hwnd;
           // When a specific window is requested, raise and focus it (restoring if minimized) so
@@ -1033,6 +1197,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             return { ok: false, error: res.error || "failed to read UI Automation tree", ran };
           }
           if (res.truncated) treeTruncated = true;
+          lastTreeOwnerKey = windowIdentity(targetWin)?.key ?? "";
           const treeHwnd = hwndAddress(targetWin.hwnd);
           const treeFull = res.tree || "";
           const treeLimits = { maxElements: action.max_elements ?? 120, maxDepth: action.max_depth ?? 14 };
@@ -1161,6 +1326,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           }
         }
         ran.push(kind);
+        if (explicitRetarget) explicitlyRetargeted = true;
       }
     } finally {
       closeOverlay({ kind: "end" });
@@ -1215,6 +1381,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             items: tableRes.items,
           };
           lastTable = elements;
+          lastTableOwnerKey = windowIdentity(targetWin)?.key ?? "";
           lastTopHwnd = targetWin.hwnd;
         }
       }
@@ -1368,7 +1535,14 @@ async function parentMain() {
           return;
         }
         try {
-          const result = await runner.runBatch(Array.isArray(parsed.actions) ? parsed.actions : [], Number(parsed.maxWidth) || 1280);
+          const result = await runner.runBatch(
+            Array.isArray(parsed.actions) ? parsed.actions : [],
+            Number(parsed.maxWidth) || 1280,
+            {
+              targetOnly: parsed.target === true,
+              ...(typeof parsed.expectedAppKey === "string" ? { expectedAppKey: parsed.expectedAppKey } : {}),
+            },
+          );
           process.stdout.write(`${JSON.stringify(result)}\n`);
         } catch (error) {
           process.stdout.write(`${JSON.stringify({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}`, ran: runner.currentRan() })}\n`);

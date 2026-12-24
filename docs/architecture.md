@@ -900,7 +900,20 @@ a foreground sub-agent whose report comes back as text through the normal `agent
 `await llm(prompt, opts)` — one model call with no tools or history (`system` optional), counted
 in the session's token and cost totals. Each code run may call `agent` at most 2 times and `llm`
 at most 8; after a usage or rate-limit error, further helper calls in that run fail immediately.
-Sub-agents do not get these helpers.
+Sub-agents do not get these helpers. `llm(prompt, { schema })` accepts a JSON Schema object:
+the local validator (`src/json-schema.ts`) checks the schema up front, asks for a JSON value,
+parses and validates the reply, and retries with the validation errors (`retries` 0–3, default
+1) before throwing; the program receives the parsed value rather than text. The validator
+supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`,
+`prefixItems`, `additionalItems`, `contains`, length/size/item/property bounds, `uniqueItems`
+(canonical comparison of the whole array), numeric bounds/`multipleOf`, `allOf`/`anyOf`/`oneOf`/
+`not` and local `$ref`/`$defs`; any other keyword (including `pattern`, `format`, `if`/`then`/
+`else`, `propertyNames`) is refused at compile time rather than silently ignored, and dangling
+refs are resolved before a model call. A code run allows at most 8 `llm()` calls and 16
+provider attempts in total (schema retries included). The SDK preamble carries the usage rule as well:
+`agent()` only when the person asks for parallel sub-agents or the task clearly needs several
+independent workers, `llm()` to classify, extract, summarize or verify text the script already
+has.
 `tool_surface` (Settings → Tools, project-overridable) can be set to `code_only`: in the main
 conversation with extended code tools available, only `code` and the interactive control tools
 (`ask`, `present_plan`, `update_steps`, `render_widget`, `goal`, `agent`, `send_message`, `task`,
@@ -926,6 +939,35 @@ sandbox boundary so no host object enters the program's realm. While a turn that
 control waits on an approval, an `ask` question or an automatic plan review, the desktop HUD
 shows a paused state (cool gray, "等待你的确认/回答/正在评审方案") and freezes its hide timer
 until the last overlapping wait ends; a session with no foreground control never opens the HUD.
+
+**Per-app session grants.** The Windows helper reports the target application's identity — the
+foreground window's executable path (fallback to the last target when nothing eligible is in
+front) and the process start time, summarized as a key (`appIdentityKey`). A probe request
+(`{ "target": true }`) returns it; a batch may carry `expectedAppKey`, which the helper checks at
+batch start and again before every mutating action (or `tree` naming a window, up to an explicit
+in-batch retarget), refusing with "the target application changed since it was approved" when it
+does not match; coordinate actions also verify the window under every screen point they touch,
+a plain `tree` verifies its selected target window, and `element_id` actions verify the owner of
+the element table or tree runtime ids (`#N` and tree ids are tracked separately); Linux/X11 has
+no identity and fails a keyed batch closed. The approval card summary includes the `windows` of
+`tree` actions and the `launches` path/arguments, so a batch that retargets is readable before
+approval. In the two modes that may show an approval card,
+`src/agent.ts` probes the identity before gating a `computer` batch and always calls the gate:
+a matching session grant for that exact key passes `sessionGranted` in the gate context, and the
+controller accepts it only for the mode's ordinary `confirm` policy question after folder trust,
+deny rules, always-ask tool policies and automatic review have had their say; risky batches and
+batches that can switch apps (`computerBatchRetargets` is true for `launch`, `activate` and
+`tree` with a `window`) never receive `sessionGranted` and never offer a scope. A missing or
+changed key asks again. The approval card names the app (`app`) and, for a grantable batch,
+offers "Allow for this session" (`session_scope`, sent as `outcome: "allow-scope"`): the
+controller invokes the gate context's `allowScope` only after the post-approval policy recheck
+passes, and never remembers a computer batch in the cross-session approval ledger. Grants live
+only in the agent's memory, keyed by executable path + start time, dropped on dispose, on a new
+process start for the same executable, and listed/cleared through `GET /api/computer/grants` and
+`POST /api/computer/grants/clear` (the "会话应用授权" card on Settings → Computer lists every
+active session's grants with the session identified). Risky batches (risky control names, line
+breaks in typed text, close/quit/delete chords) and batches that retarget the desktop always ask
+and never offer the session scope.
 
 **What a summary keeps.** A compaction's summary carries the commands worth reusing and the dead
 ends already ruled out as their own sections, with credential values redacted and images reduced

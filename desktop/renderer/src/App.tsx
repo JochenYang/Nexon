@@ -3061,7 +3061,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   );
   // The rows of a turn keep their own identity, so a row that did not change is not drawn again
   // when the turn's reply grows: this has to be one function for every row to see.
-  const approve = useCallback(async (id: string, allow: boolean) => {
+  const approve = useCallback(async (id: string, allow: boolean | "scope") => {
     if (!sessionId) return;
     await api.approve(sessionId, id, allow);
   }, [sessionId]);
@@ -5739,7 +5739,7 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   current: boolean;
   /** Every attachment of the conversation, for the pictures a message carried. */
   attachments: Attachment[];
-  onApprove: (id: string, allow: boolean) => Promise<void>;
+  onApprove: (id: string, allow: boolean | "scope") => Promise<void>;
   /** Takes the person's own message back, by the number the service gave it. */
   onRetract?: (n: number) => void;
   /** Starts a new conversation from the end of this turn; the reason it was refused, if it was. */
@@ -6602,7 +6602,7 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
   item: Item;
   /** Whether this is the row the running turn is producing right now. */
   live: boolean;
-  onApprove: (id: string, allow: boolean) => Promise<void>;
+  onApprove: (id: string, allow: boolean | "scope") => Promise<void>;
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking?: boolean;
 }) {

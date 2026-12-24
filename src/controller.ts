@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { spawnSync } from "node:child_process";
-import { Agent, type GateVerdict, type TeamMessageSender, type TeamMessageSource } from "./agent.js";
+import { Agent, type GateContext, type GateVerdict, type TeamMessageSender, type TeamMessageSource } from "./agent.js";
 import type { AskAnswerRow, AskRequestPayload, AskResultPayload } from "./tools/ask.js";
 import type { TeamLink } from "./team.js";
 import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
@@ -362,10 +362,21 @@ function approvalForPage(event: UiEvent): UiEvent {
       }),
     };
   }
+  const rawApp = event.app && typeof event.app === "object" && !Array.isArray(event.app)
+    ? event.app as { name?: unknown; path?: unknown }
+    : null;
+  let safeApp: { name: string; path: string } | null = null;
+  if (rawApp) {
+    const name = redactSecretsWithCount(String(rawApp.name ?? ""));
+    const appPath = redactSecretsWithCount(String(rawApp.path ?? ""));
+    hidden += name.count + appPath.count;
+    safeApp = { name: name.text, path: appPath.text };
+  }
   return {
     ...event,
     command: command.text,
     description: description.text,
+    ...(safeApp ? { app: safeApp } : {}),
     // The preview is replaced whenever the record carries one: a shape this does not recognise
     // must not reach the page as it was stored.
     ...(preview !== undefined ? { preview: safePreview ?? null } : {}),
@@ -1143,7 +1154,7 @@ export class SessionController {
       } : {}),
     });
     this.sideInheritedFirst = this.sideBranch ? this.agent.transcript.get()[0] : undefined;
-    this.agent.setGate((command, tool) => this.gate(command, tool));
+    this.agent.setGate((command, tool, context) => this.gate(command, tool, context));
     this.agent.meta.turn = record?.turns ?? 0;
     this.adoptJournalUsage(openScan.usage);
     this.reconcileSubagentsOnOpen(openScan.subagents);
@@ -4658,7 +4669,7 @@ export class SessionController {
   }
 
   /** The permission mode decides; an unanswered change waits here for the page. */
-  private async gate(command: string, tool?: { name: string; args: unknown }): Promise<GateVerdict> {
+  private async gate(command: string, tool?: { name: string; args: unknown }, context?: GateContext): Promise<GateVerdict> {
     const info = this.info();
     // A session assigned to an SSH host runs its bash there. The first connection from this app
     // asks for the person's confirmation once; the gate's text judgement below then applies to
@@ -4737,6 +4748,15 @@ export class SessionController {
         }
       }
     }
+    // A session grant for this exact desktop app answers only the mode's ordinary confirmation
+    // question, after any automatic review the person switched on has had its say. A deny rule,
+    // an always-ask tool policy or any other source above still decides, and the folder-trust
+    // checks above this point have already run.
+    if (ruled.action === "ask" && ruled.source === "policy" && ruled.reason === "confirm"
+      && decided === undefined && toolPolicy !== "always_ask"
+      && toolName === "computer" && mode === "confirm" && context?.sessionGranted === true) {
+      return "allow";
+    }
     if (verdict.terminal === true) {
       // A terminal category is refused in every mode. The page still receives an approval card so
       // it can say why this cannot be allowed and hide "always allow"; the answer is always no.
@@ -4780,8 +4800,12 @@ export class SessionController {
     // command as written, and the journal keeps that same original command.
     const request: UiEvent = {
       type: "approval_request", id, command, description, reason: verdict.reason, mode,
+      // A computer batch names the application it targets so the card can say what it will drive;
+      // `session_scope` offers a grant that lasts for this session only and only for that app.
+      ...(context?.app ? { app: { name: context.app.name, path: context.app.path } } : {}),
+      ...(context?.app && context.allowScope ? { session_scope: true } : {}),
       // A first-time question carries no flag. `stale: true` means the person had granted this
-      // operation before and the content it covered changed since, so the page can say the earlier
+      // operation before and the content it covered changed since, so the card says the earlier
       // approval no longer applies instead of drawing it as a new question.
       ...(verdict.stale ? { stale: true } : {}),
       ...(preview ? { preview } : {}),
@@ -4814,13 +4838,19 @@ export class SessionController {
         return { deny: recheck.message ?? "policy recheck after approval refused this call" };
       }
     }
+    // A session-scoped grant for a desktop app is recorded only after the approval recheck passed
+    // and only when the agent offered one (known app, non-risky batch). It lives in this session's
+    // memory and is keyed by the app instance (path + start time).
+    if (allowed && outcome === "allow-scope" && context?.allowScope) context.allowScope();
     // A team tool can create sessions or change permissions; its approval is for this one call,
-    // never a standing grant the next call would reuse unseen.
+    // never a standing grant the next call would reuse unseen. A computer batch's approval covers
+    // one batch (the app grant above is the explicit session option), so it is not remembered in
+    // the cross-session approval ledger either.
     const teamMutating = tool !== undefined
       && ["start_team", "create_workers", "interrupt_worker", "team_control",
         "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
         "space_create", "space_update", "space_context_write"].includes(tool.name);
-    if (allowed && rememberableReason(verdict.reason) && !teamMutating) {
+    if (allowed && rememberableReason(verdict.reason) && !teamMutating && tool?.name !== "computer") {
       // Remember the grant against the content it was given for. The same operation on unchanged
       // content then runs without a card; a change drops the grant, and the next attempt says so.
       // A network call or a broad read is never remembered, so its answer is not even fingerprinted.
@@ -4830,6 +4860,16 @@ export class SessionController {
     }
     this.emit({ type: "approval_result", id, allow: allowed, outcome });
     return allowed ? "allow" : "deny";
+  }
+
+  /** Desktop app grants the person gave for this session, for the settings page. */
+  computerGrants(): Array<{ key: string; name: string; path: string; startedAt: number }> {
+    return this.agent.computerGrants();
+  }
+
+  /** Clears one desktop app grant, or every grant for this session; returns the removed count. */
+  clearComputerGrants(key?: string): number {
+    return this.agent.clearComputerGrants(key);
   }
 
   /** Answer a pending approval. False when there is none. */
