@@ -570,3 +570,44 @@ test("the approval gate asks in autonomous mode for a risky target and does not 
     fs.rmSync(path.dirname(helper), { recursive: true, force: true });
   }
 });
+
+test("UIA pattern actions and the background flag parse strictly", () => {
+  const good = parseComputerBatch({
+    actions: [
+      { kind: "invoke", element_id: "#1", action: "scroll_into_view", background: true },
+      { kind: "invoke", element_id: "#2", action: "set_range", value: 42.5, background: true },
+      { kind: "invoke", element_id: "#3", action: "get_text" },
+      { kind: "set_value", element_id: "#4", text: "75", background: true },
+    ],
+  });
+  assert.equal(good.ok, true, JSON.stringify(good));
+  assert.equal(good.batch?.actions[0]?.background, true);
+  assert.equal(good.batch?.actions[1]?.action, "set_range");
+  assert.equal(good.batch?.actions[1]?.value, 42.5);
+  assert.equal(good.batch?.actions[2]?.background, undefined);
+  assert.equal(good.batch?.actions[3]?.background, true);
+
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "#1", action: "set_range" }] }).reason), /needs a numeric value/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "#1", action: "set_range", value: "5" }] }).reason), /finite number/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "#1", action: "set_range", value: Number.NaN }] }).reason), /finite number/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "#1", action: "set_range", value: Number.POSITIVE_INFINITY }] }).reason), /finite number/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "#1", action: "bogus" }] }).reason), /invoke action must be/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "click", x: 1, y: 1, background: true }] }).reason), /background is only supported/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "#1", action: "focus", background: true }] }).reason), /focus cannot run in the background/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "#1", action: "toggle", background: "yes" }] }).reason), /background must be a boolean/);
+});
+
+test("get_text surfaces the control's text in the batch result", async () => {
+  const helper = fakeHelper(JSON.stringify({
+    ok: true, desktop: "this desktop", width: 640, height: 360, windows: 1, uiText: "#3: document body text",
+  }));
+  try {
+    const outcome = await runComputerBatch({ actions: [{ kind: "invoke", element_id: "#3", action: "get_text" }] }, { helperPath: helper });
+    assert.equal(outcome.ok, true, outcome.text);
+    assert.match(outcome.text, /\[ui-text\]\n#3: document body text/);
+    assert.deepEqual(outcome.structured?.uiText, "#3: document body text");
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(helper), { recursive: true, force: true });
+  }
+});

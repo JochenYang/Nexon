@@ -685,7 +685,12 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         ? "the target application changed since it was approved; the batch was not run"
         : null;
     };
-    const startMismatch = targetMismatch();
+    // A batch made only of background UIA actions does not use the foreground window; its
+    // elements are checked against the approved app below, so the foreground check is skipped.
+    const allBackground = actions.length > 0 && actions.every((entry) =>
+      entry && typeof entry === "object" && entry.background === true
+      && (entry.kind === "invoke" || entry.kind === "set_value"));
+    const startMismatch = allBackground ? null : targetMismatch();
     if (startMismatch) return { ok: false, error: startMismatch, ran: [] };
     // Clear any stale Esc press toggle from before this batch started.
     GetAsyncKeyState(0x1b);
@@ -842,6 +847,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const ran = [];
     currentRan = ran;
     const trees = [];
+    const uiTexts = [];
     let treeTruncated = false;
     let overlayClosed = false;
     let activated = null;
@@ -903,7 +909,16 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         // driving an application the person never approved. A launch/activate/tree-window the
         // batch itself carries is the approved switch and the actions after it may drive the
         // window it selected.
-        if (!explicitlyRetargeted && (MUTATING_KINDS.has(kind) || explicitRetarget)) {
+        const backgroundAction = action.background === true;
+        if (backgroundAction) {
+          if (kind !== "invoke" && kind !== "set_value") {
+            return { ok: false, error: "background is only supported for invoke and set_value UIA controls", ran };
+          }
+          if (kind === "invoke" && action.action === "focus") {
+            return { ok: false, error: "focus cannot run in the background; it changes which window receives input", ran };
+          }
+        }
+        if (!explicitlyRetargeted && !backgroundAction && (MUTATING_KINDS.has(kind) || explicitRetarget)) {
           const mismatch = targetMismatch();
           if (mismatch) return { ok: false, error: mismatch, ran };
         }
@@ -940,7 +955,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         // Pointer actions land on the window under their screen point, not necessarily the
         // foreground one: with an approved app key in force every point they touch must belong
         // to that same app instance.
-        if (expectedAppKey && !explicitlyRetargeted) {
+        if (expectedAppKey && !explicitlyRetargeted && !backgroundAction) {
           const belongs = (x, y) => {
             const p = toScreen(x, y);
             return keyAtPoint(p.x, p.y) === expectedAppKey;
@@ -1237,8 +1252,16 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           const winHeader = `Window "${targetWin.title || targetWin.className || "(untitled)"}" (visible z-order: ${visibleList})`;
           trees.push(treeFull ? `${winHeader}\n${treeText}` : `${winHeader}\n(no readable UI elements)`);
         } else if (kind === "invoke") {
-          const res = await requestUia({ op: "invoke", elementId: action.element_id, action: action.action ?? "invoke" });
+          const res = await requestUia({
+            op: "invoke",
+            elementId: action.element_id,
+            action: action.action ?? "invoke",
+            ...(typeof action.value === "number" ? { value: action.value } : {}),
+          });
           if (!res.ok) return { ok: false, error: res.error || "UI invoke failed", ran };
+          if (action.action === "get_text" && typeof res.text === "string") {
+            uiTexts.push(`${action.element_id}: ${res.text}`);
+          }
         } else if (kind === "set_value") {
           const res = await requestUia({ op: "set_value", elementId: action.element_id, text: action.text });
           if (!res.ok) return { ok: false, error: res.error || "UI set_value failed", ran };
@@ -1456,6 +1479,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       ran,
       context: { window: fgTitle, pointer: pointerOut },
       windows: drawn,
+      ...(uiTexts.length > 0 ? { uiText: uiTexts.join("\n") } : {}),
       ...(trees.length > 0 ? { tree: trees.join("\n\n"), treeTruncated } : {}),
       ...(elements ? { elements } : {}),
       ...(activated ? { activated } : {}),

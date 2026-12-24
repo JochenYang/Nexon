@@ -34,7 +34,9 @@ export type ComputerActionKind =
   | "type" | "key" | "wait" | "screenshot" | "launch" | "activate"
   | "tree" | "invoke" | "set_value";
 
-export type ComputerInvokeAction = "invoke" | "toggle" | "select" | "expand" | "collapse" | "focus";
+export type ComputerInvokeAction =
+  | "invoke" | "toggle" | "select" | "expand" | "collapse" | "focus"
+  | "scroll_into_view" | "set_range" | "get_text";
 
 export interface ComputerAction {
   kind: ComputerActionKind;
@@ -69,6 +71,13 @@ export interface ComputerAction {
   element_id?: string;
   /** Pattern action for `invoke` (defaults to "invoke"). */
   action?: ComputerInvokeAction;
+  /** Numeric value for `invoke` with `action: "set_range"`. */
+  value?: number;
+  /**
+   * Run the UIA pattern without bringing the target window to the foreground or touching the
+   * pointer; only `invoke` and `set_value` actions support it.
+   */
+  background?: boolean;
   /** Optional window title substring to target in `tree`. */
   window?: string;
   /** Maximum UI elements returned by `tree` (1..500, default 120). */
@@ -141,6 +150,7 @@ const KINDS: ReadonlySet<string> = new Set([
 
 const INVOKE_ACTIONS: ReadonlySet<string> = new Set([
   "invoke", "toggle", "select", "expand", "collapse", "focus",
+  "scroll_into_view", "set_range", "get_text",
 ]);
 
 /**
@@ -316,9 +326,30 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
     }
     if (kind === "invoke" && entry.action !== undefined) {
       if (typeof entry.action !== "string" || !INVOKE_ACTIONS.has(entry.action)) {
-        return { ok: false, reason: "invoke action must be invoke, toggle, select, expand, collapse or focus" };
+        return { ok: false, reason: "invoke action must be invoke, toggle, select, expand, collapse, focus, scroll_into_view, set_range or get_text" };
       }
       action.action = entry.action as ComputerInvokeAction;
+    }
+    if (kind === "invoke" && entry.value !== undefined) {
+      if (typeof entry.value !== "number" || !Number.isFinite(entry.value)) {
+        return { ok: false, reason: "invoke value must be a finite number for set_range" };
+      }
+      action.value = entry.value;
+    }
+    if (kind === "invoke" && action.action === "set_range" && action.value === undefined) {
+      return { ok: false, reason: "invoke set_range needs a numeric value" };
+    }
+    if (entry.background !== undefined) {
+      if (typeof entry.background !== "boolean") return { ok: false, reason: "background must be a boolean" };
+      if (entry.background) {
+        if (kind !== "invoke" && kind !== "set_value") {
+          return { ok: false, reason: "background is only supported for invoke and set_value UIA controls" };
+        }
+        if (kind === "invoke" && action.action === "focus") {
+          return { ok: false, reason: "focus cannot run in the background; it changes which window receives input" };
+        }
+        action.background = true;
+      }
     }
     if (kind === "tree") {
       if (typeof entry.window === "string" && entry.window.trim()) {
@@ -709,7 +740,11 @@ function briefAction(action: ComputerAction): string {
   if (kind === "key") return `key ${action.keys ?? ""}`;
   if (kind === "wait") return `wait ${action.ms ?? 500}ms`;
   if (kind === "launch") return `launch ${(action.path ?? "").split(/[\\/]/).pop() ?? action.path}`;
-  if (kind === "invoke" || kind === "set_value") return `${kind} ${action.element_id ?? ""}`;
+  if (kind === "invoke" || kind === "set_value") {
+    const what = kind === "invoke" && action.action ? ` ${action.action}` : "";
+    const range = kind === "invoke" && action.value !== undefined ? `=${action.value}` : "";
+    return `${kind} ${action.element_id ?? ""}${what}${range}${action.background ? " (background)" : ""}`;
+  }
   return kind;
 }
 
@@ -823,6 +858,7 @@ export async function runComputerBatch(
   const drawn = finiteInt(parsed.windows);
   const tree = typeof parsed.tree === "string" && parsed.tree ? parsed.tree : null;
   const treeTruncated = parsed.treeTruncated === true;
+  const uiText = typeof parsed.uiText === "string" && parsed.uiText.trim() ? parsed.uiText.trim() : null;
   const elements = asElementTable(parsed.elements);
   if (elements) scopeState(scope).table = elements;
   const changed = parsed.changed === true ? true : parsed.changed === false ? false : null;
@@ -854,6 +890,7 @@ export async function runComputerBatch(
   if (changed === true && parsed.settled === false) {
     text += "\n[computer] the screen was still changing when the screenshot was taken; wait or take another screenshot if needed.";
   }
+  if (uiText) text += `\n\n[ui-text]\n${uiText}`;
   if (elements && elements.items.length > 0) text += `\n\n${elementTableText(elements)}`;
   if (tree) text += `\n\n[ui-tree]\n${tree}${treeTruncated ? "\n[tree truncated: increase max_elements/max_depth or filter by window]" : ""}`;
   rememberActions(scope, batch.actions);
@@ -864,6 +901,7 @@ export async function runComputerBatch(
     ...(drawn !== null ? { windows: drawn } : {}),
     ...(contextRaw ? { context: contextRaw } : {}),
     ...(changed !== null ? { changed, settled: parsed.settled === true } : {}),
+    ...(uiText ? { uiText } : {}),
     ...(elements ? { elements } : {}),
     ...(tree ? { tree, treeTruncated } : {}),
     ...(activated ? { activated } : {}),
@@ -1063,6 +1101,7 @@ export const COMPUTER_TOOL = {
       + "For public web pages, prefer the `browser` tool when available; for localhost or private services, use `bash` HTTP checks (the browser and fetch tools refuse loopback/private addresses). Use `computer` for native desktop apps and for a desktop browser the person asks you to drive. "
       + "Every batch returns an interactive element table for the window it worked on (`[ui-elements]`): numbered ids `#N`, role, name, value and centre coordinates in screenshot pixels. Prefer acting on those ids (`click`/`double_click`/`type`/`invoke`/`set_value` with `element_id`) over guessed pixel coordinates; the helper re-checks the control before acting and refuses a changed or vanished one as `stale_target` — read the next table and retry. Password fields are left out of the table. "
       + "Prefer `tree` followed by `invoke` / `set_value` on Windows UI controls before falling back to raw pixel clicks; `tree` also reports `@(x,y)` coordinates in screenshot pixels from the last frame. "
+      + "`invoke` takes `action`: invoke (default), toggle, select, expand, collapse, focus, scroll_into_view, set_range (with a numeric `value`), or get_text (returns the control's text). These UIA patterns do not need the pointer; set `background: true` on an invoke or set_value action to act on a control without bringing its window to the foreground or checking the foreground app (only controls that expose the pattern work; others report an explicit error). "
       + "A batch runs whole or not at all, is approved by the person before anything moves, "
       + "and one call carries at most 100 actions; one turn makes at most 25 computer calls. "
       + "Batches drive the live desktop, so the cursor and keyboard belong to the batch while it runs: the helper refuses input while the person is using the mouse or keyboard, stops the batch if physical input or Esc arrives (takeover), and never touches Nexon's own window. It does not switch apps or windows on its own — use `launch`, the explicit `activate` action, or the app's own UI. "
@@ -1086,7 +1125,9 @@ export const COMPUTER_TOOL = {
             properties: {
               kind: { type: "string", enum: ["tree", "invoke", "set_value", "click", "double_click", "move", "drag", "stroke", "scroll", "type", "key", "wait", "screenshot", "launch", "activate"] },
               element_id: { type: "string", description: "Element id from the batch's `[ui-elements]` table (`#3`) or a `tree` runtime id, for `click`, `double_click`, `type`, `invoke` or `set_value`." },
-              action: { type: "string", enum: ["invoke", "toggle", "select", "expand", "collapse", "focus"], description: "Pattern action for `invoke` (defaults to invoke)." },
+              action: { type: "string", enum: ["invoke", "toggle", "select", "expand", "collapse", "focus", "scroll_into_view", "set_range", "get_text"], description: "Pattern action for `invoke` (defaults to invoke). set_range needs a numeric value; get_text returns the control's text." },
+              value: { type: "number", description: "Numeric value for `invoke` with `action: \"set_range\"`." },
+              background: { type: "boolean", description: "For `invoke`/`set_value` (Windows UIA): act through the control's pattern without focusing its window or checking the foreground app; unsupported controls return an error." },
               window: { type: "string", description: "Optional window title substring for `tree` or (Windows only) the window to bring to the front with `activate`." },
               max_elements: { type: "number", description: "Max elements returned by `tree` (1..500, default 120)." },
               max_depth: { type: "number", description: "Max traversal depth for `tree` (1..30, default 14)." },

@@ -33,8 +33,13 @@ namespace Nexon.ComputerUia
             AutomationElement.IsSelectionItemPatternAvailableProperty,
             AutomationElement.IsExpandCollapsePatternAvailableProperty,
             AutomationElement.IsValuePatternAvailableProperty,
+            AutomationElement.IsScrollItemPatternAvailableProperty,
+            AutomationElement.IsRangeValuePatternAvailableProperty,
+            AutomationElement.IsTextPatternAvailableProperty,
             ValuePattern.ValueProperty,
             ValuePattern.IsReadOnlyProperty,
+            RangeValuePattern.ValueProperty,
+            RangeValuePattern.IsReadOnlyProperty,
             TogglePattern.ToggleStateProperty,
             SelectionItemPattern.IsSelectedProperty,
             ExpandCollapsePattern.ExpandCollapseStateProperty,
@@ -272,7 +277,14 @@ namespace Nexon.ComputerUia
             {
                 var elementId = ReadString(req, "elementId");
                 var action = ReadString(req, "action");
-                return InvokeElement(elementId, string.IsNullOrEmpty(action) ? "invoke" : action);
+                double? rangeValue = null;
+                object rawValue;
+                if (req.TryGetValue("value", out rawValue) && rawValue != null)
+                {
+                    try { rangeValue = Convert.ToDouble(rawValue, CultureInfo.InvariantCulture); }
+                    catch { return Err("value must be a number"); }
+                }
+                return InvokeElement(elementId, string.IsNullOrEmpty(action) ? "invoke" : action, rangeValue);
             }
             if (op == "set_value")
             {
@@ -425,6 +437,32 @@ namespace Nexon.ComputerUia
                     bool readOnly = BoolProp(el, ValuePattern.IsReadOnlyProperty, false);
                     if (!readOnly && !password) actions.Add("set_value");
                     valText = password ? null : el.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
+                }
+                if (BoolProp(el, AutomationElement.IsScrollItemPatternAvailableProperty, false))
+                {
+                    actions.Add("scroll_into_view");
+                }
+                if (BoolProp(el, AutomationElement.IsRangeValuePatternAvailableProperty, false))
+                {
+                    bool rangeReadOnly = BoolProp(el, RangeValuePattern.IsReadOnlyProperty, false);
+                    if (!rangeReadOnly && !password)
+                    {
+                        actions.Add("set_range");
+                        if (!actions.Contains("set_value")) actions.Add("set_value");
+                    }
+                    if (!hasVal && !password)
+                    {
+                        object rv = el.GetCachedPropertyValue(RangeValuePattern.ValueProperty, true);
+                        if (rv is double)
+                        {
+                            hasVal = true;
+                            valText = Convert.ToString((double)rv, CultureInfo.InvariantCulture);
+                        }
+                    }
+                }
+                if (BoolProp(el, AutomationElement.IsTextPatternAvailableProperty, false))
+                {
+                    actions.Add("get_text");
                 }
                 // Password fields never enter the table, and the window root is not a control.
                 bool interesting = !password && rid != null && ct != ControlType.Window
@@ -687,6 +725,32 @@ namespace Nexon.ComputerUia
                     if (!readOnly && !password) actions.Add("set_value");
                     valText = password ? "***" : el.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
                 }
+                if (BoolProp(el, AutomationElement.IsScrollItemPatternAvailableProperty, false))
+                {
+                    actions.Add("scroll_into_view");
+                }
+                if (BoolProp(el, AutomationElement.IsRangeValuePatternAvailableProperty, false))
+                {
+                    bool rangeReadOnly = BoolProp(el, RangeValuePattern.IsReadOnlyProperty, false);
+                    if (!rangeReadOnly && !password)
+                    {
+                        actions.Add("set_range");
+                        if (!actions.Contains("set_value")) actions.Add("set_value");
+                    }
+                    if (!hasVal && !password)
+                    {
+                        object rv = el.GetCachedPropertyValue(RangeValuePattern.ValueProperty, true);
+                        if (rv is double)
+                        {
+                            hasVal = true;
+                            valText = Convert.ToString((double)rv, CultureInfo.InvariantCulture);
+                        }
+                    }
+                }
+                if (BoolProp(el, AutomationElement.IsTextPatternAvailableProperty, false))
+                {
+                    actions.Add("get_text");
+                }
             }
             catch
             {
@@ -769,7 +833,7 @@ namespace Nexon.ComputerUia
             }
         }
 
-        private static Dictionary<string, object> InvokeElement(string elementId, string action)
+        private static Dictionary<string, object> InvokeElement(string elementId, string action, double? rangeValue)
         {
             AutomationElement el;
             Rect bounds;
@@ -802,6 +866,29 @@ namespace Nexon.ComputerUia
                     else pat.Collapse();
                     return new Dictionary<string, object> { { "ok", true }, { "used", action } };
                 }
+                if (action == "scroll_into_view")
+                {
+                    var pat = (ScrollItemPattern)el.GetCurrentPattern(ScrollItemPattern.Pattern);
+                    pat.ScrollIntoView();
+                    return new Dictionary<string, object> { { "ok", true }, { "used", "scroll_into_view" } };
+                }
+                if (action == "set_range")
+                {
+                    if (el.Current.IsPassword) return Err("refused: target control is a password field");
+                    if (!rangeValue.HasValue || double.IsNaN(rangeValue.Value) || double.IsInfinity(rangeValue.Value))
+                        return Err("set_range needs a finite numeric value");
+                    var pat = (RangeValuePattern)el.GetCurrentPattern(RangeValuePattern.Pattern);
+                    if (pat.Current.IsReadOnly) return Err("element range is read-only");
+                    pat.SetValue(rangeValue.Value);
+                    return new Dictionary<string, object> { { "ok", true }, { "used", "set_range" } };
+                }
+                if (action == "get_text")
+                {
+                    if (el.Current.IsPassword) return Err("refused: target control is a password field");
+                    var pat = (TextPattern)el.GetCurrentPattern(TextPattern.Pattern);
+                    var text = pat.DocumentRange.GetText(-1) ?? "";
+                    return new Dictionary<string, object> { { "ok", true }, { "used", "get_text" }, { "text", text } };
+                }
 
                 object rawPat;
                 if (el.TryGetCurrentPattern(InvokePattern.Pattern, out rawPat))
@@ -826,7 +913,7 @@ namespace Nexon.ComputerUia
                     else ecs.Expand();
                     return new Dictionary<string, object> { { "ok", true }, { "used", "expand_collapse" } };
                 }
-                return Err("element does not support invoke, toggle, select, or expand; use click with its element_id or @(x,y) instead");
+                return Err("element does not support invoke, toggle, select, expand, scroll_into_view, set_range or get_text; use click with its element_id or @(x,y) instead");
             }
             catch (ElementNotAvailableException)
             {
@@ -849,12 +936,25 @@ namespace Nexon.ComputerUia
             {
                 if (el.Current.IsPassword) return Err("refused: target control is a password field");
                 object rawPat;
-                if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out rawPat))
-                    return Err("element does not support set_value; click with its element_id and use type instead");
-                var vp = (ValuePattern)rawPat;
-                if (vp.Current.IsReadOnly) return Err("element value is read-only");
-                vp.SetValue(text ?? "");
-                return new Dictionary<string, object> { { "ok", true } };
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out rawPat))
+                {
+                    var vp = (ValuePattern)rawPat;
+                    if (vp.Current.IsReadOnly) return Err("element value is read-only");
+                    vp.SetValue(text ?? "");
+                    return new Dictionary<string, object> { { "ok", true } };
+                }
+                if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out rawPat))
+                {
+                    var rv = (RangeValuePattern)rawPat;
+                    if (rv.Current.IsReadOnly) return Err("element range is read-only");
+                    double number;
+                    if (!double.TryParse((text ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out number)
+                        || double.IsNaN(number) || double.IsInfinity(number))
+                        return Err("set_value on a range control needs a finite number");
+                    rv.SetValue(number);
+                    return new Dictionary<string, object> { { "ok", true } };
+                }
+                return Err("element does not support set_value; click with its element_id and use type instead");
             }
             catch (ElementNotAvailableException)
             {

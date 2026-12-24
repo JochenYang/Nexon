@@ -16,7 +16,7 @@
 2. 阶段 2：持久 REPL 运行时（待开始）
 3. 阶段 3：按应用会话授权（待开始，单独安全审查）
 4. 阶段 4：目标窗口边框高亮（待开始）
-5. 阶段 5：后台窗口 UIA 操作（待开始）
+5. 阶段 5：后台窗口 UIA 操作（已完成，W13–W14）
 6. 阶段 6：macOS 执行器（待开始，需 macOS 实机）
 
 ## Ruled out
@@ -80,8 +80,8 @@
 
 | # | 类目 | 内容 | 状态 |
 |---|------|------|------|
-| W13 | P1 | UIA 支持 SelectionItem/Toggle/ExpandCollapse/ScrollItem/RangeValue/TextPattern 等不需前台焦点的模式 | [ ] |
-| W14 | P1 | 可选 `background: true` 仅对明确支持后台的控件生效，不支持时明确报错 | [ ] |
+| W13 | P1 | UIA 支持 SelectionItem/Toggle/ExpandCollapse/ScrollItem/RangeValue/TextPattern 等不需前台焦点的模式 | [x] |
+| W14 | P1 | 可选 `background: true` 仅对明确支持后台的控件生效，不支持时明确报错 | [x] |
 
 ### 阶段 6：macOS 执行器
 
@@ -156,6 +156,8 @@
 | 33 (W22) | llm 结构化输出与引导 | `llm(prompt, { schema, retries })`、非法/不支持 schema、重试耗尽与越界；SDK 文本 | 返回校验后的值；重试带回校验错误；非法/不支持 schema 与非法 `retries` 不花模型调用；每次尝试计入 token；SDK 含 schema 与使用引导 | `npx tsx --test tests/code-llm-schema.test.ts` | PASS |
 | 34 (W11) | 目标窗口边框 | 一次 `computer` 批次运行时读取覆盖层窗口的 `#frame` | 边框可见、覆盖目标窗口矩形（实测 164,60 1591×919）、左侧带 Nexon 标、HUD 同时可见；批次 end 隐藏边框，回复后边框与 HUD 自行消失 | `.devflow/cua-ptc-roadmap/frame-probe.mjs` | PASS（真实窗口） |
 | 35 (W12) | 多显示器与缩放 | 覆盖层窗口跨所有显示器；目标矩形经 Electron `screenToDipPoint` 换算 | 含左侧负坐标显示器时窗口覆盖并集；1.5x 显示器上的目标窗口落到正确 DIP；无 API 时退回主屏比例；HUD 在主屏居中；旧隐藏定时器不会隐藏新批次 | `npx tsx --test tests/overlay-geometry.test.ts` | 部分 PASS（5/5；混合 DPI 单窗口错位与 helper 仅主屏坐标未解决，多屏实机未验证） |
+| 36 (W13) | UIA 模式 | WinForms 控件 tree/table 与 toggle/get_text/set_range/scroll_into_view 动作；解析测试 | 控件表列出新 actions；toggle、get_text 返回文本、scroll_into_view、invoke 均成功；set_range 进入 RangeValue 路径；非法动作/值被拒 | `.devflow/cua-ptc-roadmap/uia-probe.mjs`；`npx tsx --test tests/computer.test.ts` | PASS（真实 WinForms） |
+| 37 (W14) | background 选项 | `background: true` 仅允许 `invoke`/`set_value`，跳过前台校验但保留元素所属应用核对；不支持的模式/动作明确报错 | 非 UIA 动作带 background 被拒；focus 不可后台；不支持模式的控件返回明确错误 | `npx tsx --test tests/computer.test.ts`；真实 UIA 探针 | PASS |
 
 ## Verification commands
 
@@ -180,6 +182,7 @@
 | `tests/computer-app-auth.test.ts` | 阶段 3 按应用会话授权验收测试（含 `tree(window)` 切换应用与会话授权仍经 gate）；同上 |
 | `tests/code-llm-schema.test.ts` | 阶段 2.5 W22 `llm` schema（支持关键字、重试边界、token 计量）与引导验收测试；同上 |
 | `tests/overlay-geometry.test.ts` | 阶段 4 W12 多显示器与缩放换算验收测试；同上 |
+| `.devflow/cua-ptc-roadmap/uia-probe.mjs` | 阶段 5 W13–W14 真实 WinForms UIA 控件探针；同上 |
 
 ## Deferred
 
@@ -203,3 +206,4 @@
 | 2.5 | 2026-12-24 | W17–W21：`tests/code-mode-ergonomics.test.ts` 14/14，code 回归 66/66，三轮独立审查后提交 d733d0d。W22：同文件 17/17，code 回归 70/70，全量 2385 项通过，独立审查可合入并已收紧 P2，提交 0e196c4。W23：`tests/schedule-script.test.ts` 4/4 与 `tests/schedule-script-hardening.test.ts` 5/5，scheduler 回归 32/32，core/renderer tsc 与 build 退出 0，全量 2394 项（2384 通过、0 失败、10 跳过），审查两轮后 APPROVE，提交 de29b66。W25：真实网关（little-jochen-b92e34 / auto/deepseek-v4.1-flash）同一「统计 src 下导出声明数」任务各跑两轮，结果均正确 225；standard 平均 3 步 / 32,461 输入 token / 337 输出 token，code_only 平均 3.5 步 / 25,012 输入 token / 442 输出 token——code_only 输入 token 少约 23%，步数与输出 token 略高，样本小仅作记录。W22 追加：`llm` schema 与 SDK 引导（`tests/code-llm-schema.test.ts` 6/6） | W17–W23 完成；W24 不实现；W25 已记录 |
 | 3 | 2026-12-24 | `npx tsx --test --test-force-exit tests/computer-app-auth.test.ts tests/code-llm-schema.test.ts tests/computer.test.ts tests/computer-enhancements.test.ts tests/computer-helper.test.ts tests/settings-entries.test.ts tests/settings-strings.test.ts`：computer-app-auth 8/8、code-llm-schema 7/7、settings/computer 回归通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；真实窗口探针通过（审批卡显示前台应用（Weixin.exe）路径与三按钮，点击「本会话内允许」后第二次 `wait 1ms` 批次免卡执行，API/设置页列出授权并清除）；真实 Windows helper 探测返回应用路径/启动时间/键，错误 `expectedAppKey` 在动作前被拒；`npm test -- --test-force-exit` 全量 2412 项（2402 通过、0 失败、10 跳过）；独立 reviewer 两轮（第 1 轮 P1×2/P2 若干均已修复，第 2 轮 APPROVE 无阻塞）；独立 guard 安全审查（坐标落点/元素所属应用/普通 tree 绑定、围栏线性解析、llm 尝试预算、schema 深度等已修，无遗留阻塞） | 阶段 3 实现与实机验证完成，审查通过，提交 8695075 |
 | 4 | 2026-12-24 | W11：`tests/overlay-geometry.test.ts` 5/5（并集、缩放、无 API 回退、handle 映射、隐藏定时器清理）、`tests/computer.test.ts`+`computer-enhancements.test.ts`+`computer-app-auth.test.ts` 35/35；`npx tsc --noEmit -p tsconfig.json` 退出 0；真实窗口探针 `.devflow/cua-ptc-roadmap/frame-probe.mjs`：`#frame` 可见并覆盖目标窗口（164,60 1591×919），带 `Nexon` 标，HUD 同时可见，批次 end 隐藏边框，回复后边框与 HUD 自行隐藏；独立审查 2 条 P1（旧隐藏 timer、HUD 跨屏居中）与 P2（最小化窗口、`end` 隐藏边框、连接测试）已修并复审 APPROVE。W12：跨屏并集、HUD 主屏居中与坐标换算单测完成；混合 DPI 单窗口错位、helper 仍按主屏截图/输入未解决，多屏实机未验证（本机单屏 100%）；`npm test -- --test-force-exit` 全量 2417 项（2407 通过、0 失败、10 跳过） | 阶段 4 W11 完成；W12 部分完成（需多屏实机） |
+| 5 | 2026-12-24 | W13/W14：`tests/computer.test.ts` 17/17（新增 UIA 动作解析与 `ui-text` 结果测试）；真实 WinForms 探针 `.devflow/cua-ptc-roadmap/uia-probe.mjs`：checkbox toggle、textbox get_text（返回 `hello from UIA`）、button invoke、listitem scroll_into_view、spinner set_range（进入 RangeValue 并被控件最大/最小值拒绝为明确错误）均通过，`background: true` 路径生效；`npx tsc --noEmit -p tsconfig.json` 退出 0；helper smoke 编译新 C# 通过 | 阶段 5 实现完成 |

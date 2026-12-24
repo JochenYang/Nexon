@@ -981,6 +981,18 @@ active session's grants with the session identified). Risky batches (risky contr
 breaks in typed text, close/quit/delete chords) and batches that retarget the desktop always ask
 and never offer the session scope.
 
+**UIA patterns and background actions.** `src/computer-uia.cs` advertises and runs the patterns
+that do not need foreground focus: `invoke`, `toggle`, `select`, `expand`, `collapse`,
+`scroll_into_view` (ScrollItem), `set_range` (RangeValue with a numeric `value`), and `get_text`
+(TextPattern, returned as `[ui-text]` in the batch result). `set_value` also falls back to
+RangeValue for numeric controls. `background: true` is accepted only on `invoke`/`set_value`;
+it skips the foreground-window identity check and pointer checks while keeping the element-owner
+app check when a session app key (`expectedAppKey`) is present (without one, the normal
+permission gate still decides), and unsupported controls or actions report an explicit error.
+The element table and tree list only actions the control can actually run (read-only ranges do
+not advertise `set_range`/`set_value`). Known limit: `focus` cannot run in the background
+and is refused when `background: true`.
+
 **What a summary keeps.** A compaction's summary carries the commands worth reusing and the dead
 ends already ruled out as their own sections, with credential values redacted and images reduced
 to file names, so what the fold dropped can still be copied out of the conversation. Framework
