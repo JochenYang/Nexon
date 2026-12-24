@@ -45,7 +45,7 @@ test("the new conversation page is a centered composer with a directory row and 
   assert.match(app, /data-testid="empty-state"[\s\S]*data-testid="empty-brand"/, "a small brand mark stays above the composer");
   assert.match(app, /data-testid="composer-project-picker"/, "the blank page picks the project folder");
   assert.match(app, /data-testid="composer-directory-path"/, "the current directory is shown under the composer");
-  assert.match(app, /localStorage\.getItem\("nexon\.recent-project"\)/, "the recent project is remembered");
+  assert.match(app, /api\.saveSetting\("recent_project", project \?\? ""\)/, "the recent project is remembered across restarts");
   assert.match(app, /\{sessionId \? \(\s*<header data-testid="thread-header"/, "the conversation header stays off the blank page");
   assert.match(app, /<BrandMark className="size-20 -mx-4" \/>/, "the blank-page brand mark is large and optically aligned with the wordmark");
   assert.match(app, /data-testid="empty-greeting"[\s\S]*t\(greeting\.key as never\)/, "a single-sentence time-based greeting sits above the composer");

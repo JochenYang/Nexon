@@ -181,8 +181,11 @@ offer a direct path to the provider settings when no provider is configured.
 The theme is a warm-paper notebook: paper `#fbfaf5`, ink `#23262d`, a highlighter swipe `#ffe24a`,
 and the pen colours of the sketchbook for states. Dark mode is the same system inverted. The saved
 theme reaches the page before its first frame, so the startup screen never shows one theme and
-then switches to another. The full visual system — tokens, type scale, motion, component specs,
-page specs, QA checklist — is in [`design.md`](../design.md).
+then switches to another. The window's own paint, before the page has drawn anything, is the saved
+theme's `--background` too (`desktop/window-paint.js`); only a theme set to follow the system uses
+the system's mode, so a light theme no longer flashes dark at start on a dark system. The full
+visual system — tokens, type scale, motion, component specs, page specs, QA checklist — is in
+[`design.md`](../design.md).
 
 ### Conversations
 
@@ -969,8 +972,10 @@ printed therefore never becomes the person's own statement.
   principle cards). Between them sits a single-sentence greeting that scales like a headline
   (22–30 px) and follows the local time of day (early/morning/noon/afternoon/evening/night,
   `src/lib/greeting.ts`). Under the composer
-  a directory row shows the current scope: the remembered recent project (localStorage
-  `nexon.recent-project`) or a temporary workspace, with a picker for recent projects, choosing a
+a directory row shows the current scope: the remembered recent project (global `recent_project` in
+`NEXON_HOME/settings.json`, delivered in the boot script so the first frame has it; an empty value
+records the explicit choice of a temporary workspace) or a temporary workspace, with a picker for
+recent projects, choosing a
   folder, or no project, and the full path at the right. The sidebar "New task" entry opens this
   blank page directly (no project picker popup); the desktop shell always launches on this blank
   page instead of restoring the previous conversation, while reopening a conversation from the

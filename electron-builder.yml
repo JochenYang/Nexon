@@ -30,6 +30,7 @@ files:
   - desktop/recovery.js
   - desktop/tray.js                # system tray icon, menu and close-action helpers
   - desktop/update-flow.js         # pure update feed/state helpers required by app-main.js
+  - desktop/window-paint.js        # the colour a window paints before its page's first frame
   - desktop/NOTICE.md
   - desktop/package.json          # marks the shell's files CommonJS; without it Electron reads them as ESM
   - desktop/notice.js

@@ -102,6 +102,9 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   keybindings: { kind: "object" },
   // Sidebar fold choices are global UI state, never a project override.
   sidebar_fold: { kind: "object" },
+  // The project folder the new-task page starts in, or null for a temporary workspace. Global UI
+  // state: localStorage changes origin with the service port.
+  recent_project: { kind: "string" },
 
   // Notifications and updates
   notify: { kind: "string", values: ["system", "off"], default: "system", project: true },

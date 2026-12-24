@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/motion/switch";
 import { cn } from "@/lib/utils";
 import { customFontFamily } from "@/lib/fonts";
+import { hideUpdateSurface, showUpdateSurface } from "@/lib/update-surface";
 import { useFileOpener, type FileOpenerId } from "@/lib/file-opener";
 import { LOCALES, LOCALE_NAMES, useI18n } from "../../i18n";
 import { bridge, type UpdateState } from "../../TitleBar";
@@ -413,10 +414,13 @@ export function UpdatesPage({ settings, change }: ChoicePageProps) {
   useEffect(() => {
     let alive = true;
     const shell = bridge();
+    // This page shows the same ready state and its own install button as the top toast does.
+    showUpdateSurface();
     shell?.getUpdateState?.().then((next) => { if (alive) setState(next); }).catch(() => {});
     const off = shell?.onUpdateState?.((next) => { if (alive) setState(next); });
     return () => {
       alive = false;
+      hideUpdateSurface();
       off?.();
     };
   }, []);

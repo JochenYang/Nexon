@@ -13,6 +13,7 @@ import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/c
 import { useI18n } from "../i18n";
 import { bridge, type UpdateState } from "../TitleBar";
 import { cn } from "@/lib/utils";
+import { hideUpdateSurface, showUpdateSurface } from "@/lib/update-surface";
 
 export function UpdateCheckModal({ open, onOpenChange }: {
   open: boolean;
@@ -66,6 +67,9 @@ export function UpdateCheckModal({ open, onOpenChange }: {
       setInstalling(false);
       return;
     }
+    // While this dialog is on screen it carries the ready state and its install button, so the
+    // page's top toast has nothing to add.
+    showUpdateSurface();
     const shell = bridge();
     setState(null);
     setFailure(null);
@@ -73,6 +77,7 @@ export function UpdateCheckModal({ open, onOpenChange }: {
     const off = shell?.onUpdateState?.((next) => setState(next));
     void check();
     return () => {
+      hideUpdateSurface();
       off?.();
       runRef.current += 1;
     };

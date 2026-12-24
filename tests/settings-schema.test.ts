@@ -69,6 +69,52 @@ test("sidebar_fold persists in NEXON_HOME settings across service restarts on di
   }
 });
 
+test("recent_project persists across restarts and reaches the boot script", async () => {
+  const home = tmp("nexon-recent-home-");
+  const first = await startServer({ store: new SessionStore(home), mcp: false });
+  const base = first.url.split("?")[0];
+  const headers = { Authorization: `Bearer ${new URL(first.url).searchParams.get("token")}`, "Content-Type": "application/json" };
+  const boot = async () => (await fetch(`${base}api/boot.js`, { headers })).text();
+  try {
+    assert.match(await boot(), /var recent = undefined;/, "an older settings file leaves the legacy fallback possible");
+    for (const bad of [5, "   ", "x".repeat(4097), ["a"]]) {
+      const res = await fetch(`${base}api/settings`, {
+        method: "POST", headers, body: JSON.stringify({ key: "recent_project", value: bad }),
+      });
+      assert.equal(res.status, 400, `refuses ${JSON.stringify(bad).slice(0, 40)}`);
+    }
+    const good = "D:/projects/alpha";
+    const saved = await (await fetch(`${base}api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "recent_project", value: good }),
+    })).json() as { values: Record<string, unknown> };
+    assert.equal(saved.values.recent_project, good);
+    assert.equal(PROJECT_SETTING_KEYS.includes("recent_project"), false, "a project file cannot override recent_project");
+    assert.match(await boot(), /var recent = "D:\/projects\/alpha";/, "the first frame knows the saved scope");
+  } finally {
+    first.hub.close();
+    first.http.close();
+    first.http.closeAllConnections?.();
+  }
+
+  const second = await startServer({ store: new SessionStore(home), mcp: false, port: 0 });
+  const base2 = second.url.split("?")[0];
+  const headers2 = { Authorization: `Bearer ${new URL(second.url).searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const read = await (await fetch(`${base2}api/settings`, { headers: headers2 })).json() as { values: { recent_project: unknown } };
+    assert.equal(read.values.recent_project, "D:/projects/alpha", "a new port reads the same project back");
+    const cleared = await (await fetch(`${base2}api/settings`, {
+      method: "POST", headers: headers2, body: JSON.stringify({ key: "recent_project", value: null }),
+    })).json() as { values: { recent_project: unknown } };
+    assert.equal(cleared.values.recent_project, null, "choosing the temporary workspace is remembered as null");
+    assert.match(await (await fetch(`${base2}api/boot.js`, { headers: headers2 })).text(), /var recent = null;/);
+  } finally {
+    second.hub.close();
+    second.http.close();
+    second.http.closeAllConnections?.();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("parseFoldStateText reads legacy sidebar localStorage shapes safely", () => {
   assert.equal(parseFoldStateText(null, false), null);
   assert.equal(parseFoldStateText("{broken", false), null);

@@ -7,6 +7,20 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- 窗口在页面首帧之前画出的背景色改为跟随已保存的主题，只有主题设为「跟随系统」时才跟随系统；此前一律按系统深浅色取值，浅色主题在深色模式的机器上启动会先闪一下深色。
+- 标题栏 → 帮助 → 检测更新，以及设置 → 更新页本身已在卡片里显示「已下载 / 安装并重启」时，不再在其上叠一条「更新已就绪」的顶部 toast；关掉这些界面后，新版本仍会照常弹出。
+- 启动时新会话页面的项目范围改为记录在 `settings.json` 的 `recent_project`（随启动脚本送达，首帧即生效），不再依赖随端口变化的 `localStorage`：上次打开过项目（或选择了项目）时，启动后默认停在那个项目下的新会话页面；上次明确选择「无项目（临时工作区）」时则保持临时工作区。
+
+### English
+
+#### Fixed
+- The colour a window paints before its page's first frame now follows the saved theme and follows the system only when the theme does ("system"); it used to follow the system unconditionally, so a light theme flashed dark at start on a machine set to dark mode.
+- With the package already downloaded, the Help → check-for-updates dialog and the Updates settings page show the install button themselves, so the top "update is ready" toast no longer stacks on top of them; a new version still raises it once those surfaces are closed.
+- The new-task page's project scope is now saved as `recent_project` in `settings.json` (delivered in the boot script, so the first frame has it) instead of the per-port `localStorage`: after a restart the blank page stays on the last opened project, or on the temporary workspace when that was explicitly chosen.
+
 ## [2.0.3] - 2026-12-23
 
 ### 中文

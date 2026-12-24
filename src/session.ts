@@ -1483,6 +1483,8 @@ export interface Settings {
     collapsed?: string[];
     categories?: { projects?: boolean; tasks?: boolean; dispatched?: boolean };
   } | null;
+  /** The project folder the new-task page starts in; null when the person chose a temporary workspace. */
+  recent_project?: string | null;
   /** Which update feed to follow: the stable directory or the beta one. The kernel never reads it. */
   update_channel?: "stable" | "beta" | null;
   /** The update feed's base address, override for a mirror. Empty means the packaged feed. */

@@ -1751,6 +1751,7 @@ export class WebHub {
           ? s.keybindings
           : {},
         sidebar_fold: sanitizeSidebarFold(s.sidebar_fold),
+        recent_project: typeof s.recent_project === "string" && s.recent_project.length > 0 && s.recent_project.length <= 4096 ? s.recent_project : null,
         update_channel: s.update_channel === "beta" ? "beta" : "stable",
         update_url: typeof s.update_url === "string" ? s.update_url : "",
       },
@@ -2357,7 +2358,8 @@ function isValidSidebarFoldInput(value: unknown): boolean {
 }
 
 /**
- * What the page needs before its first frame: the saved theme and the saved language. The
+ * What the page needs before its first frame: the saved theme, the saved language and the
+ * new-task project scope. The
  * service's port is new at every start, so the page can keep nothing from the last one; without
  * this the startup screen follows the system theme and the browser's language until the settings
  * request returns, and switches if they differ. The theme is one of three words, and the language
@@ -2370,13 +2372,19 @@ function bootScript(hub: WebHub): string {
     ? saved.theme_preset
     : "warm";
   const language = typeof saved.language === "string" && PAGE_LANGUAGES.has(saved.language) ? saved.language : "system";
+  // Absent (an older settings file) stays undefined so the page can fall back to the legacy
+  // localStorage value once; an empty string is the person's saved choice of a temporary workspace.
+  const recent = typeof saved.recent_project === "string" && saved.recent_project.length > 0 && saved.recent_project.length <= 4096
+    ? saved.recent_project
+    : saved.recent_project === "" ? null : undefined;
   return [
     "(function () {",
     `  var theme = ${JSON.stringify(theme)};`,
     `  var language = ${JSON.stringify(language)};`,
     `  var preset = ${JSON.stringify(preset)};`,
+    `  var recent = ${recent === undefined ? "undefined" : JSON.stringify(recent)};`,
     "  var dark = theme === \"dark\" || (theme === \"system\" && window.matchMedia(\"(prefers-color-scheme: dark)\").matches);",
-    "  window.__nexonBoot = { theme: theme, language: language, preset: preset };",
+    "  window.__nexonBoot = { theme: theme, language: language, preset: preset, recent: recent };",
     "  if (preset !== \"warm\") document.documentElement.dataset.theme = preset;",
     "  document.documentElement.classList.toggle(\"dark\", dark);",
     "  document.documentElement.style.colorScheme = dark ? \"dark\" : \"light\";",
@@ -3635,7 +3643,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "tool_window_freeze", "compact_model", "tool_inline_limit",
       "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
-      "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold",
+      "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
       "working_ledger",
@@ -4023,6 +4031,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "sidebar_fold must be an object with string-array collapsed and boolean categories." });
       }
       saveSettings({ sidebar_fold: value === null ? null : sanitizeSidebarFold(value) }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "recent_project") {
+      if (value !== null && (typeof value !== "string" || value.length > 4096 || (value !== "" && !value.trim()))) {
+        return json(res, 400, { error: "recent_project must be a project folder path or null." });
+      }
+      // An empty string records the explicit choice of a temporary workspace: saveSettings drops
+      // null values, which would read as "never chosen" again after a restart.
+      saveSettings({ recent_project: value === null ? "" : value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     // The saved defaults a new conversation starts from: bounded like a session's own pick, so an

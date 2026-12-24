@@ -125,6 +125,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/motion/dropdown-menu";
 import { SPRING_SWAP } from "@/lib/ease";
+import { updateSurfaceVisible } from "@/lib/update-surface";
 import { cn } from "@/lib/utils";
 import { api, eventSource, globalEvents, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SavedTeamView, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
@@ -423,12 +424,15 @@ function useAppearance(settings: Record<string, unknown>) {
 }
 
 /** What `/api/boot.js` applied before the first frame: the theme when it named one of the three, and the language. */
-function initialBoot(): { theme?: string; language?: string; preset?: string } {
-  const boot = (window as unknown as { __nexonBoot?: { theme?: unknown; language?: unknown; preset?: unknown } }).__nexonBoot;
+function initialBoot(): { theme?: string; language?: string; preset?: string; recent?: string | null } {
+  const boot = (window as unknown as {
+    __nexonBoot?: { theme?: unknown; language?: unknown; preset?: unknown; recent?: unknown };
+  }).__nexonBoot;
   return {
     ...(boot?.theme === "light" || boot?.theme === "dark" || boot?.theme === "system" ? { theme: boot.theme } : {}),
     ...(boot?.preset === "frost" || boot?.preset === "moss" || boot?.preset === "dusk" ? { preset: boot.preset } : {}),
     ...(typeof boot?.language === "string" && boot.language !== "system" ? { language: boot.language } : {}),
+    ...(typeof boot?.recent === "string" || boot?.recent === null ? { recent: boot.recent } : {}),
   };
 }
 
@@ -1520,13 +1524,22 @@ function Workbench({ settings, changeSetting, setSettings }: {
   /** The folder of the conversation last opened or started: what an unchosen task continues in. */
   const [lastCwd, setLastCwd] = useState("");
   /** The project folder last opened: the default scope shown on the blank page. */
-  const [recentProject, setRecentProject] = useState<string>(() => {
-    try { return localStorage.getItem("nexon.recent-project") ?? ""; } catch { return ""; }
+  const [recentProject, setRecentProject] = useState<string | null>(() => {
+    const boot = initialBoot();
+    if (boot.recent !== undefined) return boot.recent;
+    // An older settings file had no `recent_project`; keep what the previous build left behind once.
+    try { return localStorage.getItem("nexon.recent-project") || null; } catch { return null; }
   });
-  const rememberProject = useCallback((project: string) => {
-    if (!project) return;
+  const recentProjectRef = useRef(recentProject);
+  const rememberProject = useCallback((project: string | null) => {
+    if (recentProjectRef.current === project) return;
+    recentProjectRef.current = project;
     setRecentProject(project);
-    try { localStorage.setItem("nexon.recent-project", project); } catch { /* storage may be unavailable */ }
+    // Stored in NEXON_HOME: localStorage changes origin with the service's port every launch. An
+    // empty string records "no project" because the settings file drops null values.
+    void api.saveSetting("recent_project", project ?? "").then((data) => {
+      setSettings({ ...data, ...data.values });
+    }).catch(() => undefined);
   }, []);
   /** Whether the sidebar's project picker is open; the shortcut and the menu open it too. */
   useEffect(() => {
@@ -2747,6 +2760,12 @@ function Workbench({ settings, changeSetting, setSettings }: {
         // replayed event.
         if (version && updateNotifiedRef.current === version) return;
         if (version) updateNotifiedRef.current = version;
+        // A surface already on screen may show the same ready state with its own install button
+        // (the Help menu's check dialog, the Updates settings page): the toast would be the same
+        // news twice. The version is still recorded above, so closing it does not bring the toast
+        // back later. A hidden window keeps the notification and the toast it will show when
+        // restored, whatever page is mounted behind it.
+        if (!document.hidden && updateSurfaceVisible()) return;
         const detail = version ? t("updateReadyDetail", { version }) : t("updateReady");
         if (document.hidden && notifyRef.current !== "off") {
           bridge()?.notify?.(t("updateReady"), detail, "__updates__", {
@@ -4538,7 +4557,10 @@ function Workbench({ settings, changeSetting, setSettings }: {
                       <FolderPlus className="size-icon-s shrink-0" aria-hidden="true" />
                       {t("composerDirPick")}
                     </DropdownMenuItem>
-                    <DropdownMenuItem className="gap-2" data-testid="composer-project-none" onSelect={() => setNextCwd(null)}>
+                    <DropdownMenuItem className="gap-2" data-testid="composer-project-none" onSelect={() => {
+                      rememberProject(null);
+                      setNextCwd(null);
+                    }}>
                       <Circle className="size-icon-s shrink-0" aria-hidden="true" />
                       {t("composerDirNoProject")}
                     </DropdownMenuItem>

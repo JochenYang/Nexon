@@ -18,6 +18,7 @@ const crypto = require("node:crypto");
 const diagnostics = require("./diagnostics");
 const { createExtensionBridge } = require("./browser-extension");
 const { decideCloseAction, normalizeCloseAction, createTrayController } = require("./tray");
+const { preStartBackground } = require("./window-paint");
 const {
   browserAddress, isAddressLiteral, privateAddress, pageNavigationRefused,
   openLanded, openLoadFailed, historyStepRefused, historyStepOutcome,
@@ -1562,7 +1563,7 @@ function showQuickWindow() {
     y: Math.round(area.y + (area.height - height) / 2),
     show: false, frame: false, resizable: false, movable: true, minimizable: false, maximizable: false,
     fullscreenable: false, skipTaskbar: true, alwaysOnTop: true, title: "Nexon",
-    backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
+    backgroundColor: preStartBackground(readSavedSettings(), nativeTheme?.shouldUseDarkColors),
     webPreferences: childWebPreferences(),
   });
   quickWin.setMenuBarVisibility(false);
@@ -1698,7 +1699,9 @@ function createWindow(url) {
   win = new BrowserWindow({
     width: bounds.width, height: bounds.height, x: bounds.x, y: bounds.y, minWidth: 420,
     minHeight: 480, show: false, title: "Nexon", icon: ICON,
-    backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
+    // The page's own theme decides the first frame; following the OS here made a light theme
+    // flash dark on a dark system.
+    backgroundColor: preStartBackground(readSavedSettings(), nativeTheme?.shouldUseDarkColors),
     // The page draws its own title bar, menus and caption buttons; macOS keeps its native
     // traffic lights and menu bar (hiddenInset), so only the bar itself is ours there.
     frame: mac,
