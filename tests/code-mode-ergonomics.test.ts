@@ -303,6 +303,114 @@ test("mutually resolving thenables are rejected without waiting for the run time
   }
 });
 
+test("code helpers: agent() and llm() return text, enforce limits and share a rate-limit breaker", async () => {
+  const workdir = tmp("nexon-erg-helpers-");
+  const worker = new CodeWorker({ workdir });
+  try {
+    const outcome = await worker.run(`
+      const a1 = await agent("first");
+      const a2 = await agent("second");
+      let a3 = "";
+      try { await agent("third"); } catch (err) { a3 = String(err.message); }
+      const l = [];
+      for (let i = 0; i < 8; i += 1) l.push(await llm("call " + i));
+      let l9 = "";
+      try { await llm("ninth"); } catch (err) { l9 = String(err.message); }
+      result = a1 + "|" + a2 + "|" + /at most 2/.test(a3) + "|" + l.length + "|" + /at most 8/.test(l9);
+    `, {
+      workdir,
+      runTool,
+      codeAgent: async (prompt) => `A:${prompt}`,
+      codeLlm: async (prompt) => `L:${prompt}`,
+    });
+    assert.equal(outcome.ok, true, outcome.text);
+    assert.match(outcome.text, /\[result\]\nA:first\|A:second\|true\|8\|true/);
+
+    const broken = await worker.run(`
+      let first = "";
+      let second = "";
+      try { await agent("one"); } catch (err) { first = String(err.message); }
+      try { await llm("two"); } catch (err) { second = String(err.message); }
+      result = first + "|" + second;
+    `, {
+      workdir,
+      runTool,
+      codeAgent: async () => { throw new Error("429 rate limit exceeded"); },
+      codeLlm: async () => "should not run",
+    });
+    assert.equal(broken.ok, true, broken.text);
+    assert.match(broken.text, /was not started: an earlier call hit a limit/);
+  } finally {
+    worker.close();
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("Agent exposes llm() inside code and accounts the model call", async () => {
+  const home = tmp("nexon-erg-llm-home-");
+  const cwd = tmp("nexon-erg-llm-cwd-");
+  try {
+    trustFolder(cwd, home);
+    let step = 0;
+    const provider: Provider = {
+      async chat(): Promise<ModelReply> {
+        step += 1;
+        if (step === 1) {
+          return {
+            content: null,
+            toolCalls: [{ id: "c1", name: "code", arguments: { code: `result = await llm("hello");` } }],
+            usage: { promptTokens: 10, completionTokens: 4, cachedPromptTokens: 0 },
+          };
+        }
+        if (step === 2) {
+          return { content: "reply-from-llm", toolCalls: [], usage: { promptTokens: 2, completionTokens: 3, cachedPromptTokens: 0 } };
+        }
+        return { content: "done", toolCalls: [], usage: { promptTokens: 5, completionTokens: 1, cachedPromptTokens: 0 } };
+      },
+    };
+    const outputs: string[] = [];
+    const agent = new Agent({
+      sessionDir: path.join(cwd, "s"),
+      task: "llm helper",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        if (kind === "tool_end" && (data as { name?: string }).name === "code") {
+          outputs.push(String((data as { output?: unknown }).output ?? ""));
+        }
+      },
+    });
+    agent.setGate(async () => "allow");
+    await agent.run();
+    assert.match(outputs[0] ?? "", /\[result\]\nreply-from-llm/);
+    assert.ok(agent.meta.modelCalls >= 3, "the llm helper call is counted with the turn's model calls");
+    agent.dispose();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("sub-agents do not receive agent()/llm() helpers", async () => {
+  const workdir = tmp("nexon-erg-helpers-sub-");
+  const worker = new CodeWorker({ workdir });
+  try {
+    const outcome = await worker.run(`
+      let a = "";
+      let l = "";
+      try { await agent("x"); } catch (err) { a = String(err.message); }
+      try { await llm("y"); } catch (err) { l = String(err.message); }
+      result = a + "|" + l;
+    `, { workdir, runTool });
+    assert.equal(outcome.ok, true, outcome.text);
+    assert.match(outcome.text, /agent\(\) is not available in this session\|llm\(\) is not available in this session/);
+  } finally {
+    worker.close();
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
 test("search inside a script extends the running tool set", async () => {
   const workdir = tmp("nexon-erg-search-");
   const worker = new CodeWorker({ workdir });

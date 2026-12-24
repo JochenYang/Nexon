@@ -889,7 +889,13 @@ Arguments may contain promises: they are awaited before the tool receives them, 
 `await` inside an argument does not send an empty object, while a cycle is reported instead of
 hanging. A call to a name that does not exist reports the available tool names and the closest
 matches. `await search(query)` inside a program runs the same loader as `tool_search`: the names it
-returns are mounted for the rest of that run and stay loaded for the model afterwards.
+returns are mounted for the rest of that run and stay loaded for the model afterwards. In the
+main conversation (extended code tools on), a program also has `await agent(prompt, opts)` —
+a foreground sub-agent whose report comes back as text through the normal `agent` path — and
+`await llm(prompt, opts)` — one model call with no tools or history (`system` optional), counted
+in the session's token and cost totals. Each code run may call `agent` at most 2 times and `llm`
+at most 8; after a usage or rate-limit error, further helper calls in that run fail immediately.
+Sub-agents do not get these helpers.
 `tool_surface` (Settings → Tools, project-overridable) can be set to `code_only`: in the main
 conversation with extended code tools available, only `code` and the interactive control tools
 (`ask`, `present_plan`, `update_steps`, `render_widget`, `goal`, `agent`, `send_message`, `task`,

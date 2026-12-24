@@ -3540,6 +3540,85 @@ export class Agent {
       .slice(0, CODE_INNER_TOOL_LIMIT);
   }
 
+  /** Runs one `agent(prompt, opts)` from inside a code program as a foreground sub-agent. */
+  private async codeAgentCall(
+    prompt: string,
+    options: Record<string, unknown>,
+    parentCallId: string,
+    signal?: AbortSignal,
+    control?: CodeRunControl,
+  ): Promise<string> {
+    const subagent = typeof options.subagent_type === "string" ? options.subagent_type.trim() : "";
+    const asked = typeof options.description === "string" ? options.description.trim() : "";
+    const description = (asked || prompt.replace(/\s+/g, " ").trim()).slice(0, 120);
+    const facts: CodeToolFacts = { approval: "not-required", truncated: false };
+    const subcall: SubcallScope = {
+      suppressEvents: true,
+      wideLimit: 512_000,
+      facts,
+      ...(control ? { pause: control.pause } : {}),
+    };
+    return this.subcallScope.run(subcall, async () => {
+      const message = await this.executeTool({
+        id: `${parentCallId}:code-agent:${++this.nextSubcallSeq}`,
+        name: AGENT_TOOL_NAME,
+        arguments: {
+          description,
+          prompt,
+          ...(subagent ? { subagent_type: subagent } : {}),
+          run_in_background: false,
+        },
+      }, signal);
+      const text = chatContentText(message.content);
+      const ok = this.toolResultOk.get(message);
+      if (ok === false || /^\[nexon\] agent (?:not run|result withheld)/i.test(text)) {
+        throw new Error(text);
+      }
+      return text.length > 120_000 ? `${text.slice(0, 120_000)} … [output truncated]` : text;
+    });
+  }
+
+  /** Runs one `llm(prompt, opts)` from inside a code program: one model call, no tools, no history. */
+  private async codeLlmCall(
+    prompt: string,
+    options: Record<string, unknown>,
+    signal?: AbortSignal,
+    _control?: CodeRunControl,
+  ): Promise<string> {
+    const system = typeof options.system === "string" ? options.system.trim().slice(0, 8000) : "";
+    const messages: ChatMessage[] = [];
+    if (system) messages.push({ role: "system", content: system });
+    messages.push({ role: "user", content: prompt.slice(0, 60_000) });
+    const startedAt = Date.now();
+    let reply: Awaited<ReturnType<typeof this.provider.chat>>;
+    try {
+      reply = await this.provider.chat(messages, [], this.cfg, undefined, {
+        signal,
+        ...this.sideCallOpts(),
+        ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
+      });
+    } catch (err) {
+      // A failed request still spends the goal's request budget, like the prefix summary call.
+      addGoalUsage(this.sessionDir, 0, Date.now() - startedAt);
+      throw err;
+    }
+    this.meta.modelCalls += 1;
+    this.meta.inputTokens += reply.usage.promptTokens;
+    this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
+    this.meta.outputTokens += reply.usage.completionTokens;
+    this.meta.costUsd += costOf(
+      reply.usage.promptTokens,
+      reply.usage.completionTokens,
+      reply.usage.cachedPromptTokens ?? 0,
+      this.cfg.pricing,
+    );
+    addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
+    const text = typeof reply.content === "string" ? reply.content : "";
+    const cut = reply.cut ? "\n[output cut at the model's token limit]" : "";
+    const full = text + cut;
+    return full.length > 120_000 ? `${full.slice(0, 120_000)} … [output truncated]` : full;
+  }
+
   /** Whether a name may be called inside `code` (and therefore loaded by a program's search). */
   private innerToolAllowed(name: string): boolean {
     if (!this.codeExtendedTools || name === CODE_TOOL_NAME) return false;
@@ -3663,6 +3742,12 @@ export class Agent {
       ...(parsed.parallel !== undefined ? { maxConcurrent: parsed.parallel } : this.codeMaxConcurrent !== undefined ? { maxConcurrent: this.codeMaxConcurrent } : {}),
       ...(this.codeBridgeBytes !== undefined ? { bridgeByteBudget: this.codeBridgeBytes } : {}),
       ...(this.codeExtendedTools ? {
+        ...(this.depth === 0 && this.allowAgentTool ? {
+          codeAgent: (prompt: string, helperOptions: Record<string, unknown>, runSignal: AbortSignal, control?: CodeRunControl) =>
+            this.codeAgentCall(prompt, helperOptions, tc.id, runSignal, control),
+          codeLlm: (prompt: string, helperOptions: Record<string, unknown>, runSignal: AbortSignal, control?: CodeRunControl) =>
+            this.codeLlmCall(prompt, helperOptions, runSignal, control),
+        } : {}),
         allowedTools: this.codeInnerToolNames(),
         // A program's `search(query)` goes through the same loader the model's tool_search uses,
         // but only names that may run inside code (legacy file-only mode has no search) and
@@ -6291,7 +6376,10 @@ export class Agent {
         byName.set(name, definition);
       }
     }
-    return toolsSdkText([...byName.values()], { codeOnly });
+    return toolsSdkText([...byName.values()], {
+      codeOnly,
+      codeHelpers: this.codeExtendedTools && this.depth === 0 && this.allowAgentTool,
+    });
   }
 
   private buildSystemMessage(transcriptPath: string, sshNow = this.sshTarget()): ChatMessage {

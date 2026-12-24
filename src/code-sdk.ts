@@ -134,7 +134,7 @@ function argShape(parameters: unknown): string {
 }
 
 /** Renders the SDK block for the tools exposed inside `code`. `definitions` are OpenAI tool specs. */
-export function toolsSdkText(definitions: readonly unknown[], options: { codeOnly?: boolean } = {}): string {
+export function toolsSdkText(definitions: readonly unknown[], options: { codeOnly?: boolean; codeHelpers?: boolean } = {}): string {
   const all = definitions
     .map(functionDefinition)
     .filter((row): row is FunctionDefinition => row !== null && row.name !== "code")
@@ -175,11 +175,22 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
     "declare const state: Record<string, unknown>;",
     "declare function resetState(): void;",
     "declare function search(query: string): Promise<string[]>;",
+    ...(options.codeHelpers === true
+      ? [
+        "declare function agent(prompt: string, options?: { description?: string; subagent_type?: string }): Promise<string>;",
+        "declare function llm(prompt: string, options?: { system?: string }): Promise<string>;",
+      ]
+      : []),
     "```",
     "",
     "Call `inspect(...values)` to show selected text or images; once a program calls `inspect`, only the inspected images are attached to the result.",
     "`state` is an in-memory object that persists across `code` calls in this session (values and closures); `resetState()` clears it, and a timeout, abort, crash or idle recycle restarts the worker with empty state. Use `store`/`load` for JSON that must survive a restart.",
     "`await search(query)` finds tools that are not loaded yet; the names it returns are callable right away (also under their MCP namespace, `tools.<server>.<tool>`).",
+    ...(options.codeHelpers === true
+      ? [
+        "`await agent(prompt, opts)` runs a foreground sub-agent and returns its report; one code run may call it at most 2 times. `await llm(prompt, opts)` makes one model call with no tools or history and returns its text; at most 8 per run. After a usage or rate-limit error, further agent()/llm() calls fail immediately.",
+      ]
+      : []),
     "MCP tools can also be called by full name: `tools[\"mcp__<server>__<tool>\"](args)`.",
     "Arguments may contain promises: they are awaited before the tool receives them, so a missing `await` inside an argument does not send `{}`.",
   ];

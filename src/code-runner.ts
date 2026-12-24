@@ -50,6 +50,19 @@ const STORE_LOAD = "__nexon_store_load";
 const STORE_WRITE = "__nexon_store_write";
 /** The bridge name a program's `search(query)` uses to find and load tools mid-run. */
 const TOOL_SEARCH_CALL = "__nexon_tool_search";
+/** Bridge names for the program's `agent(prompt, opts)` and `llm(prompt, opts)` helpers. */
+const CODE_AGENT_CALL = "__nexon_code_agent";
+const CODE_LLM_CALL = "__nexon_code_llm";
+const MAX_CODE_AGENT_CALLS = 2;
+const MAX_CODE_LLM_CALLS = 8;
+
+/** Whether a helper failure is a provider usage/quota/rate limit rather than any error mentioning it. */
+function isRateLimitFailure(err: unknown, message: string): boolean {
+  const status = err && typeof err === "object" ? (err as { status?: unknown; code?: unknown }).status : undefined;
+  if (status === 429) return true;
+  if (/\b429\b/.test(message) && /(rate.?limit|too many requests|quota)/i.test(message)) return true;
+  return /(rate.?limit exceeded|rate.?limit|too many requests|quota exceeded|insufficient_quota|resource_exhausted|usage limit exceeded)/i.test(message);
+}
 
 /** The program the child runs: a tiny JSON-line bridge on stdin/stdout around the user's code. */
 const BOOTSTRAP = `
@@ -377,6 +390,14 @@ const setup = new vm.Script(\`
     }
     return usable;
   });
+  const agent = (prompt, options) => call("${CODE_AGENT_CALL}", {
+    prompt: String(prompt),
+    ...(options && typeof options === "object" ? { options } : {}),
+  });
+  const llm = (prompt, options) => call("${CODE_LLM_CALL}", {
+    prompt: String(prompt),
+    ...(options && typeof options === "object" ? { options } : {}),
+  });
   globalThis.__nexonFormat = (value) => (value === undefined ? "" : fmt(value));
   globalThis.__nexonClip = (value) => {
     const text = String(value);
@@ -425,7 +446,7 @@ const setup = new vm.Script(\`
     return base + String.fromCharCode(10) + hint;
   };
   globalThis.__nexonHint = hintFor;
-  return { tools, define, parseArgs, console, store, load, search, inspect, images, state, resetState, resetInspect, inspectReport };
+  return { tools, define, parseArgs, console, store, load, search, agent, llm, inspect, images, state, resetState, resetInspect, inspectReport };
 })\`);
 const bridge = setup.runInContext(context)(hostCall, hostLog);
 
@@ -459,7 +480,7 @@ function run(code, argsJson, toolNames) {
   let program;
   try {
     program = new vm.Script(
-      "(async function (tools, console, store, load, args, inspect, images, state, resetState, search) {\\n"
+      "(async function (tools, console, store, load, args, inspect, images, state, resetState, search, agent, llm) {\\n"
       + "try {\\n"
       + "const __value = await (async function () {\\nlet result;\\n"
       + code
@@ -478,7 +499,7 @@ function run(code, argsJson, toolNames) {
   try {
     pendingProgram = program.runInContext(context)(
       bridge.tools, bridge.console, bridge.store, bridge.load, parsedArgs, bridge.inspect, bridge.images,
-      bridge.state, bridge.resetState, bridge.search,
+      bridge.state, bridge.resetState, bridge.search, bridge.agent, bridge.llm,
     );
   } catch (err) {
     finishRun({ ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err) });
@@ -661,6 +682,16 @@ export interface CodeRunOptions {
    * mounted on `tools` for the rest of that run, under the same allowlist as any other call.
    */
   resolveTools?: (request: { query?: string; names?: string[] }) => Promise<string[]>;
+  /**
+   * Runs one `agent(prompt, opts)` call from inside a program: a foreground sub-agent whose
+   * report comes back as text. Absent means the helper is not offered in this run.
+   */
+  codeAgent?: (prompt: string, options: Record<string, unknown>, signal: AbortSignal, control?: CodeRunControl) => Promise<string>;
+  /**
+   * Runs one `llm(prompt, opts)` call from inside a program: a single model call with no tools
+   * and no history. Absent means the helper is not offered in this run.
+   */
+  codeLlm?: (prompt: string, options: Record<string, unknown>, signal: AbortSignal, control?: CodeRunControl) => Promise<string>;
 }
 
 export interface CodeRunResult {
@@ -1200,6 +1231,9 @@ export class CodeWorker {
     let logs: string[] = [];
     let inspections: string[] = [];
     let searches: string[] = [];
+    let agentCalls = 0;
+    let llmCalls = 0;
+    let helperStopped = "";
     let inspected = false;
     let inspectedImages: string[] = [];
     let result: { ok: boolean; value?: string; error?: string } | null = null;
@@ -1352,6 +1386,45 @@ export class CodeWorker {
           if (settled) return;
           writeToChild(`${JSON.stringify(payload)}\n`);
         };
+        if (name === CODE_AGENT_CALL || name === CODE_LLM_CALL) {
+          const helper = name === CODE_AGENT_CALL ? "agent" : "llm";
+          const args = msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
+            ? msg.args as Record<string, unknown>
+            : {};
+          const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+          if (!prompt) {
+            reply({ id, ok: false, error: `${helper}(prompt) needs a non-empty prompt` });
+            return;
+          }
+          const callback = helper === "agent" ? options.codeAgent : options.codeLlm;
+          if (!callback) {
+            reply({ id, ok: false, error: `${helper}() is not available in this session` });
+            return;
+          }
+          if (helperStopped) {
+            reply({ id, ok: false, error: `${helper}() was not started: an earlier call hit a limit (${helperStopped})` });
+            return;
+          }
+          const limit = helper === "agent" ? MAX_CODE_AGENT_CALLS : MAX_CODE_LLM_CALLS;
+          const used = helper === "agent" ? agentCalls : llmCalls;
+          if (used >= limit) {
+            reply({ id, ok: false, error: `this code run may call ${helper}() at most ${limit} times` });
+            return;
+          }
+          if (helper === "agent") agentCalls += 1;
+          else llmCalls += 1;
+          const helperOptions = args.options && typeof args.options === "object" && !Array.isArray(args.options)
+            ? args.options as Record<string, unknown>
+            : {};
+          void callback(prompt.slice(0, 60_000), helperOptions, runAbort.signal, control)
+            .then((text) => { reply({ id, ok: true, text: String(text ?? "") }); })
+            .catch((err: unknown) => {
+              const message = err instanceof Error ? err.message : String(err);
+              if (isRateLimitFailure(err, message)) helperStopped = message.slice(0, 200);
+              reply({ id, ok: false, error: message });
+            });
+          return;
+        }
         if (name === TOOL_SEARCH_CALL) {
           const args = msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
             ? msg.args as Record<string, unknown>
