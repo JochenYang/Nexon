@@ -1,6 +1,6 @@
 # CUA 与 PTC 后续路线（工具面、持久 REPL、应用授权、边框高亮、后台 UIA、macOS）
 
-- Status: in-review
+- Status: active
 - Plan date: 2026-12-24
 - Risk: medium（阶段 3 涉及授权边界，单独按 high 审查）
 
@@ -47,6 +47,20 @@
 | W6 | P0 | 运行间切换工具集、空闲回收、超时/崩溃重启与显式 reset | [x] |
 | W7 | P1 | 兼容既有 `store/load`、`inspect`、结构化结果与图片选择协议 | [x] |
 
+### 阶段 2.5：代码模式易用性与省 token
+
+| # | 类目 | 内容 | 状态 |
+|---|------|------|------|
+| W17 | P0 | MCP 工具命名空间访问：`mcp__server__tool` 额外挂成 `tools.<server>.<tool>`（服务器名规范化），扁平名保留兼容；两处指向同一实现，审批与 allowlist 不变 | [x] |
+| W18 | P0 | 内层调用参数自动解 Promise：调用前深遍历参数并 await 所有 thenable，模型漏写 `await` 不再得到 `{}`；循环引用与解不开的 thenable 明确报错 | [x] |
+| W19 | P0 | SDK 分组：`mcp__*` 按服务器收成一行摘要（服务器名 + 工具名列表 + 一个代表签名），内置工具保留完整签名；摘要注明用 `tools.<server>.<tool>` 调用 | [x] |
+| W20 | P1 | 调用错误纠错提示：`tools.X is not a function` / `undefined` 时在错误尾部列出可用工具名与最近似的 1–2 个名字，附一行用法示例 | [x] |
+| W21 | P1 | 运行中搜索工具：脚本内 `search(query)` 当场扩容本次运行的工具集，下一句即可调用；结果进入 `[search]` 段落，受同一 allowlist 与审批约束（`load` 保持 store 读取语义，不复用） | [x] |
+| W22 | P1 | 代码内 `agent(prompt, opts)` / `llm(prompt, opts)`：可 await 的子代理与单次模型调用，复用现有 `agent` 工具路径与成本计量；子代理禁止再开 code，一次运行最多 2 次 `agent` 与 8 次 `llm`，超限报错；遇到用量/限流错误后本次运行后续调用直接失败；`llm` 支持 `system` 与可选 JSON `schema` 结构化返回 | [ ] |
+| W23 | P1 | 脚本可调度：保存的脚本（sha256 白名单）可作为定时任务目标，复用现有 scheduler 与会话，不新增持久化格式 | [ ] |
+| W24 | P2 | 顶层变量隐式保留：不实现。顶层 `let/const` 每次运行重新声明，跨运行状态只走 `state`；理由：重复声明与命名冲突会让行为难以预测，且与 `resetState()` 语义冲突 | [–] |
+| W25 | P2 | 效果度量：真实网关下 standard 与 code_only 的步数/token 对比脚本，结果写入计划记录（不作为门禁） | [ ] |
+
 ### 阶段 3：按应用会话授权
 
 | # | 类目 | 内容 | 状态 |
@@ -82,6 +96,7 @@
 |------|----------|------|
 | 1 | W1–W4 | 条目全 [x]，对应 Test plan 全 PASS，审查无阻塞发现 |
 | 2 | W5–W7 | 对应验收全 PASS，审查无阻塞发现 |
+| 2.5 | W17–W25 | W17–W21 全部 [x] 且验收 PASS；W22–W25 可分批，审查无阻塞发现 |
 | 3 | W8–W10 | 对应验收全 PASS，安全专项审查通过 |
 | 4 | W11–W12 | 对应验收全 PASS，真实窗口/多显示器检查通过 |
 | 5 | W13–W14 | 对应验收全 PASS，真实 Win32/WPF/UWP 控件验证通过 |
@@ -95,6 +110,11 @@
 | code_only 下顶层只声明 `code` 与交互控制工具，操作类工具经 code 调用 | added | `src/agent.ts` |
 | `tools:sdk` 紧凑格式并按模式说明调用路径 | modified | `src/code-sdk.ts`、`src/prompt.ts` |
 | 工具加载后系统提示词随 SDK 刷新 | modified | `src/agent.ts` |
+| MCP 工具可按服务器命名空间调用 | added | `src/code-runner.ts`、`src/code-sdk.ts` |
+| 内层调用参数自动 await thenable | added | `src/code-runner.ts` |
+| SDK 中 MCP 工具按服务器归组 | modified | `src/code-sdk.ts` |
+| 调用未知工具的纠错提示 | added | `src/code-runner.ts` |
+| 脚本内 `search` 扩容工具集 | added | `src/code-runner.ts`、`src/agent.ts` |
 
 ## Test plan
 
@@ -118,11 +138,23 @@
 | 16 (W5) | 未 await 内层调用 | 程序发起失败调用后继续 await 慢调用并写 state；随后再次运行 | 不杀 worker，state 保留 | 同上 | PASS |
 | 17 (W6) | abort 重启 | 运行中 abort 常驻 worker | 失败文本提示 interrupted 且 state cleared，下次运行 state 为空 | 同上 | PASS |
 | 18 (W6) | 旧工具引用 | state 保存 `tools.read`，下次运行 allowlist 不含 read 时调用 | 被拒绝 `not available inside code`，state 仍保留 | 同上 | PASS |
+| 19 (W17) | 命名空间调用 | `mcp__demo__ping` 可用时脚本调用 `tools.demo.ping(...)` 与 `tools["mcp__demo__ping"](...)` | 两者都成功且命中同一工具；未加载的服务器命名空间为 undefined | `npx tsx --test tests/code-mode-ergonomics.test.ts` | PASS |
+| 20 (W17) | 命名空间与 allowlist | allowlist 不含 `mcp__demo__ping` | 扁平名与命名空间都未挂载（均为 undefined） | 同上 | PASS |
+| 21 (W18) | 参数自动解 Promise | 调用参数含 `Promise.resolve("x")` 与嵌套对象里的 promise | 工具收到已解析的值 | 同上 | PASS |
+| 22 (W18) | 不可解参数 | 参数里放循环引用对象 | 明确报错，不挂起 worker | 同上 | PASS |
+| 23 (W19) | SDK 分组 | 工具集含 3 个 `mcp__demo__*` 与内置 read | MCP 收成一行摘要含服务器名与工具名，内置 read 保留完整签名 | 同上 | PASS |
+| 24 (W20) | 纠错提示 | 脚本调用 `tools.readd(...)` | 错误包含可用工具名与最近似名字建议 | 同上 | PASS |
+| 25 (W21) | 运行中搜索 | 脚本 `await search("fetch")` 后调用 `tools.fetch` | 搜索返回匹配，下一句调用成功；结果进入 `[search]` | 同上 | PASS |
+| 26 (W22) | code 内 agent/llm | 脚本 `await agent("...")` 与 `await llm("...")` | 返回文本；子代理不能再次开 code；并发与轮次受限 | 同上 | pending |
+| 27 (W23) | 脚本可调度 | 定时任务以保存脚本为目标 | 到点执行该脚本，结果进入任务记录 | `npx tsx --test tests/schedule-script.test.ts` | pending |
+| 28 (W24) | 顶层变量保留 | 决定不实现 | 顶层声明不跨运行；跨运行状态只走 `state` | 计划记录 | N/A（不实现） |
+| 29 (W25) | 效果度量 | 真实网关跑 standard 与 code_only 同一任务 | 记录步数与 token 差值，写入阶段记录 | `.devflow/cua-ptc-roadmap/measure.mjs` | pending |
 
 ## Verification commands
 
 - `npx tsx --test tests/ptc-tool-surface.test.ts`
 - `npx tsx --test tests/code-repl.test.ts`
+- `npx tsx --test tests/code-mode-ergonomics.test.ts tests/schedule-script.test.ts`
 - `npx tsx --test tests/code-tool.test.ts tests/code-enhancements.test.ts tests/computer.test.ts tests/settings-schema.test.ts tests/settings-strings.test.ts tests/settings-entries.test.ts`
 - `npx tsc --noEmit -p tsconfig.json`
 - `npm run build:core`
@@ -135,12 +167,16 @@
 |---|---|
 | `tests/ptc-tool-surface.test.ts` | 本计划阶段 1 验收测试；实现阶段只允许新增测试不改断言 |
 | `tests/code-repl.test.ts` | 本计划阶段 2 验收测试；同上 |
+| `tests/code-mode-ergonomics.test.ts` | 本计划阶段 2.5 验收测试；同上 |
+| `tests/schedule-script.test.ts` | 本计划阶段 2.5 脚本调度验收测试；同上 |
 
 ## Deferred
 
 | 项 | 为什么本轮不做 | 何时该回来 |
 |---|---|---|
 | 阶段 2–6 的具体实现 | 按优先级逐阶段推进，每阶段独立验收与审查 | 阶段 1 完成后依次开始 |
+| 自研字节码 VM 与脚本快照/挂起恢复 | 需要自己拥有解释器才能序列化执行栈；我们的子进程 + vm + 权限模型隔离更强，硬做成本高、收益集中在小众长任务 | 出现明确的长时脚本跨重启需求时 |
+| 进程内执行脚本 | 换取速度但失去现有隔离与权限模型 | 不采用 |
 
 ## Rollback
 
@@ -153,3 +189,4 @@
 |------|------|------|------|
 | 1 | 2026-12-24 | `npx tsx --test tests/ptc-tool-surface.test.ts`：10/10 通过；相关回归 93/93；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；`npm test -- --test-force-exit`：2359 项，2349 通过、0 失败、10 跳过；两轮独立审查（第 1 轮 1 条 P1 已闭合，第 2 轮可合入） | 阶段 1 完成 |
 | 2 | 2026-12-24 | `npx tsx --test tests/code-repl.test.ts`：9/9 通过；code 相关回归 53/53 通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core` 退出 0；`npm test -- --test-force-exit --test-concurrency=4`：2368 项，2358 通过、0 失败、10 跳过（默认并发两次停在 skills.test.ts，降并发后通过）；两轮独立审查（第 1 轮 2 条 P1 已闭合，第 2 轮可合入） | 阶段 2 完成 |
+| 2.5 | 2026-12-24 | `npx tsx --test tests/code-mode-ergonomics.test.ts`：14/14 通过；code 相关回归 66/66；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core` 退出 0；独立审查 3 轮（第 1 轮 1 条 P1 + 4 条 P2，第 2 轮 1 条 P1 + 3 条 P2，第 3 轮可合入） | W17–W21 完成；W24 决定不实现；W22、W23、W25 待推进

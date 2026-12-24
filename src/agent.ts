@@ -40,7 +40,7 @@ import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
-import { planToolLoadRequest, toolNamespace, type DeferredTool } from "./tool-search.js";
+import { planToolLoadRequest, rankTools, toolNamespace, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { collectBashReadSources } from "./bash-read-sources.js";
@@ -3523,7 +3523,53 @@ export class Agent {
       const name = toolDefinitionName(definition);
       if (name !== null && name !== CODE_TOOL_NAME) names.add(name);
     }
-    return [...names];
+    // Lazy tools loaded by tool_search or a program's search join the inner surface in the
+    // standard mode too, so a name search just returned is actually callable. The list is
+    // trimmed to the sandbox limit with the file/shell tools first, so the SDK and the worker's
+    // initial tool set stay the same names.
+    for (const name of this.loadedTools) {
+      if (name !== CODE_TOOL_NAME && !this.codeOnlyTopLevelTool(name) && this.liveOffers(name)) names.add(name);
+    }
+    const preferred = ["read", "grep", "find", "write", "edit", "bash", "computer"];
+    const rank = (name: string): number => {
+      const at = preferred.indexOf(name);
+      return at === -1 ? preferred.length : at;
+    };
+    return [...names]
+      .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+      .slice(0, CODE_INNER_TOOL_LIMIT);
+  }
+
+  /** Whether a name may be called inside `code` (and therefore loaded by a program's search). */
+  private innerToolAllowed(name: string): boolean {
+    if (!this.codeExtendedTools || name === CODE_TOOL_NAME) return false;
+    if (this.codeOnlyTopLevelTool(name)) return false;
+    if (this.codeOnlySurface()) return true;
+    return ["read", "grep", "find", "write", "edit", "bash", "computer"].includes(name)
+      || this.extraTools.some((definition) => toolDefinitionName(definition) === name)
+      || this.loadedTools.has(name)
+      || this.loadableToolNames().has(name);
+  }
+
+  /** Tool names a program's `search(query)` may load: the same catalog the model's loader ranks. */
+  private searchToolNames(query: string): string[] {
+    const loadable = this.loadableToolNames();
+    const deferred: DeferredTool[] = [];
+    const collect = (definition: unknown): void => {
+      const name = toolDefinitionName(definition);
+      if (name === null || !loadable.has(name)) return;
+      const fn = (definition as { function?: { description?: unknown; parameters?: unknown } }).function;
+      const namespace = toolNamespace(name);
+      deferred.push({
+        name,
+        description: typeof fn?.description === "string" ? fn.description : "",
+        ...(fn?.parameters !== undefined ? { schema: fn.parameters } : {}),
+        ...(namespace !== null ? { namespace } : {}),
+      });
+    };
+    for (const definition of this.builtinDefinitions()) collect(definition);
+    for (const definition of this.extraTools) collect(definition);
+    return rankTools(query, deferred, 8).map((row) => row.name);
   }
 
   /** The resident worker for this conversation, created on first use. */
@@ -3616,7 +3662,40 @@ export class Agent {
       ...(parsed.args !== undefined ? { args: parsed.args } : {}),
       ...(parsed.parallel !== undefined ? { maxConcurrent: parsed.parallel } : this.codeMaxConcurrent !== undefined ? { maxConcurrent: this.codeMaxConcurrent } : {}),
       ...(this.codeBridgeBytes !== undefined ? { bridgeByteBudget: this.codeBridgeBytes } : {}),
-      ...(this.codeExtendedTools ? { allowedTools: this.codeInnerToolNames() } : {}),
+      ...(this.codeExtendedTools ? {
+        allowedTools: this.codeInnerToolNames(),
+        // A program's `search(query)` goes through the same loader the model's tool_search uses,
+        // but only names that may run inside code (legacy file-only mode has no search) and
+        // never past the sandbox's inner-tool limit.
+        resolveTools: async ({ query, names }) => {
+          const wanted = Array.isArray(names) && names.length > 0 ? names : null;
+          const found = wanted ?? this.searchToolNames(query ?? "");
+          if (found.length === 0) return [];
+          const loadable = this.loadableToolNames();
+          let count = this.codeInnerToolNames().length;
+          const accepted: string[] = [];
+          let addedAny = false;
+          for (const name of new Set(found)) {
+            if (this.denySessionSearch && name === "session_search") continue;
+            if (!this.innerToolAllowed(name)) continue;
+            if (this.liveOffers(name)) {
+              accepted.push(name);
+              continue;
+            }
+            if (!loadable.has(name)) continue;
+            if (count >= CODE_INNER_TOOL_LIMIT) break;
+            this.loadedTools.add(name);
+            count += 1;
+            accepted.push(name);
+            addedAny = true;
+          }
+          if (addedAny) {
+            this.persistLoadedTools();
+            this.syncSystemPrompt();
+          }
+          return accepted;
+        },
+      } : {}),
       runTool: async (name, args, runSignal, control) => {
         const facts: CodeToolFacts = { approval: "not-required", truncated: false };
         const subcall: SubcallScope = {
@@ -6161,8 +6240,8 @@ export class Agent {
     const key = JSON.stringify([
       this.promptToolNames(), this.promptOnDemandNames(), this.loadingOn(), this.hasLazyMcpTools(),
       this.reviewOffered(), this.memoryTrusted(), this.teamKey(),
-      // The SDK block changes when tool_search loads a tool available inside `code`.
-      this.codeOnlySurface() ? this.codeInnerToolNames().sort() : [],
+      // The SDK block changes when tool_search or a program's search loads a tool inside `code`.
+      this.codeInnerToolNames().sort(),
     ]);
     const changed = this.promptDirty || (this.promptToolsKey !== null && this.promptToolsKey !== key);
     this.promptToolsKey = key;

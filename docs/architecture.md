@@ -882,7 +882,14 @@ byte-stable while the tool set is unchanged. `inspect(...values)` shows selected
 inner images (`images` array) explicitly; once a program calls `inspect`, only the inspected
 images are attached to the outer result, while a program that never calls it keeps the automatic
 attachment. `tools.<name>.json(args)` resolves the structured value a tool returns (for example a
-computer batch's elements and tree) instead of its text.
+computer batch's elements and tree) instead of its text. MCP tools are reachable both by their
+flat name (`tools["mcp__server__tool"]`) and by namespace (`tools.server.tool`); the SDK collapses
+them into one section per server so a large server does not repeat a full signature per tool.
+Arguments may contain promises: they are awaited before the tool receives them, so a forgotten
+`await` inside an argument does not send an empty object, while a cycle is reported instead of
+hanging. A call to a name that does not exist reports the available tool names and the closest
+matches. `await search(query)` inside a program runs the same loader as `tool_search`: the names it
+returns are mounted for the rest of that run and stay loaded for the model afterwards.
 `tool_surface` (Settings → Tools, project-overridable) can be set to `code_only`: in the main
 conversation with extended code tools available, only `code` and the interactive control tools
 (`ask`, `present_plan`, `update_steps`, `render_widget`, `goal`, `agent`, `send_message`, `task`,

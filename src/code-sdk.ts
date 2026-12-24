@@ -83,13 +83,79 @@ function functionDefinition(entry: unknown): FunctionDefinition | null {
   };
 }
 
+/** One MCP tool name split into its server and tool parts, or null for a built-in name. */
+function mcpParts(name: string): { server: string; tool: string } | null {
+  if (!name.startsWith("mcp__")) return null;
+  const rest = name.slice("mcp__".length);
+  const cut = rest.indexOf("__");
+  if (cut <= 0 || cut + 2 >= rest.length) return null;
+  return { server: rest.slice(0, cut), tool: rest.slice(cut + 2) };
+}
+
+/** A compact type label for server summaries: bounded enums and no deep expansion. */
+function shallowTs(node: unknown, depth = 0): string {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return "unknown";
+  const schema = node as ToolSchemaNode;
+  if (depth > 1) return "unknown";
+  if (Object.prototype.hasOwnProperty.call(schema, "const")) return "literal";
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const shown = schema.enum.slice(0, 3).map(renderLiteral).join(" | ");
+    return schema.enum.length > 3 ? `${shown} | …` : shown;
+  }
+  const union = Array.isArray(schema.anyOf) ? schema.anyOf : Array.isArray(schema.oneOf) ? schema.oneOf : null;
+  if (union && union.length > 0) {
+    const shown = union.slice(0, 2).map((row) => shallowTs(row, depth + 1)).join(" | ");
+    return union.length > 2 ? `${shown} | …` : shown;
+  }
+  const type = Array.isArray(schema.type) ? schema.type.find((row) => row !== "null") : schema.type;
+  if (type === "string") return "string";
+  if (type === "number" || type === "integer") return "number";
+  if (type === "boolean") return "boolean";
+  if (type === "null") return "null";
+  if (type === "array") return `${shallowTs(schema.items, depth + 1)}[]`;
+  if (type === "object" || schema.properties) return "object";
+  return "unknown";
+}
+
+/** A compact argument shape for a server summary: property names with optional marks, no deep types. */
+function argShape(parameters: unknown): string {
+  if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) return "unknown";
+  const schema = parameters as ToolSchemaNode;
+  const properties = schema.properties ?? {};
+  const entries = Object.entries(properties);
+  if (entries.length === 0) return "unknown";
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  const parts = entries.slice(0, 8).map(([key, value]) => {
+    const name = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+    return `${name}${required.has(key) ? "" : "?"}: ${shallowTs(value)}`;
+  });
+  const shape = parts.length > 0 ? `{ ${parts.join("; ")} }` : "unknown";
+  return shape.length > 140 ? `${shape.slice(0, 139)}…` : shape;
+}
+
 /** Renders the SDK block for the tools exposed inside `code`. `definitions` are OpenAI tool specs. */
 export function toolsSdkText(definitions: readonly unknown[], options: { codeOnly?: boolean } = {}): string {
-  const tools = definitions
+  const all = definitions
     .map(functionDefinition)
     .filter((row): row is FunctionDefinition => row !== null && row.name !== "code")
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  if (tools.length === 0) return "";
+  if (all.length === 0) return "";
+  // MCP tools are one line per server: a large server would otherwise repeat a full signature for
+  // every tool it offers. A server whose name is already a direct tool stays a direct section,
+  // because the runtime keeps the direct tool at that name.
+  const flatNames = new Set(all.filter((tool) => mcpParts(tool.name) === null).map((tool) => tool.name));
+  const servers = new Map<string, FunctionDefinition[]>();
+  const tools: FunctionDefinition[] = [];
+  for (const tool of all) {
+    const parts = mcpParts(tool.name);
+    if (!parts || flatNames.has(parts.server)) {
+      tools.push(tool);
+      continue;
+    }
+    const rows = servers.get(parts.server) ?? [];
+    rows.push(tool);
+    servers.set(parts.server, rows);
+  }
   const preamble = [
     "## Writing code for `code`",
     "",
@@ -108,10 +174,14 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
     "declare const load: (key: string) => Promise<unknown>;",
     "declare const state: Record<string, unknown>;",
     "declare function resetState(): void;",
+    "declare function search(query: string): Promise<string[]>;",
     "```",
     "",
     "Call `inspect(...values)` to show selected text or images; once a program calls `inspect`, only the inspected images are attached to the result.",
     "`state` is an in-memory object that persists across `code` calls in this session (values and closures); `resetState()` clears it, and a timeout, abort, crash or idle recycle restarts the worker with empty state. Use `store`/`load` for JSON that must survive a restart.",
+    "`await search(query)` finds tools that are not loaded yet; the names it returns are callable right away (also under their MCP namespace, `tools.<server>.<tool>`).",
+    "MCP tools can also be called by full name: `tools[\"mcp__<server>__<tool>\"](args)`.",
+    "Arguments may contain promises: they are awaited before the tool receives them, so a missing `await` inside an argument does not send `{}`.",
   ];
   const sections = tools.map((tool) => {
     const signature = `tools.${tool.name}: (args: ${schemaToTs(tool.parameters)}) => Promise<string>`;
@@ -126,5 +196,24 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
       "```",
     ].join("\n");
   });
-  return [preamble.join("\n"), ...sections].join("\n\n");
+  const serverSections = [...servers.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([server, rows]) => {
+      const sorted = [...rows].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const signature = `tools.${server}: { ${sorted.map((tool) => {
+        const parts = mcpParts(tool.name)!;
+        const key = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(parts.tool) ? parts.tool : JSON.stringify(parts.tool);
+        return `${key}: (args: ${argShape(tool.parameters)}) => Promise<string>`;
+      }).join("; ")} }`;
+      const capped = signature.length > MAX_SIGNATURE_CHARS
+        ? `${signature.slice(0, MAX_SIGNATURE_CHARS - 1)}…`
+        : signature;
+      return [
+        `### tools.${server} — MCP server (${sorted.length} tool${sorted.length === 1 ? "" : "s"})`,
+        "```ts",
+        capped,
+        "```",
+      ].join("\n");
+    });
+  return [preamble.join("\n"), ...sections, ...serverSections].join("\n\n");
 }

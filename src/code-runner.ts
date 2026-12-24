@@ -48,6 +48,8 @@ const MAX_STORE_VALUE_CHARS = 512_000;
 const MAX_STORE_KEYS = 200;
 const STORE_LOAD = "__nexon_store_load";
 const STORE_WRITE = "__nexon_store_write";
+/** The bridge name a program's `search(query)` uses to find and load tools mid-run. */
+const TOOL_SEARCH_CALL = "__nexon_tool_search";
 
 /** The program the child runs: a tiny JSON-line bridge on stdin/stdout around the user's code. */
 const BOOTSTRAP = `
@@ -106,9 +108,12 @@ const setup = new vm.Script(\`
   for (const level of ["log", "info", "warn", "error"]) {
     console[level] = (...args) => { hostLog(args.map(fmt).join(" ")); };
   }
-  const tools = {};
+  // Null-prototype containers: MCP server names come from outside and a plain object would let
+  // server names such as __proto__ or toString reach inherited properties.
+  const tools = Object.create(null);
   const images = [];
   const inspections = [];
+  const searches = [];
   const inspectedImages = [];
   let inspected = false;
   // The program's own in-memory memory across runs in this session: plain values and closures,
@@ -122,6 +127,7 @@ const setup = new vm.Script(\`
   const resetInspect = () => {
     images.length = 0;
     inspections.length = 0;
+    searches.length = 0;
     inspectedImages.length = 0;
     inspected = false;
   };
@@ -159,6 +165,7 @@ const setup = new vm.Script(\`
     inspected,
     inspectedImages: inspectedImages.slice(),
     inspections: inspections.slice(),
+    ...(searches.length > 0 ? { searches: searches.slice() } : {}),
   });
   const parseFacts = (factsJson) => {
     if (!factsJson) return {};
@@ -170,10 +177,89 @@ const setup = new vm.Script(\`
     }
   };
   const makeTool = (name) => {
-    const callRaw = (args, onOk, onErr) => {
+    // Models often forget an await inside arguments (a promise where a string belongs). The
+    // values are resolved here so the tool receives what the program meant, not an empty object.
+    const resolveArgs = async (args) => {
+      const seen = new Set();
+      const memo = new WeakMap();
+      // Follows a thenable chain by hand until a plain value: native Promise.resolve would take
+      // over the chain itself and spin forever on a cycle such as a -> b -> a.
+      const settle = (value) => new Promise((resolve, reject) => {
+        const chain = new Set();
+        const step = (current) => {
+          if (current === null || typeof current !== "object" || typeof current.then !== "function") {
+            resolve(current);
+            return;
+          }
+          if (chain.has(current)) {
+            reject(new Error("arguments contain an unresolvable thenable"));
+            return;
+          }
+          chain.add(current);
+          let called = false;
+          try {
+            current.then((next) => {
+              if (called) return;
+              called = true;
+              step(next);
+            }, (err) => {
+              if (called) return;
+              called = true;
+              reject(err);
+            });
+          } catch (err) {
+            if (called) return;
+            called = true;
+            reject(err);
+          }
+        };
+        step(value);
+      });
+      const walk = async (value, depth) => {
+        if (value === null || typeof value !== "object") return value;
+        if (typeof value.then === "function") {
+          return walk(await settle(value), depth);
+        }
+        if (depth > 12) throw new Error("arguments nest too deeply to resolve");
+        if (memo.has(value)) return memo.get(value);
+        if (seen.has(value)) throw new Error("arguments contain a cycle and cannot be sent");
+        seen.add(value);
+        try {
+          if (Array.isArray(value)) {
+            const out = [];
+            for (const item of value) out.push(await walk(item, depth + 1));
+            memo.set(value, out);
+            return out;
+          }
+          const proto = Object.getPrototypeOf(value);
+          if (proto !== Object.prototype && proto !== null) {
+            memo.set(value, value);
+            return value;
+          }
+          const out = {};
+          for (const key of Object.keys(value)) {
+            const item = await walk(value[key], depth + 1);
+            Object.defineProperty(out, key, { value: item, enumerable: true, writable: true, configurable: true });
+          }
+          memo.set(value, out);
+          return out;
+        } finally {
+          seen.delete(value);
+        }
+      };
+      return walk(args, 0);
+    };
+    const callRaw = async (args, onOk, onErr) => {
+      let resolved;
+      try {
+        resolved = await resolveArgs(args);
+      } catch (err) {
+        onErr(String(err && err.message ? err.message : err), "");
+        return;
+      }
       let text;
       try {
-        text = JSON.stringify(args === undefined ? {} : args);
+        text = JSON.stringify(resolved === undefined ? {} : resolved);
       } catch (err) {
         onErr(String(err && err.message ? err.message : err), "");
         return;
@@ -222,6 +308,32 @@ const setup = new vm.Script(\`
     });
     return call;
   };
+  const mount = (names) => {
+    for (const name of names) {
+      if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name)
+        && !Object.prototype.hasOwnProperty.call(tools, name)) {
+        tools[name] = makeTool(name);
+      }
+    }
+    // MCP tools are also reachable by namespace: tools.<server>.<tool> alongside the flat
+    // tools["mcp__<server>__<tool>"]. A namespace never replaces a tool of the same name.
+    for (const name of names) {
+      if (typeof name !== "string" || !name.startsWith("mcp__")) continue;
+      const rest = name.slice(5);
+      const cut = rest.indexOf("__");
+      if (cut <= 0 || cut + 2 >= rest.length) continue;
+      const server = rest.slice(0, cut);
+      const tool = rest.slice(cut + 2);
+      if (!Object.prototype.hasOwnProperty.call(tools, name)) continue;
+      if (typeof tools[name] !== "function") continue;
+      const existing = Object.prototype.hasOwnProperty.call(tools, server) ? tools[server] : undefined;
+      if (existing !== undefined && (typeof existing !== "object" || existing === null)) continue;
+      const group = existing || Object.create(null);
+      if (Object.prototype.hasOwnProperty.call(group, tool)) continue;
+      group[tool] = tools[name];
+      tools[server] = group;
+    }
+  };
   const define = (namesJson) => {
     let names;
     try { names = JSON.parse(String(namesJson)); } catch { names = []; }
@@ -229,12 +341,7 @@ const setup = new vm.Script(\`
     // Each run sees exactly the tool set its host allows now; old references in state still
     // call through the bridge and are checked against that run's allowlist on the host side.
     for (const key of Object.keys(tools)) delete tools[key];
-    for (const name of names) {
-      if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name)
-        && !Object.prototype.hasOwnProperty.call(tools, name)) {
-        tools[name] = makeTool(name);
-      }
-    }
+    mount(names);
   };
   const parseArgs = (text) => JSON.parse(String(text));
   const call = (name, payload) => new Promise((resolve, reject) => {
@@ -257,13 +364,68 @@ const setup = new vm.Script(\`
     const parsed = JSON.parse(String(text));
     return parsed && parsed.found ? parsed.value : undefined;
   });
+  // Find and load tools while the program runs: the reply names them, and they are mounted on
+  // the tools object (flat and by namespace) before the promise resolves.
+  const search = (query) => call("${TOOL_SEARCH_CALL}", { query: String(query) }).then((text) => {
+    let names = [];
+    try { names = JSON.parse(String(text)); } catch { names = []; }
+    if (!Array.isArray(names)) names = [];
+    const usable = names.filter((name) => typeof name === "string");
+    if (usable.length > 0) {
+      mount(usable);
+      if (searches.length < ${MAX_LOG_LINES}) searches.push(String(query) + " -> " + usable.join(", "));
+    }
+    return usable;
+  });
   globalThis.__nexonFormat = (value) => (value === undefined ? "" : fmt(value));
   globalThis.__nexonClip = (value) => {
     const text = String(value);
     return text.length > ${MAX_VALUE_CHARS} ? text.slice(0, ${MAX_VALUE_CHARS}) + " … (output truncated)" : text;
   };
   globalThis.__nexonFormatError = (err) => (err && err.stack ? String(err.stack).slice(0, 4000) : String(err));
-  return { tools, define, parseArgs, console, store, load, inspect, images, state, resetState, resetInspect, inspectReport };
+  // A typo such as tools.readd is a plain TypeError from the sandbox. Name what does exist, so the
+  // next attempt does not have to guess.
+  const hintFor = (value) => {
+    const message = value && value.message ? String(value.message) : String(value);
+    const base = globalThis.__nexonFormatError(value);
+    if (!value || value.name !== "TypeError") return base;
+    const match = /tools\.([A-Za-z0-9_.-]+) is not a function/.exec(message);
+    const marker = "Cannot read properties of undefined (reading '";
+    let missingTool = "";
+    if (message.startsWith(marker)) {
+      const end = message.indexOf("'", marker.length);
+      if (end > marker.length) missingTool = message.slice(marker.length, end);
+    }
+    if (!match && !missingTool) return base;
+    const known = Object.keys(tools).filter((key) => typeof tools[key] === "function");
+    const namespaces = Object.keys(tools).filter((key) => tools[key] && typeof tools[key] === "object");
+    let hint = "";
+    if (match) {
+      const wanted = match[1];
+      const close = known
+        .map((name) => ({ name, score: name.startsWith(wanted.slice(0, 2)) ? 2 : name.includes(wanted[0] || "") ? 1 : 0 }))
+        .filter((row) => row.score > 0)
+        .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+        .slice(0, 2)
+        .map((row) => row.name);
+      const suggestion = close.length > 0 ? " Did you mean " + close.map((name) => "tools." + name).join(" or ") + "?" : "";
+      const sample = known.length > 0 ? " Available: " + known.slice(0, 12).join(", ") + "." : "";
+      hint = suggestion + sample + " Call a tool as await tools.<name>(args).";
+    } else {
+      const tool = missingTool;
+      const hasTool = namespaces.filter((server) => tools[server] && Object.prototype.hasOwnProperty.call(tools[server], tool));
+      // Only a namespaced tool lookup gets this hint; an ordinary data object missing a field
+      // produces the same TypeError message and must not be mistaken for a tool typo.
+      if (hasTool.length === 0 && namespaces.length === 0) return base;
+      const sample = known.length > 0 ? " Available: " + known.slice(0, 12).join(", ") + "." : "";
+      const groups = namespaces.length > 0 ? " Namespaces: " + namespaces.slice(0, 8).join(", ") + "." : "";
+      hint = (hasTool.length > 0 ? " Did you mean " + hasTool.map((server) => "tools." + server + "." + tool).join(" or ") + "?" : "")
+        + sample + groups + " Call a tool as await tools.<name>(args).";
+    }
+    return base + String.fromCharCode(10) + hint;
+  };
+  globalThis.__nexonHint = hintFor;
+  return { tools, define, parseArgs, console, store, load, search, inspect, images, state, resetState, resetInspect, inspectReport };
 })\`);
 const bridge = setup.runInContext(context)(hostCall, hostLog);
 
@@ -297,14 +459,14 @@ function run(code, argsJson, toolNames) {
   let program;
   try {
     program = new vm.Script(
-      "(async function (tools, console, store, load, args, inspect, images, state, resetState) {\\n"
+      "(async function (tools, console, store, load, args, inspect, images, state, resetState, search) {\\n"
       + "try {\\n"
       + "const __value = await (async function () {\\nlet result;\\n"
       + code
       + "\\n;return result;\\n})();\\n"
       + "return JSON.stringify({ ok: true, value: __nexonClip(__nexonFormat(__value)) });\\n"
       + "} catch (err) {\\n"
-      + "return JSON.stringify({ ok: false, error: __nexonFormatError(err) });\\n"
+      + "return JSON.stringify({ ok: false, error: __nexonHint(err) });\\n"
       + "}\\n"
       + "})",
     );
@@ -316,7 +478,7 @@ function run(code, argsJson, toolNames) {
   try {
     pendingProgram = program.runInContext(context)(
       bridge.tools, bridge.console, bridge.store, bridge.load, parsedArgs, bridge.inspect, bridge.images,
-      bridge.state, bridge.resetState,
+      bridge.state, bridge.resetState, bridge.search,
     );
   } catch (err) {
     finishRun({ ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err) });
@@ -494,6 +656,11 @@ export interface CodeRunOptions {
   bridgeByteBudget?: number;
   /** JSON value visible to the program as `args` (used by saved scripts). */
   args?: unknown;
+  /**
+   * Finds tools by query while the program runs (`search(query)`); the names it returns are
+   * mounted on `tools` for the rest of that run, under the same allowlist as any other call.
+   */
+  resolveTools?: (request: { query?: string; names?: string[] }) => Promise<string[]>;
 }
 
 export interface CodeRunResult {
@@ -1032,6 +1199,7 @@ export class CodeWorker {
     let stderr = "";
     let logs: string[] = [];
     let inspections: string[] = [];
+    let searches: string[] = [];
     let inspected = false;
     let inspectedImages: string[] = [];
     let result: { ok: boolean; value?: string; error?: string } | null = null;
@@ -1144,6 +1312,7 @@ export class CodeWorker {
       else head.push(`[code] failed: ${result?.error ?? "the program ended without a result"}`);
       if (logs.length > 0) head.push(`[console]\n${logs.join("\n")}`);
       if (inspections.length > 0) head.push(`[inspect]\n${inspections.join("\n")}`);
+      if (searches.length > 0) head.push(`[search]\n${searches.join("\n")}`);
       const facts = orderedFacts();
       if (facts.length > 0) head.push(`[subcalls]\n${JSON.stringify(facts)}`);
       const tail = result?.ok ? [] : [completedText().trim()].filter(Boolean);
@@ -1183,6 +1352,43 @@ export class CodeWorker {
           if (settled) return;
           writeToChild(`${JSON.stringify(payload)}\n`);
         };
+        if (name === TOOL_SEARCH_CALL) {
+          const args = msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
+            ? msg.args as Record<string, unknown>
+            : {};
+          if (!options.resolveTools) {
+            reply({ id, ok: false, error: "search is not available in this session" });
+            return;
+          }
+          const query = typeof args.query === "string" ? args.query.trim() : "";
+          if (!query) {
+            reply({ id, ok: false, error: "search needs a query" });
+            return;
+          }
+          void options.resolveTools({ query })
+            .then((names) => {
+              const proposed = Array.isArray(names)
+                ? names.filter((row): row is string => typeof row === "string" && TOOL_NAME_PATTERN.test(row)).slice(0, 32)
+                : [];
+              const accepted: string[] = [];
+              for (const toolName of proposed) {
+                if (allowedTools.has(toolName)) {
+                  accepted.push(toolName);
+                  continue;
+                }
+                if (allowedTools.size >= CODE_INNER_TOOL_LIMIT) continue;
+                // Mount it for this run before the reply lands: the program's next statement
+                // calls it, so the tool set grows inside the same run.
+                allowedTools.add(toolName);
+                accepted.push(toolName);
+              }
+              reply({ id, ok: true, text: JSON.stringify(accepted) });
+            })
+            .catch((err: unknown) => {
+              reply({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+            });
+          return;
+        }
         if (name === STORE_LOAD || name === STORE_WRITE) {
           const args = msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
             ? msg.args as Record<string, unknown>
@@ -1293,6 +1499,9 @@ export class CodeWorker {
           inspections = msg.inspections.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
         }
         inspected = msg.inspected === true;
+        if (Array.isArray(msg.searches)) {
+          searches = msg.searches.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
+        }
         inspectedImages = Array.isArray(msg.inspectedImages)
           ? msg.inspectedImages.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES)
           : [];
