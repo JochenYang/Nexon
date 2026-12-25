@@ -79,6 +79,35 @@ export function turnProcessFold<T extends { kind: string }>(rows: T[], turnOver:
 }
 
 /**
+ * Leading process folds for a finished turn, split around any steered `user` messages so mid-turn
+ * user instructions remain visible on the main timeline instead of disappearing inside a fold.
+ * When no `user` rows precede the final reply, this matches `turnProcessFold` as a single stretch.
+ */
+export function turnProcessFolds<T extends { kind: string }>(rows: T[], turnOver: boolean): Array<{
+  at: number;
+  end: number;
+  rows: { item: T; index: number }[];
+}> {
+  if (!turnOver) return [];
+  let replyAt = -1;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    if (rows[index].kind === "assistant") { replyAt = index; break; }
+  }
+  if (replyAt <= 0) return [];
+  const folds: Array<{ at: number; end: number; rows: { item: T; index: number }[] }> = [];
+  let start = 0;
+  for (let index = 0; index <= replyAt; index += 1) {
+    if (index < replyAt && rows[index].kind !== "user") continue;
+    const held = rows.slice(start, index)
+      .map((item, offset) => ({ item, index: start + offset }))
+      .filter(({ item }) => item.kind !== "stats");
+    if (held.length > 0) folds.push({ at: held[0].index, end: index, rows: held });
+    start = index + 1;
+  }
+  return folds;
+}
+
+/**
  * The rows of one turn as stretches of work. A thought between two calls does not end the stretch:
  * it happened while the model was working, and a hidden thought must not cut one run of calls into
  * several summary lines. An answer does end it — what the model said between two calls is read by

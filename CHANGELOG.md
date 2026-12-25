@@ -9,17 +9,39 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ### 中文
 
+#### Added
+- 运行时与上下文效率优化（`d0a9985`、`cae17de`）：workbench 的 Git 状态、审查与 diff 查询改为异步有界并发执行并缓存 worktrees/remotes/stash；`gitEnvironment` 增加 15 秒缓存（非只读回合与 Git 写命令后失效），冻结工具窗口缓存序列化字符串以消除重复全量比对；只读 shell 命令经策略校验后支持并行并以非登录 `bash -c` 启动；打开会话合并为单次 journal 扫描，`turns`/`asked` 计数延迟合并落盘；`transcript.json` 改紧凑写入并将图片 base64 外置到 `log/media/`（`adoptEdit` 先比对 stat 快路径，兼容旧内嵌格式，回滚至旧版前需由新版重存展开）；新增 `tool_result_fold` 开关（默认开启），按 32K 净 token 台阶将保留区外的旧超长工具结果折叠为 artifact 引用（折叠后按新估算值重新锚定）；`/assets/*` 带 hash 资源返回 `immutable` 缓存，`shiki/core` 改为动态按需加载；相关纯辅助函数抽离至 `src/agent-context-utils.ts`。
+- 无语言围栏代码块（目录树、日志、纯文本示例）补齐悬停复制按钮，保持单个 `<pre>` 容器且不显示 `TEXT` 语言标签。
+
 #### Fixed
 - `computer` 的 `launch` 在传入的路径不存在时，会从开始菜单快捷方式解析已安装应用的真实可执行文件（按目标程序名或快捷方式名匹配，支持中文路径）；模型只猜应用名或常见安装路径时不再误报无法启动。
 - 待办条支持手动操作：展开后点击条目在完成与未完成之间切换，标题栏右侧 × 可直接关闭待办；修改保存在会话记录里，模型下次 `update_steps` 会覆盖它；`update_steps` 说明补充「用户要求关闭或清空时传 `steps: []`」。
 - 侧边栏「图片」面板改为画廊网格（缩略图、文件名、来源与大小），点击任意图片在屏幕中间放大查看并可切换上一张/下一张，不再从面板交给系统应用打开；放大查看的切换按钮悬停使用不透明表面，深浅主题下都清晰可读。
+- 修复带语言标记的 Markdown 代码块在某些路径下退化为 `TEXT` 或重复嵌套 `<pre>` 的问题（`d0a9985`）。
+- 主会话展示与视觉一致性优化：
+  - 已完成回合折叠过程段时（`turnProcessFolds`），运行中插话（`user`）保留在主时间线上，不再被吞进折叠组；
+  - `StepGroup` 完成后保留大于 0 秒的耗时，运行态标题由整行 `animate-pulse` 改为单向 `text-shimmer` 扫光；
+  - 会话区工具输出缩略图统一打开居中灯箱（与正文图片及右侧画廊一致）；灯箱遮罩改为 `bg-scrim backdrop-blur-sm` 并补充图片边框与投影，解决亮色模式下遮罩发白雾的问题；
+  - `TurnFooter` 诊断胶囊的 `!N` 前缀变化角标补充 Tooltip 说明；
+  - `--color-pen-*` 绑定主题变量，在 `.dark` 与 `frost` / `moss` / `dusk` 配色板中校准对比度；修复未定义的 `text-body-s`、`text-quaternary`、`text-pen-amber`，统一 diff 增删色为 `text-pen-green` / `text-pen-pink`，清理 14 处档外 `text-[11px]` 至 `text-caption`，`StepGroup` 吸顶层改用 `z-(--z-raised)`。
 
 ### English
+
+#### Added
+- Runtime and context efficiency (`d0a9985`, `cae17de`): workbench Git status, review and diff queries now run asynchronously with bounded concurrency and cached worktrees/remotes/stash; `gitEnvironment` uses a 15-second TTL cache (invalidated on mutating rounds and Git write commands) and the frozen tool window caches serialized definitions; policy-verified read-only shell commands run in parallel via non-login `bash -c`; session open merges journal scanning into a single pass and coalesces `turns`/`asked` counter writes; `transcript.json` writes compact JSON with base64 images externalized to `log/media/` (stat-gated `adoptEdit`, backward-compatible with inline data URIs; rolling back to an older build requires re-saving through the current version first); added `tool_result_fold` (default on) to fold oversized old tool outputs into artifact pointers in 32k net-token steps (re-anchored post-fold); hashed `/assets/*` responses use `immutable` caching and `shiki/core` loads dynamically on demand; pure helpers were extracted into `src/agent-context-utils.ts`.
+- Language-less fenced code blocks (directory trees, logs, plain snippets) now offer a hover-revealed copy button while keeping a single `<pre>` container and no `TEXT` language label.
 
 #### Fixed
 - `computer` `launch` now resolves a missing path through Start Menu shortcuts to the installed app's real executable (matching the target program name or shortcut name, including non-ASCII paths), so a guessed app name or common install path no longer reports that the app cannot start.
 - The todo strip can be edited by hand: click an item to toggle between completed and not done, or use the × at the right of the header to dismiss the list; the edit is saved on the session record and replaced when the model next calls `update_steps`, whose description now tells it to send `steps: []` when asked to close or clear the list.
 - The sidebar Picture panel is now a gallery grid (thumbnail, file name, source and size); clicking a picture opens a centred lightbox with previous/next controls instead of handing it to a system application, and the lightbox arrows use an opaque hover surface that stays readable over dark pictures in both themes.
+- Fixed fenced Markdown code blocks falling back to `TEXT` or nesting `<pre>` containers (`d0a9985`).
+- Main conversation display and design-system consistency polish:
+  - Finished-turn folding (`turnProcessFolds`) keeps steered `user` messages visible on the main timeline instead of swallowing them inside a collapsed process group;
+  - `StepGroup` keeps elapsed durations visible after finishing and replaces full-line `animate-pulse` with calm one-way `text-shimmer` while running;
+  - Tool-output thumbnails in the conversation now open the centred lightbox (matching reply images and the sidebar gallery); the lightbox backdrop switched to `bg-scrim backdrop-blur-sm` with a subtle border and shadow so light-mode previews no longer wash out;
+  - The `!N` prefix-divergence badge in `TurnFooter` now shows a descriptive Tooltip;
+  - `--color-pen-*` now maps to theme-aware variables calibrated across `.dark`, `frost`, `moss` and `dusk`; fixed undefined `text-body-s`, `text-quaternary` and `text-pen-amber`, unified diff hues on `text-pen-green` / `text-pen-pink`, replaced 14 `text-[11px]` instances with `text-caption`, and switched sticky `StepGroup` headers to `z-(--z-raised)`.
 
 ## [2.1.0] - 2026-12-25
 

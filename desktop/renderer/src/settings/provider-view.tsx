@@ -312,7 +312,7 @@ export function ProviderView({
                   <ProviderLogo logoKey={row.logoKey} name={row.name} providerId={row.id} />
                   <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
                   {row.id === defaultId ? (
-                    <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
+                    <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-caption font-medium text-primary">
                       {t("providersDefaultTag")}
                     </span>
                   ) : null}
@@ -509,7 +509,7 @@ function BaseUrlHint({
     <div className="space-y-1 pt-1">
       <Tooltip>
         <TooltipTrigger asChild>
-          <p className="truncate font-mono text-[11px] text-tertiary">
+          <p className="truncate font-mono text-caption text-tertiary">
             {t("providersEndpointResolved", { url: resolved })}
           </p>
         </TooltipTrigger>
@@ -518,13 +518,13 @@ function BaseUrlHint({
         </TooltipContent>
       </Tooltip>
       {suffixHit ? (
-        <div className="flex flex-wrap items-center gap-2 text-caption text-pen-amber" data-testid="provider-base-suffix-warning">
+        <div className="flex flex-wrap items-center gap-2 text-caption text-pen-orange" data-testid="provider-base-suffix-warning">
           <span className="min-w-0 flex-1">{t("providersBaseSuffixHint", { suffix: suffixHit.suffix })}</span>
           <Button
             type="button"
             variant="outline"
             size="sm"
-            className="h-6 px-2 text-[11px]"
+            className="h-6 px-2 text-caption"
             data-testid="provider-base-suffix-fix"
             onClick={() => onFix(suffixHit.suggestedBase)}
           >
@@ -1070,7 +1070,7 @@ function ProviderDetail({
           <div className="flex items-center gap-2">
             <h3 className="min-w-0 truncate text-body font-medium text-foreground">{row.name}</h3>
             {isDefault ? (
-              <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
+              <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-caption font-medium text-primary">
                 {t("providersDefaultTag")}
               </span>
             ) : null}
@@ -1487,10 +1487,10 @@ function ProviderDetail({
                     <div className="flex items-center gap-1.5">
                       <span className={cn("min-w-0 truncate font-mono text-caption font-medium", off ? "text-tertiary" : "text-foreground")}>{model.id}</span>
                       {off ? (
-                        <span data-testid="provider-model-off-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-tertiary">{t("providersModelOff")}</span>
+                        <span data-testid="provider-model-off-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("providersModelOff")}</span>
                       ) : null}
                       {model.id === defaultModel ? (
-                        <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
+                        <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-caption font-medium text-primary">
                           {t("providersDefaultTag")}
                         </span>
                       ) : null}
@@ -1498,7 +1498,7 @@ function ProviderDetail({
                     {hasMeta ? (
                       // One small tag per fact, each saying what it is, so a row reads at a glance
                       // however many facts a model has.
-                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-tertiary">
+                      <div className="flex flex-wrap items-center gap-1 text-caption text-tertiary">
                         {model.contextWindow ? (
                           <span data-testid="provider-model-context-tag" className="rounded bg-muted px-1.5 py-0.5">
                             {t("providersModelContext")} {compactTokens(model.contextWindow)}

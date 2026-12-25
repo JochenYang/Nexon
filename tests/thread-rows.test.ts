@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { stepRuns, threadTurns, turnProcessFold } from "../desktop/renderer/src/lib/thread-rows.js";
+import { stepRuns, threadTurns, turnProcessFold, turnProcessFolds } from "../desktop/renderer/src/lib/thread-rows.js";
 
 type Row = { kind: string; name: string };
 const row = (kind: string, name: string): Row => ({ kind, name });
@@ -136,4 +136,28 @@ test("invisible stats after the first thought keep that leading thought inside t
   assert.equal(runs[0].at, 1);
   assert.equal(runs[0].tools, 2);
   assert.equal(names(runs[0].rows.map((held) => held.item)), "th1 t1 th2 t2");
+});
+
+test("turnProcessFolds keeps steered user messages visible on the main timeline", () => {
+  const rows = [
+    row("reasoning", "th1"), row("tool", "t1"),
+    row("user", "steer1"),
+    row("stats", "s"), row("tool", "t2"), row("assistant", "draft"),
+    row("assistant", "final"), row("changes", "files"),
+  ];
+  const folds = turnProcessFolds(rows, true);
+  assert.equal(folds.length, 2);
+  assert.equal(folds[0].at, 0);
+  assert.equal(folds[0].end, 2);
+  assert.equal(names(folds[0].rows.map((held) => held.item)), "th1 t1");
+  assert.equal(folds[1].at, 4);
+  assert.equal(folds[1].end, 6);
+  assert.equal(names(folds[1].rows.map((held) => held.item)), "t2 draft");
+  assert.equal(turnProcessFolds(rows, false).length, 0);
+
+  const plain = [row("reasoning", "th"), row("tool", "t1"), row("assistant", "final")];
+  const single = turnProcessFold(plain, true);
+  const list = turnProcessFolds(plain, true);
+  assert.equal(list.length, 1);
+  assert.deepEqual(list[0].rows, single?.rows);
 });

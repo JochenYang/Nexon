@@ -84,7 +84,7 @@ import { openFileWithOpener } from "@/lib/file-opener";
 import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { createMarkdownComponents } from "@/lib/markdown";
 import { collectSessionImages } from "@/lib/session-images";
-import { stepRuns, threadTurns, turnProcessFold, type ThreadTurn } from "@/lib/thread-rows";
+import { stepRuns, threadTurns, turnProcessFolds, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
   subagentStatusKey,
@@ -5121,10 +5121,10 @@ function ChangesCard({ files }: {
           onClick={() => setOpen(!open)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
         >
-          <span className="truncate text-body-s font-medium text-foreground">{title}</span>
+          <span className="truncate text-body font-medium text-foreground">{title}</span>
           <span className="flex shrink-0 items-center gap-1.5 text-caption font-medium tabular-nums">
-            <span className="text-emerald-600 dark:text-emerald-400">+{added}</span>
-            <span className="text-rose-600 dark:text-rose-400">-{deleted}</span>
+            <span className="text-pen-green">+{added}</span>
+            <span className="text-pen-pink">-{deleted}</span>
           </span>
           <RowTriangle open={open} />
         </button>
@@ -5313,7 +5313,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
         </>
       ) : null}
       {folded && item.prefixReused !== undefined ? (
-        <span data-testid="thread-note-prefix" className="text-[11px]">
+        <span data-testid="thread-note-prefix" className="text-caption">
           {item.prefixReused ? t("compactPrefixReused") : t("compactPrefixIsolated")}
         </span>
       ) : null}
@@ -5482,7 +5482,7 @@ function ImageLightbox({ picture, onClose }: {
       <CenterMorphModalContent
         ariaLabel={picture?.alt || t("imagePreview")}
         className="w-auto max-w-none border-0 bg-transparent p-0 shadow-none"
-        backdropClassName="bg-background/80"
+        backdropClassName="bg-scrim backdrop-blur-sm"
       >
         {picture ? (
           <img
@@ -5490,7 +5490,7 @@ function ImageLightbox({ picture, onClose }: {
             src={picture.src}
             alt={picture.alt}
             referrerPolicy="no-referrer"
-            className="max-h-[80vh] max-w-[88vw] rounded-lg object-contain"
+            className="max-h-[80vh] max-w-[88vw] rounded-lg border border-border/40 bg-card/30 object-contain shadow-elevation-high"
           />
         ) : null}
       </CenterMorphModalContent>
@@ -5833,9 +5833,11 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   // the thoughts they had. Any stretch with more than one row — two calls, or a call with the
   // thought that led to it — folds into one line, so the same work never changes shape just
   // because it happened to contain one call. A lone call with no thought is drawn as itself.
-  // Once the turn is over and a final reply exists, all work before that reply folds into one line
-  // so only the summary line, the final reply and the stats below it remain visible.
-  const fold = turnProcessFold(shown, turnOver);
+  // Once the turn is over and a final reply exists, fold leading work stretches into summary lines
+  // while keeping any steered user messages visible on the main timeline.
+  const folds = turnProcessFolds(shown, turnOver);
+  const foldAt = new Map(folds.map((stretch) => [stretch.at, stretch] as const));
+  const inFold = (index: number) => folds.some((stretch) => index >= stretch.at && index < stretch.end);
   const runs = stepRuns(shown);
   const runAt = new Map(runs
     .filter((run) => run.rows.length > 1)
@@ -5865,16 +5867,13 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
         <Message from="assistant" animateIn={false}>
           <MessageContent className="w-full gap-2">
             {shown.map((item, index) => {
-              if (fold && index < fold.replyAt) {
-                if (index !== fold.at) return null;
+              if (inFold(index)) {
+                const stretch = foldAt.get(index);
+                if (!stretch) return null;
                 return (
-                  <StepGroup key={`process-${shown[fold.at]?.id ?? index}`} rows={fold.rows}
+                  <StepGroup key={`process-${shown[stretch.at]?.id ?? index}`} rows={stretch.rows}
                     onApprove={onApprove} showThinking={showThinking}
-                    renderRow={(row, live) => row.kind === "user"
-                      ? (row.from
-                          ? <TeamMessageRow user={row} />
-                          : <PersonMessage user={row} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} planLocked={planLocked} />)
-                      : <ThreadItem item={row} live={live} onApprove={onApprove} showThinking={showThinking} />} />
+                    renderRow={(row, live) => <ThreadItem item={row} live={live} onApprove={onApprove} showThinking={showThinking} />} />
                 );
               }
               // A message steered into the running turn stays inside the turn it was sent into,
@@ -6133,7 +6132,9 @@ function TurnFooter({ stats, startedAt, inline = false }: { stats: StatsRow; sta
           >
             {compactPill.length > 0 ? <span>{compactPill.join(" · ")}</span> : null}
             {stats.diverged > 0 ? (
-              <span className="font-medium text-pen-orange">!{stats.diverged}</span>
+              <Tooltip content={t("turnPrefixChanged", { count: stats.diverged })} side="top">
+                <span data-testid="turn-prefix-badge" className="font-medium text-pen-orange">!{stats.diverged}</span>
+              </Tooltip>
             ) : null}
           </Button>
         </MorphPopoverTrigger>
@@ -6193,7 +6194,7 @@ function TurnFooter({ stats, startedAt, inline = false }: { stats: StatsRow; sta
     >
       {items.map((node, idx) => (
         <span key={idx} className="inline-flex items-center gap-1.5">
-          {idx > 0 ? <span aria-hidden="true" className="text-quaternary">·</span> : null}
+          {idx > 0 ? <span aria-hidden="true" className="text-tertiary/60">·</span> : null}
           {node}
         </span>
       ))}

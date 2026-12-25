@@ -24,6 +24,7 @@ import { formatTokenCount } from "@/components/agents/context-meter";
 import { languageOf } from "@/lib/patch";
 import { openFileWithOpener } from "@/lib/file-opener";
 import { SPRING_SWAP } from "@/lib/ease";
+import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { useStatusOpen } from "@/lib/hooks/use-status-open";
 import { useNowSeconds } from "@/lib/clock";
 import { durationText } from "@/lib/duration";
@@ -51,7 +52,7 @@ export function PreviewImage({ src, alt, path, className }: { src: string; alt: 
       data-testid="conversation-image"
       aria-label={t("imagePreviewOpen", { name: alt || t("imagePreview") })}
       className="block cursor-zoom-in rounded-lg outline-none  "
-      onClick={() => open(src, alt, path, "panel")}
+      onClick={() => open(src, alt, path, "lightbox")}
     >
       {/* The page's own policy does not let a reply's picture come from outside the app. Should
           that ever change, the picture is at least asked for without a referrer. */}
@@ -118,7 +119,7 @@ function ReadImageFallback({ item }: { item: ToolRow }) {
         type="button"
         className="block w-full cursor-zoom-in rounded-md"
         aria-label={t("toolImage")}
-        onClick={() => open(src, path, path, "panel")}
+        onClick={() => open(src, path, path, "lightbox")}
       >
         <img src={src} alt={path} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
       </button>
@@ -264,9 +265,9 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
         ) : null}
         {diff ? (
           <span data-testid="step-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
-            <span className="text-emerald-600 dark:text-emerald-400">+{diff.additions}</span>
+            <span className="text-pen-green">+{diff.additions}</span>
             {" "}
-            <span className="text-rose-600 dark:text-rose-400">-{diff.deletions}</span>
+            <span className="text-pen-pink">-{diff.deletions}</span>
           </span>
         ) : null}
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
@@ -472,8 +473,8 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
   const seconds = first !== undefined && (last !== undefined || working)
     ? Math.max(0, Math.round((working ? now : (last ?? now)) - first))
     : null;
-  // Time is shown only while the stretch is still working; once it ends the summary alone stays.
-  const elapsed = working && seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
+  // Keep the elapsed duration visible after the stretch finishes so users can judge step cost.
+  const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
   // A finished stretch leads with what it did; a running one says what it is doing now.
   // A stretch with nothing to count still says it is done.
   const summary = working ? "" : groupSummary(tools, t);
@@ -516,10 +517,11 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
         onClick={handleToggle}
         className={cn(
           "group flex w-full min-w-0 flex-col rounded-lg px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground",
-          open && "sticky top-0 z-10 border-b border-border/50 bg-background",
+          open && "sticky top-0 z-(--z-raised) border-b border-border/50 bg-background",
         )}
       >
         <span className="flex h-7 min-w-0 w-full items-center gap-1.5">
+          {working ? <style>{TEXT_SHIMMER_KEYFRAMES}</style> : null}
           <span className="grid size-3.5 shrink-0 place-items-center">
             {working
               ? <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -531,7 +533,14 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
                     ? <Ban className="size-3" aria-hidden="true" />
                     : <Check className="size-3" aria-hidden="true" />}
           </span>
-          <span data-line data-testid={!working ? "group-summary" : undefined} className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && "animate-pulse motion-reduce:animate-none")}>{baseLabel}</span>
+          <span
+            data-line
+            data-testid={!working ? "group-summary" : undefined}
+            className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && TEXT_SHIMMER_CLASS_NAME)}
+            style={working ? textShimmerStyle(2.2) : undefined}
+          >
+            {baseLabel}
+          </span>
           <RowTriangle open={open} />
           {/* The triangle and what follows both belong to the name: nothing of a step sits at the far end. */}
           {elapsed !== null ? (
@@ -563,10 +572,11 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
 export function StatusLine({ text, busy = false }: { text: string; busy?: boolean }) {
   return (
     <div data-testid="thought-status" className="flex h-7 items-center gap-1.5 px-1 text-caption text-muted-foreground">
+      {busy ? <style>{TEXT_SHIMMER_KEYFRAMES}</style> : null}
       {busy
         ? <LoaderCircle className="size-3 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
         : <Sparkles className="size-3 shrink-0" aria-hidden="true" />}
-      <span className={cn("truncate", busy && "animate-pulse motion-reduce:animate-none")}>{text}</span>
+      <span className={cn("truncate", busy && TEXT_SHIMMER_CLASS_NAME)} style={busy ? textShimmerStyle(2.2) : undefined}>{text}</span>
     </div>
   );
 }
@@ -702,12 +712,12 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
           ) : null}
           {/* A computer batch names the application it will drive, so the grant is given for it. */}
           {item.app ? (
-            <span data-testid="approval-app" className="break-all font-mono text-[11px] text-muted-foreground">
+            <span data-testid="approval-app" className="break-all font-mono text-caption text-muted-foreground">
               {t("approvalApp", { name: item.app.name, path: item.app.path })}
             </span>
           ) : null}
           {capabilities.length > 0 ? (
-            <span data-testid="approval-impact" className="text-[11px] text-muted-foreground">
+            <span data-testid="approval-impact" className="text-caption text-muted-foreground">
               {t("approvalImpact", { list: capabilities.join(" · ") })}
             </span>
           ) : null}
@@ -722,7 +732,7 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
           {/* The card shows the command with the secrets taken out; what runs is the whole one,
               so the card says how much it left out rather than letting it pass as the command. */}
           {item.redacted ? (
-            <span data-testid="approval-redacted" className="text-[11px] text-muted-foreground">
+            <span data-testid="approval-redacted" className="text-caption text-muted-foreground">
               {t("approvalRedacted", { count: item.redacted })}
             </span>
           ) : null}
@@ -737,18 +747,18 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
             <div key={at} className="grid gap-1">
               {block.before !== undefined ? (
                 <div className="grid gap-1">
-                  <span className="text-[11px] text-muted-foreground">{t("approvalPreviewBefore")}</span>
+                  <span className="text-caption text-muted-foreground">{t("approvalPreviewBefore")}</span>
                   <ToolApprovalCode code={block.before} language="text" />
                 </div>
               ) : null}
               <div className="grid gap-1">
-                <span className="text-[11px] text-muted-foreground">{t("approvalPreviewAfter")}</span>
+                <span className="text-caption text-muted-foreground">{t("approvalPreviewAfter")}</span>
                 <ToolApprovalCode code={block.after} language="text" />
               </div>
             </div>
           ))}
           {item.preview.truncated ? (
-            <div className="text-[11px] text-muted-foreground">{t("approvalPreviewTruncated")}</div>
+            <div className="text-caption text-muted-foreground">{t("approvalPreviewTruncated")}</div>
           ) : null}
         </div>
       ) : undefined}

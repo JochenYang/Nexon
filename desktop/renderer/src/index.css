@@ -100,11 +100,11 @@
     --color-paper-hi: var(--paper-hi);
     --color-ink: var(--ink);
     --color-highlighter: #ffe24a;
-    --color-pen-pink: #e6336d;
-    --color-pen-blue: #2563eb;
-    --color-pen-orange: #d4560a;
-    --color-pen-purple: #7c3aed;
-    --color-pen-green: #0b8f47;
+    --color-pen-pink: var(--pen-pink);
+    --color-pen-blue: var(--pen-blue);
+    --color-pen-orange: var(--pen-orange);
+    --color-pen-purple: var(--pen-purple);
+    --color-pen-green: var(--pen-green);
     --font-serif: "Noto Serif SC", "Source Han Serif SC", Georgia, "Times New Roman", serif;
 
     /* —— design.md §2.3 Semantic 补充（工具类入口） —— */
@@ -223,6 +223,11 @@ textarea,
     --neon: #0b8f47;
     --success: #0b8f47;
     --warning: #d4560a;
+    --pen-pink: #e6336d;
+    --pen-blue: #2563eb;
+    --pen-orange: #d4560a;
+    --pen-purple: #7c3aed;
+    --pen-green: #0b8f47;
     --glass-bg: rgb(251 250 245 / 0.72);
     --glass-border: rgb(35 38 45 / 0.08);
     --glass-strong-bg: rgb(255 254 251 / 0.86);
@@ -327,6 +332,11 @@ textarea,
     --neon: #5ad68f;
     --success: #5ad68f;
     --warning: #ff9b5c;
+    --pen-pink: #ff6b9d;
+    --pen-blue: #6ea8ff;
+    --pen-orange: #ff9b5c;
+    --pen-purple: #b18cff;
+    --pen-green: #5ad68f;
     --glass-bg: rgb(22 24 28 / 0.66);
     --glass-border: rgb(245 242 232 / 0.08);
     --glass-strong-bg: rgb(29 32 37 / 0.82);
@@ -388,6 +398,11 @@ html[data-theme="frost"] {
     --neon: #2f6fed;
     --success: #2f9e6b;
     --warning: #c26a12;
+    --pen-pink: #c2418a;
+    --pen-blue: #2f6fed;
+    --pen-orange: #c26a12;
+    --pen-purple: #6d5bd0;
+    --pen-green: #2f9e6b;
     --glass-bg: rgb(247 249 252 / 0.72);
     --glass-border: rgb(30 38 50 / 0.08);
     --glass-strong-bg: rgb(255 255 255 / 0.86);
@@ -442,6 +457,11 @@ html.dark[data-theme="frost"] {
     --neon: #5ad6c0;
     --success: #5ad6b0;
     --warning: #ffb26b;
+    --pen-pink: #ff8fb8;
+    --pen-blue: #7ab8ff;
+    --pen-orange: #ffb26b;
+    --pen-purple: #b49bff;
+    --pen-green: #5ad6b0;
     --glass-bg: rgb(15 21 29 / 0.66);
     --glass-border: rgb(233 240 248 / 0.08);
     --glass-strong-bg: rgb(21 29 39 / 0.82);
@@ -496,6 +516,11 @@ html[data-theme="moss"] {
     --neon: #2f7d4f;
     --success: #2f8f5b;
     --warning: #b26a18;
+    --pen-pink: #c43d6b;
+    --pen-blue: #3f6f8f;
+    --pen-orange: #b26a18;
+    --pen-purple: #9a4f7a;
+    --pen-green: #2f8f5b;
     --glass-bg: rgb(244 248 243 / 0.72);
     --glass-border: rgb(31 43 36 / 0.08);
     --glass-strong-bg: rgb(253 255 252 / 0.86);
@@ -550,6 +575,11 @@ html.dark[data-theme="moss"] {
     --neon: #8fd19f;
     --success: #6fd08c;
     --warning: #ffb26b;
+    --pen-pink: #ff9184;
+    --pen-blue: #7fc0e0;
+    --pen-orange: #ffb26b;
+    --pen-purple: #e09ac2;
+    --pen-green: #6fd08c;
     --glass-bg: rgb(16 23 17 / 0.66);
     --glass-border: rgb(233 242 231 / 0.08);
     --glass-strong-bg: rgb(22 32 23 / 0.82);
@@ -604,6 +634,11 @@ html[data-theme="dusk"] {
     --neon: #8b5cf6;
     --success: #2f9a70;
     --warning: #b26a18;
+    --pen-pink: #c05a8f;
+    --pen-blue: #5b7ad0;
+    --pen-orange: #b26a18;
+    --pen-purple: #8b5cf6;
+    --pen-green: #2f9a70;
     --glass-bg: rgb(250 247 251 / 0.72);
     --glass-border: rgb(42 34 51 / 0.08);
     --glass-strong-bg: rgb(255 251 254 / 0.86);
@@ -658,6 +693,11 @@ html.dark[data-theme="dusk"] {
     --neon: #c4a4f5;
     --success: #7bd6a0;
     --warning: #ffb26b;
+    --pen-pink: #f08fb8;
+    --pen-blue: #8fb0ff;
+    --pen-orange: #ffb26b;
+    --pen-purple: #c4a4f5;
+    --pen-green: #7bd6a0;
     --glass-bg: rgb(21 17 28 / 0.66);
     --glass-border: rgb(242 234 247 / 0.08);
     --glass-strong-bg: rgb(28 23 38 / 0.82);

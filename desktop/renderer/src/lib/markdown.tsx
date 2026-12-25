@@ -1,5 +1,6 @@
-import { isValidElement, type ReactNode } from "react";
+import { isValidElement, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Components } from "react-markdown";
+import { Check, Copy } from "lucide-react";
 import { CodeBlock } from "@/components/agents/code-block";
 import { codeLanguageOf } from "@/lib/patch";
 
@@ -8,6 +9,47 @@ export function markdownCodeText(children: unknown): string {
     ? children.map((part) => (typeof part === "string" ? part : "")).join("")
     : children;
   return String(flat ?? "").replace(/\n$/, "");
+}
+
+/**
+ * Language-less fenced block: keeps a single plain `<pre><code>` surface (no `TEXT` language
+ * label and no nested `<pre>`) while still offering a hover-revealed copy control.
+ */
+function PlainCodeBlock({ onCopy, children }: {
+  onCopy?: () => void | Promise<void>;
+  children: ReactNode;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+  const handleCopy = () => {
+    if (!onCopy) return;
+    void Promise.resolve(onCopy()).then(() => {
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    }).catch(() => undefined);
+  };
+  return (
+    <div className="group/plain-code relative my-1 w-full">
+      <pre className="scrollbar-visible w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 pr-9 font-mono text-caption">
+        {children}
+      </pre>
+      {onCopy ? (
+        <button
+          type="button"
+          data-testid="plain-code-copy"
+          aria-label={copied ? "Copied" : "Copy code"}
+          onClick={handleCopy}
+          className="absolute right-1.5 top-1.5 grid size-6 place-items-center rounded-md border border-border/70 bg-background/85 text-tertiary opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/plain-code:opacity-100"
+        >
+          {copied ? <Check className="size-3.5 text-pen-green" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+        </button>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -46,16 +88,17 @@ export function createMarkdownComponents(opts: {
           // A language-less block element produced by `code` override: keep a real <pre> surface
           // instead of nesting <pre> inside <pre> or forcing CodeBlock language="text".
           return block(
-            <pre className="scrollbar-visible my-1 w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">
+            <PlainCodeBlock onCopy={copyHandler(text)}>
               <code>{text}</code>
-            </pre>,
+            </PlainCodeBlock>,
           );
         }
       }
+      const fallbackText = markdownCodeText(children);
       return (
-        <pre className="scrollbar-visible w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">
+        <PlainCodeBlock onCopy={copyHandler(fallbackText)}>
           {children}
-        </pre>
+        </PlainCodeBlock>
       );
     },
     code: ({ className, children }) => {
