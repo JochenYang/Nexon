@@ -7,6 +7,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-25
+
 ### 中文
 
 #### Added
@@ -27,6 +29,7 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
   - `TurnFooter` 诊断胶囊的 `!N` 前缀变化角标补充 Tooltip 说明；
   - `--color-pen-*` 绑定主题变量，在 `.dark` 与 `frost` / `moss` / `dusk` 配色板中校准对比度；修复未定义的 `text-body-s`、`text-quaternary`、`text-pen-amber`，统一 diff 增删色为 `text-pen-green` / `text-pen-pink`，清理 14 处档外 `text-[11px]` 至 `text-caption`，`StepGroup` 吸顶层改用 `z-(--z-raised)`。
 - 单色 `currentColor` 供应商 SVG 图标（`oMLX`、`Strata`、`Magnitude`）支持 `invertDark` 在暗色主题下反色显示；`TeleAI` 图标由超大外部 SVG 转为透明底 128×128 PNG（避免被静态服务按 `application/octet-stream` 附件返回导致破图），并补齐「全部 `logoKey` 已注册、本机预设均为回环地址、供应商 SVG 小于 4 KB」测试断言。
+- 修复 `code_only` 工具面下系统提示词仍按直接调用口吻指引 `fetch`/`websearch`/`read`/`computer`/`memory` 等工具、导致模型直接调用被拒并浪费一轮的问题：主工具指引、助手提示、记忆块、`tool_search` 描述与按需加载说明统一改为经 `code` 程序 `await tools.<name>(...)` 调用；`code_only` 内层工具上限优先保留 read/grep/find/write/edit/bash/computer/fetch/websearch/memory，避免被大量 MCP 工具挤出。
 
 ### English
 
@@ -48,6 +51,7 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
   - The `!N` prefix-divergence badge in `TurnFooter` now shows a descriptive Tooltip;
   - `--color-pen-*` now maps to theme-aware variables calibrated across `.dark`, `frost`, `moss` and `dusk`; fixed undefined `text-body-s`, `text-quaternary` and `text-pen-amber`, unified diff hues on `text-pen-green` / `text-pen-pink`, replaced 14 `text-[11px]` instances with `text-caption`, and switched sticky `StepGroup` headers to `z-(--z-raised)`.
 - Monochrome `currentColor` provider SVGs (`oMLX`, `Strata`, `Magnitude`) now invert in dark theme (`invertDark`), `TeleAI` switched from an oversized external SVG to a transparent 128×128 PNG (avoiding `application/octet-stream` attachment serving), and tests now assert that every template `logoKey` is registered, local presets use loopback endpoints, and provider SVGs stay under 4 KB for Vite inlining.
+- Fixed `code_only` sessions whose system prompt still described `fetch`/`websearch`/`read`/`computer`/`memory` as direct tools (so the model made direct calls that were refused and wasted a round): the main tool guidance, assistant section, memory block, `tool_search` description and on-demand note now route them through `code` as `await tools.<name>(...)`; the `code_only` inner tool limit now keeps read/grep/find/write/edit/bash/computer/fetch/websearch/memory ahead of large MCP tool sets.
 
 ## [2.1.0] - 2026-12-25
 
@@ -677,7 +681,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/JochenYang/Nexon/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/JochenYang/Nexon/compare/v2.0.3...v2.1.0
 [2.0.3]: https://github.com/JochenYang/Nexon/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/JochenYang/Nexon/compare/v2.0.1...v2.0.2
