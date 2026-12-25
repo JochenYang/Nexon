@@ -7,6 +7,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-25
+
 ### 中文
 
 #### Added
@@ -21,6 +23,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - 电脑控制运行时，覆盖层会在目标窗口四周画出带呼吸动画的边框（左上角有 `Nexon` 标），暂停等待确认时变灰、被接管时变琥珀色，每个批次结束即隐藏（HUD 在模型思考期间保留），回合结束一起消失；覆盖层窗口跨所有显示器、HUD 固定居中在主屏，目标矩形经系统 DPI 换算到覆盖层自身坐标。已知限制：单窗口跨不同缩放显示器时按窗口 DPI 排版可能错位（需按屏拆窗口），helper 仍以主屏坐标截图与输入，副屏动作尚未支持（本机单屏 100%，多屏实机未验证）。
 - 定时任务的目标可以是保存的脚本：在设置 → 定时任务的「保存的脚本」填相对路径（需在已信任项目的 `.nexon/scripts` 或 `~/.nexon/scripts` 下并已加入 `scripts.allowlist.json`），到点直接运行该脚本而不再提示模型；脚本与提示词二选一，脚本任务保存时不保留提示词；运行时沿用 `code` 工具的权限门、sha256 校验、输出截断与超时，停止或 watchdog 会中止脚本。
 - 设置 → 工具 → 工具加载与输出新增「工具调用方式」（`tool_surface`）：默认「标准」直接声明全部工具；「仅 code 程序」顶层只声明 `code` 与交互控制工具（提问、计划卡、步骤、目标、子代理/团队等），其余工具在 `code` 程序中以 `tools.<name>` 调用，直接调用会被拒绝并提示改走 `code`；`tools:sdk` 收紧为每个工具一行说明 + 一条签名，并在 `tool_search` 加载工具后刷新。
+- 审批卡显示动作、对象与影响，并提供「允许一次 / 本会话内允许 / 始终允许 / 拒绝」；本会话与常驻授权按操作参数与内容指纹绑定、仅在工具成功后写入，可在设置 → 工具中查看和撤销；「允许一次」只回答当次调用；批准计划不会生成工具授权。
+- 未信任文件夹里请求切换权限模式时改为记录请求并提示将在信任后生效；预览壳新增刷新、复制路径、全屏、Ask Nexon 预填与历史前进/后退，下载和外部打开按文件类型门控，HTML/SVG 截断提示，HTML 预览拦截链接与表单导航，PDF/媒体 inline 响应补齐权限与来源头。
 
 #### Fixed
 - 窗口在页面首帧之前画出的背景色改为跟随已保存的主题，只有主题设为「跟随系统」时才跟随系统；此前一律按系统深浅色取值，浅色主题在深色模式的机器上启动会先闪一下深色。
@@ -41,6 +45,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - While computer control runs, the overlay draws a breathing border around the target window (a small `Nexon` badge at its top-left), grey while paused for an approval and amber on takeover; the border hides at each batch end while the HUD stays for the model's thinking, and both hide when the turn ends. The overlay window spans every display, the HUD stays centred on the primary display, and the target rectangle is converted to the overlay's own coordinates through the system DPI mapping. Known limits: one window spanning displays with different scale factors lays out DOM pixels at the window's DPI, so a target on a differently scaled display can misalign (per-display windows would fix it), and the helper still captures and injects in the primary display's coordinate space, so secondary-display actions are not yet supported (this machine has one display at 100%; multi-display layouts are covered by unit tests only).
 - A scheduled task may target a saved script instead of a prompt: set a relative path in Settings → Scheduled tasks ("Saved script"), under a trusted project's `.nexon/scripts` or `~/.nexon/scripts` and listed in `scripts.allowlist.json`, and the job runs that script instead of prompting the model. A schedule has one target (saving a script stores no prompt). The run uses the `code` tool's permission gate, sha256 check, output cut and timeout, and stopping the run or the watchdog aborts the script.
 - Settings → Tools → Tool loading and output now has a "Tool calling surface" choice (`tool_surface`): the default "Standard" declares every tool directly; "Code only" declares `code` and the interactive control tools (ask, plan card, steps, goal, sub-agents/teams and so on) at top level and calls every other tool inside a `code` program as `tools.<name>`, refusing direct calls with that instruction. The `tools:sdk` block is compact (one-line description and one signature per tool) and refreshes after `tool_search` loads a tool.
+- Approval cards show the action, target and impact and offer "Allow once / Allow for this session / Always allow / Deny"; session and standing grants are bound to the operation's arguments and a content fingerprint, are written only after the tool succeeds, and can be listed or revoked in Settings → Tools; "Allow once" answers one call only; approving a plan creates no tool grant.
+- A mode change requested in an untrusted folder is recorded and explained as applying after trust; the preview shell adds refresh, copy path, full screen, Ask Nexon prefilling and back/forward history, gates download and external open by file type, shows truncation for cut HTML/SVG pages, blocks link and form navigation in HTML previews, and adds permission and referrer headers to PDF/media inline responses.
 
 #### Fixed
 - The colour a window paints before its page's first frame now follows the saved theme and follows the system only when the theme does ("system"); it used to follow the system unconditionally, so a light theme flashed dark at start on a machine set to dark mode.
@@ -629,7 +635,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.0.3...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/JochenYang/Nexon/compare/v2.0.3...v2.1.0
 [2.0.3]: https://github.com/JochenYang/Nexon/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/JochenYang/Nexon/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/JochenYang/Nexon/compare/v2.0.0...v2.0.1
