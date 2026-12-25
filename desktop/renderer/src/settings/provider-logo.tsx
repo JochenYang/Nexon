@@ -17,6 +17,7 @@ import agnes from "@/assets/provider-icons/model-provider-agnes.png";
 import alibabaModelStudio from "@/assets/provider-icons/model-provider-alibaba-cloud.png";
 import anthropic from "@/assets/provider-icons/model-provider-anthropic.png";
 import baidu from "@/assets/provider-icons/model-provider-baidu.ico";
+import bedrock from "@/assets/provider-icons/model-provider-bedrock.svg";
 import bigmodel from "@/assets/provider-icons/logo-bigmodel.svg";
 import cerebras from "@/assets/provider-icons/model-provider-cerebras.png";
 import commandCode from "@/assets/provider-icons/model-provider-command-code.ico";
@@ -24,19 +25,25 @@ import deepseek from "@/assets/provider-icons/model-provider-deepseek.png";
 import fireworks from "@/assets/provider-icons/model-provider-fireworks.svg";
 import gemini from "@/assets/provider-icons/model-provider-gemini.png";
 import githubCopilot from "@/assets/provider-icons/model-provider-github-copilot.ico";
+import gpustack from "@/assets/provider-icons/model-provider-gpustack.png";
 import groq from "@/assets/provider-icons/model-provider-groq.svg";
 import hinoki from "@/assets/provider-icons/model-provider-hinoki.ico";
+import huaweicloud from "@/assets/provider-icons/model-provider-huaweicloud.svg";
 import iflytek from "@/assets/provider-icons/model-provider-iflytek.ico";
 import litellm from "@/assets/provider-icons/model-provider-litellm.png";
 import llamacpp from "@/assets/provider-icons/model-provider-llamacpp.png";
 import lmstudio from "@/assets/provider-icons/model-provider-lmstudio.ico";
 import longcat from "@/assets/provider-icons/model-provider-longcat.svg";
+import magnitude from "@/assets/provider-icons/model-provider-magnitude.svg";
 import magpie from "@/assets/provider-icons/model-provider-magpie.png";
+import meta from "@/assets/provider-icons/model-provider-meta.svg";
 import minimax from "@/assets/provider-icons/model-provider-minimax.png";
 import mistral from "@/assets/provider-icons/model-provider-mistral.ico";
+import mlxServe from "@/assets/provider-icons/model-provider-mlx-serve.png";
 import moonshotKimi from "@/assets/provider-icons/model-provider-moonshot-kimi.png";
 import nous from "@/assets/provider-icons/model-provider-nous.png";
 import ollama from "@/assets/provider-icons/model-provider-ollama.png";
+import omlx from "@/assets/provider-icons/model-provider-omlx.svg";
 import openDesign from "@/assets/provider-icons/model-provider-open-design.png";
 import openai from "@/assets/provider-icons/model-provider-openai.png";
 import opencodeDark from "@/assets/provider-icons/model-provider-opencode-dark.svg";
@@ -45,8 +52,11 @@ import openhubs from "@/assets/provider-icons/model-provider-openhubs.ico";
 import openrouterDark from "@/assets/provider-icons/model-provider-openrouter-dark.svg";
 import openrouterLight from "@/assets/provider-icons/model-provider-openrouter-light.svg";
 import perplexity from "@/assets/provider-icons/model-provider-perplexity.ico";
+import qwen from "@/assets/provider-icons/model-provider-qwen.svg";
 import siliconflow from "@/assets/provider-icons/model-provider-siliconflow.png";
 import stepfun from "@/assets/provider-icons/model-provider-stepfun.png";
+import strata from "@/assets/provider-icons/model-provider-strata.svg";
+import teleai from "@/assets/provider-icons/model-provider-teleai.png";
 import tencentCloud from "@/assets/provider-icons/model-provider-tencent-cloud.png";
 import together from "@/assets/provider-icons/model-provider-together.png";
 import tokenrhythm from "@/assets/provider-icons/model-provider-tokenrhythm.png";
@@ -62,6 +72,8 @@ interface ProviderLogoAsset {
   light: string;
   /** Shown instead of `light` in the dark theme. */
   dark?: string;
+  /** Invert a monochrome `currentColor` SVG in dark theme (since `<img>` renders it black). */
+  invertDark?: boolean;
 }
 
 const ASSETS: Record<string, ProviderLogoAsset> = {
@@ -69,6 +81,7 @@ const ASSETS: Record<string, ProviderLogoAsset> = {
   "alibaba-model-studio": { light: alibabaModelStudio },
   anthropic: { light: anthropic },
   baidu: { light: baidu },
+  bedrock: { light: bedrock },
   bigmodel: { light: bigmodel },
   cerebras: { light: cerebras },
   "command-code": { light: commandCode },
@@ -76,27 +89,36 @@ const ASSETS: Record<string, ProviderLogoAsset> = {
   fireworks: { light: fireworks },
   gemini: { light: gemini },
   "github-copilot": { light: githubCopilot },
+  gpustack: { light: gpustack },
   groq: { light: groq },
   hinoki: { light: hinoki },
+  huaweicloud: { light: huaweicloud },
   iflytek: { light: iflytek },
   litellm: { light: litellm },
   llamacpp: { light: llamacpp },
   lmstudio: { light: lmstudio },
   longcat: { light: longcat },
+  magnitude: { light: magnitude, invertDark: true },
   magpie: { light: magpie },
+  meta: { light: meta },
   minimax: { light: minimax },
   mistral: { light: mistral },
+  "mlx-serve": { light: mlxServe },
   "moonshot-kimi": { light: moonshotKimi },
   nous: { light: nous },
   ollama: { light: ollama },
+  omlx: { light: omlx, invertDark: true },
   "open-design": { light: openDesign },
   openai: { light: openai },
   opencode: { light: opencodeLight, dark: opencodeDark },
   openhubs: { light: openhubs },
   openrouter: { light: openrouterLight, dark: openrouterDark },
   perplexity: { light: perplexity },
+  qwen: { light: qwen },
   siliconflow: { light: siliconflow },
   stepfun: { light: stepfun },
+  strata: { light: strata, invertDark: true },
+  teleai: { light: teleai },
   "tencent-cloud": { light: tencentCloud },
   together: { light: together },
   tokenrhythm: { light: tokenrhythm },
@@ -170,7 +192,12 @@ export function ProviderLogo({
   const box = cn("size-6 shrink-0 rounded-md object-contain", className);
   return (
     <>
-      <img src={asset.light} alt="" aria-hidden="true" className={cn(box, asset.dark && "dark:hidden")} />
+      <img
+        src={asset.light}
+        alt=""
+        aria-hidden="true"
+        className={cn(box, asset.dark && "dark:hidden", asset.invertDark && "dark:invert")}
+      />
       {asset.dark ? <img src={asset.dark} alt="" aria-hidden="true" className={cn(box, "hidden dark:block")} /> : null}
     </>
   );

@@ -999,9 +999,15 @@ const TEMPLATE_IDS_IN_SOURCE_ORDER = [
   "longcat",
   "vercel-ai-gateway",
   "ollama-cloud",
+  "ollama",
   "litellm",
   "lmstudio",
+  "omlx",
+  "gpustack",
+  "mlx-serve",
   "llamacpp",
+  "strata",
+  "magnitude",
   "vllm",
   "iflytek-maas",
   "openhubs",
@@ -1011,6 +1017,16 @@ const TEMPLATE_IDS_IN_SOURCE_ORDER = [
   "command-code",
   "tokenrhythm",
   "magpie",
+  "meta",
+  "teleai",
+  "huaweicloud-token-plan",
+  "huaweicloud-api",
+  "qwen-token-plan",
+  "qwencloud",
+  "qwencloud-token-plan",
+  "bedrock",
+  "bedrock-mantle",
+  "nous-portal",
   "openrouter-oauth",
   "minimax-oauth-cn",
   "minimax-oauth-global",
@@ -1025,7 +1041,7 @@ const TEMPLATE_IDS_IN_SOURCE_ORDER = [
 const KEY_LIKE_VALUE = /(?:^|[^a-z0-9])sk-[a-z0-9_-]{16,}/i;
 
 test("provider templates mirror the built-in catalogue without credentials", () => {
-  assert.equal(PROVIDER_TEMPLATES.length, 70);
+  assert.equal(PROVIDER_TEMPLATES.length, 86);
   assert.deepEqual(PROVIDER_TEMPLATES.map((template) => template.id), TEMPLATE_IDS_IN_SOURCE_ORDER);
 
   const ids = new Set<string>();
@@ -1091,7 +1107,7 @@ test("provider templates mirror the built-in catalogue without credentials", () 
     }
   }
 
-  assert.equal(PROVIDER_TEMPLATES.length, 70);
+  assert.equal(PROVIDER_TEMPLATES.length, 86);
 });
 
 test("provider templates keep the catalogue's values for known entries", () => {
@@ -1107,9 +1123,47 @@ test("provider templates keep the catalogue's values for known entries", () => {
   assert.equal(openrouter?.logoKey, "openrouter");
   assert.equal(openrouter?.models?.length, 70);
 
-  // Coding-Plan templates are the only ones carrying a note.
+  // Only Coding-Plan and regional-API-key templates carry a note.
   const withNote = PROVIDER_TEMPLATES.filter((template) => template.note !== undefined).map((t) => t.id);
-  assert.deepEqual(withNote, ["zai-api", "bigmodel-api", "google-ai-ultra"]);
+  assert.deepEqual(withNote, ["zai-api", "bigmodel-api", "google-ai-ultra", "bedrock", "bedrock-mantle"]);
+});
+
+test("every provider template logoKey is registered and local runtimes use loopback endpoints", () => {
+  const logoSource = fs.readFileSync(
+    new URL("../desktop/renderer/src/settings/provider-logo.tsx", import.meta.url),
+    "utf8",
+  );
+  const assetsMatch = logoSource.match(/const ASSETS:[^=]+=\s*\{([\s\S]*?)\n\};/);
+  assert.ok(assetsMatch, "ASSETS map present in provider-logo.tsx");
+  const registeredKeys = new Set<string>();
+  for (const match of assetsMatch[1].matchAll(/^\s*(?:"([^"]+)"|([a-z0-9-]+))\s*:/gm)) {
+    registeredKeys.add(match[1] ?? match[2]);
+  }
+  for (const template of PROVIDER_TEMPLATES) {
+    assert.ok(registeredKeys.has(template.logoKey), `${template.id}: logoKey "${template.logoKey}" missing from ASSETS`);
+  }
+
+  for (const id of ["ollama", "lmstudio", "omlx", "gpustack", "mlx-serve", "llamacpp", "strata", "magnitude", "litellm", "vllm", "magpie"]) {
+    const template = PROVIDER_TEMPLATES.find((row) => row.id === id);
+    assert.ok(template, `${id}: present`);
+    assert.match(template.apiBase, /^http:\/\/127\.0\.0\.1:\d+\//, `${id}: loopback apiBase`);
+  }
+  const ollamaCloud = PROVIDER_TEMPLATES.find((row) => row.id === "ollama-cloud");
+  assert.equal(ollamaCloud?.apiBase, "https://ollama.com/v1");
+
+  // Monochrome currentColor SVGs must invert in dark theme so they remain visible inside <img>.
+  for (const key of ["omlx", "strata", "magnitude"]) {
+    assert.match(assetsMatch[1], new RegExp(`${key}:\\s*\\{[^}]*invertDark:\\s*true`), `${key}: invertDark enabled`);
+  }
+
+  // The HTTP server forces .svg assets to application/octet-stream attachments; every provider SVG
+  // must stay small enough for Vite to inline as a data URI (< 4096 bytes) so <img> renders it.
+  const iconsDir = new URL("../desktop/renderer/src/assets/provider-icons/", import.meta.url);
+  for (const entry of fs.readdirSync(iconsDir)) {
+    if (!entry.endsWith(".svg")) continue;
+    const size = fs.statSync(new URL(entry, iconsDir)).size;
+    assert.ok(size < 4096, `${entry}: SVG is ${size} bytes (>= 4096 inline limit); rasterize to PNG`);
+  }
 });
 
 test("what the model thought is passed on as it arrives, and never becomes part of the reply", async () => {

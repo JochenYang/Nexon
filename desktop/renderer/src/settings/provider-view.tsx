@@ -377,11 +377,17 @@ export function ProviderView({
   );
 }
 
+/** Whether a preset points to a self-hosted server running on this machine. */
+function isLocalPreset(preset: ProviderPresetView): boolean {
+  return /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(preset.apiBase);
+}
+
 /**
- * The presets to add from, as one list behind a search: Nexon has no providers of its own, so
- * nothing in the catalogue ranks above the rest. The custom profile is the first card.
+ * The presets to add from, split between remote providers and self-hosted local servers behind a
+ * search: Nexon has no providers of its own, so nothing in the catalogue ranks above the rest.
+ * The custom profile is the first card.
  */
-type ProviderCatalogTab = "all" | "account" | "apiKey";
+type ProviderCatalogTab = "all" | "account" | "apiKey" | "local";
 
 function ProviderCatalog({ presets, onPick, onCustom }: {
   presets: ProviderPresetView[];
@@ -393,10 +399,23 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
   const [tab, setTab] = useState<ProviderCatalogTab>("all");
   /** Guards a second click while the first create request is still in flight, without dimming the list. */
   const picking = useRef(false);
+  const listRef = useRef<HTMLDivElement>(null);
   const query = needle.trim().toLowerCase();
-  const inTab = (preset: ProviderPresetView) =>
-    tab === "all" ? true : tab === "account" ? preset.auth === "oauth" : preset.auth !== "oauth";
+  useEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [tab, query]);
+  const inTab = (preset: ProviderPresetView) => {
+    const local = isLocalPreset(preset);
+    if (tab === "all") return true;
+    if (tab === "account") return preset.auth === "oauth";
+    if (tab === "local") return local;
+    return preset.auth !== "oauth" && !local;
+  };
   const shown = presets.filter((preset) => inTab(preset) && (!query || preset.keywords.includes(query)));
+  const remoteShown = shown.filter((preset) => !isLocalPreset(preset));
+  const localShown = shown.filter(isLocalPreset);
+  const showCustom = tab === "all" || tab === "apiKey";
+  const showSectionHeaders = tab === "all" && localShown.length > 0;
   const card = "h-auto w-full justify-start gap-3 rounded-lg px-3 py-3 text-left font-normal";
   const pick = async (preset: ProviderPresetView) => {
     if (picking.current) return;
@@ -407,6 +426,19 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
       picking.current = false;
     }
   };
+  const renderCard = (preset: ProviderPresetView) => (
+    <Button
+      key={preset.id}
+      variant="outline"
+      data-testid={`provider-preset-${preset.id}`}
+      onClick={() => void pick(preset)}
+      className={card}
+    >
+      <ProviderLogo logoKey={preset.logoKey} name={preset.name} />
+      <span className="min-w-0 flex-1 truncate text-caption">{preset.name}</span>
+      <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
+    </Button>
+  );
   return (
     <div className="space-y-3">
       <h3 className="text-subtitle font-medium text-foreground">{t("providersAdd")}</h3>
@@ -415,6 +447,7 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
           <TabsTrigger value="all" data-testid="provider-tab-all">{t("providersTabAll")}</TabsTrigger>
           <TabsTrigger value="account" data-testid="provider-tab-account">{t("providersTabAccount")}</TabsTrigger>
           <TabsTrigger value="apiKey" data-testid="provider-tab-api-key">{t("providersTabApiKey")}</TabsTrigger>
+          <TabsTrigger value="local" data-testid="provider-tab-local">{t("providersGroupLocal")}</TabsTrigger>
         </TabsList>
       </Tabs>
       <Input
@@ -426,33 +459,44 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
         leftIcon={<Search className="size-icon-xs" />}
         classNames={{ field: "h-7", input: "text-caption" }}
       />
-      <div className="grid gap-2 sm:grid-cols-2">
-        {tab !== "account" ? (
-          <Button variant="outline" data-testid="provider-preset-custom" onClick={onCustom} className={card}>
-            <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border text-tertiary">
-              <Plus className="size-icon-s" aria-hidden="true" />
-            </span>
-            <span className="min-w-0 flex-1 truncate text-body">{t("providersPresetCustom")}</span>
-            <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
-          </Button>
+      <div
+        ref={listRef}
+        data-testid="provider-preset-list"
+        className="scrollbar-visible max-h-[min(56vh,28rem)] space-y-3 overflow-y-auto p-0.5 pr-1.5"
+      >
+        {(showCustom || remoteShown.length > 0) ? (
+          <section className="space-y-2" data-testid="provider-group-vendors">
+            {showSectionHeaders ? (
+              <h4 className="text-caption font-medium text-tertiary">{t("providersGroupVendors")}</h4>
+            ) : null}
+            <div className="grid gap-2 sm:grid-cols-2">
+              {showCustom ? (
+                <Button variant="outline" data-testid="provider-preset-custom" onClick={onCustom} className={card}>
+                  <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border text-tertiary">
+                    <Plus className="size-icon-s" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-body">{t("providersPresetCustom")}</span>
+                  <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
+                </Button>
+              ) : null}
+              {remoteShown.map(renderCard)}
+            </div>
+          </section>
         ) : null}
-        {shown.map((preset) => (
-          <Button
-            key={preset.id}
-            variant="outline"
-            data-testid={`provider-preset-${preset.id}`}
-            onClick={() => void pick(preset)}
-            className={card}
-          >
-            <ProviderLogo logoKey={preset.logoKey} name={preset.name} />
-            <span className="min-w-0 flex-1 truncate text-caption">{preset.name}</span>
-            <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
-          </Button>
-        ))}
+        {localShown.length > 0 ? (
+          <section className={cn("space-y-2", showSectionHeaders && "pt-1")} data-testid="provider-group-local">
+            {showSectionHeaders ? (
+              <h4 className="text-caption font-medium text-tertiary">{t("providersGroupLocal")}</h4>
+            ) : null}
+            <div className="grid gap-2 sm:grid-cols-2">
+              {localShown.map(renderCard)}
+            </div>
+          </section>
+        ) : null}
+        {shown.length === 0 && (presets.length > 0 || tab !== "all") ? (
+          <p data-testid="provider-no-matches" className="text-caption text-tertiary">{t("providersNoMatches")}</p>
+        ) : null}
       </div>
-      {shown.length === 0 && (presets.length > 0 || tab !== "all") ? (
-        <p data-testid="provider-no-matches" className="text-caption text-tertiary">{t("providersNoMatches")}</p>
-      ) : null}
     </div>
   );
 }
