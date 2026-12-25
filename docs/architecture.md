@@ -880,9 +880,14 @@ its reason and omitted count, and the page shows it on the attachment, in the co
 or on the tool row.
 
 Per-request image limiting runs on a copy of the request: over the cap, oldest images are dropped
-until the request reaches half the cap (low-water hysteresis), each becomes a fixed text
-placeholder marked `history_image_dropped`, and earlier messages keep their bytes so the request
-prefix stays cache-stable. Before each model round the agent also applies that same low-water
+until the request reaches `imageLowWater(cap)` — a quarter of the cap, at least two pictures and
+never more than half — each becomes a fixed text placeholder marked `history_image_dropped`, and
+earlier messages keep their bytes so the request prefix stays cache-stable. A prune rewrites an
+old message and a provider's prefix cache ends at the first message that changed, so every prune
+re-bills everything after the oldest picture it dropped; the deeper mark is what makes prunes
+rarer (at the default cap of 12, once per ten new pictures instead of once per seven), where a
+higher cap would not, since each prune would then re-bill a longer stretch. Before each model
+round the agent also applies that same low-water
 prune to the transcript itself, so the hysteresis persists: the first over-cap boundary emits one
 `media_degraded` note (`images_per_request_exceeded`) with the omitted count, and later calls
 append new images normally without repeating the notice until the next boundary. The page keeps

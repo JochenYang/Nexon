@@ -60,7 +60,7 @@ import { executionArgsOf } from "./execution-plan.js";
 import { LoopDetectedError } from "./reply-loop-guard.js";
 import { isMalformedConversation, isOverflow, providerFailureCode } from "./provider.js";
 import {
-  DEFAULT_MEDIA_LIMITS, countRequestImages, imageUrlInfo, isInlineImageMime, latestPersonMessageIndex,
+  DEFAULT_MEDIA_LIMITS, countRequestImages, imageLowWater, imageUrlInfo, isInlineImageMime, latestPersonMessageIndex,
   mediaDegradedNotice, replaceOldestImages, resolveMediaLimits,
   type MediaDegradeReason, type MediaLimits,
 } from "./media.js";
@@ -2970,12 +2970,13 @@ export class Agent {
         : `${resultText}\n${mediaDegradedNotice(mediaReason, { name: meta.name, ...(meta.path ? { path: meta.path } : {}) })}`;
     }
     // Images stay in the transcript forever, so a long session that keeps reading them would
-    // grow the request body without bound. Prune older images down to half the per-request cap
-    // when approaching the byte budget; if a single frame or remaining frames still exceed it, withhold.
+    // grow the request body without bound. Prune older images down to the low-water mark of the
+    // per-request cap when approaching the byte budget; if a single frame or remaining frames
+    // still exceed it, withhold.
     let existing = this.transcriptImageBytes();
     const added = imageBytes(parts);
     if (existing + added > this.imageBudgetBytes) {
-      this.pruneOldTranscriptImages(Math.max(1, Math.floor(limits.maxImagesPerRequest / 2)));
+      this.pruneOldTranscriptImages(imageLowWater(limits.maxImagesPerRequest));
       existing = this.transcriptImageBytes();
     }
     if (existing + added > this.imageBudgetBytes) {
@@ -2995,9 +2996,10 @@ export class Agent {
 
   /**
    * Keep the model-visible transcript within `maxImagesPerRequest`. Over the cap, the oldest
-   * images become fixed placeholders until the transcript is back at half the cap (low-water), so
-   * consecutive model calls stay cache-stable and the page is told once per prune, not on every
-   * call. The pictures in the person's latest message are never dropped by this pass.
+   * images become fixed placeholders until the transcript is back at `imageLowWater` (a quarter
+   * of the cap, at least two), so consecutive model calls stay cache-stable and the page is told
+   * once per prune, not on every call. The pictures in the person's latest message are never
+   * dropped by this pass.
    */
   private enforceTranscriptImageLimit(): void {
     const limits = this.mediaLimits();
@@ -3011,7 +3013,7 @@ export class Agent {
       if (messageIndex === protectMessageIndex || !Array.isArray(message.content)) return;
       droppable += message.content.filter((part) => part.type === "image_url").length;
     });
-    const lowWater = Math.max(1, Math.floor(max / 2));
+    const lowWater = imageLowWater(max);
     const omit = Math.min(droppable, total - lowWater);
     if (omit <= 0) return;
     const replaced = replaceOldestImages(items, omit, "history_image_dropped", { protectMessageIndex });

@@ -61,7 +61,7 @@ export function modelAcceptsImages(inputs: readonly string[] | undefined): boole
 export interface MediaLimits {
   /** Largest single inline image, in decoded bytes. Larger images degrade to a path reference. */
   maxImageBytes: number;
-  /** Most images one request may carry. Over this, oldest images drop to half the cap. */
+  /** Most images one request may carry. Over this, the oldest images drop to `imageLowWater`. */
   maxImagesPerRequest: number;
   /** Byte budget for one serialized provider request body. Over this, history media is dropped. */
   maxRequestBodyBytes: number;
@@ -268,6 +268,25 @@ export interface ImageLimitResult {
   lowWater: number;
 }
 
+/** The share of the cap a prune leaves behind, and the least it leaves at all. */
+const IMAGE_LOW_WATER_RATIO = 0.25;
+const IMAGE_LOW_WATER_FLOOR = 2;
+
+/**
+ * Where a prune over `maxImagesPerRequest` lands: a quarter of the cap, at least two pictures, and
+ * never more than half of it. Dropping a picture rewrites an old message, and a provider's prefix
+ * cache ends at the first message that changed, so every prune re-bills everything after the
+ * oldest picture it dropped — about the span of the last `cap + 1` pictures, whatever is kept.
+ * What a deeper mark changes is how often that happens: at a cap of 12 it is once per ten new
+ * pictures instead of once per seven. The floor keeps the latest picture and the one before it
+ * for work that compares two states; the ceiling keeps a small cap from pruning on every new
+ * picture, which is what leaving half of it behind had prevented.
+ */
+export function imageLowWater(maxImagesPerRequest: number): number {
+  const quarter = Math.max(IMAGE_LOW_WATER_FLOOR, Math.floor(maxImagesPerRequest * IMAGE_LOW_WATER_RATIO));
+  return Math.max(1, Math.min(Math.floor(maxImagesPerRequest / 2), quarter));
+}
+
 /** The placeholder keeps the shape of the conversation: the model sees that a picture was here. */
 export function imagePlaceholderPart(
   reason: MediaDegradeReason = "history_image_dropped",
@@ -333,16 +352,16 @@ export function replaceOldestImages(
 
 /**
  * `messages` with only the newest pictures kept. Once a request exceeds `max`, the oldest are
- * dropped until the request is back at half the cap (a low-water mark), not merely at `max`:
- * without that hysteresis every new picture would trip the cap again and rewrite the request
- * prefix each turn, thrashing the provider's prompt cache. The newest pictures — what the turn is
- * working on — are kept in history order.
+ * dropped until the request is back at `imageLowWater(max)`, not merely at `max`: without that
+ * hysteresis every new picture would trip the cap again and rewrite the request prefix each turn,
+ * thrashing the provider's prompt cache. The newest pictures — what the turn is working on — are
+ * kept in history order.
  */
 export function limitRequestImages(messages: ChatMessage[], max: number): ImageLimitResult {
   if (!Number.isFinite(max) || max <= 0) return { messages, omitted: 0, lowWater: 0 };
   const count = imageParts(messages).length;
   if (count <= max) return { messages, omitted: 0, lowWater: max };
-  const lowWater = Math.max(1, Math.floor(max / 2));
+  const lowWater = imageLowWater(max);
   const omitted = Math.max(0, count - lowWater);
   const replaced = replaceOldestImages(messages, omitted, "history_image_dropped");
   return { messages: replaced.messages, omitted: replaced.omitted, lowWater };
@@ -413,7 +432,7 @@ export function prepareBoundedRequest<T>(
   let omittedForCount = 0;
   let lowWater = limits.maxImagesPerRequest;
   if (total > limits.maxImagesPerRequest) {
-    lowWater = Math.max(1, Math.floor(limits.maxImagesPerRequest / 2));
+    lowWater = imageLowWater(limits.maxImagesPerRequest);
     omittedForCount = Math.min(droppable, total - lowWater);
   }
   const buildAt = (omitted: number): { body: T; serialized: string; messages: ChatMessage[] } => {

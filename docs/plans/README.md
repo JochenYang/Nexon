@@ -62,6 +62,7 @@
 | [ptc-optimization.md](ptc-optimization.md) | Code mode（PTC）并发、状态与引导优化 | in-review |
 | [context-snapshot-cache.md](context-snapshot-cache.md) | 上下文快照与请求前缀缓存优化 | in-review |
 | [fold-cache-aware-and-artifact-readback.md](fold-cache-aware-and-artifact-readback.md) | 折叠缓存感知与折叠文件读回 | done |
+| [image-limit-low-water.md](image-limit-low-water.md) | 截图上限裁剪的缓存代价 | done |
 | [provider-page-fill.md](provider-page-fill.md) | 供应商管理页铺满右侧面板，模型编辑后只留已保存的标记 | in-review |
 | [react-beui-desktop.md](react-beui-desktop.md) | React + beUI 桌面端、六语言与权限模式 | done |
 | [reasoning-levels-from-provider.md](reasoning-levels-from-provider.md) | 推理等级与模型能力取自供应商自己的模型列表 | done |

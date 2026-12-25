@@ -11,6 +11,7 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 #### Changed
 - 台阶折叠改为按缓存代价触发，不再「每涨约 6.4 万 token 就折一次」：模型上下文窗口已知时，只有上下文到达压缩线的 80%、且这一趟能省下至少 1.6 万 token 或压缩线的 10%（取较大者）才折叠；窗口未知时保留 6.4 万 token 的增长台阶作为兜底。原因：每折叠一次都会改写旧消息，供应商的前缀缓存从被改写的那条消息起失效，下一次请求整段按未命中计费。实测一个上下文窗口 100 万的长会话：3 次折叠只让每次请求少了约 3.8 万 token，却带来约 56 万 token 的缓存未命中，而上下文离压缩线还很远。规划阶段只读不写，收益不够时历史保持逐字节不变。
+- 截图超过单次上限后的裁剪改为保留上限的四分之一（至少 2 张，且不超过原来的一半）：默认上限 12 张时，每 10 张新截图才裁一次（此前每 7 张），而每次裁剪都会让供应商的前缀缓存从被改写的位置起失效。本机四个会话里 11 次裁剪共造成约 120 万 token 的缓存未命中，每次只让上下文少 1.5k–4.3k token。上限本身不变，上限为 4 张及以下时的行为也不变。
 
 #### Fixed
 - 折叠后保存的工具输出现在能真正读回：`read` 与 `grep` 接受本会话 `artifacts/` 目录下的绝对路径（只读根，`write` / `edit` 不能写入，`..`、`~`、指向目录外的链接一律拒绝）；回执直接给出可照抄的 `read(path=…, offset, limit)` 与 `grep(pattern, path=…)` 调用，不再写模型无法调用的 HTTP 路由，路径统一用 `/` 分隔，贴进 JSON 字符串不会被当成转义符。
@@ -21,6 +22,7 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 #### Changed
 - Step-wise folding now triggers by what it costs the cache instead of once per ~64k tokens of growth. With a known context window a pass runs only when the context has reached 80% of the compaction threshold and the pass would take out at least the larger of 16k tokens and 10% of the threshold; with an unknown window the 64k growth step remains as the backstop. Reason: every pass rewrites old messages, the provider's prefix cache ends at the first message that changed, and the next request is billed whole again. Measured on one long conversation with a million-token window: three passes removed about 38k tokens from each later request, cost about 558k tokens of cache misses, and the context was nowhere near its compaction line. Planning only reads, so a pass that is not worth it leaves history byte-identical.
+- Pruning over the per-request picture cap now leaves a quarter of the cap (at least two pictures, and never more than the half it used to keep): at the default cap of 12 a prune happens once per ten new pictures instead of once per seven, and each prune rewrites old messages, which ends the provider's prefix cache at that point. Across four conversations on this machine, 11 prunes cost about 1.2M tokens of cache misses while removing only 1.5k–4.3k tokens each. The cap itself is unchanged, and so is the behaviour of caps of four or fewer.
 
 #### Fixed
 - A folded tool output can now be read back for real: `read` and `grep` accept an absolute path inside the session's own `artifacts/` folder (a read-only root that `write` and `edit` never gain; `..`, `~` and links leading outside are refused). The receipt gives calls the model can copy — `read(path=…, offset, limit)` and `grep(pattern, path=…)` — instead of an HTTP route it could not call, and the path uses `/` separators so pasting it into a JSON string starts no escape.
