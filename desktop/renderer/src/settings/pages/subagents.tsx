@@ -88,6 +88,26 @@ function readProfiles(value: unknown): Profile[] {
   return out;
 }
 
+/** One file in the person's agents folder that could not be used, as the service reports it. */
+interface DirProblem {
+  file: string;
+  problem: string;
+}
+
+/** The unusable folder files as the page can show them; another shape reads as none. */
+function readProblems(value: unknown): DirProblem[] {
+  if (!Array.isArray(value)) return [];
+  const out: DirProblem[] = [];
+  for (const row of value) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    const record = row as Record<string, unknown>;
+    const file = text(record.file).trim();
+    const problem = text(record.problem).trim();
+    if (file && problem) out.push({ file, problem });
+  }
+  return out;
+}
+
 function readBuiltins(value: unknown): Builtin[] {
   if (!Array.isArray(value)) return [];
   const out: Builtin[] = [];
@@ -117,9 +137,11 @@ function readOverrides(value: unknown): Overrides {
   return out;
 }
 
-export function SubagentsPage({ settings, change }: {
+export function SubagentsPage({ settings, change, reloadSettings }: {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
+  /** Re-reads the snapshot, so a file edited by hand in the agents folder shows up. */
+  reloadSettings?: () => Promise<void>;
 }) {
   const { t } = useSettingsStrings();
   const [providers, setProviders] = useState<ProviderRow[]>([]);
@@ -139,6 +161,7 @@ export function SubagentsPage({ settings, change }: {
   }, [providersReload]);
 
   const profiles = useMemo(() => readProfiles(settings.subagents), [settings.subagents]);
+  const problems = useMemo(() => readProblems(settings.subagent_problems), [settings.subagent_problems]);
   const builtins = useMemo(() => readBuiltins(settings.subagent_builtins), [settings.subagent_builtins]);
   const overrides = useMemo(() => readOverrides(settings.subagent_overrides), [settings.subagent_overrides]);
   /** The sub-agent being written; null while the list is only being read. */
@@ -146,6 +169,7 @@ export function SubagentsPage({ settings, change }: {
   /** The name the draft replaces; null when it is a new sub-agent. */
   const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [reloading, setReloading] = useState(false);
   /** The form's removal is armed. */
   const [armed, setArmed] = useState(false);
   useScrollRestore(draft !== null, "[data-testid=subagent-editor]");
@@ -290,7 +314,29 @@ export function SubagentsPage({ settings, change }: {
       ) : null}
       <Card
         title={t("cardSubagentInstalled")}
-        actions={<Button variant="secondary" size="sm" data-testid="subagent-add" onClick={openNew}>{t("subagentAdd")}</Button>}
+        actions={(
+          <div className="flex items-center gap-2">
+            {reloadSettings ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="subagent-reload"
+                disabled={draft !== null || reloading}
+                onClick={async () => {
+                  setReloading(true);
+                  try {
+                    await reloadSettings();
+                  } finally {
+                    setReloading(false);
+                  }
+                }}
+              >
+                {t("subagentReload")}
+              </Button>
+            ) : null}
+            <Button variant="secondary" size="sm" data-testid="subagent-add" onClick={openNew}>{t("subagentAdd")}</Button>
+          </div>
+        )}
       >
         {profiles.length === 0 && draft === null ? <Empty>{t("subagentNamedEmpty")}</Empty> : null}
         {profiles.map((profile) => (
@@ -319,6 +365,15 @@ export function SubagentsPage({ settings, change }: {
         ))}
         {draft !== null && editing === null ? editor("new") : null}
       </Card>
+
+      {problems.length ? (
+        <Card title={t("cardSubagentProblems")}>
+          {problems.map((problem) => (
+            <Row key={problem.file} label={<span className="font-mono">{problem.file}</span>} hint={problem.problem} />
+          ))}
+          <p className="px-4 py-3 text-caption text-tertiary" data-testid="subagent-problems-note">{t("subagentProblemsHint")}</p>
+        </Card>
+      ) : null}
 
       <Card title={t("cardSubagentBuiltIn")}>
         {builtins.map((builtin) => {

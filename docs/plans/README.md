@@ -53,7 +53,7 @@
 | [model-settings-redesign.md](model-settings-redesign.md) | 模型设置页重做、模型选择框改成弹出面板、供应商页三处缺陷 | active |
 | [next-features.md](next-features.md) | 下一批功能（内置工具 / 跨会话记忆 / 定时任务 / 子智能体界面） | done |
 | [plugin-marketplace.md](plugin-marketplace.md) | 插件市场：agents 字段、上游适配、更新检测与卡片页 | active |
-| [plugin-runtime.md](plugin-runtime.md) | 插件运行时演进草案（模板 → 隔离 RPC → 受控 UI） | draft |
+| [plugin-runtime.md](plugin-runtime.md) | 插件运行时演进草案（模板 → 隔离 RPC → 受控 UI） | in-review |
 | [provider-management.md](provider-management.md) | 供应商管理（对齐参考实现 models-advanced） | done |
 | [chatgpt-codex-login.md](chatgpt-codex-login.md) | ChatGPT（Codex）账号登录与首次添加无加载态 | done |
 | [provider-gemini.md](provider-gemini.md) | 供应商三分类与 Gemini 账号 / 原生协议 | done |
@@ -77,6 +77,7 @@
 | [settings-completeness.md](settings-completeness.md) | 设置功能完整度：补齐审查发现的缺口 | draft |
 | [settings-window.md](settings-window.md) | 设置窗口重做（对齐参考应用的侧栏页面 + 卡片行） | active |
 | [steering-queue.md](steering-queue.md) | 运行中插话与排队消息 | active |
+| [subagent-dir-loader.md](subagent-dir-loader.md) | 子智能体用户级目录加载器（~/.nexon/agents，设置页直写） | active |
 | [subagent-profiles.md](subagent-profiles.md) | 具名子代理（内置两个 + 自己添加的，每个有自己的模型、工具与说明） | active |
 | [subagent-status.md](subagent-status.md) | 子智能体的状态与过程 | active |
 | [terminal-and-agent-ui.md](terminal-and-agent-ui.md) | 系统终端 + beUI agents 组件接线 | done |

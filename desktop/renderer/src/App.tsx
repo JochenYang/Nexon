@@ -950,6 +950,15 @@ function Workbench({ settings, changeSetting, setSettings }: {
     if (reason && !quiet) showToast({ title: t("settingNotSaved"), description: reason, status: "error" });
     return reason;
   }, [changeSetting, showToast, t]);
+  /** Re-reads the whole snapshot: for pages whose state also lives in files the page can edit by hand. */
+  const reloadSettings = useCallback(async () => {
+    try {
+      const data = await api.settings();
+      setSettings({ ...data, ...data.values });
+    } catch {
+      // A failed re-read keeps what is shown; the next save or reopen reads again.
+    }
+  }, [setSettings]);
   const notifyRef = useRef<unknown>(settings.notify);
   const notifyTasksRef = useRef<unknown>(settings.notify_tasks);
   const notifySoundRef = useRef<unknown>(settings.notify_sound);
@@ -4743,6 +4752,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
           <SettingsWindow
             settings={settings}
             change={change}
+            reloadSettings={reloadSettings}
             restoreOverride={restoreSettingOverride}
             session={session}
             overview={overview}

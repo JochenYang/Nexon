@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { installPlugin, previewPlugin, type PluginPreview } from "../plugins.js";
+import { buildMcpNodeTemplate, buildMcpPythonTemplate, buildRuntimeNodeTemplate } from "../plugin-templates.js";
 import { pluginAgentsHook } from "../subagents.js";
 import { errorText, resolvePath } from "./paths.js";
 
@@ -26,18 +27,20 @@ export interface PluginToolOutcome {
   text: string;
 }
 
-const PLUGIN_ACTIONS = ["validate", "preview", "install"] as const;
+const PLUGIN_ACTIONS = ["scaffold", "validate", "preview", "install"] as const;
 type PluginAction = (typeof PLUGIN_ACTIONS)[number];
+const PLUGIN_TEMPLATES = ["mcp-node", "mcp-python", "runtime-node"] as const;
+type PluginTemplateKind = (typeof PLUGIN_TEMPLATES)[number];
 
 export const PLUGIN_TOOL = {
   type: "function",
   function: {
     name: "plugin",
     description:
-      "Validate, preview or install a Nexon plugin draft written inside the working folder. "
-      + "Write the draft files first (a folder with plugin.json, e.g. .nexon/plugin-drafts/<name>/), then call this tool: "
-      + "action \"validate\" checks the manifest and files; \"preview\" returns what it contributes and its contentDigest; "
-      + "action \"install\" with that digest installs it into ~/.nexon/plugins so it starts switched off (the user enables it in Settings → Extensions). "
+      "Scaffold, validate, preview or install a Nexon plugin draft inside the working folder. "
+      + "Use action \"scaffold\" (template: \"mcp-node\" | \"mcp-python\" | \"runtime-node\") to write starter files into a new draft folder; "
+      + "\"validate\" checks the manifest and files; \"preview\" returns what it contributes and its contentDigest; "
+      + "action \"install\" with that digest installs it into ~/.nexon/plugins so it starts switched off (the user enables it in Plugins → Installed). "
       + "Never write directly into ~/.nexon/plugins, and never enable a plugin silently.",
     parameters: {
       type: "object",
@@ -45,11 +48,20 @@ export const PLUGIN_TOOL = {
         action: {
           type: "string",
           enum: [...PLUGIN_ACTIONS],
-          description: "validate, preview, or install.",
+          description: "scaffold, validate, preview, or install.",
         },
         path: {
           type: "string",
-          description: "Folder containing plugin.json, relative to the working folder.",
+          description: "Folder containing (or to create) plugin.json, relative to the working folder.",
+        },
+        template: {
+          type: "string",
+          enum: [...PLUGIN_TEMPLATES],
+          description: "Starter template for scaffold (default: mcp-node).",
+        },
+        name: {
+          type: "string",
+          description: "Optional plugin name for scaffold (defaults to the target folder name).",
         },
         digest: {
           type: "string",
@@ -85,6 +97,13 @@ function formatPreview(preview: PluginPreview, detailed: boolean): string {
       lines.push(`[plugin] MCP ${name}: ${target}`);
     }
   }
+  if (manifest.runtime !== undefined) {
+    const perms = manifest.runtime.permissions ?? [];
+    lines.push(
+      `[plugin] runtime process: ${manifest.runtime.engine ?? "node"} ${manifest.runtime.entry}`
+      + `${perms.length > 0 ? ` (permissions: ${perms.join(", ")})` : " (no permissions)"}`,
+    );
+  }
   if (detailed) {
     for (const problem of preview.agentProblems) lines.push(`[plugin] skipped agent: ${problem}`);
     const files = preview.files.length > 40 ? `${preview.files.slice(0, 40).join(", ")}, …` : preview.files.join(", ");
@@ -101,7 +120,7 @@ export async function runPluginTool(rawArgs: unknown, options: PluginToolOptions
     : {};
   const action = typeof args.action === "string" ? args.action : "";
   if (!PLUGIN_ACTIONS.includes(action as PluginAction)) {
-    return { ok: false, text: '[plugin] action must be "validate", "preview" or "install".' };
+    return { ok: false, text: '[plugin] action must be "scaffold", "validate", "preview" or "install".' };
   }
   if (!options.workdir || options.workdir.trim() === "") {
     return { ok: false, text: "[plugin] the working directory is not configured." };
@@ -114,6 +133,39 @@ export async function runPluginTool(rawArgs: unknown, options: PluginToolOptions
     root = resolvePath(options.workdir, args.path, options.extraDirs ?? []).absolute;
   } catch (err) {
     return { ok: false, text: `[plugin] ${errorText(err)}` };
+  }
+  if (action === "scaffold") {
+    const kindRaw = typeof args.template === "string" && args.template.trim() !== ""
+      ? args.template.trim()
+      : "mcp-node";
+    if (!PLUGIN_TEMPLATES.includes(kindRaw as PluginTemplateKind)) {
+      return { ok: false, text: `[plugin] template must be one of ${PLUGIN_TEMPLATES.join(", ")}.` };
+    }
+    const kind = kindRaw as PluginTemplateKind;
+    const pluginName = typeof args.name === "string" && args.name.trim() !== ""
+      ? args.name.trim()
+      : path.basename(root);
+    try {
+      if (fs.existsSync(root) && fs.readdirSync(root).length > 0) {
+        return { ok: false, text: `[plugin] target draft folder is not empty: ${String(args.path)}` };
+      }
+      const files = kind === "mcp-python"
+        ? buildMcpPythonTemplate(pluginName)
+        : kind === "runtime-node"
+          ? buildRuntimeNodeTemplate(pluginName)
+          : buildMcpNodeTemplate(pluginName);
+      for (const file of files) {
+        const target = path.join(root, ...file.path.split("/"));
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, file.content, "utf8");
+      }
+      return {
+        ok: true,
+        text: `[plugin] scaffolded ${kind} draft "${pluginName}" at ${String(args.path)} (${files.map((f) => f.path).join(", ")}). Next: call action "validate" or "preview".`,
+      };
+    } catch (err) {
+      return { ok: false, text: `[plugin] ${errorText(err)}` };
+    }
   }
   try {
     if (!fs.statSync(root).isDirectory()) {

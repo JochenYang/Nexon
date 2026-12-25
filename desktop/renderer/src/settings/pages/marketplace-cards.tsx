@@ -63,8 +63,10 @@ export function PluginIcon({
     : size === "list"
       ? "size-10 rounded-[0.7rem] text-subtitle"
       : "size-6 rounded-md text-caption";
-  // Only a picture the catalogue gives by address is fetched, and only over https.
-  const source = icon !== undefined && /^https:\/\//i.test(icon) ? icon : null;
+  // Accept either the same-origin marketplace icon proxy or an https address.
+  const source = icon !== undefined && (/^https:\/\//i.test(icon) || icon.startsWith("/api/plugins/marketplace/icon?"))
+    ? icon
+    : null;
   if (source !== null && !failed) {
     return (
       <img
@@ -529,6 +531,9 @@ export function DetailBody({ preview, failure, labels, t }: {
     );
   }
   const servers = serverLines(preview.manifest);
+  const runtime = preview.manifest.runtime;
+  const runtimePerms = runtime?.permissions ?? [];
+  const addedPerms = preview.runtimePermissionDelta ?? [];
   return (
     <div className="space-y-3" data-testid="plugin-preview">
       <p className="text-caption text-muted-foreground">
@@ -562,6 +567,40 @@ export function DetailBody({ preview, failure, labels, t }: {
             {preview.contributes.hooks.map((file) => <li key={file} className={MONO_LINE}>{file}</li>)}
           </ul>
         </DetailList>
+      ) : null}
+      {runtime !== undefined ? (
+        <DetailList title={t("pluginsPreviewRuntimeRuns")} testId="plugin-preview-runtime-entry">
+          <p className={MONO_LINE}>{runtime.engine ?? "node"} {runtime.entry}</p>
+          {preview.runtimeAdded ? (
+            <p data-testid="plugin-preview-runtime-new" className="text-caption text-pen-orange">
+              {t("pluginsPreviewRuntimeNew")}
+            </p>
+          ) : null}
+        </DetailList>
+      ) : null}
+      {runtimePerms.length > 0 ? (
+        <DetailList title={t("pluginsPreviewRuntimePerms")} testId="plugin-preview-runtime-perms">
+          <ul className="flex flex-wrap gap-1">
+            {runtimePerms.map((perm) => (
+              <li
+                key={perm}
+                className={cn(
+                  "rounded border px-1.5 font-mono text-caption",
+                  addedPerms.includes(perm)
+                    ? "border-pen-orange/40 bg-pen-orange/10 text-pen-orange"
+                    : "border-border bg-muted text-tertiary",
+                )}
+              >
+                {perm}
+              </li>
+            ))}
+          </ul>
+        </DetailList>
+      ) : null}
+      {addedPerms.length > 0 ? (
+        <p data-testid="plugin-preview-runtime-delta" className="text-caption text-pen-orange">
+          {t("pluginsPreviewRuntimeAdded")} {addedPerms.join(", ")}
+        </p>
       ) : null}
       {preview.agentProblems.length > 0 ? (
         <DetailList title={labels.agentProblems} testId="plugin-preview-agent-problems">

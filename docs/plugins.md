@@ -1,16 +1,21 @@
 # Plugins
 
-A plugin packages the five extension points Nexon already has, so they can be installed, switched
-off and removed as one:
+A plugin packages the extension points Nexon has, so they can be installed, switched off and
+removed as one:
 
 - **MCP servers** — tools for the model.
 - **Skills** — instructions the model reads itself when a task matches them.
 - **Commands** — `/name` in the composer.
 - **Agents** — sub-agents the model can hand a task to.
 - **Hooks** — shell commands around lifecycle and tool events.
+- **Runtime** (optional) — a Node subprocess the plugin declares, for tools and lifecycle events
+  the other surfaces cannot express.
 
-A plugin introduces no new way to run code: the manifest declares those five things, and the only
-program in a plugin runs as an MCP server.
+Most plugins are declarative: the manifest names the parts above, and the only program they run
+is an MCP server. A plugin may additionally declare `capabilities: ["runtime"]` with a `runtime`
+entry; that runs the author's own Node script with the user's privileges (see
+[Subprocess plugin runtime](#subprocess-plugin-runtime-runtime-phase-2)), so install runtime
+plugins only from authors you trust.
 
 ## The manifest: `plugin.json`
 
@@ -41,12 +46,13 @@ It sits at the plugin's root and is the only required file.
 | `version` | yes | Shown in the list. |
 | `description` | no | One line, shown in the list and in the install preview. |
 | `interface` | no | Presentation metadata for the extensions page: `displayName`, `shortDescription`, `description`, `category`, `capabilities`, `defaultPrompt`, `composerIcon`, `logo`, `brandColor`, `developerName`. |
-| `capabilities` | no | Array of host surfaces this plugin uses (`mcp`, `skills`, `commands`, `hooks`, `agents`). Left out, every surface the host has is offered; a name the host lacks blocks the plugin and names it. |
-| `mcpServers` | no | An object: each key is a server name, each value has the shape of one server in `mcp.json` (below). |
+| `capabilities` | no | Array of host surfaces this plugin uses (`mcp`, `skills`, `commands`, `hooks`, `agents`, `runtime`). Left out, every surface the host has is offered; a name the host lacks blocks the plugin and names it. |
+| `mcpServers` | no | An object: each key is a server name, each value has the shape of one server in `mcp.json` (below). A stdio server without its own `cwd` starts in the plugin folder, so a relative program path such as `server.mjs` resolves there. |
 | `skills` | no | Array of folders that hold skills, relative to the plugin's root. |
 | `commands` | no | Array of folders that hold commands, relative to the plugin's root. |
 | `agents` | no | Array of folders that hold sub-agents, relative to the plugin's root. |
 | `hooks` | no | Array of hook files, relative to the plugin's root. |
+| `runtime` | no | A Node subprocess the host starts while the plugin is enabled: `entry` (relative path to a regular file inside the plugin), optional `engine: "node"`, `permissions`, `config`, `timeoutMs`. Requires `runtime` in `capabilities`. See [Subprocess plugin runtime](#subprocess-plugin-runtime-runtime-phase-2). |
 
 Fields the manifest does not define are ignored at runtime so newer manifests keep installing;
 `scripts/validate-plugin.mjs` reports them as warnings. Known fields with the wrong type, length or
@@ -109,7 +115,7 @@ One server's configuration:
 | `command` | Required for `stdio`: the program to start. |
 | `args` | Array of strings: the program's arguments. |
 | `env` | Object of strings. A value is either a literal or `$VAR`, read from Nexon's own environment; the variable must be set, or the server fails to start and says which one is missing. |
-| `cwd` | The server's working directory. |
+| `cwd` | The server's working directory. For a server declared by a plugin, a missing `cwd` defaults to the plugin folder so relative program paths such as `server.mjs` resolve there. |
 | `url` | Required for `http`: an `http` or `https` address. |
 | `headers` | Object of strings, sent with every request. |
 | `enabled` | Boolean, `true` when left out. |
@@ -341,8 +347,70 @@ adds its sub-agents to what the shell tool names; ask for one by name.
 | Agents | The built-ins and the installed sub-agents keep their names; between two plugins the first by plugin name wins. |
 | Hooks | All of them run and none replaces another; the order is the user's `hooks.json`, then plugins by name, then the project's `hooks.json`. |
 
-## Not in this version
+## Writing a tool plugin (MCP stdio templates)
 
-A plugin carries no tool runtime: to provide a tool, write an MCP server. In-process code
-extensions (a worker thread talking to the host through a narrow interface) are a separate piece of
-work.
+Custom tools ship as MCP servers (`stdio` or `http`). Ready-to-use starter generators live in
+`src/plugin-templates.ts`:
+
+- **Node ESM (zero dependencies)** — `buildMcpNodeTemplate(name)`: produces `plugin.json`,
+  `server.mjs` (newline-delimited JSON-RPC 2.0 over `node:readline`, handling `initialize`, `ping`,
+  `tools/list`, and `tools/call`), and `README.md`. Runs directly on Node ≥ 20 with no `npm install`.
+- **Python (FastMCP)** — `buildMcpPythonTemplate(name)`: produces `plugin.json`, `server.py`, and
+  `README.md`. Install `mcp` once (`pip install mcp`; in mainland China:
+  `pip install -i https://pypi.tuna.tsinghua.edu.cn/simple mcp`).
+
+If a plugin launches `npx`, `npm`, or `pnpm`, mainland China users can enable **Use npmmirror
+registry** in the Plugins page filter popover (`mcp_npm_registry: "npmmirror"`), which injects
+`npm_config_registry=https://registry.npmmirror.com` for user-level servers unless the server config
+or parent shell already sets one.
+
+## Subprocess plugin runtime (`runtime`, Phase 2)
+
+User-level plugins (`~/.nexon/plugins/<name>/`) may declare `capabilities: ["runtime"]` alongside
+a `runtime` manifest object:
+
+```json
+{
+  "name": "my-runtime-plugin",
+  "version": "0.1.0",
+  "capabilities": ["runtime"],
+  "runtime": {
+    "entry": "dist/index.mjs",
+    "engine": "node",
+    "permissions": ["tools:register", "events:read", "config:read"],
+    "config": { "greetingPrefix": "hello" },
+    "timeoutMs": 5000
+  }
+}
+```
+
+- **Isolation and trust**: `PluginRuntimeHost` (`src/plugin-runtime.ts`) spawns one Node subprocess
+  per enabled user-level plugin over line-delimited JSON-RPC 2.0 on stdio. This is a lifecycle and
+  API boundary, not an OS sandbox: plugin code runs with the user's privileges, so install runtime
+  plugins only from authors you trust. The child environment is built from a small allowlist
+  (`PATH`, temp, locale, `NEXON_PLUGIN_*`); host variables such as API keys, tokens, `NEXON_HOME`
+  and `NODE_OPTIONS` are never inherited. `runtime.entry` is rechecked with `insideRoot` +
+  `lstatSync().isFile()` before spawning, and a missing, symlinked or escaping entry blocks the
+  plugin with a reason instead of silently skipping it.
+- **Trust boundary**: project-scope plugins (`.nexon/plugins/`) never appear in
+  `pluginContributions().runtimePlugins` and never auto-spawn a runtime process.
+- **Permissions (fail closed)**: `host/tools.register` requires `tools:register`,
+  `host/config.get` requires `config:read` (the declared `runtime.config` is delivered only when
+  that permission is granted), and `events/dispatch` delivers only to plugins holding `events:read`.
+  `host/log` is redacted via `redactSecretsWithCount` and bounded; tool results and tool
+  descriptions are redacted too.
+- **Permission gate**: registered tools use qualified name `plugin__<plugin>__<tool>` and pass
+  through `decidePluginRuntimeTool` → `resolveGateAction` (`src/permission-gate.ts`). Default risk
+  is `"write"` (denied in `plan` and side branches, asks in `confirm`).
+- **Lifecycle**: a call that times out terminates the process so the next call starts clean;
+  crash restarts are bounded by a backoff policy that resets only after a process has stayed up for
+  30 seconds.
+- **Upgrades**: `runtimePermissionDelta(previous, next)` reports newly requested permissions, and
+  the preview also flags a newly added or changed `runtime.entry` even when no new permission is
+  requested.
+- **Template**: `buildRuntimeNodeTemplate(name)` in `src/plugin-templates.ts`.
+
+## Phased roadmap
+
+The full roadmap (including controlled UI extension surfaces in Phase 3) lives in
+[plans/plugin-runtime.md](plans/plugin-runtime.md).

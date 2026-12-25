@@ -6,6 +6,20 @@
   "type": "object",
   "required": ["name", "version"],
   "additionalProperties": true,
+  "allOf": [
+    {
+      "description": "A runtime entry requires the runtime capability to be listed when capabilities is present.",
+      "if": {
+        "required": ["runtime"],
+        "properties": { "capabilities": { "type": "array" } }
+      },
+      "then": {
+        "properties": {
+          "capabilities": { "contains": { "const": "runtime" } }
+        }
+      }
+    }
+  ],
   "properties": {
     "name": {
       "type": "string",
@@ -94,6 +108,53 @@
       "description": "Folders holding sub-agent files, relative to the plugin root.",
       "maxItems": 32,
       "items": { "$ref": "#/$defs/relativePath" }
+    },
+    "runtime": {
+      "type": "object",
+      "description": "Optional isolated subprocess runtime configuration for user-level plugins.",
+      "required": ["entry"],
+      "additionalProperties": true,
+      "properties": {
+        "entry": { "$ref": "#/$defs/relativePath" },
+        "engine": {
+          "type": "string",
+          "description": "Runtime engine; currently only \"node\" is supported.",
+          "enum": ["node"]
+        },
+        "permissions": {
+          "type": "array",
+          "description": "Explicit narrow host permissions requested by the runtime process.",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "enum": ["tools:register", "events:read", "config:read"]
+          }
+        },
+        "config": {
+          "type": "object",
+          "description": "Non-secret default config values scoped exclusively to this plugin.",
+          "maxProperties": 64,
+          "propertyNames": {
+            "allOf": [
+              { "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+              {
+                "not": {
+                  "pattern": "[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]_?[Kk][Ee][Yy]"
+                }
+              }
+            ]
+          },
+          "additionalProperties": {
+            "type": ["string", "number", "boolean"],
+            "maxLength": 1000
+          }
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000
+        }
+      }
     }
   },
   "$defs": {

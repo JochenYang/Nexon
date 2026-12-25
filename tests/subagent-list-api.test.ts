@@ -50,6 +50,12 @@ function onDisk(home: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(settingsPath(home), "utf8")) as Record<string, unknown>;
 }
 
+/** The folder file a saved sub-agent lives in, or null when it is not there. */
+function agentFileText(home: string, name: string): string | null {
+  const file = path.join(home, "agents", `${name}.md`);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+}
+
 function profile(name: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return { name, description: `${name} sub-agent`, ...extra };
 }
@@ -102,18 +108,20 @@ test("the sub-agent list is saved, bounded and cleared, and a bad row writes not
       tools: ["read", "grep"],
       instructions: "Read only.",
     }], "the page gets the validated entry, with the unknown field dropped");
-    assert.deepEqual(onDisk(h.home).subagents, saved.body.values.subagents);
+    // The entry lives in the agents folder, not in settings.json.
+    const savedFile = agentFileText(h.home, "cheap-search");
+    assert.ok(savedFile !== null && savedFile.includes("cheap-model"), "saving the list wrote the folder file");
+    assert.ok(!fs.existsSync(settingsPath(h.home)) || !("subagents" in onDisk(h.home)), "settings.json holds no sub-agents list");
 
     // One unusable row refuses the whole list, so what is stored stays exactly what it was.
     const badValues: Array<[string, unknown]> = [
       ["not a list", "nope"],
-      ["too many rows", Array.from({ length: 21 }, (_, i) => profile(`sub-${i}`))],
       ["a short name", [profile("ab")]],
       ["a bad name", [profile("bad name")]],
       ["a duplicate", [profile("twin"), profile("twin")]],
       ["a built-in name", [profile("explore")]],
       ["an empty description", [{ name: "valid-name", description: "  " }]],
-      ["a long description", [{ name: "valid-name", description: "x".repeat(301) }]],
+      ["a long description", [{ name: "valid-name", description: "x".repeat(4001) }]],
       ["a bad effort", [profile("valid-name", { effort: "turbo" })]],
       ["no tools", [profile("valid-name", { tools: [] })]],
       ["too many tools", [profile("valid-name", { tools: Array.from({ length: 33 }, (_, i) => `t${i}`) })]],
@@ -125,7 +133,7 @@ test("the sub-agent list is saved, bounded and cleared, and a bad row writes not
       const refused = await h.call("POST", "/api/settings", { key: "subagents", value });
       assert.equal(refused.status, 400, `${label} must be refused`);
       assert.ok(typeof refused.body.error === "string" && refused.body.error.length > 0, `${label} needs a readable reason`);
-      assert.deepEqual(onDisk(h.home).subagents, saved.body.values.subagents, `${label} must not be written`);
+      assert.equal(agentFileText(h.home, "cheap-search"), savedFile, `${label} must not be written`);
     }
 
     // A switched-off provider is refused the same way, not stored and failed on later.
@@ -136,18 +144,18 @@ test("the sub-agent list is saved, bounded and cleared, and a bad row writes not
       key: "subagents", value: [profile("valid-name", { provider: off.body.provider.id })],
     });
     assert.equal(disabled.status, 400);
-    assert.deepEqual(onDisk(h.home).subagents, saved.body.values.subagents);
+    assert.equal(agentFileText(h.home, "cheap-search"), savedFile);
 
     const clearedByArray = await h.call("POST", "/api/settings", { key: "subagents", value: [] });
     assert.equal(clearedByArray.status, 200, clearedByArray.text);
     assert.deepEqual(clearedByArray.body.values.subagents, []);
-    assert.ok(!("subagents" in onDisk(h.home)), "an empty list clears the key");
+    assert.equal(agentFileText(h.home, "cheap-search"), null, "an empty list removes the folder file");
 
     assert.equal((await h.call("POST", "/api/settings", { key: "subagents", value: [entry] })).status, 200);
     const cleared = await h.call("POST", "/api/settings", { key: "subagents", value: null });
     assert.equal(cleared.status, 200, cleared.text);
     assert.deepEqual(cleared.body.values.subagents, []);
-    assert.ok(!("subagents" in onDisk(h.home)), "null clears the key");
+    assert.equal(agentFileText(h.home, "cheap-search"), null, "null removes the folder file");
   } finally {
     await h.close();
   }
@@ -215,7 +223,7 @@ test("a hand-edited settings file reads as the validated list", async () => {
   }
 });
 
-test("GET /api/subagents lists user custom sub-agents before built-ins without leaking instructions", async () => {
+test("GET /api/subagents lists the person's own sub-agents before built-ins without leaking instructions", async () => {
   const h = await openHarness();
   try {
     const save = await h.call("POST", "/api/settings", {
@@ -228,7 +236,8 @@ test("GET /api/subagents lists user custom sub-agents before built-ins without l
     assert.equal(listed.status, 200, listed.text);
     const rows = listed.body.subagents as Array<{ name: string; description: string; source: string; instructions?: unknown }>;
     assert.equal(rows[0].name, "code-reviewer");
-    assert.equal(rows[0].source, "user");
+    assert.equal(rows[0].source, "dir");
+    assert.deepEqual(listed.body.problems, []);
     assert.equal(rows[0].description, "Reviews diffs");
     assert.equal("instructions" in rows[0], false);
     assert.ok(rows.some((row) => row.name === "general-purpose" && row.source === "builtin"));

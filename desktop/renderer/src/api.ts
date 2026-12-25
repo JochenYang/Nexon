@@ -601,6 +601,14 @@ export interface PluginManifest {
   hooks?: string[];
   /** Folders with sub-agent files, relative to the plugin. */
   agents?: string[];
+  /** Optional isolated subprocess runtime declaration. */
+  runtime?: {
+    entry: string;
+    engine?: "node";
+    permissions?: string[];
+    config?: Record<string, string | number | boolean>;
+    timeoutMs?: number;
+  };
 }
 
 /** Presentation metadata a plugin's manifest may declare under `interface`. */
@@ -756,6 +764,10 @@ export interface PluginPreview {
   contributes: PluginRow["contributes"];
   agentProblems: string[];
   digest: string;
+  /** Newly requested `runtime.permissions` when previewing an upgrade. */
+  runtimePermissionDelta?: string[];
+  /** True when this update adds a runtime process or changes the script it launches. */
+  runtimeAdded?: boolean;
 }
 
 export interface MentionListing {
@@ -1761,7 +1773,7 @@ export const api = {
   skillsWithoutSession: () =>
     request<SkillsApiPayload>("/api/skills"),
   subagentChoices: () =>
-    request<{ subagents: { name: string; description: string; source: "builtin" | "plugin" | "user"; plugin?: string }[] }>("/api/subagents"),
+    request<{ subagents: { name: string; description: string; source: "builtin" | "plugin" | "dir"; plugin?: string }[]; problems?: { file: string; problem: string }[] }>("/api/subagents"),
   hooksWithoutSession: () =>
     request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>("/api/hooks/specs"),
   // The user's own MCP servers, written to `~/.nexon/mcp.json` only. A server this folder brings

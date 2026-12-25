@@ -84,6 +84,39 @@ test("nexon_config: settings_get with a key returns that value only", async () =
   assert.match(note.text, /"source": "project"/, "a folder override is reported with the value");
 });
 
+test("nexon_config: subagents_list returns the entries and the unusable files", async () => {
+  const bridge = new FakeBridge(() => ({
+    values: {
+      subagents: [{ name: "mine", description: "Mine." }],
+      subagent_problems: [{ file: "broken.md", problem: "needs a description" }],
+    },
+  }));
+  const out = await runNexonConfigTool({ action: "subagents_list" }, bridge);
+  assert.equal(out.ok, true);
+  assert.match(out.text, /"name": "mine"/);
+  assert.match(out.text, /broken\.md/);
+  assert.equal(bridge.calls.at(-1)!.method, "GET");
+});
+
+test("nexon_config: subagents_set posts the whole validated list; settings_set refuses the key", async () => {
+  const bridge = new FakeBridge(() => ({ values: { subagents: [] } }));
+  const entry = { name: "mine", description: "Mine.", tools: ["read"] };
+  const out = await runNexonConfigTool({ action: "subagents_set", value: [entry] }, bridge);
+  assert.equal(out.ok, true, out.text);
+  assert.deepEqual(bridge.calls.at(-1), { method: "POST", path: "/api/settings", body: { key: "subagents", value: [entry] } });
+
+  const refused = await runNexonConfigTool({ action: "settings_set", key: "subagents", value: [entry] }, bridge);
+  assert.equal(refused.ok, false);
+  assert.match(refused.text, /subagents_set/);
+  assert.equal(bridge.calls.length, 1, "the refused write did not reach the service");
+
+  const badShape = await runNexonConfigTool({ action: "subagents_set", value: "nope" }, bridge);
+  assert.equal(badShape.ok, false);
+  const cleared = await runNexonConfigTool({ action: "subagents_set", value: null }, bridge);
+  assert.equal(cleared.ok, true);
+  assert.deepEqual(bridge.calls.at(-1)!.body, { key: "subagents", value: null });
+});
+
 test("nexon_config: writes hit the right method, path and body", async () => {
   const bridge = new FakeBridge((call) => {
     if (call.path === "/api/providers") return { provider: { id: "a", name: "A" } };

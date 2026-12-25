@@ -594,10 +594,42 @@ export interface SubagentChoice {
  * nothing of the conversation that asked for it. The list of agent types travels with the tool,
  * since a name is only useful to the model if it is told which ones exist.
  */
+/**
+ * The most characters the available-types list may take in the tool description, which travels
+ * with every request. Past it, entries degrade in order — full text, then the name alone — so
+ * the ones listed first keep their explanation and every name that fits is still offered.
+ */
+export const SUBAGENT_LIST_MAX_CHARS = 6000;
+
+function subagentListText(subagents: readonly SubagentChoice[]): string {
+  const parts: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  for (const row of subagents) {
+    const full = `${row.name} — ${row.description}`;
+    const fullCost = full.length + (parts.length ? 2 : 0);
+    if (used + fullCost <= SUBAGENT_LIST_MAX_CHARS) {
+      parts.push(full);
+      used += fullCost;
+      continue;
+    }
+    const nameCost = row.name.length + (parts.length ? 2 : 0);
+    if (used + nameCost <= SUBAGENT_LIST_MAX_CHARS) {
+      parts.push(row.name);
+      used += nameCost;
+      continue;
+    }
+    omitted += 1;
+  }
+  if (omitted > 0) {
+    const tail = `+${omitted} more`;
+    if (used + tail.length + 2 <= SUBAGENT_LIST_MAX_CHARS) parts.push(tail);
+  }
+  return parts.join("; ");
+}
+
 export function AGENT_TOOL(subagents: readonly SubagentChoice[] = []): Record<string, unknown> {
-  const list = subagents.length
-    ? ` Available agent types: ${subagents.map((row) => `${row.name} — ${row.description}`).join("; ")}.`
-    : "";
+  const list = subagents.length ? ` Available agent types: ${subagentListText(subagents)}.` : "";
   return {
     type: "function",
     function: {

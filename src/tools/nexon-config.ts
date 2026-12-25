@@ -31,7 +31,7 @@ const MAX_LISTED_ITEMS = 500;
 /** Actions that only read. The policy allows these in every mode, plan included. */
 export const NEXON_CONFIG_READ_ACTIONS: ReadonlySet<string> = new Set([
   "settings_get", "mcp_list", "plugins_list", "providers_list", "provider_templates",
-  "skills_list", "personalization_get",
+  "skills_list", "personalization_get", "subagents_list",
 ]);
 
 /** Actions that write. They follow the mode's write rule (plan denies, confirm asks). */
@@ -39,7 +39,7 @@ export const NEXON_CONFIG_WRITE_ACTIONS: ReadonlySet<string> = new Set([
   "settings_set", "mcp_add", "mcp_update", "mcp_remove",
   "plugin_enable", "plugin_disable", "plugin_remove",
   "provider_save", "provider_set_key", "provider_clear_key", "provider_delete",
-  "provider_default_model", "provider_probe", "personalization_set",
+  "provider_default_model", "provider_probe", "personalization_set", "subagents_set",
 ]);
 
 const ALL_ACTIONS = [...NEXON_CONFIG_READ_ACTIONS, ...NEXON_CONFIG_WRITE_ACTIONS];
@@ -73,9 +73,9 @@ export const NEXON_CONFIG_TOOL = {
     name: "nexon_config",
     description:
       "Read and change Nexon's own configuration: settings, MCP servers, plugins, provider profiles and the global personalization instructions. "
-      + "Read the current state first (settings_get, mcp_list, plugins_list, providers_list, provider_templates, skills_list, personalization_get), then write with the matching action. "
+      + "Read the current state first (settings_get, mcp_list, plugins_list, providers_list, provider_templates, skills_list, personalization_get, subagents_list), then write with the matching action. "
       + "A provider's API key is written only by provider_set_key and never read back; provider_save never accepts a key or a keyRef. "
-      + "settings_set only accepts ordinary preferences; protected settings (permission policies, default mode, tool policies, review and guardrail switches, updater URL, custom file opener, subagents, enabled skills, search URL) stay in the Settings page. "
+      + "settings_set only accepts ordinary preferences; protected settings (permission policies, default mode, tool policies, review and guardrail switches, updater URL, custom file opener, enabled skills, search URL) stay in the Settings page. Sub-agents are changed with subagents_set, which replaces the whole list (read subagents_list first and carry entries you keep over unchanged; files in the folder that could not be used are reported there and are not touched). "
       + "Never edit ~/.nexon configuration files or use shell commands for these changes. Destructive actions (mcp_remove, plugin_remove, provider_delete, provider_clear_key) need the person's confirmation first; explain them before calling.",
     parameters: {
       type: "object",
@@ -90,7 +90,7 @@ export const NEXON_CONFIG_TOOL = {
           description: "settings_get: one setting key to read; settings_set: the setting key to write.",
         },
         value: {
-          description: "settings_set: the new value (use null to clear a setting).",
+          description: "settings_set: the new value (use null to clear a setting). subagents_set: the complete sub-agent list ({name, description, model?, provider?, effort?, tools?, instructions?, inherit_instructions?} entries; use null or [] to remove all of the person's own sub-agents).",
         },
         name: {
           type: "string",
@@ -237,6 +237,17 @@ async function readAction(args: Record<string, unknown>, action: string, bridge:
       ...(overridden.length ? { project_overrides: overridden } : {}),
     });
   }
+  if (action === "subagents_list") {
+    const call = await request(bridge, action, "GET", "/api/settings");
+    if (!call.ok) return fail(call.text);
+    if (!isRecord(call.value)) return fail("subagents_list: the service answered with an unexpected shape.");
+    const found = settingValue(call.value, "subagents");
+    const problems = settingValue(call.value, "subagent_problems");
+    return ok("sub-agents", {
+      subagents: found.found ? found.value : [],
+      problems: problems.found ? problems.value : [],
+    });
+  }
   if (action === "mcp_list") {
     const call = await request(bridge, action, "GET", "/api/mcp");
     if (!call.ok) return fail(call.text);
@@ -347,12 +358,24 @@ export async function runNexonConfigTool(rawArgs: unknown, bridge: NexonConfigBr
     const key = requireString(rawArgs.key, "key", MAX_SETTING_KEY);
     if (!key.ok) return fail(key.text);
     if (!SETTINGS_WRITE_KEYS.has(key.value)) {
-      return fail(`"${key.value}" is a protected setting; change it in the Settings page instead.`);
+      return fail(key.value === "subagents"
+        ? '"subagents" is written with subagents_set, which replaces the whole list; use subagents_list to read it first.'
+        : `"${key.value}" is a protected setting; change it in the Settings page instead.`);
     }
     if (!Object.hasOwn(rawArgs, "value")) return fail('"value" is required for settings_set; use null to clear the setting.');
     const call = await request(bridge, action, "POST", "/api/settings", { key: key.value, value: rawArgs.value });
     if (!call.ok) return fail(call.text);
     return ok(`setting ${key.value} saved`, { key: key.value, value: rawArgs.value });
+  }
+  if (action === "subagents_set") {
+    // The whole list is replaced, as in the Settings page: the service validates every entry
+    // before writing any of them (to the agents folder), and refuses the list as a whole.
+    if (!Object.hasOwn(rawArgs, "value")) return fail('"value" is required for subagents_set; use null or [] to remove all of the person\'s own sub-agents.');
+    if (rawArgs.value !== null && !Array.isArray(rawArgs.value)) return fail('"value" must be the complete list of sub-agent entries, or null.');
+    const call = await request(bridge, action, "POST", "/api/settings", { key: "subagents", value: rawArgs.value });
+    if (!call.ok) return fail(call.text);
+    const count = Array.isArray(rawArgs.value) ? rawArgs.value.length : 0;
+    return ok(`sub-agents saved (${count})`, { count });
   }
   if (action === "mcp_add") {
     const name = requireName(rawArgs, "name");

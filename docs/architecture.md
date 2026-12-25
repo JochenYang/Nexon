@@ -720,8 +720,22 @@ ends the turn with a readable error.
 
 A model hands a task to a fresh context with the `agent` tool: `description` (a few words for the
 person), `prompt` (the task, written so that someone who has read none of the conversation can do
-it) and an optional `subagent_type` (the built-ins are `general-purpose` and `explore`; installed
-and plugin agents are listed by name). The child runs in the same process, with its own session
+it) and an optional `subagent_type` (the built-ins are `general-purpose` and `explore`; the
+person's own agents and plugin agents are listed by name).
+
+The person's own sub-agents live in `<home>/agents/*.md` — one file each, front matter for the
+name, description, tools and where the agent sends (`model`/`provider`/`effort`/
+`inherit_instructions`), the body as its instructions — and that folder is the only user-level
+source: the settings page edits exactly those files (saving the list writes and removes them; a
+file that cannot be used is shown on the page with its reason and left for the person to fix by
+hand). A `settings.json` sub-agents list from before the folder existed migrates into files on
+first read and the key is cleared. Precedence is built-in, then the folder, then an enabled
+plugin's agent files; a name taken earlier in that order wins. There is no count ceiling on any
+source: the agent tool's available-types list has a total character budget (past it an entry is
+named without its description), and only how many files are opened per folder is bounded, so a
+folder of unusable files cannot slow every session start. A plugin file's routing fields are not
+read — it may name a model by another host's alias — while the person's own files honor them,
+and may also name MCP tools. The child runs in the same process, with its own session
 folder and only its agent type's instructions plus that task — none of the conversation reaches it,
 and it cannot search for it either. Every child starts with a shared sub-agent identity: no person
 is present, so it must not ask questions or wait for confirmation, and it reports what it did,

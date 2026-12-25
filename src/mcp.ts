@@ -388,6 +388,12 @@ export function readMcpConfig(opts?: {
       // plugin is repository-controlled like the folder's `mcp.json`, so it gets the project's
       // safe environment and no `$VAR` — not the person's whole environment.
       const config = parseServerConfig(source, entry.name, entry.config, owner?.scope ?? "user");
+      // A relative program path such as `server.mjs` is written relative to the plugin folder,
+      // the way its author sees it. Without an explicit cwd the server would start in the app's
+      // own working directory and fail to find the file, so the plugin folder is the default.
+      if (config.type === "stdio" && config.cwd === undefined) {
+        config.cwd = owner?.dir ?? path.join(home, "plugins", entry.plugin);
+      }
       order.push(entry.name);
       byName.set(entry.name, config);
     } catch (err) {

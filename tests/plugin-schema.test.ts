@@ -132,6 +132,10 @@ function schemaErrors(root: JsonSchema, value: unknown, schema: JsonSchema = roo
         return typeof input === "string";
       case "boolean":
         return typeof input === "boolean";
+      case "integer":
+        return typeof input === "number" && Number.isInteger(input);
+      case "number":
+        return typeof input === "number" && Number.isFinite(input);
       case "null":
         return input === null;
       default:
@@ -141,6 +145,48 @@ function schemaErrors(root: JsonSchema, value: unknown, schema: JsonSchema = roo
   if (typeof type === "string" && !matchesType(value, type)) {
     errors.push(`${at}: expected ${type}`);
     return errors;
+  }
+  if (Array.isArray(type) && !(type as string[]).some((name) => matchesType(value, name))) {
+    errors.push(`${at}: expected one of ${(type as string[]).join(", ")}`);
+    return errors;
+  }
+  if (Array.isArray(current.allOf)) {
+    for (const branch of current.allOf as JsonSchema[]) {
+      errors.push(...schemaErrors(root, value, branch, at));
+    }
+  }
+  // A small `if`/`then` subset: when the condition matches, the consequence must hold too.
+  if (current.if !== undefined) {
+    const condition = current.if as JsonSchema;
+    if (schemaErrors(root, value, condition, at).length === 0 && current.then !== undefined) {
+      errors.push(...schemaErrors(root, value, current.then as JsonSchema, at));
+    }
+  }
+  if (Array.isArray(value) && current.contains !== undefined) {
+    const wanted = current.contains as JsonSchema;
+    if (!value.some((item) => schemaErrors(root, item, wanted, at).length === 0)) {
+      errors.push(`${at}: must contain a matching item`);
+    }
+  }
+  if (current.not !== undefined) {
+    const branch = current.not as JsonSchema;
+    if (typeof value === "string" && typeof branch.pattern === "string") {
+      if (new RegExp(branch.pattern).test(value)) errors.push(`${at}: must not match forbidden pattern`);
+    }
+  }
+  if (Array.isArray(current.enum) && !current.enum.includes(value)) {
+    errors.push(`${at}: must be one of ${current.enum.map(String).join(", ")}`);
+  }
+  if (current.const !== undefined && value !== current.const) {
+    errors.push(`${at}: must equal ${JSON.stringify(current.const)}`);
+  }
+  if (typeof value === "number") {
+    if (typeof current.minimum === "number" && value < current.minimum) {
+      errors.push(`${at}: less than minimum ${current.minimum}`);
+    }
+    if (typeof current.maximum === "number" && value > current.maximum) {
+      errors.push(`${at}: greater than maximum ${current.maximum}`);
+    }
   }
   if (typeof value === "string") {
     const length = [...value].length;
@@ -170,6 +216,14 @@ function schemaErrors(root: JsonSchema, value: unknown, schema: JsonSchema = roo
     if (Array.isArray(current.required)) {
       for (const key of current.required as string[]) {
         if (!(key in object)) errors.push(`${at}.${key}: required`);
+      }
+    }
+    if (typeof current.maxProperties === "number" && Object.keys(object).length > current.maxProperties) {
+      errors.push(`${at}: more than maxProperties ${current.maxProperties}`);
+    }
+    if (current.propertyNames !== undefined) {
+      for (const key of Object.keys(object)) {
+        errors.push(...schemaErrors(root, key, current.propertyNames as JsonSchema, `${at}.${key}`));
       }
     }
     const properties = (current.properties ?? {}) as Record<string, JsonSchema>;
@@ -239,6 +293,20 @@ const invalidCases: InvalidCase[] = [
   { label: "hooks drive path", manifest: { name: "ok", version: "1", hooks: ["C:\\guard.json"] }, field: "hooks[0]", cli: true },
   { label: "hooks NUL", manifest: { name: "ok", version: "1", hooks: ["a\u0000b.json"] }, field: "hooks[0]" },
   { label: "agents item type", manifest: { name: "ok", version: "1", agents: ["agents", 2] }, field: "agents[1]" },
+  { label: "runtime not object", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: "x" }, field: "runtime" },
+  { label: "runtime missing entry", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { permissions: [] } }, field: "runtime.entry" },
+  { label: "runtime entry escape", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "../x.mjs" } }, field: "runtime.entry" },
+  { label: "runtime entry absolute", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "/abs/x.mjs" } }, field: "runtime.entry" },
+  { label: "runtime bad engine", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", engine: "python" } }, field: "runtime.engine" },
+  { label: "runtime unknown permission", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", permissions: ["root:all"] } }, field: "runtime.permissions[0]" },
+  { label: "runtime permission type", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", permissions: [1] } }, field: "runtime.permissions[0]" },
+  { label: "runtime config nested value", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", config: { nested: { a: 1 } } } }, field: "runtime.config.nested" },
+  { label: "runtime config secret key", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", config: { apiKey: "x" } } }, field: "runtime.config.apiKey" },
+  { label: "runtime config token key", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", config: { auth_token: "x" } } }, field: "runtime.config.auth_token" },
+  { label: "runtime config long string", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", config: { note: "x".repeat(1001) } } }, field: "runtime.config.note" },
+  { label: "runtime timeout low", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", timeoutMs: 10 } }, field: "runtime.timeoutMs" },
+  { label: "runtime timeout high", manifest: { name: "ok", version: "1", capabilities: ["runtime"], runtime: { entry: "index.mjs", timeoutMs: 999999 } }, field: "runtime.timeoutMs" },
+  { label: "runtime without capability", manifest: { name: "ok", version: "1", capabilities: ["skills"], runtime: { entry: "index.mjs" } }, field: "capabilities" },
 ];
 
 const validCases: unknown[] = [
@@ -289,6 +357,18 @@ const validCases: unknown[] = [
     version: "1",
     capabilities: ["skills", "network", "skills"],
     skills: ["skills", "a\\b", "a//b"],
+  },
+  {
+    name: "rt-demo",
+    version: "1.0.0",
+    capabilities: ["runtime"],
+    runtime: {
+      entry: "dist/index.mjs",
+      engine: "node",
+      permissions: ["tools:register", "events:read", "config:read"],
+      config: { greetingPrefix: "hello", retries: 2, verbose: false },
+      timeoutMs: 5000,
+    },
   },
 ];
 

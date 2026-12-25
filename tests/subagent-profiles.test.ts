@@ -163,13 +163,14 @@ test("the settings validator refuses the whole list on one bad row, and a clear 
       { name: "twin", description: "one" },
       { name: "twin", description: "two" },
     ], dir), /share/);
-    assert.throws(() => validateSubagents(
+    // No count ceiling: the agent tool's text budget bounds what many descriptions cost.
+    assert.equal(validateSubagents(
       Array.from({ length: 21 }, (_, i) => ({ name: `sub-${i}`, description: "d" })),
       dir,
-    ), /At most 20/);
+    )?.length, 21);
     assert.throws(() => validateSubagents([{ name: "bad name", description: "x" }], dir), /3 to 50/);
     assert.throws(() => validateSubagents([{ name: "valid-name", description: "" }], dir), /description/);
-    assert.throws(() => validateSubagents([{ name: "valid-name", description: "x".repeat(301) }], dir), /description/);
+    assert.throws(() => validateSubagents([{ name: "valid-name", description: "x".repeat(4001) }], dir), /description/);
     assert.throws(() => validateSubagents([{ name: "valid-name", description: "x", effort: "turbo" }], dir), /effort/);
     assert.throws(() => validateSubagents([{ name: "valid-name", description: "x", tools: [] }], dir), /1 to 32/);
     assert.throws(() => validateSubagents([{

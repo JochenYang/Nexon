@@ -233,18 +233,18 @@ test("a file that cannot be used is skipped with its reason and does not hide th
   assert.deepEqual(listSubagents(home).filter((row) => row.plugin === "demo").map((row) => row.name), ["good"]);
 });
 
-test("a plugin offers at most sixteen agents, and only when it asked for that surface", () => {
+test("a plugin offers every agent it brings, and only when it asked for that surface", () => {
   const { home, plugins } = sandbox();
   const many: Record<string, string> = {};
   for (let index = 1; index <= 18; index += 1) many[`agents/a${String(index).padStart(2, "0")}.md`] = agentFile(`a${String(index).padStart(2, "0")}`);
   plugin(plugins, "many", many);
   plugin(plugins, "quiet", { "agents/hidden.md": agentFile("hidden") }, { manifest: { capabilities: ["skills"] } });
 
+  // No count ceiling: the agent tool's text budget bounds what many descriptions cost.
   const offered = listSubagents(home).filter((row) => row.plugin === "many");
-  assert.equal(offered.length, 16);
+  assert.equal(offered.length, 18);
   const over = slotsOf(home, path.join(home, "nowhere")).filter((slot) => slot.plugin === "many" && slot.problem !== null);
-  assert.equal(over.length, 2);
-  assert.match(String(over[0].problem), /more than 16 agents/);
+  assert.equal(over.length, 0);
   assert.equal(listSubagents(home).some((row) => row.name === "hidden"), false, "an undeclared agents folder is not offered");
 });
 

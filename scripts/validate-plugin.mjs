@@ -31,13 +31,17 @@ const MAX_DESCRIPTION_CHARS = 500;
 const MAX_PATH_ENTRIES = 32;
 const MAX_PATH_CHARS = 200;
 const MAX_CAPABILITIES = 16;
+const MAX_RUNTIME_PERMISSIONS = 16;
 const MAX_CAPABILITY_CHARS = 64;
 const MAX_INTERFACE_TEXT = 4000;
 const MAX_INTERFACE_SHORT = 240;
 const MAX_INTERFACE_IMAGE = 1000;
 const MAX_INTERFACE_CAPABILITIES = 24;
 const MAX_INTERFACE_CAPABILITY_CHARS = 120;
-const PLUGIN_CAPABILITIES = ["mcp", "skills", "commands", "hooks", "agents"];
+const PLUGIN_CAPABILITIES = ["mcp", "skills", "commands", "hooks", "agents", "runtime"];
+const PLUGIN_RUNTIME_PERMISSIONS = ["tools:register", "events:read", "config:read"];
+const RUNTIME_SECRET_KEY_RE = /(?:api_?key|secret|token|password|credential|private_?key)/i;
+const RUNTIME_CONFIG_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const KNOWN_FIELDS = new Set([
   "name",
   "version",
@@ -49,6 +53,7 @@ const KNOWN_FIELDS = new Set([
   "commands",
   "hooks",
   "agents",
+  "runtime",
   "$schema",
 ]);
 const KNOWN_INTERFACE_FIELDS = new Set([
@@ -284,6 +289,68 @@ function validateManifest(raw) {
         );
       }
     });
+  }
+
+  if (raw.runtime !== undefined) {
+    if (Array.isArray(raw.capabilities) && !raw.capabilities.includes("runtime")) {
+      diagnostics.push(manifestError("capabilities", 'must include "runtime" when a runtime entry is declared'));
+    }
+    const rt = raw.runtime;
+    if (!isRecord(rt)) {
+      diagnostics.push(manifestError("runtime", "must be an object"));
+    } else {
+      if (typeof rt.entry !== "string" || rt.entry.length === 0 || rt.entry.length > MAX_PATH_CHARS || !isRelativeInside(rt.entry)) {
+        diagnostics.push(manifestError("runtime.entry", "must be a non-empty relative path inside the plugin"));
+      }
+      if (rt.engine !== undefined && rt.engine !== "node") {
+        diagnostics.push(manifestError("runtime.engine", 'must be "node"'));
+      }
+      if (rt.permissions !== undefined) {
+        if (!Array.isArray(rt.permissions) || rt.permissions.length > MAX_RUNTIME_PERMISSIONS) {
+          diagnostics.push(manifestError("runtime.permissions", `must be an array of at most ${MAX_RUNTIME_PERMISSIONS} permission names`));
+        } else {
+          rt.permissions.forEach((value, index) => {
+            if (typeof value !== "string" || !PLUGIN_RUNTIME_PERMISSIONS.includes(value)) {
+              diagnostics.push(
+                manifestError(
+                  `runtime.permissions[${index}]`,
+                  `must be one of ${PLUGIN_RUNTIME_PERMISSIONS.join(", ")}`,
+                ),
+              );
+            }
+          });
+        }
+      }
+      if (rt.config !== undefined) {
+        if (!isRecord(rt.config)) {
+          diagnostics.push(manifestError("runtime.config", "must be an object"));
+        } else {
+          const entries = Object.entries(rt.config);
+          if (entries.length > 64) {
+            diagnostics.push(manifestError("runtime.config", "must have at most 64 entries"));
+          }
+          for (const [key, value] of entries) {
+            if (key.length > 64 || !RUNTIME_CONFIG_KEY_RE.test(key)) {
+              diagnostics.push(manifestError(`runtime.config.${key}`, "must match a safe config key name"));
+            }
+            if (RUNTIME_SECRET_KEY_RE.test(key)) {
+              diagnostics.push(manifestError(`runtime.config.${key}`, "must not store secret-shaped keys in manifest config"));
+            }
+            const ok = (typeof value === "string" && value.length <= 1000)
+              || (typeof value === "number" && Number.isFinite(value))
+              || typeof value === "boolean";
+            if (!ok) {
+              diagnostics.push(manifestError(`runtime.config.${key}`, "must be a string, finite number, or boolean"));
+            }
+          }
+        }
+      }
+      if (rt.timeoutMs !== undefined) {
+        if (typeof rt.timeoutMs !== "number" || !Number.isInteger(rt.timeoutMs) || rt.timeoutMs < 100 || rt.timeoutMs > 60_000) {
+          diagnostics.push(manifestError("runtime.timeoutMs", "must be an integer between 100 and 60000"));
+        }
+      }
+    }
   }
 
   for (const key of Object.keys(raw)) {

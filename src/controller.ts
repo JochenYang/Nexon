@@ -43,6 +43,7 @@ import { backfillFileDiffs, diffCachePath, loadDiffCache, saveDiffCache } from "
 import type { ToolDiff } from "./diff.js";
 import type { McpRegistry, McpServerStatus, McpTool } from "./mcp.js";
 import { mcpToolDefinitions } from "./mcp.js";
+import { PluginRuntimeHost, decidePluginRuntimeTool, runtimeToolDefinitions } from "./plugin-runtime.js";
 import { AttachmentStore, type Attachment } from "./attachments.js";
 import { attachmentDegradeReason, resolveMediaLimits, type MediaDegradeReason, type MediaLimits } from "./media.js";
 import { suggestNext, type Suggestion } from "./suggestions.js";
@@ -217,6 +218,8 @@ export interface ControllerOptions {
   providerId?: string | null;
   /** MCP servers shared by the process, and the tools they currently offer. */
   mcp?: { registry: McpRegistry; tools: McpTool[] };
+  /** Isolated user-level plugin runtime host shared by the process. */
+  pluginRuntime?: PluginRuntimeHost;
   /** The scheduler the assistant's `schedule` tool drives. */
   scheduler?: Scheduler;
   /** Coordinator task service behind the assistant's `task_*` tools. */
@@ -866,6 +869,7 @@ export class SessionController {
    */
   private readonly overlap: boolean;
   private mcp: { registry: McpRegistry; tools: McpTool[] } | undefined;
+  private pluginRuntime: PluginRuntimeHost | undefined;
   private readonly enableMcpServers: ControllerOptions["enableMcpServers"];
   /** SessionStart fires once, before this session's first turn. */
   private started = false;
@@ -979,6 +983,7 @@ export class SessionController {
     this.onTurnComplete = opts.onTurnComplete;
     this.provider = opts.provider;
     this.mcp = opts.mcp;
+    this.pluginRuntime = opts.pluginRuntime;
     this.enableMcpServers = opts.enableMcpServers;
     const dir = opts.store.dir(opts.id);
     const home = opts.store.home;
@@ -1138,15 +1143,14 @@ export class SessionController {
         return !saved.error && toolPolicyFor(saved.policies, call.name) !== "always_ask";
       },
       extraDirs: record?.extra_dirs ?? [],
-      extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
-      callTool: opts.mcp
-        ? (name, args, signal) => opts.mcp!.registry.callTool(name, args, { signal })
-        : undefined,
+      extraTools: this.combinedForeignToolDefinitions(),
+      callTool: this.combinedForeignToolRunner(),
       hooks: {
         preTool: async (command, tool) => {
           const results = await runHooks("PreToolUse", { tool, input: { command } },
             { cwd: this.cwd, home, matcher: tool, trusted: this.trusted(), onLog: this.hookLog });
           this.emitHookMessages("PreToolUse", results);
+          this.emitRuntimeEvent("PreToolUse", { session: this.id, tool });
           const blocked = results.find((row) => row.blocked);
           if (blocked) {
             return { blocked: true, ...(blocked.reason ? { reason: blocked.reason } : {}) };
@@ -1169,6 +1173,7 @@ export class SessionController {
           const results = await runHooks("PostToolUse", { tool, input: { command }, output, ok },
             { cwd: this.cwd, home, matcher: tool, trusted: this.trusted(), onLog: this.hookLog });
           this.emitHookMessages("PostToolUse", results);
+          this.emitRuntimeEvent("PostToolUse", { session: this.id, tool, ok });
           let replaceResult: string | undefined;
           for (const row of results) {
             if (row.ok && row.replaceResult !== undefined) replaceResult = row.replaceResult;
@@ -3846,13 +3851,64 @@ export class SessionController {
    * The hub restarted its MCP servers (a folder was trusted, so its project
    * servers may now start): adopt the new set from the next model call on.
    */
+  private combinedForeignToolDefinitions(): unknown[] {
+    const mcpDefs = this.mcp ? mcpToolDefinitions(this.mcp.tools) : [];
+    const rtDefs = this.pluginRuntime ? runtimeToolDefinitions(this.pluginRuntime.listTools()) : [];
+    return [...mcpDefs, ...rtDefs];
+  }
+
+  private combinedForeignToolRunner(): ((name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>) | undefined {
+    const mcp = this.mcp;
+    const rt = this.pluginRuntime;
+    if (!mcp && !rt) return undefined;
+    return async (name, args, signal) => {
+      if (name.startsWith("plugin__") && rt) {
+        return rt.callTool(name, args);
+      }
+      if (!mcp) {
+        return { ok: false, text: `No MCP registry available for tool "${name}".` };
+      }
+      return mcp.registry.callTool(name, args, { signal });
+    };
+  }
+
+  private syncForeignTools(): void {
+    this.agent.setForeignTools(
+      this.combinedForeignToolDefinitions(),
+      this.combinedForeignToolRunner() ?? null,
+    );
+  }
+
+  /**
+   * The hub restarted its MCP servers (a folder was trusted, so its project
+   * servers may now start): adopt the new set from the next model call on.
+   */
   setMcp(mcp: { registry: McpRegistry; tools: McpTool[] } | undefined): void {
     this.mcp = mcp;
-    this.agent.setForeignTools(
-      mcp ? mcpToolDefinitions(mcp.tools) : [],
-      mcp ? (name, args, signal) => mcp.registry.callTool(name, args, { signal }) : null,
-    );
+    this.syncForeignTools();
     this.emit({ type: "mcp", tools: mcp?.tools.length ?? 0, state: this.state() });
+  }
+
+  /** Update the isolated user-level plugin runtime host offered to this conversation. */
+  setPluginRuntime(runtime: PluginRuntimeHost | undefined): void {
+    this.pluginRuntime = runtime;
+    this.syncForeignTools();
+  }
+
+  /**
+   * Tell runtime plugins holding `events:read` that a lifecycle event happened. A plugin that is
+   * not running or lacks the permission simply receives nothing; an event never throws into the
+   * turn, so a broken plugin cannot break the conversation.
+   */
+  private emitRuntimeEvent(
+    event: "SessionStart" | "TurnStart" | "PreToolUse" | "PostToolUse" | "TurnEnd",
+    payload: Record<string, unknown>,
+  ): void {
+    try {
+      this.pluginRuntime?.emitEvent(event, payload);
+    } catch {
+      // Plugin event delivery is advisory; the turn continues regardless.
+    }
   }
 
   /** The file checkpoints a rewind can go back to, oldest first. */
@@ -4928,12 +4984,40 @@ export class SessionController {
     }
     const mode = (info?.mode ?? "confirm") as PermissionMode;
     const toolName = tool?.name ?? "bash";
+    const args = tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
+      ? tool.args as Record<string, unknown>
+      : {};
+    // Plugin runtime tools pass through their own fail-closed permission gate before any fallback
+    // shell-text check: a plugin claiming risk "read" is still treated as "write" unless trusted.
+    let rtForceAsk = false;
+    if (toolName.startsWith("plugin__") && this.pluginRuntime) {
+      const rtTool = this.pluginRuntime.listTools().find((row) => row.qualified === toolName);
+      const savedPolicy = storedToolPolicies(this.store.home);
+      if (savedPolicy.error) return { deny: `the saved tool policies could not be read (${savedPolicy.error})` };
+      const toolPolicy = toolPolicyFor(savedPolicy.policies, toolName);
+      const rule = storedRuleVerdict(this.store.home, mode, toolName, command, args, { action: "ask", reason: "confirm" });
+      const rtGate = decidePluginRuntimeTool({
+        risk: rtTool?.risk ?? "write",
+        mode,
+        ...(rule ? { rule } : {}),
+        toolPolicy,
+        ...(this.sideBranch ? { sideBranch: true } : {}),
+        trustDeclaredRead: false,
+      });
+      if (rtGate.action === "deny") {
+        return { deny: rtGate.message ?? `Plugin runtime tool "${toolName}" is denied by policy.` };
+      }
+      if (rtGate.action === "allow") return "allow";
+      rtForceAsk = true;
+    }
     // The built-in tools with a decision of their own; every other call is judged by its label as
     // shell-like text (a network read, an interpreter, an MCP tool).
     const gated = tool !== undefined && hasBuiltinVerdict(toolName);
-    const verdict = gated
-      ? decideBuiltinTool(toolName, tool.args, mode, this.cwd, this.approvalLedger, this.store.home, this.agent.sessionDir)
-      : decide(command, mode, this.cwd, this.approvalLedger, this.store.home);
+    const verdict: ReturnType<typeof decide> = rtForceAsk
+      ? { action: "ask", reason: "confirm" }
+      : gated
+        ? decideBuiltinTool(toolName, tool.args, mode, this.cwd, this.approvalLedger, this.store.home, this.agent.sessionDir)
+        : decide(command, mode, this.cwd, this.approvalLedger, this.store.home);
     const described = describeApproval({
       tool, command, cwd: this.cwd, app: context?.app ?? null, reason: verdict.reason ?? null,
     });
@@ -4941,9 +5025,6 @@ export class SessionController {
     // The person's own rules sit on top of the mode's answer: a deny refuses in every mode, an ask
     // adds a question, an allow answers one the policy asked but could place. The ordering lives in
     // one pure function so the approval recheck below uses exactly the same rules.
-    const args = tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
-      ? tool.args as Record<string, unknown>
-      : {};
     const decided = storedRuleVerdict(this.store.home, mode, toolName, command, args, verdict);
     const savedPolicy = storedToolPolicies(this.store.home);
     if (savedPolicy.error) return { deny: `the saved tool policies could not be read (${savedPolicy.error})` };
@@ -5624,7 +5705,9 @@ export class SessionController {
       const startHookResults = await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
       this.recordHookOutcome("SessionStart", startHookResults);
+      this.emitRuntimeEvent("SessionStart", { session: this.id, cwd: this.cwd });
     }
+    this.emitRuntimeEvent("TurnStart", { session: this.id, cwd: this.cwd });
     // A checkpoint before the model may write anything, so this message can be undone. It is
     // taken when the turn first reaches for the folder, not here: a turn that only talks costs no
     // snapshot, and the model is not kept waiting while one is taken. A call that can write starts
@@ -5711,6 +5794,7 @@ export class SessionController {
       const turnEndHooks = await runHooks("TurnEnd", { session: this.id, status },
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
       this.recordHookOutcome("TurnEnd", turnEndHooks);
+      this.emitRuntimeEvent("TurnEnd", { session: this.id, status });
       // A message that arrived while the hooks ran has started its own turn. This one is over and
       // must not take the queue or the unread steers out from under it.
       if (this.busy) {

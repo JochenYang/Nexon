@@ -10,8 +10,8 @@ import path from "node:path";
 import { isPluginName, isRelativeInside, type PluginInterface } from "./plugins.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 
-/** The public catalogue's address (the one allowed spelling of it in this code). */
-const PUBLIC_CATALOGUE_URL = "https://cdn-zcode.z.ai/zcode/official-plugin/marketplace.json";
+/** Default public catalogue URL (domestic CNB mirror, HTTPS with SHA-256 verified packages). */
+const PUBLIC_CATALOGUE_URL = "https://cnb.cool/Shardlight/nexon-plugins/-/git/raw/main/marketplace.json";
 /** The host the catalogue names its packages and its pictures on; the page allows a picture from it. */
 export const PUBLIC_CATALOGUE_HOST = new URL(PUBLIC_CATALOGUE_URL).host;
 const CATALOGUE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -50,7 +50,7 @@ const LEFT_OUT_OF_CATALOGUE: ReadonlySet<string> = new Set([
   "jev-decisions",
 ]);
 
-export type Surface = "commands" | "agents" | "skills" | "mcp" | "hooks" | "ui";
+export type Surface = "commands" | "agents" | "skills" | "mcp" | "hooks" | "runtime" | "ui";
 
 export interface MarketplaceEntry {
   /** The plugin name, which is also its folder name and its installed folder name. */
@@ -350,6 +350,7 @@ const SURFACE_NAMES: Readonly<Record<string, Surface>> = Object.freeze({
   mcp: "mcp",
   hook: "hooks",
   hooks: "hooks",
+  runtime: "runtime",
   ui: "ui",
 });
 

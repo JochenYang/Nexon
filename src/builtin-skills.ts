@@ -175,6 +175,14 @@ Example:
 - **Hooks** (\`hooks\` files): JSON shape \`{"hooks":{"SessionStart":[{"command":"..."}],"PreToolUse":[{"matcher":"bash","command":"...","timeoutMs":5000}]}}\`; events \`SessionStart\`, \`PreToolUse\`, \`PostToolUse\`, \`TurnEnd\`.
 - **MCP servers** (\`mcpServers\` object): stdio \`{ "command": "...", "args": [...], "env": {...}, "cwd": "..." }\` or http \`{ "type": "http", "url": "https://...", "headers": {...} }\`; env/header values may use \`$VAR\` from Nexon's environment and are masked by the settings page.
 
+## Starter MCP templates (tools)
+
+Nexon plugins carry no in-process JS runtime today; custom tools run as stdio/http MCP servers. Prefer the smallest template that fits:
+
+- **Node ESM (zero dependencies, runs offline on Node ≥ 20)**: create \`server.mjs\` handling newline-delimited JSON-RPC 2.0 (\`initialize\`, \`ping\`, \`tools/list\`, \`tools/call\`) with \`node:readline\`, and declare \`"mcpServers": { "<name>": { "type": "stdio", "command": "node", "args": ["server.mjs"] } }\` in \`plugin.json\`. (See \`src/plugin-templates.ts\` → \`buildMcpNodeTemplate\` and \`docs/plugins.md\`.)
+- **Python (FastMCP over stdio)**: create \`server.py\` with \`mcp.server.fastmcp.FastMCP("<name>")\`, decorate functions with \`@mcp.tool()\`, call \`mcp.run(transport="stdio")\`, and declare \`"command": "python", "args": ["server.py"]\`. Note the one-time dependency install (\`pip install mcp\`).
+- **Mainland China mirrors**: if a plugin invokes \`npx\`/\`npm\`/\`pnpm\`, mention Nexon's **Use npmmirror registry** toggle (Plugins → Filter) which sets \`npm_config_registry=https://registry.npmmirror.com\` when unset; for Python, note \`-i https://pypi.tuna.tsinghua.edu.cn/simple\`.
+
 ## Safety rules
 
 - Never put API keys, tokens, passwords or private data in a plugin manifest, skill, command, sample or test; env/header values should be \`$VAR\` references when a secret is needed.

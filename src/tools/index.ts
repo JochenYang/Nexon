@@ -388,6 +388,16 @@ function redactArgs(name: string, args: unknown): unknown {
     if (action === "personalization_set") {
       safe.instructions = { chars: typeof args.instructions === "string" ? args.instructions.length : 0 };
     }
+    if (action === "subagents_set") {
+      // The whole replacement list is what is being approved: its names and count, not the
+      // instructions each entry carries.
+      const list = Array.isArray(args.value) ? args.value : [];
+      safe.value = {
+        count: list.length,
+        names: list.slice(0, 8).map((entry) =>
+          isRecord(entry) && typeof entry.name === "string" ? entry.name.slice(0, 60) : "?"),
+      };
+    }
     const config = args.config;
     if (isRecord(config)) {
       const shapes: Record<string, unknown> = {};

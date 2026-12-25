@@ -78,12 +78,15 @@ import {
   updatePlugin,
   declaredCapabilities,
   isPackageInstall,
+  runtimePermissionDelta,
   PluginError,
   type PluginContributes,
   type PluginManifest,
   type PluginOptions,
 } from "./plugins.js";
+import { PluginRuntimeHost } from "./plugin-runtime.js";
 import {
+  CURATED_PLUGINS,
   allMarketplaceEntries,
   catalogueArchives,
   loadCatalogue,
@@ -97,8 +100,9 @@ import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/in
 import type { BrowserBridge } from "./tools/browser.js";
 import type { NexonConfigBridge } from "./tools/nexon-config.js";
 import {
-  BUILTIN_SUBAGENTS, agentFileSlots, installedSubagentOverrides, installedSubagents, listSubagents, pluginAgentsHook, singleLine,
-  takenSubagentNames, validateSubagentOverrides, validateSubagents,
+  BUILTIN_SUBAGENTS, agentFileSlots, installedSubagentOverrides, listSubagents, pluginAgentsHook, singleLine,
+  subagentDirProblems, subagentSourceOf, syncUserSubagents, takenSubagentNames, userSubagentDirState,
+  validateSubagentOverrides, validateSubagents,
 } from "./subagents.js";
 import { lastQuotaFailure } from "./tools/search/quota.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
@@ -640,6 +644,12 @@ export class WebHub {
   readonly configOverride: Partial<Config>;
   /** The MCP servers this process started, and the tools they offer right now. */
   mcp: { registry: McpRegistry; tools: McpTool[] } | null = null;
+  /** Isolated user-level plugin runtime processes started by this hub. */
+  pluginRuntime: PluginRuntimeHost | null = null;
+  /** Runtime hosts replaced while a turn was still using them; closed with the hub. */
+  private retiredRuntimes: PluginRuntimeHost[] = [];
+  /** Runtime host currently booting so closing/stopping the hub cancels it cleanly. */
+  private pluginRuntimeBooting: PluginRuntimeHost | null = null;
   /** Why `mcp.json` could not be read at all; null when it could (or is absent). */
   mcpError: string | null = null;
   /**
@@ -1141,6 +1151,7 @@ export class WebHub {
         // that window must not become the fallback for a model switched to later.
         configuredContextWindow: this.configOverride.contextWindow ?? 0,
         ...(this.mcp ? { mcp: this.mcp } : {}),
+        ...(this.pluginRuntime ? { pluginRuntime: this.pluginRuntime } : {}),
         scheduler: this.scheduler,
         coordinatorTasks: this.coordinatorTasks,
         onTurnComplete: (cwd) => this.automations.onSessionTurnEnd(cwd),
@@ -1350,14 +1361,82 @@ export class WebHub {
     const booting = this.mcpBooting;
     this.mcpBooting = null;
     void booting?.close().catch(() => {});
+    const bootingRt = this.pluginRuntimeBooting;
+    this.pluginRuntimeBooting = null;
+    void bootingRt?.close().catch(() => {});
     const previous = this.mcp;
+    const previousRt = this.pluginRuntime;
     this.mcp = null;
-    for (const controller of this.controllers.values()) controller.setMcp(undefined);
-    if (!previous) return;
-    // A turn may still be calling the old servers; they stay up until it is over and are closed
-    // with the hub.
-    if (this.busy()) this.retired.push(previous.registry);
-    else await previous.registry.close().catch(() => undefined);
+    this.pluginRuntime = null;
+    for (const controller of this.controllers.values()) {
+      controller.setMcp(undefined);
+      controller.setPluginRuntime(undefined);
+    }
+    const closing: Array<Promise<unknown>> = [];
+    if (previous) {
+      if (this.busy()) this.retired.push(previous.registry);
+      else closing.push(previous.registry.close().catch(() => undefined));
+    }
+    if (previousRt) {
+      if (this.busy()) {
+        previousRt.suspendRestarts();
+        this.retiredRuntimes.push(previousRt);
+      } else {
+        closing.push(previousRt.close().catch(() => undefined));
+      }
+    }
+    await Promise.allSettled(closing);
+  }
+
+  private async reloadPluginRuntime(generation: number): Promise<void> {
+    if (this.closed || generation !== this.mcpGeneration) return;
+    const previousRt = this.pluginRuntime;
+    let runtimePlugins: ReturnType<typeof pluginContributions>["runtimePlugins"];
+    try {
+      runtimePlugins = pluginContributions(
+        listPlugins({
+          cwd: this.cwd,
+          home: this.store.home,
+          trusted: isTrusted(this.cwd, this.store.home),
+        }),
+      ).runtimePlugins;
+    } catch {
+      runtimePlugins = [];
+    }
+    if (runtimePlugins.length === 0) {
+      this.pluginRuntime = null;
+      for (const controller of this.controllers.values()) controller.setPluginRuntime(undefined);
+      if (previousRt) this.retireRuntime(previousRt);
+      return;
+    }
+    const host = new PluginRuntimeHost(runtimePlugins, { autoRestart: true });
+    this.pluginRuntimeBooting = host;
+    try {
+      await host.start();
+    } finally {
+      if (this.pluginRuntimeBooting === host) this.pluginRuntimeBooting = null;
+    }
+    if (this.closed || generation !== this.mcpGeneration) {
+      await host.close().catch(() => undefined);
+      return;
+    }
+    this.pluginRuntime = host;
+    for (const controller of this.controllers.values()) controller.setPluginRuntime(this.pluginRuntime);
+    if (previousRt) this.retireRuntime(previousRt);
+  }
+
+  /**
+   * Let a replaced runtime host go. A host still in use by a running turn is kept until the turn
+   * ends, but its crash-restart timers are cancelled at once: a retired host must never start a
+   * fresh plugin process behind the replacement.
+   */
+  private retireRuntime(previous: PluginRuntimeHost): void {
+    if (!this.busy()) {
+      void previous.close().catch(() => undefined);
+      return;
+    }
+    previous.suspendRestarts();
+    this.retiredRuntimes.push(previous);
   }
 
   private async startMcpInner(): Promise<void> {
@@ -1373,8 +1452,10 @@ export class WebHub {
       this.mcpError = null;
     } catch (err) {
       // A broken mcp.json must not stop the page from opening, but it must say why it shows no
-      // servers: an empty list would read as "none configured".
+      // servers: an empty list would read as "none configured". Runtime plugins live outside that
+      // file and still follow the plugin store, so they are reloaded either way.
       this.mcpError = errorText(err);
+      await this.reloadPluginRuntime(generation);
       return;
     }
     // Entries that exist but cannot or should not start (disabled, blocked) are worth a registry:
@@ -1389,6 +1470,7 @@ export class WebHub {
         if (this.busy()) this.retired.push(previous.registry);
         else await previous.registry.close().catch(() => undefined);
       }
+      await this.reloadPluginRuntime(generation);
       return;
     }
     const registry = new McpRegistry(configs);
@@ -1414,11 +1496,13 @@ export class WebHub {
     this.mcp = { registry, tools };
     // Sessions already open were built with the previous set: hand them the new one.
     for (const controller of this.controllers.values()) controller.setMcp(this.mcp);
-    if (!previous) return;
-    // A turn may still be calling the old servers; they stay up until it is over
-    // and are closed with the hub.
-    if (this.busy()) this.retired.push(previous.registry);
-    else await previous.registry.close().catch(() => undefined);
+    if (previous) {
+      // A turn may still be calling the old servers; they stay up until it is over
+      // and are closed with the hub.
+      if (this.busy()) this.retired.push(previous.registry);
+      else await previous.registry.close().catch(() => undefined);
+    }
+    await this.reloadPluginRuntime(generation);
   }
 
   row(record: ReturnType<SessionStore["get"]> & object): SessionRow {
@@ -1706,6 +1790,8 @@ export class WebHub {
   }
 
   settings(): Record<string, unknown> {
+    // One folder scan serves both halves below: the entries and their problems.
+    const dirState = userSubagentDirState(this.store.home);
     const effective = loadEffectiveSettings(this.cwd, this.store.home);
     const s = effective.values;
     const media = resolveMediaLimits(s as unknown as Record<string, unknown>);
@@ -1778,9 +1864,11 @@ export class WebHub {
         // The built-in general sub-agent's reasoning effort, and the fallback for an installed
         // one that names none; empty means the same effort a new session would start with.
         worker_effort: typeof s.worker_effort === "string" ? s.worker_effort : "",
-        // The named sub-agents the person installed, and where the built-ins send to. The built-in
-        // list is shipped by the kernel, so the page can show the two rows it cannot delete.
-        subagents: installedSubagents(this.store.home),
+        // The person's own sub-agents, read from `<home>/agents` — the folder the page edits —
+        // and why any file there contributes nothing. The built-in list is shipped by the kernel,
+        // so the page can show the two rows it cannot delete.
+        subagents: dirState.subagents,
+        subagent_problems: dirState.problems,
         subagent_overrides: installedSubagentOverrides(this.store.home),
         subagent_builtins: BUILTIN_SUBAGENTS.map((row) => ({
           name: row.name,
@@ -2185,6 +2273,10 @@ export class WebHub {
     if (this.mcp) pending.push(this.mcp.registry.close());
     for (const registry of this.retired) pending.push(registry.close());
     this.retired = [];
+    if (this.pluginRuntimeBooting) pending.push(this.pluginRuntimeBooting.close());
+    if (this.pluginRuntime) pending.push(this.pluginRuntime.close());
+    for (const runtime of this.retiredRuntimes) pending.push(runtime.close());
+    this.retiredRuntimes = [];
     this.closing = Promise.allSettled(pending).then(() => undefined);
     return this.closing;
   }
@@ -3041,10 +3133,10 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return json(res, 200, skillListPayload(skills, { enabled: enabledSkills(hub.store.home) }));
   }
   if (parts.join("/") === "api/subagents") {
-    const order = { user: 0, plugin: 1, builtin: 2 } as const;
+    const order = { dir: 0, plugin: 1, builtin: 2 } as const;
     const subagents = listSubagents(hub.store.home)
       .map((row) => {
-        const source = row.builtIn ? "builtin" as const : row.plugin ? "plugin" as const : "user" as const;
+        const source = subagentSourceOf(row);
         return {
           name: row.name,
           description: row.description,
@@ -3053,7 +3145,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
         };
       })
       .sort((a, b) => order[a.source] - order[b.source]);
-    return json(res, 200, { subagents });
+    return json(res, 200, { subagents, problems: subagentDirProblems(hub.store.home) });
   }
   if (parts.join("/") === "api/hooks/specs") {
     try {
@@ -3069,6 +3161,9 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       locale: normalizeLocale(q.get("locale")),
       refresh: q.get("refresh") === "1",
     }));
+  }
+  if (parts.join("/") === "api/plugins/marketplace/icon") {
+    return await serveMarketplaceIcon(res, hub, q.get("id") ?? "");
   }
   // Candidate paths for an @ mention, and a literal content search of one folder. The folder is
   // named by the caller (a conversation's own) or is the served one; an unusable path is a
@@ -4273,7 +4368,17 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       } catch (err) {
         return json(res, 400, { error: errorText(err) });
       }
-      saveSettings({ [key]: saved }, hub.store.home);
+      if (key === "subagents") {
+        // The person's own sub-agents live in `<home>/agents/*.md`, not in this file: saving the
+        // list writes and removes those files (a broken hand-written file is left alone).
+        try {
+          syncUserSubagents(hub.store.home, (saved as ReturnType<typeof validateSubagents>) ?? []);
+        } catch (err) {
+          return json(res, 400, { error: errorText(err) });
+        }
+      } else {
+        saveSettings({ [key]: saved }, hub.store.home);
+      }
       return json(res, 200, hub.settings());
     }
     if (key === "review_model" || key === "review_provider" || key === "review_mode" || key === "review_every_steps") {
@@ -6018,22 +6123,41 @@ async function marketplacePayload(
   return marketplacePayloadFrom(hub, catalogue, normalizeLocale(opts?.locale));
 }
 
+function preferHostedZip(
+  entry: MarketplaceEntry,
+  catalogueById: Map<string, MarketplaceEntry>,
+): MarketplaceEntry {
+  if (entry.source.kind !== "git") return entry;
+  const hosted = catalogueById.get(entry.id);
+  if (!hosted || hosted.source.kind !== "zip") return entry;
+  if (!hosted.source.url.startsWith(`https://${PUBLIC_CATALOGUE_HOST}/`)) return entry;
+  return { ...entry, source: hosted.source };
+}
+
+function marketplaceEntriesFor(
+  hub: WebHub,
+  catalogue: CatalogueLoad,
+): { entries: MarketplaceEntry[]; pickIds: Set<string> } {
+  const picks = hub.marketplaceCurated === undefined ? CURATED_PLUGINS : (hub.marketplaceCurated ?? []);
+  const pickIds = new Set(picks.map((item) => item.id));
+  const catalogueById = new Map(catalogue.entries.map((item) => [item.id, item]));
+  const entries = allMarketplaceEntries(catalogue.entries, hub.marketplaceCurated)
+    .map((item) => preferHostedZip(item, catalogueById));
+  return { entries, pickIds };
+}
+
 function marketplacePayloadFrom(
   hub: WebHub,
   catalogue: CatalogueLoad,
   locale: string,
 ): { catalogue: { fetchedAt: number | null; failure: string | null }; entries: MarketplaceRow[] } {
   const plugins = listPlugins(pluginOptions(hub)).filter((plugin) => plugin.scope === "user");
-  // A plugin counts as the entry only by name and by source: one of the same name installed from
-  // elsewhere is somebody else's plugin, and the entry must keep offering its own. Both sides are
-  // compared in the form an install records, so a signed query string on a package address does
-  // not hide an installed plugin. A package goes one step further: it counts by name once it is an
-  // install from a package, because the catalogue addresses each version at its own path.
   const installedByKey = new Map(
     plugins.map((plugin) => [`${plugin.name}\u0000${recordedSourceKey(plugin.source)}`, plugin]),
   );
   const installedPackages = new Map(plugins.filter((plugin) => isPackageInstall(plugin.upstream)).map((plugin) => [plugin.name, plugin]));
-  const entries = allMarketplaceEntries(catalogue.entries, hub.marketplaceCurated).map((item): MarketplaceRow => {
+  const { entries: resolved, pickIds } = marketplaceEntriesFor(hub, catalogue);
+  const entries = resolved.map((item): MarketplaceRow => {
     const address = item.source.kind === "git" ? item.source.repo : item.source.url;
     const installed = installedByKey.get(`${item.id}\u0000${recordedSourceKey(address)}`)
       ?? (item.source.kind === "zip" ? installedPackages.get(item.id) : undefined);
@@ -6041,10 +6165,13 @@ function marketplacePayloadFrom(
     const { source: _source, ...visible } = item;
     return {
       ...visible,
+      ...(typeof item.icon === "string" && item.icon !== ""
+        ? { icon: `/api/plugins/marketplace/icon?id=${encodeURIComponent(item.id)}` }
+        : {}),
       name: localized.name,
       description: localized.description,
-      // Which public list it came from, for the card to say; never where it was fetched from.
-      origin: item.source.kind === "git" ? ("pick" as const) : ("catalogue" as const),
+      // Keep curated picks tagged as picks even when downloaded from the fast CNB zip mirror.
+      origin: pickIds.has(item.id) || item.source.kind === "git" ? ("pick" as const) : ("catalogue" as const),
       installed: installed ? { version: installed.version, enabled: installed.enabled } : null,
       update: installed?.update ?? null,
       ...(installed?.manifest.interface !== undefined ? { interface: installed.manifest.interface } : {}),
@@ -6056,12 +6183,99 @@ function marketplacePayloadFrom(
   };
 }
 
+const MARKETPLACE_ICON_HOSTS = new Set([PUBLIC_CATALOGUE_HOST, "github.com", "avatars.githubusercontent.com"]);
+const MARKETPLACE_ICON_CACHE = new Map<string, { body: Buffer; contentType: string; at: number }>();
+const MARKETPLACE_ICON_TTL_MS = 12 * 60 * 60 * 1000;
+const MARKETPLACE_ICON_MAX_BYTES = 1024 * 1024;
+const MARKETPLACE_ICON_MAX_ENTRIES = 64;
+
+function sniffImageContentType(buf: Buffer, url: string): string | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (buf.length >= 6 && buf.subarray(0, 6).toString("ascii").startsWith("GIF8")) {
+    return "image/gif";
+  }
+  if (
+    buf.length >= 12
+    && buf.subarray(0, 4).toString("ascii") === "RIFF"
+    && buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  const lower = url.split("?")[0].toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return null;
+}
+
+/**
+ * Proxies marketplace plugin icons from allowed HTTPS hosts so hosts that send
+ * `Cross-Origin-Resource-Policy: same-origin` (such as CNB raw) or omit `Content-Type`
+ * still render cleanly inside the local desktop window.
+ */
+async function serveMarketplaceIcon(res: http.ServerResponse, hub: WebHub, id: string): Promise<void> {
+  if (!id) return text(res, 400, "Missing plugin id.");
+  const entry = await marketplaceLookup(hub, id);
+  if (!entry?.icon) return text(res, 404, "No icon for this plugin.");
+  let target: URL;
+  try {
+    target = new URL(entry.icon);
+  } catch {
+    return text(res, 404, "Invalid icon URL.");
+  }
+  if (target.protocol !== "https:" || !MARKETPLACE_ICON_HOSTS.has(target.host)) {
+    return text(res, 403, "Icon host is not allowed.");
+  }
+  const cached = MARKETPLACE_ICON_CACHE.get(target.href);
+  if (cached && Date.now() - cached.at < MARKETPLACE_ICON_TTL_MS) {
+    res.writeHead(200, {
+      "Content-Type": cached.contentType,
+      "Content-Length": cached.body.length,
+      "Cache-Control": "public, max-age=86400",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(cached.body);
+    return;
+  }
+  try {
+    const upstream = await fetch(target.href, { signal: AbortSignal.timeout(8_000) });
+    if (!upstream.ok) return text(res, 502, "Failed to fetch icon.");
+    const body = Buffer.from(await upstream.arrayBuffer());
+    if (body.length === 0 || body.length > MARKETPLACE_ICON_MAX_BYTES) {
+      return text(res, 502, "Icon size out of bounds.");
+    }
+    const contentType = sniffImageContentType(body, target.pathname);
+    if (!contentType) return text(res, 502, "Unsupported icon format.");
+    if (MARKETPLACE_ICON_CACHE.size >= MARKETPLACE_ICON_MAX_ENTRIES) {
+      const oldest = MARKETPLACE_ICON_CACHE.keys().next().value;
+      if (oldest !== undefined) MARKETPLACE_ICON_CACHE.delete(oldest);
+    }
+    MARKETPLACE_ICON_CACHE.set(target.href, { body, contentType, at: Date.now() });
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": body.length,
+      "Cache-Control": "public, max-age=86400",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(body);
+  } catch {
+    return text(res, 502, "Icon fetch failed.");
+  }
+}
+
 /** The catalogue load a preview / install uses: the cache when it is fresh, a fetch otherwise. */
 async function marketplaceLookup(hub: WebHub, id: string): Promise<MarketplaceEntry | null> {
   const catalogue = await loadCatalogue(hub.store.home, {
     ...(hub.catalogueFetch !== undefined ? { fetch: hub.catalogueFetch } : {}),
   });
-  return allMarketplaceEntries(catalogue.entries, hub.marketplaceCurated).find((item) => item.id === id) ?? null;
+  return marketplaceEntriesFor(hub, catalogue).entries.find((item) => item.id === id) ?? null;
 }
 
 /** A source and the fetch options it needs: a git folder, or a package and its checksum. */
@@ -6103,6 +6317,7 @@ function marketplaceFetchOptions(
   };
 }
 
+/** What a source shows a plugin offers, by the surface each part belongs to. */
 /** What a source shows a plugin offers, by the surface each part belongs to. */
 const OFFERED_PARTS: readonly (readonly [part: keyof PluginContributes, surface: Surface])[] = [
   ["mcpServers", "mcp"],
@@ -6167,12 +6382,25 @@ async function marketplacePreviewRoute(
   const opts = pluginOptions(hub);
   const source = marketplaceSource(entry);
   const preview = await previewPlugin(source.source, marketplaceFetchOptions(entry, source, opts));
+  const existing = listPlugins(opts).find((plugin) => plugin.scope === "user" && plugin.name === entry.id);
+  const delta = runtimePermissionDelta(existing?.manifest.runtime, preview.manifest.runtime);
+  // A runtime declaration that is new — or whose entry changed — is a change the person must see
+  // even when it asks for no new permissions: it means code will be launched on this machine.
+  const previousRuntime = existing?.manifest.runtime;
+  const nextRuntime = preview.manifest.runtime;
+  const runtimeAdded = nextRuntime !== undefined && (
+    previousRuntime === undefined
+    || previousRuntime.entry !== nextRuntime.entry
+    || previousRuntime.engine !== nextRuntime.engine
+  );
   return {
     manifest: preview.manifest,
     files: preview.files,
     contributes: preview.contributes,
     agentProblems: preview.agentProblems,
     digest: preview.digest,
+    ...(delta.length > 0 ? { runtimePermissionDelta: delta } : {}),
+    ...(runtimeAdded ? { runtimeAdded: true } : {}),
     installed: false,
   };
 }

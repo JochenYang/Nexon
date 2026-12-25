@@ -114,6 +114,123 @@ function parseInterface(raw: unknown): PluginInterface {
   return out;
 }
 
+export const PLUGIN_RUNTIME_PERMISSIONS = [
+  "tools:register",
+  "events:read",
+  "config:read",
+] as const;
+export type PluginRuntimePermission = (typeof PLUGIN_RUNTIME_PERMISSIONS)[number];
+
+/** Isolated subprocess runtime declaration (`capabilities` includes `"runtime"`). */
+export interface PluginRuntimeSpec {
+  /** Entry script relative to the plugin root (no `..`, no absolute path, no symlink). */
+  entry: string;
+  /** Runtime engine; currently only `"node"` is supported. */
+  engine?: "node";
+  /** Narrow explicit permissions granted to this plugin process. */
+  permissions: PluginRuntimePermission[];
+  /** Non-secret default config values exposed only within this plugin's namespace. */
+  config?: Record<string, string | number | boolean>;
+  /** Per-request timeout override in ms (100..60_000). */
+  timeoutMs?: number;
+}
+
+const MAX_RUNTIME_PERMISSIONS = 16;
+const MAX_RUNTIME_CONFIG_ENTRIES = 64;
+const MAX_RUNTIME_CONFIG_KEY_CHARS = 64;
+const MAX_RUNTIME_CONFIG_STRING_CHARS = 1000;
+const MIN_RUNTIME_TIMEOUT_MS = 100;
+const MAX_RUNTIME_TIMEOUT_MS = 60_000;
+const RUNTIME_SECRET_KEY_RE = /(?:api_?key|secret|token|password|credential|private_?key)/i;
+const RUNTIME_CONFIG_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function parseRuntimeSpec(raw: unknown): PluginRuntimeSpec {
+  if (!isRecord(raw)) throw manifestError("runtime", "must be an object");
+  const entry = raw.entry;
+  if (typeof entry !== "string" || entry.length === 0 || entry.length > MAX_PATH_CHARS || !isRelativeInside(entry)) {
+    throw manifestError("runtime.entry", "must be a non-empty relative path inside the plugin");
+  }
+  const spec: PluginRuntimeSpec = { entry, permissions: [] };
+  if (raw.engine !== undefined) {
+    if (raw.engine !== "node") {
+      throw manifestError("runtime.engine", 'must be "node"');
+    }
+    spec.engine = raw.engine;
+  }
+  if (raw.permissions !== undefined) {
+    if (!Array.isArray(raw.permissions) || raw.permissions.length > MAX_RUNTIME_PERMISSIONS) {
+      throw manifestError("runtime.permissions", `must be an array of at most ${MAX_RUNTIME_PERMISSIONS} permission names`);
+    }
+    const allowed = new Set<string>(PLUGIN_RUNTIME_PERMISSIONS);
+    const seen: PluginRuntimePermission[] = [];
+    raw.permissions.forEach((value, index) => {
+      const fieldPath = `runtime.permissions[${index}]`;
+      if (typeof value !== "string" || !allowed.has(value)) {
+        throw manifestError(fieldPath, `must be one of ${PLUGIN_RUNTIME_PERMISSIONS.join(", ")}`);
+      }
+      const perm = value as PluginRuntimePermission;
+      if (!seen.includes(perm)) seen.push(perm);
+    });
+    spec.permissions = seen;
+  }
+  if (raw.config !== undefined) {
+    if (!isRecord(raw.config)) {
+      throw manifestError("runtime.config", "must be an object");
+    }
+    const entries = Object.entries(raw.config);
+    if (entries.length > MAX_RUNTIME_CONFIG_ENTRIES) {
+      throw manifestError("runtime.config", `must have at most ${MAX_RUNTIME_CONFIG_ENTRIES} entries`);
+    }
+    const config: Record<string, string | number | boolean> = {};
+    for (const [key, value] of entries) {
+      if (key.length > MAX_RUNTIME_CONFIG_KEY_CHARS || !RUNTIME_CONFIG_KEY_RE.test(key)) {
+        throw manifestError(`runtime.config.${key}`, "must match a safe config key name");
+      }
+      if (RUNTIME_SECRET_KEY_RE.test(key)) {
+        throw manifestError(`runtime.config.${key}`, "must not store secret-shaped keys in manifest config");
+      }
+      if (typeof value === "string") {
+        if (value.length > MAX_RUNTIME_CONFIG_STRING_CHARS) {
+          throw manifestError(`runtime.config.${key}`, `must be at most ${MAX_RUNTIME_CONFIG_STRING_CHARS} characters`);
+        }
+        config[key] = value;
+      } else if (typeof value === "number" && Number.isFinite(value)) {
+        config[key] = value;
+      } else if (typeof value === "boolean") {
+        config[key] = value;
+      } else {
+        throw manifestError(`runtime.config.${key}`, "must be a string, finite number, or boolean");
+      }
+    }
+    spec.config = config;
+  }
+  if (raw.timeoutMs !== undefined) {
+    if (
+      typeof raw.timeoutMs !== "number"
+      || !Number.isInteger(raw.timeoutMs)
+      || raw.timeoutMs < MIN_RUNTIME_TIMEOUT_MS
+      || raw.timeoutMs > MAX_RUNTIME_TIMEOUT_MS
+    ) {
+      throw manifestError(
+        "runtime.timeoutMs",
+        `must be an integer between ${MIN_RUNTIME_TIMEOUT_MS} and ${MAX_RUNTIME_TIMEOUT_MS}`,
+      );
+    }
+    spec.timeoutMs = raw.timeoutMs;
+  }
+  return spec;
+}
+
+/** Permissions added when moving from `previous` to `next`, for privilege-escalation checks on upgrade. */
+export function runtimePermissionDelta(
+  previous: PluginRuntimeSpec | undefined,
+  next: PluginRuntimeSpec | undefined,
+): PluginRuntimePermission[] {
+  if (!next) return [];
+  const had = new Set<PluginRuntimePermission>(previous?.permissions ?? []);
+  return next.permissions.filter((perm) => !had.has(perm));
+}
+
 export interface PluginManifest {
   name: string;
   version: string;
@@ -133,6 +250,8 @@ export interface PluginManifest {
   hooks?: string[];
   /** Folders holding sub-agent files (`<name>.md`), relative to the plugin root. */
   agents?: string[];
+  /** Optional isolated subprocess runtime declaration. */
+  runtime?: PluginRuntimeSpec;
 }
 
 export interface Plugin {
@@ -291,7 +410,7 @@ const MAX_CAPABILITY_CHARS = 64;
  * and a name outside this list is a blocked plugin with the name in the reason rather than a
  * silent no-op.
  */
-export const PLUGIN_CAPABILITIES = ["mcp", "skills", "commands", "hooks", "agents"] as const;
+export const PLUGIN_CAPABILITIES = ["mcp", "skills", "commands", "hooks", "agents", "runtime"] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
 const STATE_MODE = 0o600;
 const CLONE_TIMEOUT_MS = 120_000;
@@ -449,6 +568,14 @@ export function validateManifest(raw: unknown): PluginManifest {
   if (hooks !== undefined) manifest.hooks = hooks;
   const agents = manifestPaths(raw.agents, "agents");
   if (agents !== undefined) manifest.agents = agents;
+  if (raw.runtime !== undefined) {
+    manifest.runtime = parseRuntimeSpec(raw.runtime);
+    // A runtime entry is code the host will launch. Declaring it without asking for the
+    // `runtime` capability would leave it silently dormant, so the mismatch is refused.
+    if (manifest.capabilities !== undefined && !manifest.capabilities.includes("runtime")) {
+      throw manifestError("capabilities", 'must include "runtime" when a runtime entry is declared');
+    }
+  }
 
   return manifest;
 }
@@ -549,6 +676,28 @@ function capabilityRefusal(manifest: PluginManifest): string | null {
   if (!missing.length) return null;
   const named = missing.map((name) => JSON.stringify(name)).join(", ");
   return `plugin.json: this host does not provide ${named}`;
+}
+
+/**
+ * Why a declared `runtime.entry` cannot start, or null when it is a regular file inside the
+ * plugin folder. The same checks the host runs before spawning are applied here so a broken entry
+ * shows as a blocked row with a reason instead of an enabled plugin that never runs.
+ */
+function runtimeEntryProblem(dir: string, spec: PluginRuntimeSpec): string | null {
+  if (!insideRoot(dir, spec.entry)) {
+    return `runtime.entry escapes the plugin folder: ${JSON.stringify(spec.entry)}`;
+  }
+  const abs = path.resolve(dir, spec.entry);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(abs);
+  } catch (err) {
+    return `runtime.entry cannot be read: ${errorMessage(err)}`;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return `runtime.entry must be a regular file inside the plugin: ${JSON.stringify(spec.entry)}`;
+  }
+  return null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -694,6 +843,12 @@ function listedPlugin(
     const refusal = capabilityRefusal(manifest);
     if (refusal !== null) {
       return { ...base, enabled: false, blocked: refusal, manifest };
+    }
+    // A runtime entry the host would refuse to launch must be said here, not left as an enabled
+    // row that silently never starts a process.
+    if (scope === "user" && manifest.runtime !== undefined) {
+      const entry = runtimeEntryProblem(base.dir, manifest.runtime);
+      if (entry !== null) return { ...base, enabled: false, blocked: entry, manifest };
     }
     return { ...base, enabled, manifest };
   } catch (err) {
@@ -864,6 +1019,26 @@ async function git(workdir: string, dir: string | null, args: string[]): Promise
   });
 }
 
+/**
+ * Optional opt-in HTTPS proxy prefix (`NEXON_GIT_PROXY`) for `https://github.com/` clones in
+ * restricted networks. Never enabled by default because third-party proxies terminate TLS.
+ */
+export function applyGitProxy(url: string): string {
+  const raw = process.env.NEXON_GIT_PROXY?.trim();
+  if (!raw || !url.startsWith("https://github.com/")) return url;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return url;
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) return url;
+  // A query or fragment on the proxy address would swallow the target URL if spliced as text;
+  // the prefix is the origin and path only, normalised to end with one slash.
+  const prefix = `${parsed.origin}${parsed.pathname.endsWith("/") ? parsed.pathname : `${parsed.pathname}/`}`;
+  return `${prefix}${url}`;
+}
+
 async function gitClone(
   workdir: string,
   url: string,
@@ -871,8 +1046,9 @@ async function gitClone(
   options: { subdirectory?: string; checkout: boolean },
 ): Promise<void> {
   const sparse = options.checkout ? ["--sparse"] : ["--no-checkout"];
+  const targetUrl = applyGitProxy(url);
   await git(workdir, null, [
-    "clone", "--quiet", "--depth", "1", "--filter=blob:none", ...sparse, "--", url, dir,
+    "clone", "--quiet", "--depth", "1", "--filter=blob:none", ...sparse, "--", targetUrl, dir,
   ]);
   if (!options.checkout) return;
   // A sparse clone checks out only the plugin's folder; the full tree costs far more when the
@@ -2088,12 +2264,20 @@ function existingTarget(dir: string, rel: string, kind: "file" | "directory"): s
   return null;
 }
 
+export interface PluginRuntimeContribution {
+  plugin: string;
+  version: string;
+  dir: string;
+  spec: PluginRuntimeSpec;
+}
+
 export function pluginContributions(plugins: Plugin[]): {
   mcpServers: { name: string; config: unknown; plugin: string }[];
   skillRoots: string[];
   commandRoots: string[];
   hookFiles: string[];
   agentRoots: string[];
+  runtimePlugins: PluginRuntimeContribution[];
 } {
   const active = plugins
     .filter((plugin) => plugin.enabled && plugin.blocked === undefined)
@@ -2104,6 +2288,7 @@ export function pluginContributions(plugins: Plugin[]): {
   const commandRoots: string[] = [];
   const hookFiles: string[] = [];
   const agentRoots: string[] = [];
+  const runtimePlugins: PluginRuntimeContribution[] = [];
 
   for (const plugin of active) {
     const declared = new Set(declaredCapabilities(plugin.manifest));
@@ -2136,7 +2321,24 @@ export function pluginContributions(plugins: Plugin[]): {
         if (target !== null) agentRoots.push(target);
       }
     }
+    // Isolated subprocess runtimes are strictly user-level only: a project repository's plugin
+    // must never auto-spawn a runtime process.
+    if (
+      plugin.scope === "user"
+      && declared.has("runtime")
+      && plugin.manifest.runtime !== undefined
+    ) {
+      const target = existingTarget(plugin.dir, plugin.manifest.runtime.entry, "file");
+      if (target !== null) {
+        runtimePlugins.push({
+          plugin: plugin.name,
+          version: plugin.version,
+          dir: plugin.dir,
+          spec: plugin.manifest.runtime,
+        });
+      }
+    }
   }
 
-  return { mcpServers, skillRoots, commandRoots, hookFiles, agentRoots };
+  return { mcpServers, skillRoots, commandRoots, hookFiles, agentRoots, runtimePlugins };
 }

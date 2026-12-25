@@ -131,6 +131,8 @@ export interface SettingsWindowProps {
   settings: Record<string, unknown>;
   /** Saves one key; the reason when the service refused it, null when it was saved. */
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
+  /** Re-reads the whole settings snapshot from the service. */
+  reloadSettings?: () => Promise<void>;
   session: SessionState | null;
   overview: Overview | null;
   onClose: () => void;
@@ -148,6 +150,7 @@ export interface SettingsWindowProps {
 export function SettingsWindow({
   settings,
   change,
+  reloadSettings,
   session,
   overview,
   onClose,
@@ -471,7 +474,7 @@ export function SettingsWindow({
               {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
               {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
               {page === "models" ? <ModelsPage settings={settings} change={change} session={session} tabRequest={tabRequest} /> : null}
-              {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
+              {page === "subagents" ? <SubagentsPage settings={settings} change={change} reloadSettings={reloadSettings} /> : null}
               {page === "team" ? <TeamPage /> : null}
               {page === "memory" ? (
                 <MemoryPage

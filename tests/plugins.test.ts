@@ -407,7 +407,7 @@ test("plugins: install copies the plugin, records it switched off with its sourc
   // Installed but off: nothing it contributes runs until the person switches it on.
   assert.equal(listed[0].enabled, false);
   assert.deepEqual(pluginContributions(listed), {
-    mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [], agentRoots: [],
+    mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [], agentRoots: [], runtimePlugins: [],
   });
   assert.equal(listed[0].source, source);
   assert.equal(listed[0].blocked, undefined);
@@ -706,7 +706,7 @@ test("plugins: untrusted project plugins contribute nothing even when they are e
   const untrusted = pluginContributions(listPlugins({ home, cwd }));
   assert.deepEqual(
     untrusted,
-    { mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [], agentRoots: [] },
+    { mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [], agentRoots: [], runtimePlugins: [] },
   );
 
   const trusted = pluginContributions(listPlugins({ home, cwd, trusted: true }));

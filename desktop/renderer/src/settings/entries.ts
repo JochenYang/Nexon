@@ -190,6 +190,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ...page("subagents", "subagents.tsx", [
     ["cardSubagentInstalled", ["sub-agent", "subagent", "子智能体", "installed", "已安装"]],
     ["cardSubagentBuiltIn", ["sub-agent", "subagent", "built-in", "内置", "子智能体"]],
+    ["cardSubagentProblems", ["sub-agent", "subagent", "problem", "broken", "子智能体", "问题", "未生效"]],
     ["subagentProvider", ["provider", "服务商"]],
     ["subagentModel", ["model", "模型"]],
     ["effortLabel", ["reasoning", "thinking", "推理"]],

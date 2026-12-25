@@ -22,7 +22,6 @@ import { announceExtensionsChanged } from "../../lib/extensions-changed";
 import { useI18n } from "../../i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/motion/button";
-import { Loader } from "@/components/motion/loader";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
@@ -322,6 +321,7 @@ const SURFACE_FILTER_KEYS: Array<{ id: string; labelKey: string }> = [
   { id: "agents", labelKey: "marketplaceSurfaceAgents" },
   { id: "hooks", labelKey: "marketplaceSurfaceHooks" },
   { id: "mcp", labelKey: "marketplaceSurfaceMcp" },
+  { id: "runtime", labelKey: "marketplaceSurfaceRuntime" },
 ];
 
 const SURFACE_LABEL_KEYS: Record<string, string> = {
@@ -330,6 +330,7 @@ const SURFACE_LABEL_KEYS: Record<string, string> = {
   agents: "marketplaceSurfaceAgents",
   hooks: "marketplaceSurfaceHooks",
   mcp: "marketplaceSurfaceMcp",
+  runtime: "marketplaceSurfaceRuntime",
 };
 
 /** The catalogue's own names for its categories, by the group they belong to. */
@@ -502,6 +503,10 @@ export function ExtensionsPage({
         contributes: data.contributes,
         agentProblems: data.agentProblems,
         digest: data.digest,
+        ...(Array.isArray(data.runtimePermissionDelta) && data.runtimePermissionDelta.length > 0
+          ? { runtimePermissionDelta: data.runtimePermissionDelta }
+          : {}),
+        ...(data.runtimeAdded === true ? { runtimeAdded: true } : {}),
       });
     } catch (error: unknown) {
       setPreviewFailure(error instanceof Error ? error.message : String(error));
@@ -713,21 +718,27 @@ export function ExtensionsPage({
             variant="ghost"
             size="icon"
             data-testid="marketplace-refresh"
-            disabled={busy || refreshing}
+            disabled={busy}
             aria-busy={refreshing}
-            onClick={() => void run(async () => {
+            onClick={() => {
+              // Reading the catalogue again changes nothing on this machine, so it must not take
+              // the page's `busy`: that dims every row's action at once, which reads as a blink
+              // across the whole list. A second press while one read is running is dropped.
+              if (refreshing) return;
               setRefreshing(true);
-              try {
-                await readMarketplace(true);
-              } finally {
-                setRefreshing(false);
-              }
-            })}
+              setProblem(null);
+              void readMarketplace(true)
+                .catch((error: unknown) => { setProblem(error instanceof Error ? error.message : String(error)); })
+                .finally(() => { setRefreshing(false); });
+            }}
             className="size-7 rounded-full text-muted-foreground hover:text-foreground"
           >
-            {refreshing
-              ? <Loader variant="spinner" size={14} label={t("marketplaceRefresh")} />
-              : <RefreshCw className="size-3.5" aria-hidden="true" />}
+            {/* One icon that turns while the read runs: swapping it for a spinner remounts the
+                button's content and the button blinks with it. */}
+            <RefreshCw
+              className={cn("size-3.5", refreshing && "animate-spin motion-reduce:animate-none")}
+              aria-hidden="true"
+            />
           </TooltipButton>
         </div>
         <div className="flex items-center gap-2">
