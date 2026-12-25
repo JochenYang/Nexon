@@ -509,7 +509,9 @@ test("six-locale advisor strings and settings search entries are present", () =>
       assert.ok(typeof value === "string" && value.trim().length > 0, `${locale}.${key}`);
     }
   }
-  const entry = SETTINGS_ENTRIES.find((row) => row.key === "proactiveAdvisor");
+  // The advisor toggle folded into the unified review-strategy selector, so that entry is the
+  // searchable home of the proactive advisor setting now.
+  const entry = SETTINGS_ENTRIES.find((row) => row.key === "reviewStrategy");
   assert.ok(entry, "the proactive advisor setting is searchable");
   assert.equal(entry.page, "models");
   assert.equal(entry.within, "cardReview");

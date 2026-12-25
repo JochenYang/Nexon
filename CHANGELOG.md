@@ -7,7 +7,14 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-25
+
 ### 中文
+
+#### Added
+- 插件运行时宿主：插件可用子进程运行时入口（清单 `runtime` 声明）以标准输入输出逐行 JSON-RPC 与宿主通信，子进程环境按白名单收窄、工具调用过权限门禁、异常退出后有界重启（入口缺失或为符号链接时清单校验拒绝）；插件预览展示运行时入口与新运行时提示，并接通 `events:read` 生命周期。插件自带的 MCP 服务器未写工作目录时默认以插件目录为工作目录，相对命令与相对路径据此解析。
+- 插件市场改版：侧边栏新增「插件」入口，插件页改为标签页式视图（精选头图、筛选弹层、两列行）；目录加载改用 SWR 并设 4.5 秒超时，支持 https 镜像覆盖与本地精选图标，MCP 包注册表可在 npmmirror 与官方之间切换；审查策略选择器统一为单一控件，顾问模式在没有命中固定问题时保持静默，缺模型提示去重，建议行随结果刷新。
+- 子智能体改为用户级目录 `~/.nexon/agents/*.md`（一个文件一个子智能体；frontmatter 写名字、描述、工具以及模型/供应商/努力程度/是否继承项目说明，正文为说明），这是唯一的用户级来源：设置页新增、编辑、删除直接写该目录文件，旧 `settings.json` 的子智能体列表首次读取时自动迁移为文件并清除该键；加载顺序为内置 → 该目录 → 插件，无法使用的文件改为在设置页「未生效的文件」卡中列明原因（只读）。子智能体数量上限取消，改为 `agent` 工具描述的列表总长预算（超预算时靠后的条目只列名字）。编辑改为独立二级页面（左上角返回、带加载动画的重新加载按钮）；助手经 `nexon_config` 的 `subagents_list`/`subagents_set` 可在权限模式内调整子智能体（整表经服务端校验后写入）。
 
 #### Changed
 - 台阶折叠改为按缓存代价触发，不再「每涨约 6.4 万 token 就折一次」：模型上下文窗口已知时，只有上下文到达压缩线的 80%、且这一趟能省下至少 1.6 万 token 或压缩线的 10%（取较大者）才折叠；窗口未知时保留 6.4 万 token 的增长台阶作为兜底。原因：每折叠一次都会改写旧消息，供应商的前缀缓存从被改写的那条消息起失效，下一次请求整段按未命中计费。实测一个上下文窗口 100 万的长会话：3 次折叠只让每次请求少了约 3.8 万 token，却带来约 56 万 token 的缓存未命中，而上下文离压缩线还很远。规划阶段只读不写，收益不够时历史保持逐字节不变。
@@ -19,6 +26,11 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - 修复「模型精简了自己的上下文。现在是 N 个令牌」一行与底部上下文面板口径不一致的问题：该行此前显示未校准的本地字符估算（中文内容下约为真实值的两倍），现在改用经真实模型调用校准的上下文大小，与面板百分比是同一口径；台阶折叠触发的同一行此前误把字符数当作令牌数，一并修正。
 
 ### English
+
+#### Added
+- Plugin runtime host: a plugin may declare a subprocess runtime entry in its manifest and talk to the host over line-delimited JSON-RPC on stdio, with an allowlisted child environment, tool calls gated through the permission gate, and bounded restarts after abnormal exits (manifest validation refuses a missing or symlinked entry). Plugin preview shows the runtime entry and a new-runtime notice, and the `events:read` lifecycle is wired. A plugin-bundled MCP server without an explicit working directory now defaults to the plugin folder, so relative commands and paths resolve there.
+- Plugin marketplace redesign: a Plugins sidebar entry and a tabbed plugins view (featured hero, filter popover, clean two-column rows). Catalogue loading uses SWR with a 4.5s timeout, supports https mirror overrides and local curated icons, and the MCP package registry can switch between npmmirror and the official registry. The review strategy selector is unified into one control, advisor mode stays silent when none of its fixed checks hit, missing-model notices are deduplicated, and suggestion rows refresh with results.
+- Sub-agents now live in the user-level `~/.nexon/agents/*.md` folder (one file per sub-agent; front matter carries name, description, tools and model/provider/effort/inherit-instructions, the body is the instructions) — the only user-level source. The settings page adds, edits and deletes those files directly, and a legacy `settings.json` sub-agent list migrates into files on first read, after which the key is cleared. Precedence is built-in → folder → plugin; files that cannot be used are listed with their reason on a read-only "Files not used" card in the settings page. The per-source count ceilings are gone, replaced by a total character budget for the agent tool's type list (past it, later entries are named without their description). Editing moved to its own second-level page (back control at top left), the folder reload button shows the library loading state, and the assistant can adjust sub-agents through `nexon_config` (`subagents_list` / `subagents_set`: whole-list, validated by the service before anything is written) within its permission mode.
 
 #### Changed
 - Step-wise folding now triggers by what it costs the cache instead of once per ~64k tokens of growth. With a known context window a pass runs only when the context has reached 80% of the compaction threshold and the pass would take out at least the larger of 16k tokens and 10% of the threshold; with an unknown window the 64k growth step remains as the backstop. Reason: every pass rewrites old messages, the provider's prefix cache ends at the first message that changed, and the next request is billed whole again. Measured on one long conversation with a million-token window: three passes removed about 38k tokens from each later request, cost about 558k tokens of cache misses, and the context was nowhere near its compaction line. Planning only reads, so a pass that is not worth it leaves history byte-identical.
@@ -703,7 +715,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/JochenYang/Nexon/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/JochenYang/Nexon/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/JochenYang/Nexon/compare/v2.0.3...v2.1.0
 [2.0.3]: https://github.com/JochenYang/Nexon/compare/v2.0.2...v2.0.3

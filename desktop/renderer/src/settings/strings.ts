@@ -729,6 +729,7 @@ const en = {
 
   // Extensions
   cardPlugins: "Plugins",
+  close: "Close",
   cardBuiltin: "Built-in",
   builtinNote: "Shipped with Nexon; it cannot be removed.",
   pluginsScopeUser: "Installed by you",
@@ -1951,6 +1952,7 @@ const zhCN: Record<SettingsStringKey, string> = {
   approvalSessionGrants: "本会话",
 
   cardPlugins: "插件",
+  close: "关闭",
   cardBuiltin: "内置",
   builtinNote: "随 Nexon 提供，不可卸载。",
   pluginsScopeUser: "你安装的",
@@ -3165,6 +3167,7 @@ const ja: Record<SettingsStringKey, string> = {
   approvalSessionGrants: "このセッション",
 
   cardPlugins: "プラグイン",
+  close: "閉じる",
   cardBuiltin: "内蔵",
   builtinNote: "Nexon に同梱されています。削除はできません。",
   pluginsScopeUser: "自分でインストールしたもの",
@@ -4379,6 +4382,7 @@ const ko: Record<SettingsStringKey, string> = {
   approvalSessionGrants: "이 세션",
 
   cardPlugins: "플러그인",
+  close: "닫기",
   cardBuiltin: "내장",
   builtinNote: "Nexon에 기본 제공되며 제거할 수 없습니다.",
   pluginsScopeUser: "직접 설치한 것",
@@ -5593,6 +5597,7 @@ const fr: Record<SettingsStringKey, string> = {
   approvalSessionGrants: "Cette session",
 
   cardPlugins: "Extensions",
+  close: "Fermer",
   cardBuiltin: "Intégré",
   builtinNote: "Fourni avec Nexon ; il ne peut pas être supprimé.",
   pluginsScopeUser: "Installés par vous",
@@ -6807,6 +6812,7 @@ const es: Record<SettingsStringKey, string> = {
   approvalSessionGrants: "Esta sesión",
 
   cardPlugins: "Extensiones",
+  close: "Cerrar",
   cardBuiltin: "Integrado",
   builtinNote: "Se incluye con Nexon; no se puede quitar.",
   pluginsScopeUser: "Instalados por ti",

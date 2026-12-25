@@ -5256,7 +5256,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
             <span className="truncate">{line}</span>
           </Button>
           {kindLabel ? (
-            <span className="shrink-0 rounded-full border border-border bg-background px-2 py-0.5 text-[11px] leading-none text-tertiary">
+            <span className="shrink-0 rounded-full border border-border bg-background px-2 py-0.5 text-caption leading-none text-tertiary">
               {kindLabel}
             </span>
           ) : null}
@@ -5265,7 +5265,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
             variant="ghost"
             size="sm"
             onClick={openReviewSettings}
-            className="h-6 shrink-0 rounded-md px-2 text-[11px] text-tertiary hover:bg-hover hover:text-foreground"
+            className="h-6 shrink-0 rounded-md px-2 text-caption text-tertiary hover:bg-hover hover:text-foreground"
           >
             {t("advisorOpenSettings")}
           </Button>
