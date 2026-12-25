@@ -129,7 +129,7 @@
 
 - 所有代码改动不 commit，回滚用 `git diff` 定位后逐文件 `Edit` 还原（不用 `git checkout -- .` 以免波及外部会话文件）。
 - `B1` 台阶折叠带设置开关（`tool_result_fold: false` 可立即关闭，已折叠的消息保持合法 tool 配对不影响后续请求）。
-- `B2` 图片外置为单向兼容设计：新版可读旧内嵌格式，写盘改紧凑 JSON 与 media 引用；若回滚旧版代码读取新版外置文件会看不懂内部字段，因此回滚前需先用当前代码把所有会话 `Transcript.load` 后回写一次展开格式（或提供一次性迁移脚本在回滚时执行），汇报中明确此注意事项。
+- `B2` 图片外置为单向兼容设计：新版可读旧内嵌 base64 格式，写盘后 `image_url.url` 变为 `nexon-media:transcript-<sha>.<ext>` 占位（二进制存于会话 `log/media/`）；若回滚到不支持占位的旧版代码，旧版不会展开它（会原样发给 provider 触发 400）。回滚前必须用新版 `Transcript.load` 后重写回内嵌 data URI，发版/升级说明涉及回滚时须带上此提示。
 
 ## Phase log
 

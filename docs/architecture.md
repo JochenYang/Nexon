@@ -53,13 +53,18 @@ format lives in [plugins.md](plugins.md).
   built-in walk.
 - `src/agent.ts` — the one ReAct loop: call model → run tool calls → append results → adopt any
   transcript edit → append the status line → repeat until the model replies without a tool. Also
-  `send()` for interactive sessions, `interrupt()`, and mid-turn `steer()`.
+  `send()` for interactive sessions, `interrupt()`, and mid-turn `steer()`. Its stateless context
+  helpers (read-only shell classification, step-wise old tool-result folding, token trimming,
+  safe output filenames and request-prefix fingerprints) live in `src/agent-context-utils.ts`
+  and are re-exported from `agent.ts`.
 - `src/transcript.ts` — the model-editable context file; the harness writes it every round and
   adopts the model's version if it changed on disk. Invalid edits are ignored. On disk the JSON is
   compact (no indentation) and `data:image/*` payloads are externalized by sha256 under
   `log/media/transcript-*.png` (stored as `nexon-media:<name>` placeholders, expanded back to data
   URIs on load and before sending to the provider); forks re-materialize images into their own
-  media folder. `adoptEdit()` skips reading the file when its size, mtime, ctime and inode match the
+  media folder. Rollback note: the on-disk `nexon-media:` format is one-way — code from before this
+  change does not expand those placeholders. Before reverting to an older build, re-save sessions
+  through the new `Transcript.load` so images are inlined back into `transcript.json`. `adoptEdit()` skips reading the file when its size, mtime, ctime and inode match the
   last write, falling back to full sha1 comparison when metadata changes. Old oversized tool
   results outside the recent 24-item tail are folded into artifact receipts (with a readable file
   path) in 32K-token steps while `tool_result_fold` (Settings → Tools, on by default) is on.
