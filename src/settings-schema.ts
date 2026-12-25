@@ -54,6 +54,7 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   native_search: { kind: "boolean", default: true, project: true },
   tool_window_freeze: { kind: "boolean", default: true, project: true },
   tool_inline_limit: { kind: "number", integer: true, min: 1, max: 100_000_000, project: true },
+  tool_result_fold: { kind: "boolean", default: true, project: true },
 
   // Models and providers
   model: { kind: "string" },

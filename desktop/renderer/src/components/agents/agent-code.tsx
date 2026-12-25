@@ -6,8 +6,7 @@ import {
   useEffect,
   useState,
 } from "react";
-import { createHighlighterCore, type HighlighterCore } from "shiki/core";
-import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import type { HighlighterCore } from "shiki/core";
 import { cn } from "@/lib/utils";
 
 export type AgentCodeLanguage =
@@ -89,6 +88,8 @@ function getAgentCodeHighlighter() {
     // Dynamically load only the 5 grammars and 2 themes Nexon actually renders, using the
     // pure-JS RegExp engine (no WASM runtime, and zero initial-bundle cost until code appears).
     agentCodeHighlighter = Promise.all([
+      import("shiki/core"),
+      import("shiki/engine/javascript"),
       import("shiki/langs/bash.mjs"),
       import("shiki/langs/diff.mjs"),
       import("shiki/langs/json.mjs"),
@@ -96,11 +97,11 @@ function getAgentCodeHighlighter() {
       import("shiki/langs/typescript.mjs"),
       import("shiki/themes/github-light-high-contrast.mjs"),
       import("shiki/themes/github-dark-high-contrast.mjs"),
-    ]).then(([bash, diff, json, tsx, typescript, light, dark]) =>
-      createHighlighterCore({
+    ]).then(([core, engineModule, bash, diff, json, tsx, typescript, light, dark]) =>
+      core.createHighlighterCore({
         themes: [light.default, dark.default],
         langs: [bash.default, diff.default, json.default, tsx.default, typescript.default],
-        engine: createJavaScriptRegexEngine({ forgiving: true }),
+        engine: engineModule.createJavaScriptRegexEngine({ forgiving: true }),
       }),
     );
     // A failed load is not kept, so the next block tries again.

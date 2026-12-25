@@ -9,7 +9,7 @@
  * own confirmation for destructive actions; this module only validates and
  * executes them.
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import path from "node:path";
 import { insideRoot } from "./boundary.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
@@ -97,6 +97,10 @@ const MAX_MESSAGE_CHARS = 5_000;
 const MAX_PATCH_CHARS = 1_000_000;
 /** How many files one review listing carries; a folder with more changes than this is cut, not hung on. */
 const MAX_REVIEW_FILES = 500;
+/** Untracked files get one git spawn each; past this many the rows stay but their patches are left empty. */
+const MAX_UNTRACKED_PATCHES = 200;
+const UNTRACKED_PATCH_CONCURRENCY = 6;
+const EXTRAS_TTL_MS = 10_000;
 const MAX_BUFFER = 32 * 1024 * 1024;
 
 /** Credentials embedded in remote URLs must never reach logs or the UI. */
@@ -115,31 +119,34 @@ function fail(message: string): GitResult {
   return { ok: false, code: -1, output: "", error: message };
 }
 
-/** The single execution path for git and gh. Never throws: spawn problems become ok:false. */
-function execRaw(command: string, cwd: string, args: string[], opts?: RunOptions): RawRun {
+/** Shared input validation for the sync and async execution paths. */
+function runInputProblem(cwd: string, args: string[], opts?: RunOptions): string | null {
   if (typeof cwd !== "string" || cwd.trim() === "" || cwd.includes("\0")) {
-    const result = fail("cwd must be a non-empty directory path without NUL bytes");
-    return { result, stdout: "", stderr: "" };
+    return "cwd must be a non-empty directory path without NUL bytes";
   }
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
-    const result = fail("command arguments must be strings without NUL bytes");
-    return { result, stdout: "", stderr: "" };
+    return "command arguments must be strings without NUL bytes";
   }
-  if (opts?.input !== undefined && typeof opts.input !== "string") {
-    const result = fail("input must be a string");
-    return { result, stdout: "", stderr: "" };
-  }
+  if (opts?.input !== undefined && typeof opts.input !== "string") return "input must be a string";
   if (opts?.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
-    const result = fail("timeoutMs must be a positive number");
-    return { result, stdout: "", stderr: "" };
+    return "timeoutMs must be a positive number";
   }
   if (opts?.env) {
     for (const [key, value] of Object.entries(opts.env)) {
       if (typeof value !== "string" || key.includes("\0") || key.includes("=")) {
-        const result = fail("env must be a record of string values with valid names");
-        return { result, stdout: "", stderr: "" };
+        return "env must be a record of string values with valid names";
       }
     }
+  }
+  return null;
+}
+
+/** The single execution path for git and gh. Never throws: spawn problems become ok:false. */
+function execRaw(command: string, cwd: string, args: string[], opts?: RunOptions): RawRun {
+  const problem = runInputProblem(cwd, args, opts);
+  if (problem) {
+    const result = fail(problem);
+    return { result, stdout: "", stderr: "" };
   }
 
   // The program is resolved to an absolute path outside the workdir, so a
@@ -191,6 +198,86 @@ function execRaw(command: string, cwd: string, args: string[], opts?: RunOptions
 }
 
 /**
+ * Async twin of `execRaw`: same trusted binary, environment, timeout and
+ * maxBuffer rules, but the child runs off the event loop. `opts.input` is
+ * written to stdin; a non-zero exit code is a normal result, not a spawn error.
+ */
+async function execRawAsync(command: string, cwd: string, args: string[], opts?: RunOptions): Promise<RawRun> {
+  const problem = runInputProblem(cwd, args, opts);
+  if (problem) {
+    const result = fail(problem);
+    return { result, stdout: "", stderr: "" };
+  }
+  let binary: string;
+  try {
+    binary = resolveTrustedBinary(command, cwd);
+  } catch (err) {
+    const result = fail(err instanceof Error ? err.message : String(err));
+    return { result, stdout: "", stderr: "" };
+  }
+  const env = gitEnvironment(opts?.env, cwd);
+  const runArgs = command === "git" ? ["-C", path.resolve(cwd), ...args] : args;
+  const runCwd = command === "git" ? process.cwd() : cwd;
+
+  return new Promise<RawRun>((resolveRun) => {
+    const finish = (raw: RawRun): void => resolveRun(raw);
+    let child;
+    try {
+      child = execFile(
+        binary,
+        runArgs,
+        {
+          cwd: runCwd,
+          encoding: "utf8",
+          timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          env,
+          windowsHide: true,
+          maxBuffer: MAX_BUFFER,
+        },
+        (err, stdoutRaw, stderrRaw) => {
+          const stdout = typeof stdoutRaw === "string" ? stdoutRaw : "";
+          const stderr = typeof stderrRaw === "string" ? stderrRaw : "";
+          let status = 0;
+          let spawnError = "";
+          if (err) {
+            const code = (err as { code?: unknown }).code;
+            // execFile reports a non-zero exit as an error with a numeric code; only a
+            // missing binary, signal kill or buffer overflow is a spawn-level failure.
+            if (typeof code === "number") status = code;
+            else {
+              status = -1;
+              spawnError = err.message;
+            }
+          }
+          const ok = status === 0 && spawnError === "";
+          let output = stdout;
+          if (stderr) output += (output && !output.endsWith("\n") ? "\n" : "") + stderr;
+          let error = "";
+          if (!ok) {
+            const detail = [spawnError, (stderr || stdout).trim()].filter(Boolean).join("\n");
+            error = tail(detail, MAX_ERROR_CHARS) || `${command} exited with code ${status}`;
+          }
+          finish({
+            result: { ok, code: status, output: redact(output), error: redact(error) },
+            stdout,
+            stderr,
+          });
+        },
+      );
+    } catch (err) {
+      const result = fail(err instanceof Error ? err.message : String(err));
+      finish({ result, stdout: "", stderr: "" });
+      return;
+    }
+    // Close stdin when nothing is fed so a command that reads it cannot wait forever.
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(opts?.input ?? "");
+    }
+  });
+}
+
+/**
  * Unified entry point: fixed default timeout (20s), stdout and stderr merged,
  * failure text taken from the end of stderr (truncated to 4000 chars). Never throws.
  */
@@ -198,10 +285,35 @@ export function gitRun(cwd: string, args: string[], opts?: RunOptions): GitResul
   return execRaw("git", cwd, args, opts).result;
 }
 
+/** Async `gitRun`; same result shape and failure semantics. */
+export async function gitRunAsync(cwd: string, args: string[], opts?: RunOptions): Promise<GitResult> {
+  return (await execRawAsync("git", cwd, args, opts)).result;
+}
+
 /** stdout of a successful git command, or "" — used by parsers so warnings on stderr cannot corrupt them. */
 function gitText(cwd: string, args: string[]): string {
   const run = execRaw("git", cwd, args);
   return run.result.ok ? run.stdout : "";
+}
+
+async function gitTextAsync(cwd: string, args: string[]): Promise<string> {
+  const run = await execRawAsync("git", cwd, args);
+  return run.result.ok ? run.stdout : "";
+}
+
+/** Run async jobs with a fixed concurrency ceiling, preserving input order in the result. */
+async function mapLimit<T, R>(items: T[], limit: number, run: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await run(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 export function isRepo(cwd: string): boolean {
@@ -212,6 +324,13 @@ export function isRepo(cwd: string): boolean {
 
 export function repoRoot(cwd: string): string | null {
   const run = execRaw("git", cwd, ["rev-parse", "--show-toplevel"]);
+  if (!run.result.ok) return null;
+  const root = run.stdout.trim();
+  return root ? path.resolve(root) : null;
+}
+
+async function repoRootAsync(cwd: string): Promise<string | null> {
+  const run = await execRawAsync("git", cwd, ["rev-parse", "--show-toplevel"]);
   if (!run.result.ok) return null;
   const root = run.stdout.trim();
   return root ? path.resolve(root) : null;
@@ -276,6 +395,111 @@ export function status(cwd: string): GitStatus {
   return { root, branch, branches, files, log, upstream, ahead, behind };
 }
 
+/** Async `status`; the independent reads after the status header run together. */
+export async function statusAsync(cwd: string): Promise<GitStatus> {
+  const root = await repoRootAsync(cwd);
+  if (!root) return emptyStatus();
+
+  const raw = await gitTextAsync(root, ["status", "--porcelain=v1", "-b", "-z", "--untracked-files=normal"]);
+  const files = parseStatusFiles(raw);
+  const headerBranch = parseBranchHeader(raw);
+  // The status header already names the branch; only an unborn/detached header needs the fallback.
+  const [branchesText, logText, up, branchFallback] = await Promise.all([
+    gitTextAsync(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]),
+    gitTextAsync(root, ["log", "--oneline", "-20"]),
+    execRawAsync("git", root, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+    headerBranch ? Promise.resolve("") : gitTextAsync(root, ["branch", "--show-current"]),
+    // Warm the extras cache in the same batch so a following worktreeExtrasAsync needs no spawn.
+    worktreeExtrasAsync(cwd),
+  ]);
+  const branch = headerBranch || branchFallback.trim();
+  const branches = branchesText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const log = logText.trimEnd();
+
+  let upstream = "";
+  let ahead = 0;
+  let behind = 0;
+  if (up.result.ok) {
+    upstream = up.stdout.trim();
+    if (upstream) {
+      const counts = (await gitTextAsync(root, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]))
+        .trim()
+        .split(/\s+/);
+      ahead = Number.parseInt(counts[0] ?? "", 10) || 0;
+      behind = Number.parseInt(counts[1] ?? "", 10) || 0;
+    }
+  }
+
+  return { root, branch, branches, files, log, upstream, ahead, behind };
+}
+
+export interface WorktreeExtras {
+  worktrees: string[];
+  remotes: string[];
+  stashes: string[];
+}
+
+const extrasCache = new Map<string, { at: number; value: WorktreeExtras }>();
+
+/** Drop cached worktree/remotes/stash lists after a mutating git operation or explicit refresh. */
+export function invalidateWorktreeExtrasCache(cwd?: string): void {
+  if (cwd === undefined) {
+    extrasCache.clear();
+    return;
+  }
+  const key = path.resolve(cwd);
+  for (const existing of extrasCache.keys()) {
+    if (existing === key) extrasCache.delete(existing);
+  }
+}
+
+function cloneExtras(value: WorktreeExtras): WorktreeExtras {
+  return { worktrees: [...value.worktrees], remotes: [...value.remotes], stashes: [...value.stashes] };
+}
+
+/**
+ * Worktrees, remotes and stashes for the Git panel, read together and cached
+ * briefly per folder. Failures become empty lists instead of throwing.
+ */
+export async function worktreeExtrasAsync(cwd: string): Promise<WorktreeExtras> {
+  const key = path.resolve(cwd);
+  const hit = extrasCache.get(key);
+  if (hit && Date.now() - hit.at < EXTRAS_TTL_MS) return cloneExtras(hit.value);
+
+  let value: WorktreeExtras = { worktrees: [], remotes: [], stashes: [] };
+  try {
+    const [worktreeText, remoteText, stashText] = await Promise.all([
+      gitTextAsync(cwd, ["worktree", "list", "--porcelain"]),
+      gitTextAsync(cwd, ["remote"]),
+      gitTextAsync(cwd, ["stash", "list"]),
+    ]);
+    value = {
+      worktrees: parseWorktreesText(worktreeText).map((row) => row.path),
+      remotes: remoteText.split("\n").filter(Boolean),
+      stashes: stashText.split("\n").filter(Boolean),
+    };
+  } catch {
+    value = { worktrees: [], remotes: [], stashes: [] };
+  }
+  const storedAt = Date.now();
+  extrasCache.set(key, { at: storedAt, value });
+  if (extrasCache.size > 64) {
+    for (const [entryKey, entry] of extrasCache) {
+      if (extrasCache.size <= 64) break;
+      if (storedAt - entry.at >= EXTRAS_TTL_MS) extrasCache.delete(entryKey);
+    }
+    while (extrasCache.size > 64) {
+      const oldest = extrasCache.keys().next().value;
+      if (oldest === undefined) break;
+      extrasCache.delete(oldest);
+    }
+  }
+  return cloneExtras(value);
+}
+
 /** Resolve a caller-supplied path against the repository root, rejecting absolute paths and escapes. */
 function relativeRepoPath(root: string, candidate: unknown): string | null {
   if (typeof candidate !== "string" || candidate === "" || candidate.includes("\0")) return null;
@@ -310,6 +534,24 @@ export function diff(cwd: string, opts?: { path?: string; staged?: boolean; stat
     args.push("--", rel);
   }
   return execRaw("git", root, args).result.output;
+}
+
+/** Async `diff`; same path containment checks and output. */
+export async function diffAsync(
+  cwd: string,
+  opts?: { path?: string; staged?: boolean; stat?: boolean },
+): Promise<string> {
+  const root = await repoRootAsync(cwd);
+  if (!root) return "";
+  const args = ["diff"];
+  if (opts?.staged) args.push("--cached");
+  if (opts?.stat) args.push("--stat");
+  if (opts?.path !== undefined) {
+    const rel = relativeRepoPath(root, opts.path);
+    if (rel === null || !insideRoot(root, rel)) return "";
+    args.push("--", rel);
+  }
+  return (await execRawAsync("git", root, args)).result.output;
 }
 
 export function fileDiff(cwd: string, filePath: string, opts?: { staged?: boolean }): string {
@@ -505,6 +747,11 @@ function untrackedFilePatch(root: string, rel: string): string {
   return run.stdout.includes("diff --git ") ? run.stdout : "";
 }
 
+async function untrackedFilePatchAsync(root: string, rel: string): Promise<string> {
+  const run = await execRawAsync("git", root, ["diff", "--no-index", "--", "/dev/null", rel]);
+  return run.stdout.includes("diff --git ") ? run.stdout : "";
+}
+
 function patchDetails(patch: string): { patch: string; from: string; added: number; removed: number; binary: boolean } {
   const section = splitPatch(patch)[0];
   const parsed = section ? parsePatchSection(section) : null;
@@ -525,6 +772,20 @@ function reviewBase(root: string): string | null {
   return null;
 }
 
+async function reviewBaseAsync(root: string): Promise<string | null> {
+  const upstream = await execRawAsync("git", root, ["rev-parse", "--abbrev-ref", "@{upstream}"]);
+  if (upstream.result.ok) {
+    const value = upstream.stdout.trim();
+    if (value) return value;
+  }
+  const candidates = ["origin/main", "origin/master", "main", "master"];
+  const checks = await Promise.all(
+    candidates.map((candidate) => execRawAsync("git", root, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`])),
+  );
+  const index = checks.findIndex((run) => run.result.ok);
+  return index < 0 ? null : candidates[index];
+}
+
 /** One commit in the graph, with its parents and refs; enough to lay out lanes without git again. */
 export interface GitGraphCommit {
   hash: string;
@@ -542,14 +803,19 @@ export interface GitGraph {
   error: string;
 }
 
-/** A page of commits in topological/date order, for the panel's lane graph. */
-export function commitGraph(cwd: string, maxCount = 50, skip = 0): GitGraph {
-  const root = repoRoot(cwd);
-  if (!root) return { ok: false, commits: [], truncated: false, error: "not a git repository" };
+const GRAPH_FORMAT = "%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s%x1e";
+
+function graphPage(maxCount: number, skip: number): { count: number; offset: number } {
   const count = Number.isFinite(maxCount) ? Math.max(1, Math.min(Math.trunc(maxCount), 200)) : 50;
   const offset = Number.isFinite(skip) ? Math.max(0, Math.trunc(skip)) : 0;
-  const format = "%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s%x1e";
-  const run = gitRun(root, ["log", "--all", "--topo-order", "--date-order", `--max-count=${count}`, `--skip=${offset}`, `--pretty=format:${format}`]);
+  return { count, offset };
+}
+
+function graphArgs(count: number, offset: number): string[] {
+  return ["log", "--all", "--topo-order", "--date-order", `--max-count=${count}`, `--skip=${offset}`, `--pretty=format:${GRAPH_FORMAT}`];
+}
+
+function parseCommitGraph(run: GitResult, count: number): GitGraph {
   if (!run.ok) return { ok: false, commits: [], truncated: false, error: run.error };
   const commits: GitGraphCommit[] = [];
   for (const record of run.output.split("\x1e")) {
@@ -567,6 +833,21 @@ export function commitGraph(cwd: string, maxCount = 50, skip = 0): GitGraph {
     });
   }
   return { ok: true, commits, truncated: commits.length >= count, error: "" };
+}
+
+/** A page of commits in topological/date order, for the panel's lane graph. */
+export function commitGraph(cwd: string, maxCount = 50, skip = 0): GitGraph {
+  const root = repoRoot(cwd);
+  if (!root) return { ok: false, commits: [], truncated: false, error: "not a git repository" };
+  const { count, offset } = graphPage(maxCount, skip);
+  return parseCommitGraph(gitRun(root, graphArgs(count, offset)), count);
+}
+
+export async function commitGraphAsync(cwd: string, maxCount = 50, skip = 0): Promise<GitGraph> {
+  const root = await repoRootAsync(cwd);
+  if (!root) return { ok: false, commits: [], truncated: false, error: "not a git repository" };
+  const { count, offset } = graphPage(maxCount, skip);
+  return parseCommitGraph(await gitRunAsync(root, graphArgs(count, offset)), count);
 }
 
 /** Per-file review of one of the three sources the panel shows. Never throws. */
@@ -638,6 +919,102 @@ export function review(cwd: string, source: ReviewSource): ReviewListing {
       untracked,
     });
   }
+  return { root, branch, base: null, files, truncated };
+}
+
+/** Async `review`; independent git calls run together, untracked patches are capped and bounded. */
+export async function reviewAsync(cwd: string, source: ReviewSource): Promise<ReviewListing> {
+  const empty: ReviewListing = { root: "", branch: "", base: null, files: [], truncated: false };
+  if (source !== "unstaged" && source !== "staged" && source !== "branch") return empty;
+  const root = await repoRootAsync(cwd);
+  if (!root) return empty;
+
+  if (source === "branch") {
+    const [branchText, base] = await Promise.all([
+      gitTextAsync(root, ["branch", "--show-current"]),
+      reviewBaseAsync(root),
+    ]);
+    const branch = branchText.trim();
+    if (!base) return { root, branch, base: null, files: [], truncated: false };
+    const sections = splitPatch(await gitTextAsync(root, ["diff", `${base}...HEAD`]));
+    return { root, branch, base, files: patchFiles(sections), truncated: sections.length > MAX_REVIEW_FILES };
+  }
+
+  const staged = source === "staged";
+  const [branchText, statusText] = await Promise.all([
+    gitTextAsync(root, ["branch", "--show-current"]),
+    gitTextAsync(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+  ]);
+  const branch = branchText.trim();
+  const rows = parseStatusFiles(statusText);
+  const wanted = rows.filter((row) => (staged
+    ? !(row.index === "" || row.index === " " || row.index === "?")
+    : !(row.worktree === "" || row.worktree === " ")));
+
+  const tracked = new Map<string, ParsedPatch>();
+  const diffRun = await execRawAsync("git", root, staged ? ["diff", "--cached", "--"] : ["diff", "--"]);
+  for (const section of splitPatch(diffRun.stdout)) {
+    const parsed = parsePatchSection(section);
+    if (parsed) tracked.set(parsed.path, parsed);
+  }
+  // Same fallback as `review`: a single diff that came back empty while tracked
+  // files changed asks for those files one by one, bounded so a large repo cannot
+  // start hundreds of processes at once.
+  if (tracked.size === 0 && wanted.some((row) => !(row.index === "?" && row.worktree === "?"))) {
+    const fallbackRows = wanted.filter((row) => !(row.index === "?" && row.worktree === "?"));
+    const fetched = await mapLimit(fallbackRows, UNTRACKED_PATCH_CONCURRENCY, async (row) => {
+      const args = ["diff"];
+      if (staged) args.push("--cached");
+      args.push("--", row.path);
+      const run = await execRawAsync("git", root, args);
+      return { path: row.path, parsed: parsePatchSection(splitPatch(run.stdout)[0] ?? "") };
+    });
+    for (const entry of fetched) {
+      if (entry.parsed) tracked.set(entry.path, entry.parsed);
+    }
+  }
+
+  // Select the rows the listing carries first, so the untracked patch cap counts
+  // only entries that actually appear and the listing order matches `review`.
+  const entries: Array<{ row: GitFileStatus; untracked: boolean; patchIndex: number }> = [];
+  const untrackedPaths: string[] = [];
+  let truncated = false;
+  for (const row of wanted) {
+    if (entries.length >= MAX_REVIEW_FILES) {
+      truncated = true;
+      break;
+    }
+    const untracked = row.index === "?" && row.worktree === "?";
+    // A path that leads out through a link or a Windows junction is not this folder's file.
+    if (!insideRoot(root, row.path)) continue;
+    let patchIndex = -1;
+    if (untracked && untrackedPaths.length < MAX_UNTRACKED_PATCHES) {
+      patchIndex = untrackedPaths.length;
+      untrackedPaths.push(row.path);
+    }
+    entries.push({ row, untracked, patchIndex });
+  }
+  // Past the cap the rows stay in the listing with an empty patch; `truncated` keeps
+  // its documented meaning (more changed files than the listing carries) and stays false.
+  const untrackedPatches = await mapLimit(untrackedPaths, UNTRACKED_PATCH_CONCURRENCY, (rel) =>
+    untrackedFilePatchAsync(root, rel));
+
+  const files: ReviewFile[] = entries.map(({ row, untracked, patchIndex }) => {
+    const details = untracked
+      ? patchDetails(patchIndex >= 0 ? untrackedPatches[patchIndex] : "")
+      : tracked.get(row.path) ?? { patch: "", from: "", added: 0, removed: 0, binary: false };
+    return {
+      path: row.path,
+      from: row.from || details.from,
+      index: row.index,
+      worktree: row.worktree,
+      patch: details.patch.length > MAX_PATCH_CHARS ? "" : details.patch,
+      added: details.added,
+      removed: details.removed,
+      binary: details.binary,
+      untracked,
+    };
+  });
   return { root, branch, base: null, files, truncated };
 }
 
@@ -967,7 +1344,10 @@ export function push(
 }
 
 export function worktrees(cwd: string): GitWorktree[] {
-  const text = gitText(cwd, ["worktree", "list", "--porcelain"]);
+  return parseWorktreesText(gitText(cwd, ["worktree", "list", "--porcelain"]));
+}
+
+function parseWorktreesText(text: string): GitWorktree[] {
   const rows: GitWorktree[] = [];
   let current: GitWorktree | null = null;
   const flush = (): void => {

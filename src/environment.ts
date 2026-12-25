@@ -77,8 +77,26 @@ function branchFromStatus(line: string): string {
   return rest.split("...")[0]?.split(" [")[0]?.trim() || "unknown";
 }
 
-/** Reads the local git facts; null when git cannot be run at all. */
-export function gitEnvironment(workdir: string): GitEnvironment | null {
+const GIT_ENV_CACHE_TTL_MS = 15_000;
+const gitEnvCache = new Map<string, { at: number; value: GitEnvironment | null }>();
+
+/**
+ * Drop cached git environment facts. Without `workdir` clears every folder. Called after a bash
+ * command that may move HEAD, change branches or stage files, and by callers that change refs.
+ */
+export function invalidateGitEnvironmentCache(workdir?: string): void {
+  if (workdir === undefined) {
+    gitEnvCache.clear();
+    return;
+  }
+  const key = path.resolve(workdir);
+  for (const existing of gitEnvCache.keys()) {
+    if (existing === key) gitEnvCache.delete(existing);
+  }
+}
+
+/** Uncached local git probe; reads three git invocations at most. */
+function readGitEnvironment(workdir: string): GitEnvironment | null {
   const inside = runGit(workdir, ["rev-parse", "--is-inside-work-tree"]);
   if (!inside.ran) return null;
   if (!inside.ok || inside.stdout !== "true") return { repo: false };
@@ -94,6 +112,26 @@ export function gitEnvironment(workdir: string): GitEnvironment | null {
     recent: log.ok && log.stdout ? log.stdout.split(/\r?\n/).slice(0, 3) : [],
     statusKnown: status.ok,
   };
+}
+
+/**
+ * Reads local git facts with a 15s TTL cache. Running 3 git processes on every model round
+ * blocked the event loop for 50-70ms per round; branch and dirty files are refreshed on a TTL
+ * and after git-mutating shell commands instead.
+ */
+export function gitEnvironment(workdir: string): GitEnvironment | null {
+  const key = path.resolve(workdir);
+  const now = Date.now();
+  const hit = gitEnvCache.get(key);
+  if (hit && now - hit.at < GIT_ENV_CACHE_TTL_MS) return hit.value;
+  const value = readGitEnvironment(workdir);
+  gitEnvCache.set(key, { at: now, value });
+  if (gitEnvCache.size > 64) {
+    for (const [k, entry] of gitEnvCache) {
+      if (now - entry.at >= GIT_ENV_CACHE_TTL_MS) gitEnvCache.delete(k);
+    }
+  }
+  return value;
 }
 
 /**

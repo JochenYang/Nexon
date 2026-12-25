@@ -32,19 +32,25 @@ export function createMarkdownComponents(opts: {
     ...(opts.renderImage ? { img: opts.renderImage } : {}),
     pre: ({ children }) => {
       const only = Array.isArray(children) ? children[0] : children;
-      if (isValidElement(only) && (only.type === CodeBlock || opts.isBlockElement?.(only))) {
+      const childProps = isValidElement(only) ? (only.props as { className?: string }) : undefined;
+      if (isValidElement(only) && (only.type === CodeBlock || opts.isBlockElement?.(only)
+        || (typeof only.type === "function" && /(?:^|\s)language-/.test(childProps?.className ?? "")))) {
+        // ReactMarkdown passes the element built from the custom `code` override into `pre`: when
+        // it carries a `language-` class the `code` override renders CodeBlock with that language.
+        // Language-less blocks still fall through below to a plain <pre><code> container.
         return <>{children}</>;
       }
       if (isValidElement(only)) {
         const text = markdownCodeText((only.props as { children?: unknown }).children);
-        return block(
-          <CodeBlock
-            className="my-1"
-            code={text}
-            language="text"
-            onCopy={copyHandler(text)}
-          />,
-        );
+        if (typeof only.type === "function" || typeof only.type === "string") {
+          // A language-less block element produced by `code` override: keep a real <pre> surface
+          // instead of nesting <pre> inside <pre> or forcing CodeBlock language="text".
+          return block(
+            <pre className="scrollbar-visible my-1 w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">
+              <code>{text}</code>
+            </pre>,
+          );
+        }
       }
       return (
         <pre className="scrollbar-visible w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">

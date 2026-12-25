@@ -842,6 +842,14 @@ function ToolRuntimeCard({ settings, change, session }: {
           onCheckedChange={(on) => change("tool_window_freeze", on)}
         />
       </Row>
+      <Row label={t("toolResultFold")} hint={t("toolResultFoldHint")}>
+        <Switch
+          checked={settings.tool_result_fold !== false}
+          ariaLabel={t("toolResultFold")}
+          data-testid="tool-result-fold"
+          onCheckedChange={(on) => change("tool_result_fold", on)}
+        />
+      </Row>
       <Row label={t("toolInlineLimit")} hint={t("toolInlineLimitHint")}>
         <Input
           value={limitText}

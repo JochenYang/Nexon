@@ -1180,6 +1180,8 @@ export class SessionStore {
   readonly home: string;
   readonly sessionsDir: string;
   private readonly storageIssues = new Map<string, SessionStorageIssue>();
+  /** In-memory progress overlay waiting to be coalesced onto disk (turns/asked only). */
+  private readonly progressPending = new Map<string, { changes: Partial<SessionRecord>; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(home = nexonHome()) {
     this.home = home;
@@ -1241,7 +1243,10 @@ export class SessionStore {
 
   get(id: string): SessionRecord | null {
     if (!ID.test(id)) return null;
-    return this.readRecord(id);
+    const record = this.readRecord(id);
+    if (!record) return null;
+    const pending = this.progressPending.get(id);
+    return pending ? { ...record, ...pending.changes } : record;
   }
 
   /** Every session, newest first. A folder without a readable info.json is skipped. */
@@ -1260,16 +1265,89 @@ export class SessionStore {
     return rows.sort((a, b) => b.updated - a.updated);
   }
 
+  /**
+   * Coalesce high-frequency counter patches (`turns` / `asked`) into a single write per ~1s window
+   * instead of running a file lock + two fsyncs on every model round. Reads through `get()` see the
+   * latest values immediately; any structural `patch()` or `flushProgressPatches()` writes them first.
+   */
+  patchProgress(id: string, changes: { turns?: number; asked?: number }): void {
+    if (!ID.test(id)) return;
+    const existingEntry = this.progressPending.get(id);
+    const merged: Partial<SessionRecord> = { ...(existingEntry?.changes ?? {}) };
+    if (typeof changes.turns === "number") merged.turns = changes.turns;
+    if (typeof changes.asked === "number") merged.asked = changes.asked;
+    // Fixed trailing cadence: do not push the timer back on every round while a turn runs every 1s.
+    if (existingEntry) {
+      existingEntry.changes = merged;
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.flushProgressInternal(id, true);
+    }, 1000);
+    timer.unref?.();
+    this.progressPending.set(id, { changes: merged, timer });
+  }
+
+  flushProgressPatches(id?: string): void {
+    this.flushProgressInternal(id, false);
+  }
+
+  private flushProgressInternal(id: string | undefined, rescheduleOnError: boolean): void {
+    const ids = id === undefined ? [...this.progressPending.keys()] : (this.progressPending.has(id) ? [id] : []);
+    for (const sessionId of ids) {
+      const pending = this.progressPending.get(sessionId);
+      if (!pending) continue;
+      clearTimeout(pending.timer);
+      try {
+        this.writeRecordNow(sessionId, pending.changes);
+        if (this.progressPending.get(sessionId) === pending) this.progressPending.delete(sessionId);
+      } catch (err) {
+        // Never throw out of a timer callback (an uncaughtException would kill the service process).
+        // Keep the pending entry so reads stay fresh and a retry timer tries again later.
+        process.stderr.write(`[nexon] deferred session counter write failed (${sessionId}): ${err instanceof Error ? err.message : String(err)}\n`);
+        if (this.progressPending.get(sessionId) === pending) {
+          const delay = rescheduleOnError ? 2000 : 5000;
+          const timer = setTimeout(() => this.flushProgressInternal(sessionId, true), delay);
+          timer.unref?.();
+          this.progressPending.set(sessionId, { changes: pending.changes, timer });
+        }
+      }
+    }
+  }
+
   patch(id: string, changes: Partial<SessionRecord>): SessionRecord | null {
     if (!ID.test(id)) return null;
     const file = this.infoPath(id);
-    // Do not create a session folder for an unknown id: taking the lock creates its parent. The
-    // authoritative read still happens inside the lock below.
+    if (!fs.existsSync(file)) return null;
+    const pending = this.progressPending.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      changes = { ...pending.changes, ...changes };
+    }
+    // Remove pending only after a successful write; if writeRecordNow throws, restore timer on pending.
+    try {
+      const written = this.writeRecordNow(id, changes);
+      if (written && pending && this.progressPending.get(id) === pending) this.progressPending.delete(id);
+      return written;
+    } catch (err) {
+      if (pending && this.progressPending.get(id) === pending) this.armProgressTimer(id, pending.changes, 2000);
+      throw err;
+    }
+  }
+
+  private armProgressTimer(id: string, changes: Partial<SessionRecord>, delayMs: number): void {
+    const timer = setTimeout(() => this.flushProgressInternal(id, true), delayMs);
+    timer.unref?.();
+    this.progressPending.set(id, { changes, timer });
+  }
+
+  private writeRecordNow(id: string, changes: Partial<SessionRecord>): SessionRecord | null {
+    const file = this.infoPath(id);
     if (!fs.existsSync(file)) return null;
     // The read belongs inside the lock: two processes patching one session would otherwise both
     // read the old record and the later write would drop the other's change.
     return withFileLock(file, () => {
-      const current = this.get(id);
+      const current = this.readRecord(id);
       if (!current) return null;
       const next: SessionRecord = { ...current, ...changes, id: current.id, updated: Date.now() };
       // A fork inherits the loaded tool set and the frozen skill catalog window of its source.
@@ -1295,6 +1373,11 @@ export class SessionStore {
 
   /** Move a session to `<home>/trash/`; its files are kept, nothing is erased. */
   remove(id: string): boolean {
+    const pending = this.progressPending.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.progressPending.delete(id);
+    }
     if (!this.get(id)) return false;
     const trash = path.join(this.home, "trash");
     fs.mkdirSync(trash, { recursive: true, mode: 0o700 });
@@ -1311,6 +1394,7 @@ export class SessionStore {
    * are synchronous, so when this returns the bytes already written are on stable storage.
    */
   flush(id?: string): void {
+    this.flushProgressPatches(id);
     if (id !== undefined) {
       flushSession(this.dir(id));
       return;
@@ -1444,6 +1528,8 @@ export interface Settings {
   compact_model?: string | null;
   /** Positive byte limit for one inline tool result; 0 means each tool's own default. */
   tool_inline_limit?: number | null;
+  /** Fold old oversized tool results once context grows by a step, preserving recent turns; absent or true means on. */
+  tool_result_fold?: boolean | null;
   /** Largest single inline image in bytes; absent uses the default (20 MB). */
   media_max_image_bytes?: number | null;
   /** Most images one request may carry; absent uses the default (12). */

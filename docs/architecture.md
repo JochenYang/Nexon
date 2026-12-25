@@ -54,10 +54,23 @@ format lives in [plugins.md](plugins.md).
 - `src/agent.ts` — the one ReAct loop: call model → run tool calls → append results → adopt any
   transcript edit → append the status line → repeat until the model replies without a tool. Also
   `send()` for interactive sessions, `interrupt()`, and mid-turn `steer()`.
-- `src/transcript.ts` — the model-editable context file; the harness writes it every turn and
-  adopts the model's version if it changed on disk. Invalid edits are ignored.
+- `src/transcript.ts` — the model-editable context file; the harness writes it every round and
+  adopts the model's version if it changed on disk. Invalid edits are ignored. On disk the JSON is
+  compact (no indentation) and `data:image/*` payloads are externalized by sha256 under
+  `log/media/transcript-*.png` (stored as `nexon-media:<name>` placeholders, expanded back to data
+  URIs on load and before sending to the provider); forks re-materialize images into their own
+  media folder. `adoptEdit()` skips reading the file when its size, mtime, ctime and inode match the
+  last write, falling back to full sha1 comparison when metadata changes. Old oversized tool
+  results outside the recent 24-item tail are folded into artifact receipts (with a readable file
+  path) in 32K-token steps while `tool_result_fold` (Settings → Tools, on by default) is on.
 - `src/bash.ts` — real bash execution in its own process group with a hard timeout, environment
   filtering (drops `*KEY*`/`*SECRET*`/`*TOKEN*` by default) and middle-truncation of long output.
+  Commands that pass the policy layer's read-only classification (`inspectCommand` non-mutating,
+  non-opaque, non-destructive, plus bare PATH command names and no background `&`, `--ext-diff` or
+  `shopt -s`) may run concurrently in a single model reply and run via `bash -c` (skipping login
+  profiles) without streamed `tool_output` chunks; other bash commands run sequentially with `-lc`.
+  Git environment facts for the trailing context are cached for 15s and refreshed after any
+  mutating tool round or git-mutating bash command.
 - `src/provider.ts` and `src/providers/` — OpenAI-compatible Chat Completions, the Responses API
   and Anthropic Messages; provider profiles with their keys in a separate, access-restricted file;
   model discovery; a per-call trace with secrets redacted.
@@ -155,10 +168,20 @@ and `Referrer-Policy`). The **Git** panel has **Changes**, **Graph**, **Branches
 `GET /api/workbench/git-commits` (bounded by `maxCount`/`skip`) and draws a structured SVG lane
 graph (`desktop/renderer/src/panels/git-commit-graph.tsx`) with lanes, merge edges, refs and
 subjects; the Review panel's graph button opens the same graph component over the current folder.
+The workbench git and review HTTP routes (`statusAsync`, `reviewAsync`, `diffAsync`,
+`commitGraphAsync` in `src/git.ts`, backed by async child processes) run independent git queries
+concurrently instead of serial `spawnSync` on the service event loop; worktrees, remotes and stashes
+are cached for 10s and invalidated after git write actions, and untracked review patches run with
+bounded concurrency. The Review panel re-reads all four sources on open or a turn refresh, but its
+8-second background poll only reloads the currently selected source. Vite content-hashed files under
+`/assets/` are served with `Cache-Control: public, max-age=31536000, immutable` while HTML and
+`/api/boot.js` remain `no-store`; shiki core and its regex engine are dynamically imported so
+`vendor-shiki` is loaded on demand rather than preloaded on first paint.
+
 The Git panel fetches status when a session opens into a cache (`primeGitStatus`), renders the
 cached status immediately, refreshes in the background and clears the previous folder's status when
 the folder changes. Pull/push are exposed in the panel header when a remote and upstream exist;
-push can set the upstream branch. The Review panel re-reads its visible sources every 8 seconds
+push can set the upstream branch. The Review panel re-reads the selected source every 8 seconds
 while idle, keeps the current rows on screen during a re-read, and offers the shared graph without
 dropping its diff lists.
 

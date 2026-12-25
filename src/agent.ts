@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
 import { toolsSdkText } from "./code-sdk.js";
 import type { BackgroundTaskManager } from "./tasks.js";
-import { environmentContextText } from "./environment.js";
+import { environmentContextText, invalidateGitEnvironmentCache } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
 import {
   CODE_INNER_TOOL_LIMIT,
@@ -89,7 +89,7 @@ export type { TodoItem } from "./tools/steps.js";
 import { classifyToolFailure, runToolPipeline } from "./harness-contracts.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
-import { isReadOnlyToolCall } from "./policy.js";
+import { isReadOnlyToolCall, inspectCommand } from "./policy.js";
 import { computerBatchRetargets, computerBatchRisk, parseComputerBatch, probeComputerTarget, type ComputerAppIdentity } from "./computer.js";
 import { compileJsonSchema, parseJsonReply } from "./json-schema.js";
 import { websearchEnabled } from "./tools/search/config.js";
@@ -496,6 +496,8 @@ interface SubcallScope {
 /** A tool call's own tool_end event is held until the optional result review has decided. */
 interface ToolCallScope {
   pendingToolEnd: { kind: string; data: unknown } | null;
+  /** Set when this call runs in a parallel read-only batch: bash skips login profile and streamed per-chunk UI deltas. */
+  parallelBatch?: boolean;
 }
 
 function chatContentText(content: ChatMessage["content"]): string {
@@ -568,6 +570,100 @@ export function autoCompactThreshold(
     : DEFAULT_AUTO_COMPACT_PERCENT;
   return Math.floor(contextWindow * (percent / 100));
 }
+
+/**
+ * Strict read-only shell check built on policy.ts's own command classifier (`inspectCommand`),
+ * so command wrappers, redirections, substitutions, `uniq` two-arg writes, `sort --output`,
+ * `git branch -f`, bare `git stash`, `./grep` and `find -exec` are all refused by the same
+ * rules that govern autonomous permissions. Extra exclusions cover git external diff/pager
+ * hooks and `shopt -s` state changes that policy treats as non-mutating.
+ */
+export function isReadOnlyShellCommand(command: string): boolean {
+  const text = String(command ?? "").trim();
+  if (!text || text.length > 4000) return false;
+  // Reject single '&' backgrounding (policy segments treat it as separator without flagging mutating).
+  if (/(?:^|[^&])&(?!&)/.test(text)) return false;
+  // Match flag spellings after stripping quotes/backslash escapes so `"--ext-"diff` or `--ext\-diff`
+  // cannot slip past the check and expand to an external diff/pager hook inside bash.
+  const unquoted = text.replace(/["'\\]/g, "");
+  if (/\bshopt\s+-\w*[su]\w*/i.test(unquoted)) return false;
+  if (/git\b[^\n;|]*--(?:ext-diff|textconv)\b/.test(unquoted) || /git\s+grep\b[^\n;|]*\s-O\S*/.test(unquoted)) return false;
+  // Every command leader must be a bare PATH name, never `./grep` or `bin/cat` (which could name a
+  // malicious executable planted inside the repository with a familiar basename).
+  for (const rawPart of text.split(/\|\||&&|\||;|\n/)) {
+    const words = rawPart.trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g);
+    if (!words || words.length === 0) continue;
+    const first = words[0]!.replace(/^["']|["']$/g, "");
+    if (first === "command") {
+      const flag = (words[1] ?? "").replace(/^["']|["']$/g, "");
+      if (flag !== "-v" && flag !== "-V") return false;
+      const target = (words[2] ?? "").replace(/^["']|["']$/g, "");
+      if (/[\\/]/.test(target)) return false;
+      continue;
+    }
+    if (/[\\/]/.test(first)) return false;
+  }
+  try {
+    const facts = inspectCommand(text);
+    return facts.mutating === false && facts.opaqueWrite !== true && facts.destructive !== true;
+  } catch {
+    return false;
+  }
+}
+
+
+/** Whether a bash command line names git subcommands that can move HEAD, refs or the index. */
+function bashTouchesGitRefs(command: string): boolean {
+  if (!/\bgit\b/.test(command)) return false;
+  return /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|checkout|switch|branch|reset|rebase|merge|cherry-pick|revert|tag|add|stage|restore|stash|fetch|pull|push|worktree|update-ref|gc|prune)\b/.test(command);
+}
+
+/** Step size (approximate tokens) between two step-wise tool-result folding passes. */
+export const TOOL_RESULT_FOLD_STEP_TOKENS = 32_000;
+
+/**
+ * Pure step-wise fold of oversized OLD tool results, keeping recent items and tool_call pairings intact.
+ * Writes each folded result to an artifact file first so nothing is lost, then replaces the message
+ * body with a bounded head/tail preview plus the artifact path (and original tool_call_id).
+ * Already-folded messages carry a marker and are skipped so repeated calls are idempotent.
+ */
+export function foldOldToolResults(
+  items: readonly ChatMessage[],
+  opts: { keepRecentItems: number; minChars: number; sessionDir: string },
+): { changed: boolean; items: ChatMessage[]; foldedCount: number; savedChars: number } {
+  const keepRecent = Math.max(1, Math.floor(opts.keepRecentItems));
+  const minChars = Math.max(500, Math.floor(opts.minChars));
+  const cutoff = Math.max(0, items.length - keepRecent);
+  let changed = false;
+  let foldedCount = 0;
+  let savedChars = 0;
+  const next = items.map((msg, index) => {
+    if (index >= cutoff || msg.role !== "tool" || typeof msg.content !== "string") return msg;
+    if (msg.content.includes(FOLDED_TOOL_MARKER)) return msg;
+    if (msg.content.length < minChars) return msg;
+    // Refuse to fold if it is already an artifact receipt (already small or bounded by cutToolOutput).
+    let receipt: ArtifactReceipt | undefined;
+    try {
+      receipt = writeArtifact(opts.sessionDir, msg.content);
+    } catch {
+      return msg; // Could not persist full output: never drop information.
+    }
+    if (!receipt) return msg;
+    const sessionId = path.basename(path.resolve(opts.sessionDir));
+    const head = msg.content.slice(0, 240);
+    const tail = msg.content.slice(-240);
+    const replacement = `${FOLDED_TOOL_MARKER} older tool output folded (${msg.content.length} chars; full text saved so you do not need to re-run the command unless the artifact is unreadable):`
+      + `\n${artifactReceiptText(receipt, sessionId, receipt.path)}`
+      + `\n--- head ---\n${head}\n--- tail ---\n${tail}`;
+    changed = true;
+    foldedCount += 1;
+    savedChars += msg.content.length - replacement.length;
+    return { ...msg, content: replacement };
+  });
+  return { changed, items: changed ? next : [...items], foldedCount, savedChars };
+}
+
+const FOLDED_TOOL_MARKER = "[nexon:folded-tool]";
 
 /** How many times one model call may be recovered after it was cut at the output limit. */
 const OUTPUT_LIMIT_MAX_RECOVERIES = 3;
@@ -1212,7 +1308,8 @@ export class Agent {
   /** Whether the last request's prefix could be reused by the provider (identical/append-only). */
   private lastPrefixReused = false;
   /** The tool window: the definitions one window declares, kept until the tool set itself changes. */
-  private toolWindowData: { id: string; snapshot: unknown[]; names: Set<string>; frozen: boolean } | null = null;
+  private toolWindowData: { id: string; snapshot: unknown[]; names: Set<string>; frozen: boolean; serializedByName?: Map<string, string> } | null = null;
+  private liveToolJsonMemo: WeakMap<object, string> | null = null;
   /** Settings that decide which tools a turn offers, read once per turn; null until first read. */
   private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number; surface: "standard" | "code_only" } | null = null;
   /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
@@ -1221,6 +1318,8 @@ export class Agent {
   private currentTodos: TodoItem[] = [];
   /** Top-level tool calls since the model last updated a still-open checklist. */
   private toolCallsSinceStepUpdate = 0;
+  /** Transcript token estimate at the last step-wise old tool-result fold (0 = never folded yet). */
+  private lastToolFoldTokens = 0;
   /** The session's permission mode, asked at turn time; defaults to a mode that is not plan. */
   private readonly permissionMode: () => string;
   /** Desktop app grants the person gave for this session only; cleared on dispose. */
@@ -1337,12 +1436,11 @@ export class Agent {
 
   /** Changes the person's global instructions; an open conversation's system prompt follows at once. */
   setGlobalInstructions(text: string): void {
-    this.globalInstructionsText = text.trim();
-    const items = this.transcript.get();
-    if (items.length > 0 && items[0]?.role === "system" && typeof items[0].content === "string") {
-      const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
-      this.transcript.replaceAll([next, ...items.slice(1)]);
-    }
+    const trimmed = text.trim();
+    if (trimmed === this.globalInstructionsText) return;
+    this.globalInstructionsText = trimmed;
+    this.promptDirty = true;
+    this.syncSystemPrompt();
   }
 
   /**
@@ -1387,12 +1485,12 @@ export class Agent {
   }
 
   /** Changes the extra writable directories; the system prompt's list follows at once. */
-  setExtraDirs(dirs: string[]): void {    this.extraDirs = Array.isArray(dirs) ? dirs.filter((dir): dir is string => typeof dir === "string" && dir.trim() !== "") : [];
-    const items = this.transcript.get();
-    if (items.length > 0 && items[0]?.role === "system" && typeof items[0].content === "string") {
-      const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
-      this.transcript.replaceAll([next, ...items.slice(1)]);
-    }
+  setExtraDirs(dirs: string[]): void {
+    const nextDirs = Array.isArray(dirs) ? dirs.filter((dir): dir is string => typeof dir === "string" && dir.trim() !== "") : [];
+    if (nextDirs.length === this.extraDirs.length && nextDirs.every((d, i) => d === this.extraDirs[i])) return;
+    this.extraDirs = nextDirs;
+    this.promptDirty = true;
+    this.syncSystemPrompt();
   }
 
   /** The extra writable directory list as the system prompt states it. */
@@ -1728,12 +1826,21 @@ export class Agent {
 
   /** Start a fresh tool window from the current live definitions. */
   private resetToolWindow(live = this.liveTools(), frozen = this.toolSettings().freeze): void {
-    const names = new Set(live.map(toolDefinitionName).filter((name): name is string => name !== null));
+    const snapshot = frozen ? [...live] : [];
+    const names = new Set(snapshot.map(toolDefinitionName).filter((name): name is string => name !== null));
+    // Serialize each frozen declaration once per window instead of comparing full JSON.stringify
+    // output of every definition on every model round.
+    const serializedByName = new Map<string, string>();
+    for (const definition of snapshot) {
+      const name = toolDefinitionName(definition);
+      if (name !== null) serializedByName.set(name, JSON.stringify(definition));
+    }
     this.toolWindowData = {
       id: this.newToolWindowId(),
-      snapshot: frozen ? [...live] : [],
+      snapshot,
       names,
       frozen,
+      serializedByName,
     };
   }
 
@@ -1824,18 +1931,34 @@ export class Agent {
       return this.applyToolSurface(this.toolWindowData!.snapshot);
     }
     const data = this.toolWindowData;
+    // Object-identity memo avoids re-stringifying live definitions that did not change.
+    if (!this.liveToolJsonMemo) this.liveToolJsonMemo = new WeakMap<object, string>();
     const liveByName = new Map<string, unknown>();
+    const serializedLiveByName = new Map<string, string>();
     for (const definition of live) {
       const name = toolDefinitionName(definition);
-      if (name !== null) liveByName.set(name, definition);
+      if (name === null) continue;
+      liveByName.set(name, definition);
+      let serialized: string | undefined;
+      if (typeof definition === "object" && definition !== null) serialized = this.liveToolJsonMemo.get(definition as object);
+      if (serialized === undefined) {
+        serialized = JSON.stringify(definition);
+        if (typeof definition === "object" && definition !== null) this.liveToolJsonMemo.set(definition as object, serialized);
+      }
+      serializedLiveByName.set(name, serialized);
+    }
+    if (!data.serializedByName) {
+      data.serializedByName = new Map<string, string>();
+      for (const definition of data.snapshot) {
+        const name = toolDefinitionName(definition);
+        if (name !== null) data.serializedByName.set(name, JSON.stringify(definition));
+      }
     }
     // An inline definition whose bytes changed resets the window once; a disappeared tool keeps
     // its original declaration slot until the next window.
-    for (const definition of data.snapshot) {
-      const name = toolDefinitionName(definition);
-      if (name === null) continue;
-      const now = liveByName.get(name);
-      if (now !== undefined && JSON.stringify(now) !== JSON.stringify(definition)) {
+    for (const [name, prevSerialized] of data.serializedByName) {
+      const nowSerialized = serializedLiveByName.get(name);
+      if (nowSerialized !== undefined && nowSerialized !== prevSerialized) {
         this.resetToolWindow(live, true);
         return this.applyToolSurface(this.toolWindowData!.snapshot);
       }
@@ -5402,8 +5525,21 @@ export class Agent {
     return { verdict: result.approve ? "approve" : "deny", reason: result.reason };
   }
 
-  /** Read-only built-ins that normally need no approval, safe to run together in one model reply. */
+  private isReadOnlyShell(command: string): boolean {
+    return isReadOnlyShellCommand(command);
+  }
+
+  /** Read-only built-ins and strictly read-only shell commands, safe to run together in one model reply. */
   private runsConcurrently(tc: ToolCall): boolean {
+    if (tc.name === "bash") {
+      if (tc.arguments?.run_in_background === true) return false;
+      const command = typeof tc.arguments?.command === "string" ? tc.arguments.command : "";
+      if (!isReadOnlyShellCommand(command)) return false;
+      if (this.concurrentAllowed) return this.concurrentAllowed(tc);
+      const saved = storedToolPolicies(this.home);
+      if (saved.error) return false;
+      return toolPolicyFor(saved.policies, "bash") !== "always_ask";
+    }
     if (tc.name !== "read" && tc.name !== "grep" && tc.name !== "find" && tc.name !== "session_search") return false;
     if (this.concurrentAllowed) return this.concurrentAllowed(tc);
     // Sub-agents and the terminal client build an Agent without the session's callback; the
@@ -5456,7 +5592,7 @@ export class Agent {
       ? { ...tc, arguments: inputReview.args as ToolCall["arguments"] }
       : tc;
     if (!this.subcallScope.getStore()) this.meta.toolCalls++;
-    const tracker: ToolCallScope = { pendingToolEnd: null };
+    const tracker: ToolCallScope = { pendingToolEnd: null, ...(this.toolCallScope.getStore()?.parallelBatch ? { parallelBatch: true } : {}) };
     return this.toolCallScope.run(tracker, async () => {
       const message = await this.executeToolCore(effective, signal);
       const text = chatContentText(message.content);
@@ -5696,7 +5832,8 @@ export class Agent {
     let sentAt = 0;
     let sentChars = 0;
     const outputLimit = this.cfg.toolOutputMaxChars;
-    const onOutput = this.progressUpdates
+    const inParallelBatch = this.toolCallScope.getStore()?.parallelBatch === true && isReadOnlyShellCommand(cmd);
+    const onOutput = this.progressUpdates && !inParallelBatch
       ? (delta: string) => {
           // The page keeps every delta it is sent, so a command that prints for minutes would grow
           // the conversation without bound. It stops at the size the result itself is cut to; the
@@ -5745,8 +5882,9 @@ export class Agent {
             durationMs: remote.durationMs,
           };
         })()
-      : await runBash(cmd, this.cfg.workdir, timeout, env, signal, onOutput);
+      : await runBash(cmd, this.cfg.workdir, timeout, env, signal, onOutput, inParallelBatch ? { nonLogin: true } : undefined);
     this.meta.bashCalls++;
+    if (!inParallelBatch && bashTouchesGitRefs(cmd)) invalidateGitEnvironmentCache(this.cfg.workdir);
 
     const cut = this.cutToolOutput(res.output, tc.id, "bash");
     if (this.subcallScope.getStore() && (res.truncated || cut.artifact || cut.text !== res.output)) {
@@ -6737,6 +6875,7 @@ export class Agent {
     if (this.team) this.promptDirty = true;
     this.syncSystemPrompt();
     let lastReply = "";       // latest narration, for error fallback only
+    let previousRoundMutated = true; // first call of a turn refreshes git facts; later pure-read rounds reuse the 15s cache
     let finalReply = "";      // set ONLY by a real no-tool completion
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -6845,6 +6984,30 @@ export class Agent {
         // Refresh the trailing context after the tools of the previous round: its git status
         // describes the working tree as it is now, not as it was when the turn began. Stable
         // sections become durable snapshots only when their text changed.
+        // Step-wise old tool-result folding: only once transcript size has grown by another step
+        // since the previous fold, fold oversized tool results outside the recent tail into artifact
+        // pointers. Running on a step keeps the request prefix byte-stable between folds.
+        if (loadSettings(this.home).tool_result_fold !== false && this.meta.turn > 0) {
+          const estimated = this.transcript.estimateTokens();
+          if (this.lastToolFoldTokens === 0) this.lastToolFoldTokens = estimated;
+          else if (estimated - this.lastToolFoldTokens >= TOOL_RESULT_FOLD_STEP_TOKENS) {
+            const folded = foldOldToolResults(this.transcript.get(), {
+              keepRecentItems: 24,
+              minChars: 6000,
+              sessionDir: this.sessionDir,
+            });
+            if (folded.changed) {
+              this.transcript.replaceAll(folded.items);
+              this.transcript.save();
+              this.observe("context_edit", { tokens: folded.items.reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : 200), 0), source: "tool_result_fold" });
+              this.invalidateContextUsageAnchor();
+            }
+            this.lastToolFoldTokens = estimated;
+          }
+        }
+        // Keep the git branch / dirty tree fresh after the model just edited files or ran a
+        // non-read-only command; reuse the 15s cache only when the previous round was pure read-only.
+        if (previousRoundMutated) invalidateGitEnvironmentCache(this.cfg.workdir);
         contextText = this.contextText();
         this.syncContextSnapshots();
 
@@ -7395,10 +7558,13 @@ export class Agent {
         const callLabel = (tc: ToolCall): string => tc.name === "bash"
           ? String(tc.arguments?.command ?? "")
           : describeToolCall(tc.name, tc.arguments ?? {});
-        const runOne = async (tc: ToolCall): Promise<ChatMessage> => {
+        const runOne = async (tc: ToolCall, inParallelBatch = false): Promise<ChatMessage> => {
           let result: ChatMessage;
           try {
-            result = await this.executeTool(tc, controller.signal);
+            const exec = () => this.executeTool(tc, controller.signal);
+            result = inParallelBatch
+              ? await this.toolCallScope.run({ pendingToolEnd: null, parallelBatch: true }, exec)
+              : await exec();
           } catch (err) {
             // One tool's unexpected exception is that tool's failure, not the end of the turn.
             result = {
@@ -7417,7 +7583,7 @@ export class Agent {
             this.observe("tool", { name: tc.name, command: label });
             turnCommands.push(label);
           }
-          const results = await Promise.all(reply.toolCalls.map(runOne));
+          const results = await Promise.all(reply.toolCalls.map((tc) => runOne(tc, true)));
           for (const [at, result] of results.entries()) {
             this.transcript.append(result);
             this.observe("tool_result", { id: result.tool_call_id ?? String(at), chars: contentChars(result.content) });
@@ -7498,6 +7664,7 @@ export class Agent {
         }
 
         this.meta.turn++;
+        previousRoundMutated = reply.toolCalls.some((tc) => !this.runsConcurrently(tc));
         this.appendStatus();
         this.transcript.save();
         if (reply.content) lastReply = reply.content;

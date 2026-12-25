@@ -66,6 +66,7 @@
 | [retract-dialog.md](retract-dialog.md) | 撤回确认框重做与撤回卡顿 | active |
 | [right-sidebar.md](right-sidebar.md) | 右侧栏：启动器 + 标签页，Git 面板重做 | done |
 | [runtime-and-shell-borrowings.md](runtime-and-shell-borrowings.md) | 运行时与外壳：吸收一批外部做法 | draft |
+| [runtime-efficiency-optimization.md](runtime-efficiency-optimization.md) | 运行时与上下文效率优化（前两批 A1–A5、B1–B5） | done |
 | [runtime-host-hardening.md](runtime-host-hardening.md) | 本地服务与守护进程：两处加固 | done |
 | [session-id-sharing.md](session-id-sharing.md) | 会话 ID 与跨会话读取 | active |
 | [ssh-and-harness-polish.md](ssh-and-harness-polish.md) | SSH 配置补全、选择框与上下文动画、Harness 工程提优 | draft |

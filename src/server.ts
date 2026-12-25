@@ -1789,6 +1789,7 @@ export class WebHub {
         tool_inline_limit: typeof s.tool_inline_limit === "number" && Number.isInteger(s.tool_inline_limit) && s.tool_inline_limit > 0
           ? s.tool_inline_limit
           : 0,
+        tool_result_fold: s.tool_result_fold !== false,
         // Media limits read back as the effective values (saved override or built-in default),
         // so the settings page always has a concrete number to show and edit.
         media_max_image_bytes: media.maxImageBytes,
@@ -2579,9 +2580,12 @@ function staticFile(res: http.ServerResponse, webDir: string, pathname: string):
       + "font-src 'self' data:; "
       + "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'; "
       + "object-src 'none'; base-uri 'none'; form-action 'none'";
+  // Vite emits content-hashed filenames under assets/: their bytes never change under one name,
+  // so immutable caching avoids re-downloading multi-megabyte chunks on every window reload.
+  const immutableAsset = !attachment && relative.startsWith("assets/") && /-[A-Za-z0-9_-]{6,}\.(?:js|css|woff2?|ttf|png|svg|webp)$/.test(relative);
   res.writeHead(200, {
     "Content-Type": attachment ? "application/octet-stream" : kind,
-    "Cache-Control": "no-store",
+    "Cache-Control": immutableAsset ? "public, max-age=31536000, immutable" : "no-store",
     "Content-Length": body.length,
     "X-Content-Type-Options": "nosniff",
     ...(attachment ? { "Content-Disposition": "attachment" } : {}),
@@ -3937,7 +3941,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "file_opener_custom_app", "model_max_retries", "model_retry_budget_s",
       "loop_guard", "read_before_write", "native_search",
-      "tool_window_freeze", "tool_surface", "compact_model", "tool_inline_limit",
+      "tool_window_freeze", "tool_surface", "compact_model", "tool_inline_limit", "tool_result_fold",
       "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
       "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project",
@@ -4066,7 +4070,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ websearch_enabled: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
-    if (key === "loop_guard" || key === "read_before_write" || key === "tool_window_freeze" || key === "native_search") {
+    if (key === "loop_guard" || key === "read_before_write" || key === "tool_window_freeze" || key === "native_search" || key === "tool_result_fold") {
       // Safety guards, on by default; `null` clears the override and means on again.
       if (value !== null && typeof value !== "boolean") {
         return json(res, 400, { error: `${key} must be a boolean.` });
@@ -6670,23 +6674,23 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
     if (!insideRoot(base, asked)) return json(res, 400, { error: "Select a file in this folder." });
     return json(res, 200, readPreview(file));
   }
-  if (action === "git") return json(res, 200, gitStatus(cwd));
+  if (action === "git") return json(res, 200, await gitStatus(cwd));
   if (action === "git-review") {
     const source = q.get("source");
     if (source !== "unstaged" && source !== "staged" && source !== "branch") {
       return json(res, 400, { error: "Choose a review source: unstaged, staged or branch." });
     }
-    return json(res, 200, gitOps.review(cwd, source));
+    return json(res, 200, await gitOps.reviewAsync(cwd, source));
   }
   if (action === "git-commits") {
     const maxCount = Number(q.get("max") ?? 50);
     const skip = Number(q.get("skip") ?? 0);
-    return json(res, 200, gitOps.commitGraph(cwd, maxCount, skip));
+    return json(res, 200, await gitOps.commitGraphAsync(cwd, maxCount, skip));
   }
   if (action === "git-diff") {
     const target = q.get("path");
     return json(res, 200, {
-      patch: gitOps.diff(cwd, { path: target ?? undefined, staged: q.get("staged") === "1" }),
+      patch: await gitOps.diffAsync(cwd, { path: target ?? undefined, staged: q.get("staged") === "1" }),
     });
   }
   if (action === "download") {
@@ -6726,7 +6730,7 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
     return;
   }
   if (action === "git-summary") {
-    const s = gitStatus(cwd);
+    const s = await gitStatus(cwd);
     return json(res, 200, {
       repo: Boolean(s.root), branch: s.branch, remote: s.remotes[0]?.split("\t")[0] ?? "origin",
       upstream: s.upstream, ahead: s.ahead, behind: s.behind, changed: s.files.map((f) => f.path),
@@ -6840,29 +6844,23 @@ interface GitStatus {
 }
 
 /** The repository's state in the shape the panel draws: status plus worktrees, remotes and stashes. */
-function gitStatus(cwd: string): GitStatus {
+async function gitStatus(cwd: string): Promise<GitStatus> {
   const empty: GitStatus = {
     root: "", branch: "", branches: [], files: [], log: "", upstream: "", ahead: 0, behind: 0,
     worktrees: [], remotes: [], stashes: [],
   };
   let status: gitOps.GitStatus;
   try {
-    status = gitOps.status(cwd);
+    status = await gitOps.statusAsync(cwd);
   } catch {
     return empty;
   }
   if (!status.root) return empty;
-  const lines = (args: string[]): string[] => gitOps.gitRun(cwd, args).output.split("\n").filter(Boolean);
-  let worktrees: string[] = [];
-  try {
-    worktrees = gitOps.worktrees(cwd).map((row) => row.path);
-  } catch {
-    worktrees = [];
-  }
+  const extras = await gitOps.worktreeExtrasAsync(cwd);
   return {
     root: status.root, branch: status.branch, branches: status.branches, files: status.files,
     log: status.log, upstream: status.upstream, ahead: status.ahead, behind: status.behind,
-    worktrees, remotes: lines(["remote"]), stashes: lines(["stash", "list"]),
+    worktrees: extras.worktrees, remotes: extras.remotes, stashes: extras.stashes,
   };
 }
 
@@ -7062,11 +7060,13 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
   if (action === "git") {
     const operation = String(data.action ?? "");
     const paths = Array.isArray(data.paths) ? data.paths.map((row) => String(row)) : [];
-    const done = (result: gitOps.GitResult) =>
-      json(res, result.ok ? 200 : 400, { ok: result.ok, output: result.output, error: result.error, status: gitStatus(cwd) });
+    const done = async (result: gitOps.GitResult) => {
+      gitOps.invalidateWorktreeExtrasCache(cwd);
+      return json(res, result.ok ? 200 : 400, { ok: result.ok, output: result.output, error: result.error, status: await gitStatus(cwd) });
+    };
     const stashModes = ["push", "pop", "list", "drop"] as const;
     switch (operation) {
-      case "status": return json(res, 200, gitStatus(cwd));
+      case "status": return json(res, 200, await gitStatus(cwd));
       case "diff":
         return json(res, 200, {
           patch: gitOps.diff(cwd, {

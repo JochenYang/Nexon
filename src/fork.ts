@@ -12,6 +12,7 @@ import {
   BRANCH_SUMMARY_FILE, summarizeBranchMessages,
   type BranchSummaryInfo, type BranchSummaryRecord,
 } from "./compact.js";
+import { expandTranscriptForSession, serializeTranscriptForDir } from "./transcript.js";
 import type { ChatMessage } from "./types.js";
 
 /** A fork request that cannot be honoured, with the HTTP status the page expects. */
@@ -569,7 +570,9 @@ export function forkSession(
   const targetDir = store.dir(created.id);
   try {
     copyAttachments(sourceDir, targetDir);
-    if (keptMessages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), keptMessages);
+    if (keptMessages.length) {
+      atomicWriteText(path.join(targetDir, "transcript.json"), serializeTranscriptForDir(expandTranscriptForSession(keptMessages, sourceDir), targetDir));
+    }
     atomicWriteText(path.join(targetDir, "log", "journal.jsonl"), keptJournal);
     if (branchSummary) atomicWriteJson(path.join(targetDir, BRANCH_SUMMARY_FILE), branchSummary);
     copySubagentRuns(sourceDir, targetDir, keptJournal);
@@ -648,7 +651,9 @@ export function createSideSession(
   const created = store.create(record.cwd, record.project, { kind: "side", title: `Side: ${String(record.title ?? "")}`.trim() });
   const targetDir = store.dir(created.id);
   try {
-    if (boundary.messages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), boundary.messages);
+    if (boundary.messages.length) {
+      atomicWriteText(path.join(targetDir, "transcript.json"), serializeTranscriptForDir(expandTranscriptForSession(boundary.messages, sourceDir), targetDir));
+    }
     atomicWriteText(path.join(targetDir, "log", "journal.jsonl"), boundary.journal);
     if (branchSummary) atomicWriteJson(path.join(targetDir, BRANCH_SUMMARY_FILE), branchSummary);
     const changes: Partial<SessionRecord> = {

@@ -95,6 +95,11 @@ export function truncateMiddle(text: string, limit: number, fullPath?: string): 
  * `onOutput` receives each stdout/stderr chunk as it arrives, for a page that shows a long command
  * while it runs; the returned `output` is the whole text either way.
  */
+export interface RunBashOptions {
+  /** Run without -l so bash skips /etc/profile and ~/.bash_profile (saves ~150ms per read on Windows). */
+  nonLogin?: boolean;
+}
+
 export function runBash(
   command: string,
   workdir: string,
@@ -102,6 +107,7 @@ export function runBash(
   env: Record<string, string>,
   signal?: AbortSignal,
   onOutput?: (delta: string) => void,
+  opts?: RunBashOptions,
 ): Promise<BashResult> {
   // The permission gate refuses a blocked destination before it gets here, but this runner is also
   // the public entry point and the terminal's shell call: a host the operator's allowlist does not
@@ -148,7 +154,7 @@ export function runBash(
   }
   const t0 = Date.now();
   return new Promise((resolve) => {
-    const child = spawn(shell, ["-lc", command], {
+    const child = spawn(shell, [opts?.nonLogin ? "-c" : "-lc", command], {
       cwd: workdir,
       env,
       detached: true,

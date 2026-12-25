@@ -261,14 +261,21 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
   }, [refreshKey, reloadAll]);
 
   // A model or a terminal can stage or commit without a conversation event, so the panel
-  // re-reads its sources while it is visible; the reads keep the current list on screen.
+  // re-reads the source on screen while it is visible; the reads keep the current list on screen.
+  const reloadActive = useCallback(() => {
+    if (source === "unstaged") reloadUnstaged();
+    else if (source === "staged") reloadStaged();
+    else if (source === "turn") reloadTurn();
+    else reloadBranch();
+  }, [source, reloadUnstaged, reloadStaged, reloadTurn, reloadBranch]);
+
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState !== "visible" || busyRef.current !== null) return;
-      reloadAll();
+      reloadActive();
     }, 8000);
     return () => window.clearInterval(timer);
-  }, [reloadAll]);
+  }, [reloadActive]);
 
   useEffect(() => {
     if (!note) return;

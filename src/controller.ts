@@ -783,6 +783,10 @@ export class SessionController {
   private readonly sideBranch: boolean;
   /** Lines of the inherited journal prefix a side branch does not show as its own history. */
   private readonly sideHistoryStart: number;
+  /** Pre-parsed history rows from the constructor's single journal pass; consumed on first history(). */
+  private openHistoryCache: Array<{ line: number; event: UiEvent }> | null = null;
+  private openHistoryLines = -1;
+  private openHistoryBytes = -1;
   /** Messages at the start of a side branch's transcript that belong to the inherited prefix. */
   private readonly sideMessageStart: number;
   /** The first inherited message object, so a rewritten side transcript is not sliced at a stale index. */
@@ -1239,11 +1243,16 @@ export class SessionController {
     let cachedTokens = 0;
     let outputTokens = 0;
     let last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null = null;
+    // Read the boundary from store directly: `this.sideHistoryStart` is assigned after this scan runs.
+    const preRecord = this.store.get(this.id);
+    const startLineNo = preRecord?.kind === "side" && Number.isInteger(preRecord.fork_boundary?.journal_lines)
+      ? Math.max(0, Number(preRecord.fork_boundary?.journal_lines))
+      : 0;
+    const historyRows: Array<{ line: number; event: UiEvent }> = [];
     try {
       forEachFileLine(this.journal, (line) => {
         lines += 1;
-        let event: {
-          type?: string;
+        let event: UiEvent & {
           id?: string;
           seq?: number;
           usage?: { promptTokens?: number; completionTokens?: number; cachedPromptTokens?: number };
@@ -1254,6 +1263,9 @@ export class SessionController {
           event = JSON.parse(line) as typeof event;
         } catch {
           return; // a half-written tail line is ignored
+        }
+        if (lines - 1 >= startLineNo && HISTORY_TYPES.has(event.type)) {
+          historyRows.push({ line: lines - 1, event: event.type === "approval_request" ? approvalForPage(event) : event });
         }
         if (typeof event.seq === "number") seq = Math.max(seq, event.seq);
         if (event.type === "approval_request" && typeof event.id === "string") open.add(event.id);
@@ -1287,6 +1299,9 @@ export class SessionController {
     } catch {
       // No journal yet, or one that cannot be read cleanly.
     }
+    this.openHistoryCache = historyRows;
+    this.openHistoryLines = lines;
+    try { this.openHistoryBytes = fs.statSync(this.journal).size; } catch { this.openHistoryBytes = -1; }
     return {
       seq,
       lines,
@@ -1668,6 +1683,11 @@ export class SessionController {
   }
 
   private patch(changes: Partial<SessionRecord>): void {
+    const keys = Object.keys(changes);
+    if (keys.length > 0 && keys.every((key) => key === "turns" || key === "asked")) {
+      this.store.patchProgress(this.id, changes as { turns?: number; asked?: number });
+      return;
+    }
     this.store.patch(this.id, changes);
   }
 
@@ -2987,6 +3007,20 @@ export class SessionController {
 
   /** The conversation so far, from the journal. */
   history(): UiEvent[] {
+    if (this.openHistoryCache !== null) {
+      let currentBytes = -1;
+      try { currentBytes = fs.statSync(this.journal).size; } catch { currentBytes = -1; }
+      if (this.journalLines === this.openHistoryLines && currentBytes === this.openHistoryBytes) {
+        // Reuse the constructor's single journal pass when nothing was appended after open; once a
+        // turn or external writer appends journal bytes, fall through to the live file read.
+        const cached = this.openHistoryCache;
+        this.openHistoryCache = null;
+        const out = cached.map((row) => row.event);
+        this.fillLegacyToolDiffs(out);
+        return out;
+      }
+      this.openHistoryCache = null; // drop cached rows immediately so they never linger in memory
+    }
     const out: UiEvent[] = [];
     let lineNo = 0;
     try {
@@ -5627,6 +5661,7 @@ export class SessionController {
       // the account of the work, so that text is what the summary carries.
       const summary = status === "error" || status === "stopped_token_budget" || status === "goal_budget" ? result.reply : "";
       this.lastTurnOutcome = status === "error" || status === "stopped_token_budget" ? "error" : "done";
+      this.store.flushProgressPatches(this.id);
       this.emit({ type: "turn_end", status, stop_reason: stopReasonFor(status), summary, ...(this.currentTurnNotice ? { notice: true } : {}), at: Date.now() / 1000, state: this.state() });
       // A finished turn is when the model has enough to name the conversation. The call is started
       // without awaiting so the next queued message does not wait on it.
@@ -6257,6 +6292,7 @@ export class SessionController {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.store.flushProgressPatches(this.id);
     // Background commands belong to this service: stop them so no dev server outlives the app.
     this.backgroundTasks.shutdown();
     if (this.taskPumpTimer) { clearTimeout(this.taskPumpTimer); this.taskPumpTimer = undefined; }

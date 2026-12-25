@@ -252,6 +252,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["toolSurfaceCodeOnly", ["surface", "code", "program", "工具", "程序"]],
     ["toolWindowFreeze", ["freeze", "window", "cache", "tool", "冻结", "窗口", "缓存"]],
     ["toolWindowFreezeHint", ["freeze", "window", "cache", "tool", "冻结", "窗口", "缓存"]],
+    ["toolResultFold", ["fold", "tool", "context", "artifact", "折叠", "工具", "上下文"]],
+    ["toolResultFoldHint", ["fold", "tool", "context", "artifact", "折叠", "工具", "上下文"]],
     ["toolInlineLimit", ["inline", "limit", "bytes", "output", "内联", "上限", "字节"]],
     ["toolInlineLimitHint", ["inline", "limit", "bytes", "output", "内联", "上限", "字节"]],
     ["toolInlineLimitAuto", ["inline", "limit", "default", "内联", "上限", "默认"]],

@@ -72,7 +72,8 @@ test("mention panel drops stale rows, Escape dismisses the whole token, and the 
   const review = read("desktop/renderer/src/panels/review-panel.tsx");
   const image = read("desktop/renderer/src/panels/image-panel.tsx");
   assert.match(review, /label=\{t\("filesOpenPreferred"\)\}/, "review names the preference, not the system default");
-  assert.match(image, /t\("filesOpenPreferred"\)/, "image panel names the preference, not the system default");
+  assert.match(image, /data-testid="image-lightbox"/, "image panel opens pictures in its own lightbox instead of naming an opener");
+  assert.doesNotMatch(image, /openFileWithOpener/, "image panel never hands a picture to an external opener");
 
   const main = read("desktop/app-main.js");
   const keepServer = main.match(/function keepServer\([\s\S]*?\n\}\r?\n/)?.[0] ?? "";
