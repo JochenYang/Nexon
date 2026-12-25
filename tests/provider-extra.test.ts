@@ -1151,9 +1151,9 @@ test("every provider template logoKey is registered and local runtimes use loopb
   const ollamaCloud = PROVIDER_TEMPLATES.find((row) => row.id === "ollama-cloud");
   assert.equal(ollamaCloud?.apiBase, "https://ollama.com/v1");
 
-  // Monochrome currentColor SVGs must invert in dark theme so they remain visible inside <img>.
-  for (const key of ["omlx", "strata", "magnitude"]) {
-    assert.match(assetsMatch[1], new RegExp(`${key}:\\s*\\{[^}]*invertDark:\\s*true`), `${key}: invertDark enabled`);
+  // Dark monochrome marks must invert in dark theme so they remain legible on dark surfaces.
+  for (const key of ["omlx", "strata", "magnitude", "tokenrhythm", "github-copilot", "hinoki", "open-design"]) {
+    assert.match(assetsMatch[1], new RegExp(`(?:"${key}"|${key}):\\s*\\{[^}]*invertDark:\\s*true`), `${key}: invertDark enabled`);
   }
 
   // The HTTP server forces .svg assets to application/octet-stream attachments; every provider SVG

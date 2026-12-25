@@ -72,7 +72,7 @@ interface ProviderLogoAsset {
   light: string;
   /** Shown instead of `light` in the dark theme. */
   dark?: string;
-  /** Invert a monochrome `currentColor` SVG in dark theme (since `<img>` renders it black). */
+  /** Invert a dark monochrome mark in dark theme so it stays legible on dark surfaces. */
   invertDark?: boolean;
 }
 
@@ -88,10 +88,10 @@ const ASSETS: Record<string, ProviderLogoAsset> = {
   deepseek: { light: deepseek },
   fireworks: { light: fireworks },
   gemini: { light: gemini },
-  "github-copilot": { light: githubCopilot },
+  "github-copilot": { light: githubCopilot, invertDark: true },
   gpustack: { light: gpustack },
   groq: { light: groq },
-  hinoki: { light: hinoki },
+  hinoki: { light: hinoki, invertDark: true },
   huaweicloud: { light: huaweicloud },
   iflytek: { light: iflytek },
   litellm: { light: litellm },
@@ -108,7 +108,7 @@ const ASSETS: Record<string, ProviderLogoAsset> = {
   nous: { light: nous },
   ollama: { light: ollama },
   omlx: { light: omlx, invertDark: true },
-  "open-design": { light: openDesign },
+  "open-design": { light: openDesign, invertDark: true },
   openai: { light: openai },
   opencode: { light: opencodeLight, dark: opencodeDark },
   openhubs: { light: openhubs },
@@ -121,7 +121,7 @@ const ASSETS: Record<string, ProviderLogoAsset> = {
   teleai: { light: teleai },
   "tencent-cloud": { light: tencentCloud },
   together: { light: together },
-  tokenrhythm: { light: tokenrhythm },
+  tokenrhythm: { light: tokenrhythm, invertDark: true },
   vercel: { light: vercel },
   vllm: { light: vllm },
   volcengine: { light: volcengine },
