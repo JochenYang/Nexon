@@ -7,6 +7,16 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- 修复「模型精简了自己的上下文。现在是 N 个令牌」一行与底部上下文面板口径不一致的问题：该行此前显示未校准的本地字符估算（中文内容下约为真实值的两倍），现在改用经真实模型调用校准的上下文大小，与面板百分比是同一口径；台阶折叠触发的同一行此前误把字符数当作令牌数，一并修正。
+
+### English
+
+#### Fixed
+- Fixed the "The model trimmed its own context. Now N tokens" line disagreeing with the context meter: it showed the uncalibrated local character estimate (about twice the real size for Chinese text) and now reports the size calibrated by the last real model call, the same figure behind the meter's percentage; the same line emitted by step-wise tool-result folding passed a character count off as tokens and is corrected too.
+
 ## [2.2.0] - 2026-12-25
 
 ### 中文

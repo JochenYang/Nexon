@@ -6754,10 +6754,12 @@ export class Agent {
     };
     try {
       for (;;) {
-        // Adopt any context edit the model made between turns.
+        // Adopt any context edit the model made between turns. The figure the page draws for it
+        // is the calibrated size (`contextTokens`), the same one the context meter shows: the raw
+        // transcript estimate reads as another number beside the meter's percentage.
         if (this.transcript.adoptEdit()) {
           this.meta.transcriptEdits++;
-          this.observe("context_edit", { tokens: this.transcript.estimateTokens() });
+          this.observe("context_edit", { tokens: this.contextTokens() });
           // What was injected went into a history that no longer exists: send it all again.
           this.clearInjectionBaseline();
           this.invalidateContextUsageAnchor();
@@ -6804,7 +6806,7 @@ export class Agent {
             if (folded.changed) {
               this.transcript.replaceAll(folded.items);
               this.transcript.save();
-              this.observe("context_edit", { tokens: folded.items.reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : 200), 0), source: "tool_result_fold" });
+              this.observe("context_edit", { tokens: this.contextTokens(), source: "tool_result_fold" });
               this.invalidateContextUsageAnchor();
             }
             // Anchor on the post-fold estimate so the next fold triggers after another ~32k tokens
@@ -7432,7 +7434,7 @@ export class Agent {
         let shrank = false;
         if (this.transcript.adoptEdit()) {
           this.meta.transcriptEdits++;
-          this.observe("context_edit", { tokens: this.transcript.estimateTokens(), source: "tool" });
+          this.observe("context_edit", { tokens: this.contextTokens(), source: "tool" });
           shrank = this.transcript.estimateTokens() < tokensBefore * 0.95;
           this.clearInjectionBaseline();
           this.invalidateContextUsageAnchor();

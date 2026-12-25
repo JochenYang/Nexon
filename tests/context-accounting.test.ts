@@ -148,6 +148,53 @@ test("the size shown is the transcript's estimate, calibrated by what the last c
   }
 });
 
+test("the context-edited line reports the calibrated size, the same figure the context meter shows", async () => {
+  const dir = tmp();
+  try {
+    // The provider weighs the request at three times the transcript's characters, so the raw
+    // estimate and the calibrated figure differ. The model trims its own context on disk while the
+    // turn runs; the line the page draws for that must use the calibrated figure, or the person
+    // reads "609543 tokens" beside a meter that says 31% of a million and cannot reconcile them.
+    let agent!: Agent;
+    let calls = 0;
+    const edits: Array<{ reported: number; estimate: number; calibrated: number }> = [];
+    const provider: Provider = {
+      async chat(): Promise<ModelReply> {
+        calls += 1;
+        const estimate = agent.transcript.estimateTokens();
+        if (calls === 1) {
+          const file = path.join(dir, "s", "transcript.json");
+          const items = JSON.parse(fs.readFileSync(file, "utf8")) as ChatMessage[];
+          fs.writeFileSync(file, JSON.stringify(items.filter((m) => m.role !== "user")), "utf8");
+          return reply("", [bashCall("echo one")], estimate * 3);
+        }
+        return reply("Done.", [], agent.transcript.estimateTokens() * 3);
+      },
+    };
+    agent = new Agent({
+      sessionDir: path.join(dir, "s"),
+      task: "t",
+      provider,
+      configOverride: { workdir: dir, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        if (kind !== "context_edit") return;
+        edits.push({
+          reported: Number((data as { tokens?: unknown }).tokens ?? 0),
+          estimate: agent.transcript.estimateTokens(),
+          calibrated: agent.contextTokens(),
+        });
+      },
+    });
+    agent.setGate(async () => "allow");
+    assert.equal((await agent.run()).status, "done");
+    assert.equal(edits.length, 1, "the trimmed context is reported once");
+    assert.notEqual(edits[0]!.calibrated, edits[0]!.estimate, "the calibration really differs from the raw estimate here");
+    assert.equal(edits[0]!.reported, edits[0]!.calibrated, "the line carries the calibrated size the meter shows");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the status line replaces the one before it and carries the plan", async () => {
   const dir = tmp();
   try {
