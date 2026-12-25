@@ -1,6 +1,6 @@
 # Harness 能力补全（第三批）
 
-- Status: draft
+- Status: done
 - Plan date: 2026-12-19
 - Risk: medium
 

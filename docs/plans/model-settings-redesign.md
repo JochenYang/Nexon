@@ -1,6 +1,6 @@
 # 模型设置页重做、模型选择框改成弹出面板、供应商页三处缺陷
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-06
 - Risk: medium
 

@@ -1,6 +1,6 @@
 # 内置浏览器：右侧面板、登录态与模型工具
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-12
 - Risk: high
 

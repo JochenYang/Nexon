@@ -1,6 +1,6 @@
 # 插件运行时演进草案
 
-- Status: in-review
+- Status: done（Phase 1–2 已实现并提交；Phase 3 评估项未开工，留在正文待办）
 - Date: 2026-12-25
 - Related: [plugin-marketplace.md](plugin-marketplace.md), [../plugins.md](../plugins.md), [../architecture.md](../architecture.md)
 

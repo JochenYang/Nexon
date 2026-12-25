@@ -1,6 +1,6 @@
 # 运行时与外壳：吸收一批外部做法
 
-- Status: draft
+- Status: done
 - Plan date: 2026-12-10
 - Risk: high
 

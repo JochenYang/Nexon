@@ -1,6 +1,6 @@
 # 具名子代理（内置两个 + 自己添加的，每个有自己的模型、工具与说明）
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-09
 - Risk: medium
 
@@ -34,13 +34,13 @@
 ## Work items
 | # | 类目 | 内容 | 状态 |
 |---|------|------|------|
-| W1 | P0 | 内核：`src/subagents.ts`（两个内置项 + 解析 + `resolveSubagent` / `listSubagents`）、`Settings` 与 `SETTINGS_KEYS` 增加 `subagents`、`subagent_overrides` | [~] 已改（backend）；未审 |
-| W2 | P0 | 内核：`src/cli.ts` 的 `--subagent NAME`：模型/供应商优先级、`effort`、`tools`、`instructions` 接线；未知名称退出 2 且无栈；一次性任务路径以 `<home>/config.json` 为底 | [~] 已改（backend）；未审 |
-| W3 | P0 | 内核：`src/agent.ts` 工具白名单——`tools()` 过滤，执行处拒绝名单外的工具 | [~] 已改（backend）；未审 |
-| W4 | P0 | 提示：`src/prompt.ts` 的 bash 描述按当前子代理列表生成（内置 + 自建，名称 + 说明 + 点名方式） | [~] 已改（backend）；未审 |
-| W5 | P0 | 服务：`src/server.ts` 的 `/api/settings` 读出三个键，保存 `subagents` / `subagent_overrides` 前整表校验 | [~] 已改（backend）；未审 |
-| W6 | P0 | 界面：设置 → 子智能体页（已安装组 + 内置组 + 就地表单，六语言文案）；设置页所有下拉改为 32px 圆角 8px 的紧凑触发器 | [~] 已改；渲染层 tsc/oxlint/vite 通过；真机探针待跑 |
-| W7 | P1 | 测试：解析、优先级、白名单、未知名称、接口校验、提示词契约；每条新测试验证「去掉修复即变红」 | [~] 新增 4 个测试文件共 17 项（backend 自查去掉修复变红）；未审 |
+| W1 | P0 | 内核：`src/subagents.ts`（两个内置项 + 解析 + `resolveSubagent` / `listSubagents`）、`Settings` 与 `SETTINGS_KEYS` 增加 `subagents`、`subagent_overrides` | [x] |
+| W2 | P0 | 内核：`src/cli.ts` 的 `--subagent NAME`：模型/供应商优先级、`effort`、`tools`、`instructions` 接线；未知名称退出 2 且无栈；一次性任务路径以 `<home>/config.json` 为底 | [x] |
+| W3 | P0 | 内核：`src/agent.ts` 工具白名单——`tools()` 过滤，执行处拒绝名单外的工具 | [x] |
+| W4 | P0 | 提示：`src/prompt.ts` 的 bash 描述按当前子代理列表生成（内置 + 自建，名称 + 说明 + 点名方式） | [x] |
+| W5 | P0 | 服务：`src/server.ts` 的 `/api/settings` 读出三个键，保存 `subagents` / `subagent_overrides` 前整表校验 | [x] |
+| W6 | P0 | 界面：设置 → 子智能体页（已安装组 + 内置组 + 就地表单，六语言文案）；设置页所有下拉改为 32px 圆角 8px 的紧凑触发器 | [x] |
+| W7 | P1 | 测试：解析、优先级、白名单、未知名称、接口校验、提示词契约；每条新测试验证「去掉修复即变红」 | [x] |
 | W8 | P1 | 真机探针：内置两行可改模型；新建一个子智能体并保存；脚本化模型点名后，子代理请求确实发到对应模型与供应商 | [x] `.devflow/tmp/subagent-probe.cjs` 15/15 |
 | W9 | P0 | 推理强度：设置键 `worker_effort`（`general-purpose` 的强度、自建子代理没填强度时的回退），`explore` 走覆盖里的 `effort`；内置两行各加一个紧凑下拉 | [x] 内核与界面都已改；测试 + 真机探针通过 |
 | W10 | P1 | 下拉性能：关闭的面板不挂选项（触发器标签与键盘行从元素声明读取）、长列表不做逐行动效、面板限高可滚 | [x] 300 个模型的探针复测通过 |

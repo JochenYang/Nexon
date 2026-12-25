@@ -1,6 +1,6 @@
 # 撤回确认框重做与撤回卡顿
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-08
 - Risk: medium
 

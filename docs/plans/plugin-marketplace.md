@@ -1,6 +1,6 @@
 # 插件市场：agents 字段、上游适配、更新检测与卡片页
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-12
 - Risk: high
 

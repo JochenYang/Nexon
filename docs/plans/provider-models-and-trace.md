@@ -1,6 +1,6 @@
 # 供应商管理的报错与模型设置、输入框上的浮层、按轮分步的调用轨迹
 
-- Status: in-review
+- Status: done
 - Plan date: 2026-12-06
 - Risk: medium
 

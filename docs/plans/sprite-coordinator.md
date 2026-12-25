@@ -1,6 +1,6 @@
 # Nex精灵协调者与来源语义
 
-- Status: draft
+- Status: done
 - Plan date: 2026-12-21
 - Risk: medium（涉及助手工具面、会话派发、后台任务与权限门；不改认证、支付与外部凭据）
 

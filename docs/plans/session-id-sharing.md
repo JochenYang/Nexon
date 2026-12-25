@@ -1,6 +1,6 @@
 # 会话 ID 与跨会话读取
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-09
 - Risk: medium
 

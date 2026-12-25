@@ -1,6 +1,6 @@
 # 计划：无人值守运行的授权门（CLI 一次性任务 + `.nexon` 指纹）
 
-- Status: draft
+- Status: done
 - Plan date: 2026-12-05
 - Risk: high（认证与授权、命令执行）
 
@@ -36,11 +36,11 @@
 ## Work items
 | # | 类目 | 内容 | 状态 |
 |---|---|---|---|
-| W1 | P0 | `src/unattended.ts`：`pinNexonDir(cwd)` / `verifyNexonDir(cwd, pin)`（lstat 遍历、不跟随链接、条目与字节上限、sha256、Windows 路径大小写折叠）、`unattendedHooks({ cwd, home, specs, pin, onTamper })`（冻结 specs、每次 `runHooks` 前校验、篡改则不执行 hook 并回调）、`resolveUnattendedTrust({ cwd, home, trust, confirm })`（scratch / 已信任 / `--trust` / TTY 确认 / 拒绝） | [~] |
-| W2 | P0 | `src/scheduler.ts` 的 `runWithAgent` 改用 W1：开始时 pin（失败则不启动并写入 lastError）、hooks 走 `unattendedHooks`、篡改则 `agent.interrupt()` + gate 全拒 + 结束后抛出可读原因（`trigger` 已把它记成 lastError） | [~] |
-| W3 | P0 | `src/cli.ts` 的 `runTask`：先算**生效 workdir**（`{...loadConfig(cfgPath), ...override}` 的 workdir，与 `Agent` 一致）再过信任门；拒绝时 exit 3、不创建会话目录；放行后 `setGate(unattendedVerdict)` + `unattendedHooks`；`usage()` 补 `--trust`、退出码与「无人值守运行期间 `.nexon` 只读」 | [~] |
-| W4 | P1 | 测试：`tests/unattended-pin.test.ts`（pin/verify 全分支 + hooks 包装）与一次性 CLI 的拒绝 / `--trust` 用例（`npx tsx src/cli.ts`，不联网） | [~] |
-| W5 | P2 | `README.md` / `docs/` 中「一次性任务」与定时任务的授权说明同步 | [~] |
+| W1 | P0 | `src/unattended.ts`：`pinNexonDir(cwd)` / `verifyNexonDir(cwd, pin)`（lstat 遍历、不跟随链接、条目与字节上限、sha256、Windows 路径大小写折叠）、`unattendedHooks({ cwd, home, specs, pin, onTamper })`（冻结 specs、每次 `runHooks` 前校验、篡改则不执行 hook 并回调）、`resolveUnattendedTrust({ cwd, home, trust, confirm })`（scratch / 已信任 / `--trust` / TTY 确认 / 拒绝） | [x] |
+| W2 | P0 | `src/scheduler.ts` 的 `runWithAgent` 改用 W1：开始时 pin（失败则不启动并写入 lastError）、hooks 走 `unattendedHooks`、篡改则 `agent.interrupt()` + gate 全拒 + 结束后抛出可读原因（`trigger` 已把它记成 lastError） | [x] |
+| W3 | P0 | `src/cli.ts` 的 `runTask`：先算**生效 workdir**（`{...loadConfig(cfgPath), ...override}` 的 workdir，与 `Agent` 一致）再过信任门；拒绝时 exit 3、不创建会话目录；放行后 `setGate(unattendedVerdict)` + `unattendedHooks`；`usage()` 补 `--trust`、退出码与「无人值守运行期间 `.nexon` 只读」 | [x] |
+| W4 | P1 | 测试：`tests/unattended-pin.test.ts`（pin/verify 全分支 + hooks 包装）与一次性 CLI 的拒绝 / `--trust` 用例（`npx tsx src/cli.ts`，不联网） | [x] |
+| W5 | P2 | `README.md` / `docs/` 中「一次性任务」与定时任务的授权说明同步 | [x] |
 
 ## Phases
 | 阶段 | 包含条目 | Gate |

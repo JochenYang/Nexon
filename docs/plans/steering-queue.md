@@ -1,6 +1,6 @@
 # 运行中插话与排队消息
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-10
 - Risk: medium
 

@@ -1,6 +1,6 @@
 # 命令策略：重定向、只读的 git config、关键字后面的命令
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-13
 - Risk: high
 

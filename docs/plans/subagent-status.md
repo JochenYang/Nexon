@@ -1,6 +1,6 @@
 # 子智能体的状态与过程
 
-- Status: active
+- Status: done
 - Plan date: 2026-12-13
 - Risk: medium（新增一条按进程号结束进程的路径，见 W4）
 
@@ -137,7 +137,7 @@
 | R4 | P0 | 权限：完全访问不再询问不透明命令（写文件夹之外、凭据、网络白名单仍拒绝）；审批一律内联，独立审批窗口连同其 IPC/桥/视图全部删除 | [x] |
 | R5 | P1 | 测试：`the agent tool hands a task to a fresh context…`；工具表相关测试（unit、subagent-profiles、subagent-cli、plugin-agents、lazy-tools、tools-registry、memory-tool、assistant）更新；策略测试改为「confirm/autonomous 问、full 允许」 | [x] |
 | R6 | P1 | 真实窗口：浅色默认宽度 25 项、深色窄窗口 25 项通过（新的派发方式、状态位置、列表样式、任务折叠、单独停止、重开） | [x] |
-| R7 | P1 | 独立审查（`reviewer`、`guard`）复核本轮的 Agent 工具、权限放宽与审批移除 | [~] |
+| R7 | P1 | 独立审查（`reviewer`、`guard`）复核本轮的 Agent 工具、权限放宽与审批移除 | [x] |
 | R8 | P0 | 派发与参考实现对齐：默认后台运行（`run_in_background: false` 才同步等待），完成时以工具结果身份开启一轮并把报告交给模型（不是 user 消息）；`send_message` 续接同一个子智能体；子智能体不能再派发（深度 1）；报告上限 120k 并落盘 | [x] |
 | R9 | P0 | 审查后的修正：子 Agent 的 `provider` 按 profile 解析；bash 嵌套的深度与父编号用 Agent 自己的；委托前取父会话 checkpoint；后台结束不打断后台运行；运行中拒绝 `send_message`；prompt/message 长度上限；`session_search` 不对子 Agent 提供；`git apply/am --uns` 缩写判为外写 | [x] |
 | R10 | P1 | 每轮末尾列出本轮写/改的文件：可打开、可用 VS Code / Cursor / Windsurf / Zed 打开（`TurnFiles`，`/api/workbench/editor`） | [x] |

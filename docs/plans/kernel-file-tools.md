@@ -1,6 +1,6 @@
 # 内核补五个文件工具（read / write / edit / grep / find）
 
-- Status: in-review（两轮独立审查完成，审查意见已修；待最终复验与提交）
+- Status: done（两轮独立审查完成，审查意见已修并提交）
 - Plan date: 2026-12-06
 - Risk: medium（改内核的工具面、权限与审批、与快照和变更跟踪的衔接）
 
