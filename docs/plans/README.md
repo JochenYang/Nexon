@@ -53,6 +53,7 @@
 | [model-settings-redesign.md](model-settings-redesign.md) | 模型设置页重做、模型选择框改成弹出面板、供应商页三处缺陷 | active |
 | [next-features.md](next-features.md) | 下一批功能（内置工具 / 跨会话记忆 / 定时任务 / 子智能体界面） | done |
 | [plugin-marketplace.md](plugin-marketplace.md) | 插件市场：agents 字段、上游适配、更新检测与卡片页 | active |
+| [plugin-runtime.md](plugin-runtime.md) | 插件运行时演进草案（模板 → 隔离 RPC → 受控 UI） | draft |
 | [provider-management.md](provider-management.md) | 供应商管理（对齐参考实现 models-advanced） | done |
 | [chatgpt-codex-login.md](chatgpt-codex-login.md) | ChatGPT（Codex）账号登录与首次添加无加载态 | done |
 | [provider-gemini.md](provider-gemini.md) | 供应商三分类与 Gemini 账号 / 原生协议 | done |

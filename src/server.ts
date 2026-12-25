@@ -1747,6 +1747,7 @@ export class WebHub {
         browser_backend: s.browser_backend === "chrome" || s.browser_backend === "edge" || s.browser_backend === "auto"
           ? s.browser_backend
           : "builtin",
+        mcp_npm_registry: s.mcp_npm_registry === "npmmirror" ? "npmmirror" : "",
         review_model: typeof s.review_model === "string" ? s.review_model : "",
         review_provider: typeof s.review_provider === "string" ? s.review_provider : "",
         review_mode: typeof s.review_mode === "string" ? s.review_mode : "off",
@@ -3993,6 +3994,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
       "working_ledger",
       "token_budget", "tool_policies", "close_action", "side_questions", "trash_auto_clean", "trash_retention_days",
+      "mcp_npm_registry",
     ]);
     if (key === "tool_policies") {
       try {
@@ -4161,6 +4163,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       const checked = validateMediaSetting(key, value);
       if (!checked.ok) return json(res, 400, { error: checked.error });
       saveSettings({ [key]: checked.value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "mcp_npm_registry") {
+      if (value !== null && value !== "" && value !== "npmmirror") {
+        return json(res, 400, { error: 'mcp_npm_registry must be "" or "npmmirror".' });
+      }
+      saveSettings({ mcp_npm_registry: value === "npmmirror" ? "npmmirror" : null }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "proactive_advisor") {
@@ -6003,7 +6012,7 @@ async function marketplacePayload(
   opts?: { locale?: string; refresh?: boolean },
 ): Promise<{ catalogue: { fetchedAt: number | null; failure: string | null }; entries: MarketplaceRow[] }> {
   const catalogue = await loadCatalogue(hub.store.home, {
-    ...(opts?.refresh === true ? { refresh: true } : {}),
+    ...(opts?.refresh === true ? { refresh: true } : { staleWhileRevalidate: true }),
     ...(hub.catalogueFetch !== undefined ? { fetch: hub.catalogueFetch } : {}),
   });
   return marketplacePayloadFrom(hub, catalogue, normalizeLocale(opts?.locale));

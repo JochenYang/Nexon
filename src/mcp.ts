@@ -25,7 +25,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import { withFileLock } from "./session.js";
+import { loadSettings, withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 
@@ -1140,6 +1140,20 @@ interface ToolTarget {
  * …) plus literal values from its own config, and nothing else — the parent
  * environment holds API keys and tokens.
  */
+/** Public mainland China npm mirror registry for user-level npx/npm/pnpm MCP servers. */
+export const NPMMIRROR_REGISTRY = "https://registry.npmmirror.com";
+
+function isNodePackageRunner(command: string | undefined): boolean {
+  if (!command) return false;
+  const base = path.basename(command).toLowerCase();
+  return base === "npx" || base === "npx.cmd" || base === "npm" || base === "npm.cmd"
+    || base === "pnpm" || base === "pnpm.cmd";
+}
+
+function hasRegistryEnv(env: Record<string, string>): boolean {
+  return Object.keys(env).some((key) => key.toLowerCase() === "npm_config_registry");
+}
+
 function resolveStdioEnv(config: McpServerConfig): Record<string, string> {
   const env: Record<string, string> = config.scope === "user"
     ? Object.fromEntries(Object.entries(process.env).filter(([, v]) => typeof v === "string")) as Record<string, string>
@@ -1162,6 +1176,15 @@ function resolveStdioEnv(config: McpServerConfig): Record<string, string> {
       );
     }
     env[key] = resolved;
+  }
+  if (config.scope === "user" && isNodePackageRunner(config.command) && !hasRegistryEnv(env)) {
+    try {
+      if (loadSettings(resolveNexonHome()).mcp_npm_registry === "npmmirror") {
+        env.npm_config_registry = NPMMIRROR_REGISTRY;
+      }
+    } catch {
+      // Unreadable settings must never block MCP startup.
+    }
   }
   return env;
 }

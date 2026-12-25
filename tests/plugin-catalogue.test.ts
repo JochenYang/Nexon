@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { CURATED_PLUGINS, allMarketplaceEntries, catalogueArchives, loadCatalogue, localize, type MarketplaceEntry } from "../src/marketplace.js";
+import { CURATED_PLUGINS, allMarketplaceEntries, catalogueArchives, loadCatalogue, localize, resolveCatalogueUrl, type MarketplaceEntry } from "../src/marketplace.js";
 import { isPluginName } from "../src/plugins.js";
 
 const tempDirs: string[] = [];
@@ -362,5 +362,82 @@ test("catalogue: every pick is one this host can list and install as it is", () 
       assert.ok(pick.displayNameI18n?.[locale], `${where} no name in ${locale}`);
       assert.ok(pick.descriptionI18n?.[locale], `${where} no description in ${locale}`);
     }
+  }
+});
+
+test("catalogue: SWR returns stale cache immediately and refreshes in the background", async () => {
+  const home = tmpHome();
+  let calls = 0;
+  let resolveBg: (() => void) | null = null;
+  const first = await loadCatalogue(home, {
+    fetch: async () => {
+      calls += 1;
+      return catalogueResponse([rawEntry("initial")]);
+    },
+    now: () => 1_000,
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(first.entries.map((entry) => entry.id), ["initial"]);
+
+  const staleNow = 1_000 + 12 * 60 * 60 * 1000 + 1;
+  const swr = await loadCatalogue(home, {
+    staleWhileRevalidate: true,
+    fetch: async () => {
+      calls += 1;
+      await new Promise<void>((resolve) => { resolveBg = resolve; });
+      return catalogueResponse([rawEntry("updated")]);
+    },
+    now: () => staleNow,
+  });
+  assert.deepEqual(swr.entries.map((entry) => entry.id), ["initial"], "stale cache answers immediately");
+  assert.equal(swr.failure, null, "background refresh never surfaces a blocking error");
+  assert.equal(calls, 2, "background refresh started");
+  resolveBg?.();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  const next = await loadCatalogue(home, {
+    fetch: async () => {
+      calls += 1;
+      throw new Error("should read fresh cache written by background refresh");
+    },
+    now: () => staleNow + 100,
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(next.entries.map((entry) => entry.id), ["updated"]);
+});
+
+test("catalogue: NEXON_MARKETPLACE_URL accepts https mirrors only and falls back otherwise", () => {
+  const prev = process.env.NEXON_MARKETPLACE_URL;
+  try {
+    process.env.NEXON_MARKETPLACE_URL = "https://mirror.example.cn/plugins/marketplace.json";
+    assert.equal(resolveCatalogueUrl(), "https://mirror.example.cn/plugins/marketplace.json");
+
+    process.env.NEXON_MARKETPLACE_URL = "http://insecure.example.cn/marketplace.json";
+    assert.match(resolveCatalogueUrl(), /^https:\/\//);
+    assert.notEqual(resolveCatalogueUrl(), "http://insecure.example.cn/marketplace.json");
+
+    delete process.env.NEXON_MARKETPLACE_URL;
+    assert.match(resolveCatalogueUrl(), /^https:\/\//);
+  } finally {
+    if (prev === undefined) delete process.env.NEXON_MARKETPLACE_URL;
+    else process.env.NEXON_MARKETPLACE_URL = prev;
+  }
+});
+
+test("catalogue: third-party ToolHub-coupled entries are filtered out and curated picks omit GitHub avatars", async () => {
+  const home = tmpHome();
+  const loaded = await loadCatalogue(home, {
+    fetch: async () => catalogueResponse([
+      rawEntry("github"),
+      rawEntry("video-agent-kit"),
+      rawEntry("zcode-mcp-app-dev"),
+      rawEntry("legal"),
+    ]),
+    now: () => 1_000,
+  });
+  assert.deepEqual(loaded.entries.map((entry) => entry.id), ["github"]);
+  assert.equal(CURATED_PLUGINS.length, 6, "six curated picks fill the 3x2 hero grid");
+  for (const pick of CURATED_PLUGINS) {
+    assert.equal(pick.icon, undefined, `${pick.id} uses local vector icons rather than remote GitHub avatars`);
   }
 });

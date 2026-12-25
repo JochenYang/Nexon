@@ -202,6 +202,10 @@ test("proactive advisor is silent when no structured hit is named, including leg
         `${label}: nothing is spoken without a fixed hit`);
       const note = JSON.stringify(main.seen);
       assert.equal(note.includes("<advice>"), false, `${label}: no hidden advice message entered the transcript`);
+      assert.equal(events.filter((event) => event.kind === "tool_start" && event.data.name === "review").length, 0,
+        `${label}: silent advisor checks emit no review tool_start row`);
+      assert.equal(events.filter((event) => event.kind === "tool_end" && event.data.name === "review").length, 0,
+        `${label}: silent advisor checks emit no review tool_end row`);
     }
   } finally {
     await stub.close();
@@ -576,5 +580,29 @@ test("the controller forwards and stores a proactive suggestion event with its h
     await stub.close();
     cleanup(home);
     cleanup(work);
+  }
+});
+
+test("proactive advisor deduplicates repeated model_unavailable failures within a single turn", async () => {
+  const home = tempHome();
+  const work = path.join(home, "work");
+  fs.mkdirSync(work, { recursive: true });
+  saveSettings({ proactive_advisor: true, review_mode: "off", review_every_steps: 1 }, home);
+  const toolCall = (id: string) => [{ id, name: "goal", arguments: { action: "get" } }];
+  try {
+    const main = new ScriptProvider([
+      reply(null, toolCall("g1")),
+      reply(null, toolCall("g2")),
+      reply("done"),
+    ]);
+    const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const agent = advisorAgent(home, work, "session-dedup-nomodel", main, events);
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    const suggestions = events.filter((event) => event.kind === "review_suggestion");
+    assert.equal(suggestions.length, 1, "periodic + final missing-model failures report only once per turn");
+    assert.equal(suggestions[0]?.data.failure, "model_unavailable");
+  } finally {
+    cleanup(home);
   }
 });

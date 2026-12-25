@@ -80,6 +80,7 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   tool_surface: { kind: "string", values: ["standard", "code_only"], default: "standard", project: true },
   disabled_tools: { kind: "array", incremental: true, project: true },
   enabled_skills: { kind: "array", incremental: true, project: true },
+  mcp_npm_registry: { kind: "string", values: ["", "npmmirror"], default: "", project: false },
   computer_enabled: { kind: "boolean", default: true, project: true },
   browser_enabled: { kind: "boolean", default: true, project: true },
   browser_backend: { kind: "string", values: ["builtin", "chrome", "edge", "auto"], default: "builtin", project: true },

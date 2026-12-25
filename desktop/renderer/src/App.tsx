@@ -142,6 +142,7 @@ const TerminalDock = lazy(() => import("./panels/terminal-dock").then((m) => ({ 
 const SettingsWindow = lazy(() => import("./settings").then((m) => ({ default: m.SettingsWindow })));
 const SchedulesView = lazy(() => import("./views/schedules").then((m) => ({ default: m.SchedulesView })));
 const AutomationsView = lazy(() => import("./views/automations").then((m) => ({ default: m.AutomationsView })));
+const PluginsView = lazy(() => import("./views/plugins").then((m) => ({ default: m.PluginsView })));
 import { AboutModal } from "./components/about-modal";
 import { CloseConfirmModal } from "./components/close-confirm-modal";
 import { ConfirmModal } from "./components/confirm-modal";
@@ -811,7 +812,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models"; tab?: string; nonce: number } | null>(null);
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
-  const [view, setView] = useState<"chat" | "schedules" | "automations">("chat");
+  const [view, setView] = useState<"chat" | "schedules" | "automations" | "plugins">("chat");
   const [aboutOpen, setAboutOpen] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -1042,6 +1043,18 @@ function Workbench({ settings, changeSetting, setSettings }: {
     setSettingsTarget(null);
     void loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    const onOpenSettings = (event: Event) => {
+      const detail = (event as CustomEvent<{ page?: "updates" | "models"; tab?: string }>).detail;
+      if (detail?.page) {
+        setSettingsTarget((cur) => ({ page: detail.page!, tab: detail.tab, nonce: (cur?.nonce ?? 0) + 1 }));
+      }
+      setSettingsOpen(true);
+    };
+    window.addEventListener("nexon:open-settings", onOpenSettings);
+    return () => window.removeEventListener("nexon:open-settings", onOpenSettings);
+  }, []);
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
   // The Git panel opens on the folder's last status instead of a spinner: the status is read as
@@ -3401,6 +3414,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
           sessionId={sessionId}
           schedulesOpen={view === "schedules"}
           automationsOpen={view === "automations"}
+          pluginsOpen={view === "plugins"}
           assistantOpen={assistantOpen}
           onAssistant={() => void openAssistant()}
           search={search}
@@ -3411,6 +3425,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
           onNew={newTask}
           onSchedules={() => setView("schedules")}
           onAutomations={() => setView("automations")}
+          onPlugins={() => setView("plugins")}
           onAddProject={() => void addProject()}
           onOpen={(id) => void openSession(id)}
           onCreateIn={(cwd) => newTask(cwd)}
@@ -3443,6 +3458,13 @@ function Workbench({ settings, changeSetting, setSettings }: {
             <div className="absolute inset-0 z-40 overflow-y-auto bg-background">
               <Suspense fallback={null}>
                 <AutomationsView projects={overview?.projects ?? []} onClose={() => setView("chat")} />
+              </Suspense>
+            </div>
+          )}
+          {view === "plugins" && (
+            <div className="absolute inset-0 z-40 overflow-y-auto bg-background">
+              <Suspense fallback={null}>
+                <PluginsView onClose={() => setView("chat")} />
               </Suspense>
             </div>
           )}
@@ -5157,9 +5179,18 @@ function ChangesCard({ files }: {
 function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+
   if (item.note === "review-suggestion") {
+    const openReviewSettings = () => {
+      window.dispatchEvent(new CustomEvent("nexon:open-settings", { detail: { page: "models", tab: "review" } }));
+    };
+    const kindLabel = item.reviewKind === "periodic"
+      ? t("advisorKindPeriodic")
+      : item.reviewKind === "final"
+        ? t("advisorKindFinal")
+        : null;
     // A proactive advisor's line: one fixed hit category can open to its advice, or one fixed
-    // failure cause stays a quiet aside. No native title; every word is in the page's language.
+    // failure cause stays a quiet aside with a shortcut back to review settings.
     if (item.failure) {
       const failureKey = item.failure === "timeout" ? "advisorFailureTimeout"
         : item.failure === "context_overflow" ? "advisorFailureContextOverflow"
@@ -5169,9 +5200,21 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
           data-testid="thread-note"
           data-note="review-suggestion"
           data-failure={item.failure}
-          className="flex flex-col gap-1 text-caption text-tertiary"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-sidebar/40 px-3 py-1.5 text-caption text-muted-foreground"
         >
-          <span className="italic">{t(failureKey)}</span>
+          <CircleAlert className="size-icon-xs shrink-0 text-pen-orange" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{t(failureKey)}</span>
+          {item.failure === "model_unavailable" ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={openReviewSettings}
+              className="h-6 shrink-0 rounded-md px-2 text-caption text-foreground hover:bg-hover"
+            >
+              {t("advisorOpenSettings")}
+            </Button>
+          ) : null}
         </div>
       );
     }
@@ -5187,24 +5230,41 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
         data-testid="thread-note"
         data-note="review-suggestion"
         data-hit={item.hit}
-        className="flex flex-col gap-1 text-caption text-tertiary"
+        className="flex flex-col gap-1 rounded-lg border border-border bg-sidebar/45 px-3 py-2 text-caption"
       >
-        <Button
-          variant="ghost"
-          size="sm"
-          data-testid="review-suggestion-toggle"
-          aria-expanded={open}
-          onClick={() => setOpen((value) => !value)}
-          className="h-auto w-fit gap-1.5 rounded px-0 py-0 text-caption font-normal text-tertiary hover:bg-transparent hover:text-foreground"
-        >
-          <ChevronRight className={cn("size-icon-xs transition-transform", open && "rotate-90")} aria-hidden="true" />
-          <span className="italic">{line}</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid="review-suggestion-toggle"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+            className="h-auto min-w-0 flex-1 justify-start gap-1.5 rounded px-0 py-0 text-left text-caption font-medium text-foreground hover:bg-transparent hover:text-foreground"
+          >
+            <ChevronRight className={cn("size-icon-xs shrink-0 text-tertiary transition-transform", open && "rotate-90")} aria-hidden="true" />
+            <ShieldAlert className="size-icon-xs shrink-0 text-pen-orange" aria-hidden="true" />
+            <span className="truncate">{line}</span>
+          </Button>
+          {kindLabel ? (
+            <span className="shrink-0 rounded-full border border-border bg-background px-2 py-0.5 text-[11px] leading-none text-tertiary">
+              {kindLabel}
+            </span>
+          ) : null}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={openReviewSettings}
+            className="h-6 shrink-0 rounded-md px-2 text-[11px] text-tertiary hover:bg-hover hover:text-foreground"
+          >
+            {t("advisorOpenSettings")}
+          </Button>
+        </div>
         {item.advice ? (
           <AgentDisclosure open={open}>
             <div
               data-testid="review-suggestion-advice"
-              className="whitespace-pre-wrap pl-4 text-left text-caption text-muted-foreground"
+              className="whitespace-pre-wrap border-t border-border/60 pt-2 pl-5 text-left text-caption leading-relaxed text-muted-foreground"
             >
               {item.advice}
             </div>

@@ -1,16 +1,17 @@
 "use client";
 
 /**
- * The marketplace as it is drawn: a section for each group of plugins, and inside it a grid of
- * cards, two across where there is room. A card holds an icon, the name, two lines of what the
- * plugin is, where it comes from and the one action that applies — installing, updating or
- * switching it on. Opening a card shows what it would bring before anything is written.
+ * The marketplace as it is drawn: a featured hero banner over categorized sections of clean
+ * two-column rows (icon, title, single-line description, and one action). Opening any row previews
+ * what the plugin brings before anything is written.
  */
 
 import { useEffect, useState, type ReactNode } from "react";
+import { Compass, FileCode2, FlaskConical, Plus, Sparkles, Terminal, Wrench, type LucideIcon } from "lucide-react";
 import { Loader } from "@/components/motion/loader";
 import { Button } from "@/components/motion/button";
 import { Switch } from "@/components/motion/switch";
+import { TooltipButton } from "@/components/tooltip-button";
 import { withoutAddressSecrets, type MarketplaceEntry, type PluginPreview } from "../../api";
 import { cn } from "@/lib/utils";
 import type { SettingsTranslate } from "../use-settings-strings";
@@ -30,27 +31,66 @@ function tileColour(name: string): string {
   return TILE_COLOURS[hash % TILE_COLOURS.length];
 }
 
+/** Local vector icons for curated picks so they render instantaneously with zero network requests. */
+const CURATED_ICONS: Readonly<Record<string, { icon: LucideIcon; className: string }>> = {
+  "andrej-karpathy-skills": { icon: Compass, className: "bg-pen-blue/10 text-pen-blue border-pen-blue/20" },
+  emil: { icon: Sparkles, className: "bg-pen-purple/10 text-pen-purple border-pen-purple/20" },
+  "developer-essentials": { icon: Wrench, className: "bg-pen-orange/10 text-pen-orange border-pen-orange/20" },
+  "javascript-typescript": { icon: FileCode2, className: "bg-pen-blue/10 text-pen-blue border-pen-blue/20" },
+  "python-development": { icon: Terminal, className: "bg-pen-green/10 text-pen-green border-pen-green/20" },
+  tear: { icon: FlaskConical, className: "bg-pen-pink/10 text-pen-pink border-pen-pink/20" },
+};
+
 /**
- * A plugin's icon: the picture the catalogue names, or the first letter of its name. A picture
- * that does not load falls back to the letter, so a line never shows a broken image.
+ * A plugin's icon: local semantic glyph for curated picks, the catalogue picture when present
+ * (loaded lazily over https only), or the first letter of its name as an offline fallback.
  */
-export function PluginIcon({ name, icon, size = "list" }: { name: string; icon?: string; size?: "list" | "row" }) {
+export function PluginIcon({
+  name,
+  icon,
+  size = "list",
+}: {
+  name: string;
+  icon?: string;
+  size?: "list" | "row" | "hero";
+}) {
   const [failed, setFailed] = useState(false);
   useEffect(() => { setFailed(false); }, [icon]);
+  const px = size === "hero" ? 48 : size === "list" ? 40 : 24;
+  const glyphSize = size === "hero" ? "size-6" : size === "list" ? "size-5" : "size-3.5";
+  const box = size === "hero"
+    ? "size-12 rounded-xl text-title"
+    : size === "list"
+      ? "size-10 rounded-[0.7rem] text-subtitle"
+      : "size-6 rounded-md text-caption";
   // Only a picture the catalogue gives by address is fetched, and only over https.
   const source = icon !== undefined && /^https:\/\//i.test(icon) ? icon : null;
-  const box = size === "list" ? "h-10 w-10 rounded-[0.7rem] text-subtitle" : "h-6 w-6 rounded-md text-caption";
   if (source !== null && !failed) {
     return (
       <img
         src={source}
         alt=""
-        width={size === "list" ? 40 : 24}
-        height={size === "list" ? 40 : 24}
+        width={px}
+        height={px}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className={cn(box, "shrink-0 border border-border object-cover")}
+        className={cn(box, "shrink-0 border border-border bg-background object-cover")}
       />
+    );
+  }
+  const curated = CURATED_ICONS[name];
+  if (curated) {
+    const Glyph = curated.icon;
+    return (
+      <span
+        aria-hidden="true"
+        data-testid={`plugin-icon-${name}`}
+        className={cn(box, "flex shrink-0 items-center justify-center border", curated.className)}
+      >
+        <Glyph className={glyphSize} aria-hidden="true" />
+      </span>
     );
   }
   return (
@@ -79,6 +119,9 @@ export interface CardEntry {
 /** What every card shows, in the page's words. */
 export interface ItemLabels {
   install: string;
+  add?: string;
+  details?: string;
+  featured?: string;
   update: string;
   updateAvailable: string;
   installed: string;
@@ -96,8 +139,7 @@ export interface ItemActions {
 }
 
 /**
- * One plugin as a card. With `onOpen` the whole card opens the details and the action keeps its
- * own press; without it the card is a display, and only the action answers.
+ * One plugin as a card. Kept for compatibility with callers that prefer a framed tile.
  */
 export function MarketCard({ entry, source, badges, testId, onOpen, children }: {
   entry: CardEntry;
@@ -114,7 +156,7 @@ export function MarketCard({ entry, source, badges, testId, onOpen, children }: 
       data-testid={testId ?? `marketplace-card-${entry.id}`}
       className={cn(
         "relative flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-3.5 transition-colors",
-        onOpen !== undefined && "cursor-pointer hover:border-muted-foreground/25 hover:bg-muted/20",
+        onOpen !== undefined && "cursor-pointer hover:border-border-hover hover:bg-hover",
       )}
     >
       {onOpen !== undefined ? (
@@ -140,13 +182,225 @@ export function MarketCard({ entry, source, badges, testId, onOpen, children }: 
         <span className="min-w-0 truncate rounded-full border border-border bg-muted/40 px-2 py-0.5 text-caption text-tertiary">
           {source}
         </span>
-        {/* Above the cover. The card's own button is positioned, so it takes every press and every
-            hover meant for what comes after it in the order unless that is positioned too; a real
-            pointer never reached the install button or the switch here (2026-12-12), while a
-            scripted press did, which is why a walkthrough that clicks by script saw nothing. */}
         <div className="pointer-events-auto relative flex shrink-0 items-center gap-1.5">{children}</div>
       </div>
     </article>
+  );
+}
+
+/**
+ * Clean borderless marketplace row: icon, title, single-line description, and right-aligned
+ * quick add (`+`) or installed state controls. Hover softly lifts the row surface.
+ */
+export function MarketRow({ entry, busy, labels, useName, actions }: {
+  entry: MarketplaceEntry;
+  busy: boolean;
+  labels: ItemLabels;
+  useName: string;
+  actions: ItemActions;
+}) {
+  const installed = entry.installed;
+  const update = entry.update?.state === "available";
+  return (
+    <article
+      data-testid={`marketplace-card-${entry.id}`}
+      className="group relative flex min-w-0 items-center gap-3.5 rounded-xl px-3 py-2.5 transition-colors hover:bg-hover"
+    >
+      <Button
+        type="button"
+        variant="ghost"
+        aria-label={entry.name}
+        onClick={() => actions.onOpen(entry)}
+        className="absolute inset-0 h-auto w-auto rounded-xl border-0 p-0 opacity-0"
+      />
+      <div className="pointer-events-none shrink-0">
+        <PluginIcon name={entry.id} icon={entry.icon} size="list" />
+      </div>
+      <div className="pointer-events-none min-w-0 flex-1">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-body font-medium text-foreground">{entry.name}</span>
+          {update ? (
+            <span
+              data-testid={`marketplace-update-state-${entry.id}`}
+              className="shrink-0 rounded-full bg-pen-green/10 px-1.5 py-0.5 text-[11px] leading-none text-pen-green"
+            >
+              {labels.updateAvailable}
+            </span>
+          ) : installed ? (
+            <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-none text-tertiary">
+              {labels.installed}
+            </span>
+          ) : null}
+        </div>
+        <p className="mt-0.5 truncate text-caption text-muted-foreground">{entry.description}</p>
+      </div>
+      <div className="pointer-events-auto relative flex shrink-0 items-center gap-2">
+        {installed ? (
+          <>
+            {update ? (
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid={`marketplace-update-${entry.id}`}
+                disabled={busy}
+                onClick={() => actions.onUpdate(entry)}
+              >
+                {labels.update}
+              </Button>
+            ) : null}
+            <span data-testid={`marketplace-state-${entry.id}`} className="inline-flex">
+              <Switch
+                checked={installed.enabled}
+                disabled={busy}
+                ariaLabel={useName}
+                onCheckedChange={(on) => actions.onToggle(entry, on)}
+              />
+            </span>
+          </>
+        ) : (
+          <TooltipButton
+            label={labels.install}
+            variant="ghost"
+            size="icon"
+            data-testid={`marketplace-install-${entry.id}`}
+            disabled={busy}
+            onClick={() => actions.onInstall(entry)}
+            className="size-8 rounded-full text-muted-foreground hover:bg-hover-strong hover:text-foreground"
+          >
+            <Plus className="size-icon-s" aria-hidden="true" />
+          </TooltipButton>
+        )}
+      </div>
+    </article>
+  );
+}
+
+/**
+ * Featured hero banner showing curated picks as an interactive icon showcase on the left and
+ * the active pick's summary and actions on the right.
+ */
+export function FeaturedPluginHero({
+  entries,
+  busy,
+  labels,
+  surfaceLabel,
+  useName,
+  actions,
+}: {
+  entries: MarketplaceEntry[];
+  busy: boolean;
+  labels: ItemLabels;
+  surfaceLabel: (surface: string) => string;
+  useName: (entry: MarketplaceEntry) => string;
+  actions: ItemActions;
+}) {
+  const [selectedId, setSelectedId] = useState<string>(entries[0]?.id ?? "");
+  const active = entries.find((item) => item.id === selectedId) ?? entries[0];
+  if (!active) return null;
+
+  const installed = active.installed;
+  const update = active.update?.state === "available";
+  const showcase = entries.slice(0, 6);
+
+  return (
+    <section
+      data-testid="marketplace-featured"
+      className="grid overflow-hidden rounded-2xl border border-border bg-card md:grid-cols-[1.15fr_1fr]"
+    >
+      <div className="flex items-center justify-center bg-sidebar/75 p-6">
+        <div className="grid max-w-xs grid-cols-3 gap-3">
+          {showcase.map((item) => {
+            const isActive = item.id === active.id;
+            return (
+              <Button
+                key={item.id}
+                type="button"
+                variant="ghost"
+                aria-label={item.name}
+                aria-pressed={isActive}
+                onClick={() => setSelectedId(item.id)}
+                className={cn(
+                  "h-auto flex-col gap-0 rounded-2xl border bg-background p-2.5 transition-colors hover:bg-background",
+                  isActive
+                    ? "border-foreground/35 shadow-elevation-low"
+                    : "border-border/80 opacity-85 hover:opacity-100",
+                )}
+              >
+                <PluginIcon name={item.id} icon={item.icon} size="hero" />
+              </Button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex flex-col justify-center gap-3 p-6">
+        <span className="text-caption font-medium text-muted-foreground">
+          {labels.featured ?? labels.pick}
+        </span>
+        <div>
+          <h3 className="text-title font-semibold tracking-tight text-foreground">{active.name}</h3>
+          <p className="mt-2 line-clamp-3 text-body text-muted-foreground">{active.description}</p>
+        </div>
+        {active.surfaces.length > 0 ? (
+          <div className="flex flex-wrap gap-1.5">
+            {active.surfaces.map((surface) => (
+              <span
+                key={surface}
+                className="rounded-full border border-border bg-background px-2 py-0.5 text-caption text-tertiary"
+              >
+                {surfaceLabel(surface)}
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <div className="mt-1 flex flex-wrap items-center gap-2">
+          {installed ? (
+            <>
+              {update ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy}
+                  data-testid={`marketplace-featured-update-${active.id}`}
+                  onClick={() => actions.onUpdate(active)}
+                >
+                  {labels.update}
+                </Button>
+              ) : (
+                <span className="inline-flex items-center gap-2 rounded-full border border-border bg-background px-3 py-1 text-caption text-foreground">
+                  <span>{labels.installed}</span>
+                  <Switch
+                    checked={installed.enabled}
+                    disabled={busy}
+                    ariaLabel={useName(active)}
+                    onCheckedChange={(on) => actions.onToggle(active, on)}
+                  />
+                </span>
+              )}
+            </>
+          ) : (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              data-testid={`marketplace-featured-add-${active.id}`}
+              onClick={() => actions.onInstall(active)}
+            >
+              <Plus className="size-3.5" aria-hidden="true" />
+              <span>{labels.add ?? labels.install}</span>
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="secondary"
+            data-testid={`marketplace-featured-details-${active.id}`}
+            onClick={() => actions.onOpen(active)}
+          >
+            {labels.details ?? labels.install}
+          </Button>
+        </div>
+      </div>
+    </section>
   );
 }
 

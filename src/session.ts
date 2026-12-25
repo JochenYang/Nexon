@@ -1622,6 +1622,8 @@ export interface Settings {
   working_ledger?: boolean | null;
   /** Whether a question may be asked beside a running conversation (a side branch); off by default. */
   side_questions?: boolean | null;
+  /** Optional npm registry mirror for user-level stdio MCP servers ("" | "npmmirror"). */
+  mcp_npm_registry?: string | null;
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;

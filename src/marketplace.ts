@@ -15,17 +15,40 @@ const PUBLIC_CATALOGUE_URL = "https://cdn-zcode.z.ai/zcode/official-plugin/marke
 /** The host the catalogue names its packages and its pictures on; the page allows a picture from it. */
 export const PUBLIC_CATALOGUE_HOST = new URL(PUBLIC_CATALOGUE_URL).host;
 const CATALOGUE_TTL_MS = 12 * 60 * 60 * 1000;
-const CATALOGUE_TIMEOUT_MS = 15_000;
+const CATALOGUE_TIMEOUT_MS = 4_500;
 const MAX_CATALOGUE_BYTES = 4 * 1024 * 1024;
 const CACHE_MODE = 0o600;
 
 /**
- * Catalogue entries this host leaves out on purpose, by the catalogue's own name for them: two that
- * are made for another product's agent and say nothing to someone using this app. The person asked
- * for them to go and for public plugins of general use in their place (2026-12-12), which is what
- * the picks below are.
+ * Optional HTTPS mirror override (`NEXON_MARKETPLACE_URL`) so deployments in mainland China can
+ * serve the vetted catalogue from a fast domestic CDN. Non-https or malformed values are ignored.
  */
-const LEFT_OUT_OF_CATALOGUE: ReadonlySet<string> = new Set(["mimosa", "autoresearch"]);
+export function resolveCatalogueUrl(): string {
+  const override = process.env.NEXON_MARKETPLACE_URL?.trim();
+  if (override && isHttps(override)) return override;
+  return PUBLIC_CATALOGUE_URL;
+}
+
+/** Deduplicated background refreshes keyed by cache file path so SWR never piles up requests. */
+const inFlightCatalogueRefreshes = new Map<string, Promise<void>>();
+
+/**
+ * Catalogue entries left out on purpose because they depend on another product's agent,
+ * authenticated ToolHub backend, or host-only SDK rather than running standalone in Nexon.
+ */
+const LEFT_OUT_OF_CATALOGUE: ReadonlySet<string> = new Set([
+  "mimosa",
+  "autoresearch",
+  "zcode-mcp-app-dev",
+  "video-agent-kit",
+  "image-generation",
+  "video-generation",
+  "legal",
+  "mozlen",
+  "zhihuiya",
+  "rfauto",
+  "jev-decisions",
+]);
 
 export type Surface = "commands" | "agents" | "skills" | "mcp" | "hooks" | "ui";
 
@@ -68,7 +91,6 @@ function pick(input: {
   names: Record<string, string>;
   descriptions: Record<string, string>;
 }): MarketplaceEntry {
-  const owner = new URL(input.repo).pathname.split("/")[1];
   return {
     id: input.id,
     displayName: input.names.en,
@@ -78,7 +100,6 @@ function pick(input: {
     category: input.category,
     surfaces: input.surfaces,
     segment: "public",
-    icon: `https://github.com/${owner}.png`,
     homepage: input.repo,
     source: { kind: "git", repo: input.repo, path: input.path ?? "" },
   };
@@ -189,6 +210,29 @@ export const CURATED_PLUGINS: readonly MarketplaceEntry[] = [
       ko: "모던 JavaScript, TypeScript 고급 타입, Node.js 백엔드와 테스트의 패턴. JS와 TS의 어려운 문제를 위한 서브에이전트 두 개, pnpm·테스트·도구를 갖춘 TypeScript 프로젝트를 만드는 명령 한 개.",
       fr: "Des modèles pour JavaScript moderne, les types avancés de TypeScript, les backends Node.js et les tests ; deux sous-agents pour les questions JS et TS difficiles ; une commande qui crée un projet TypeScript avec pnpm, des tests et les outils.",
       es: "Patrones para JavaScript moderno, los tipos avanzados de TypeScript, backends de Node.js y pruebas; dos subagentes para las cuestiones difíciles de JS y TS; un comando que crea un proyecto TypeScript con pnpm, pruebas y herramientas.",
+    },
+  }),
+  pick({
+    id: "python-development",
+    repo: "https://github.com/wshobson/agents",
+    path: "plugins/python-development",
+    category: "developer-tools",
+    surfaces: ["skills", "commands", "agents"],
+    names: {
+      en: "Python Development",
+      "zh-CN": "Python 开发套件",
+      ja: "Python 開発キット",
+      ko: "Python 개발 키트",
+      fr: "Développement Python",
+      es: "Desarrollo Python",
+    },
+    descriptions: {
+      en: "Modern Python engineering patterns, type safety, async workflows, pytest practices, and focused specialist agents for backend and scripting tasks.",
+      "zh-CN": "现代 Python 工程实践：类型安全、异步编程、pytest 测试模式与后端/脚本开发专用子代理。",
+      ja: "モダンな Python 開発パターン。型安全性、非同期処理、pytest、バックエンドとスクリプト向けの専門エージェントを収録。",
+      ko: "현대 Python 개발 패턴: 타입 안정성, 비동기 처리, pytest 테스트 및 백엔드/스크립트 전문 에이전트.",
+      fr: "Bonnes pratiques Python modernes : typage strict, asynchrone, tests pytest et agents spécialisés pour le backend et les scripts.",
+      es: "Patrones modernos de Python: seguridad de tipos, asincronía, pytest y agentes especializados para backend y scripts.",
     },
   }),
   // Deterministic model tests and property-based tests for real software in one skill. The skill
@@ -486,6 +530,8 @@ export async function loadCatalogue(
   home: string,
   opts?: {
     refresh?: boolean;
+    /** Return stale cache immediately and refresh in the background without blocking the caller. */
+    staleWhileRevalidate?: boolean;
     fetch?: typeof fetch;
     now?: () => number;
   },
@@ -506,9 +552,30 @@ export async function loadCatalogue(
     return loaded(cached.fetchedAt, null, cached.entries);
   }
 
+  // SWR: answer instantaneously from stale cache and refresh silently in the background.
+  if (opts?.refresh !== true && opts?.staleWhileRevalidate === true && cached !== null) {
+    const key = path.resolve(cachePath(home));
+    if (!inFlightCatalogueRefreshes.has(key)) {
+      const targetUrl = resolveCatalogueUrl();
+      const job = fetchCatalogue(fetchImpl, new URL(targetUrl))
+        .then((raw) => {
+          const entries = (raw as Record<string, unknown>).plugins as unknown[];
+          writeCache(home, now(), entries);
+        })
+        .catch(() => {
+          // Silent fallback: the cached catalogue is already on screen.
+        })
+        .finally(() => {
+          inFlightCatalogueRefreshes.delete(key);
+        });
+      inFlightCatalogueRefreshes.set(key, job);
+    }
+    return loaded(cached.fetchedAt, null, cached.entries);
+  }
+
   let raw: unknown;
   try {
-    raw = await fetchCatalogue(fetchImpl, new URL(PUBLIC_CATALOGUE_URL));
+    raw = await fetchCatalogue(fetchImpl, new URL(resolveCatalogueUrl()));
   } catch (err) {
     const failure = sanitizeText(errorMessage(err));
     if (cached !== null) return loaded(cached.fetchedAt, failure, cached.entries);

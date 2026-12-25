@@ -5137,7 +5137,11 @@ export class Agent {
    * unless one of the six fixed hits is named), so the two switches never run duplicate reviews and
    * `off` / `on_demand` keep their existing meaning.
    */
-  private async autoReview(kind: "periodic" | "final", signal?: AbortSignal): Promise<ReviewResult | null> {
+  private async autoReview(
+    kind: "periodic" | "final",
+    signal?: AbortSignal,
+    reportedFailures?: Set<string>,
+  ): Promise<ReviewResult | null> {
     if (signal?.aborted) return null;
     if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return null;
     const settings = loadSettings(this.home);
@@ -5145,9 +5149,10 @@ export class Agent {
     if (settings.review_mode !== "auto" && !advisor) return null;
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
     if (!model) {
-      // The switch is on and nothing can answer: say so with the fixed wording. Silence here would
-      // read as "the advisor looked and found nothing".
-      if (advisor && !signal?.aborted) {
+      // The switch is on and nothing can answer: say so once per turn with the fixed wording.
+      // Silence here would read as "the advisor looked and found nothing".
+      if (advisor && !signal?.aborted && !reportedFailures?.has("model_unavailable")) {
+        reportedFailures?.add("model_unavailable");
         this.observe("review_suggestion", { kind, failure: "model_unavailable", text: advisorFailureText("model_unavailable") });
       }
       return null;
@@ -5157,6 +5162,7 @@ export class Agent {
       { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" },
       signal,
       advisor,
+      reportedFailures,
     );
   }
 
@@ -5183,13 +5189,16 @@ export class Agent {
     card: { description: string },
     signal?: AbortSignal,
     advisor = false,
+    reportedFailures?: Set<string>,
   ): Promise<ReviewResult | null> {
     if (advisor && signal?.aborted) return null;
     const settings = loadSettings(this.home);
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
-    // A silent failure still says why it stayed quiet, with the fixed wording of its cause.
+    // A silent failure still says why it stayed quiet once per turn, with its fixed wording.
     const failQuietly = (failure: Parameters<typeof advisorFailureText>[0]): void => {
       if (!advisor || signal?.aborted) return;
+      if (reportedFailures?.has(failure)) return;
+      reportedFailures?.add(failure);
       this.observe("review_suggestion", { kind, failure, text: advisorFailureText(failure) });
     };
     let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string };
@@ -5197,26 +5206,30 @@ export class Agent {
       const found = this.reviewerProfile();
       if (!found) {
         const text = "model_unavailable: no reviewer model is set in settings";
-        const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
-          { model: model || "unset", durationMs: 0 });
-        this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
-        this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
+        if (!advisor) {
+          const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
+            { model: model || "unset", durationMs: 0 });
+          this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+          this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
+        }
         failQuietly("model_unavailable");
         return { ok: false, clear: false, text, unavailable: "model_unavailable", ...(advisor ? { injected: false } : {}) };
       }
       profile = found;
     } catch (error) {
       const text = `model_unavailable: ${error instanceof Error ? error.message : String(error)}`;
-      const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
-        { model: model || "unset", durationMs: 0 });
-      this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
-      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
+      if (!advisor) {
+        const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
+          { model: model || "unset", durationMs: 0 });
+        this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+        this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
+      }
       failQuietly("model_unavailable");
       return { ok: false, clear: false, text, unavailable: "model_unavailable", ...(advisor ? { injected: false } : {}) };
     }
     if (advisor && signal?.aborted) return null;
-    // A proactive check's row is emitted once it actually has a conclusion, so a stop while
-    // the reviewer is thinking leaves no live row behind either.
+    // Proactive advisor stays silent unless a structured hit is actually injected; regular
+    // automatic review always records its live step row.
     if (!advisor) this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
     const startedMs = Date.now();
     const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
@@ -5230,16 +5243,17 @@ export class Agent {
     this.recordReviewUsage(result, durationMs);
     // A stopped turn leaves no trace of a proactive check: no tool row, suggestion or advice.
     if (advisor && signal?.aborted) return null;
-    if (advisor) this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
     const review: ReviewMeta = reviewSummary(result, {
       model: profile.cfg.model, ...(profile.providerId ? { provider: profile.providerId } : {}), durationMs,
     });
     if (result.unavailable) {
-      this.observe("tool_end", {
-        name: REVIEW_TOOL_NAME, args: card,
-        output: `model_unavailable: ${result.unavailable}${result.text ? ` (${result.text})` : ""}`,
-        ok: false, status: "error", review,
-      });
+      if (!advisor) {
+        this.observe("tool_end", {
+          name: REVIEW_TOOL_NAME, args: card,
+          output: `model_unavailable: ${result.unavailable}${result.text ? ` (${result.text})` : ""}`,
+          ok: false, status: "error", review,
+        });
+      }
       if (advisor) {
         failQuietly(advisorFailureOf(result));
         return { ...result, injected: false };
@@ -5254,10 +5268,6 @@ export class Agent {
         const note = reviewerAdvice(kind, advice);
         // Admission probe: the advice must still fit the remaining context before it is injected.
         if (!adviceFitsContext(note, this.contextTokens(), this.cfg.contextWindow)) {
-          this.observe("tool_end", {
-            name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
-            status: "concerns", clear: false, review,
-          });
           failQuietly("context_overflow");
           return { ...result, injected: false };
         }
@@ -5265,6 +5275,7 @@ export class Agent {
         if (signal?.aborted) return null;
         this.transcript.append({ role: "user", content: note });
         this.transcript.save();
+        this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
         this.observe("tool_end", {
           name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
           status: "concerns", clear: false, review,
@@ -5272,10 +5283,7 @@ export class Agent {
         this.observe("review_suggestion", { kind, hit, advice, text: advice });
         return { ...result, injected: true };
       }
-      this.observe("tool_end", {
-        name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
-        status: result.clear ? "ok" : "concerns", clear: result.clear, review,
-      });
+      // CLEAR and unstructured non-hits stay completely silent in the conversation stream.
       return { ...result, injected: false };
     }
     this.observe("tool_end", {
@@ -6730,6 +6738,8 @@ export class Agent {
     /** Automatic review: tool rounds since the last periodic review, and concern follow-ups this turn. */
     let roundsSinceReview = 0;
     let reviewFollowUps = 0;
+    /** Dedup advisor failure notes (e.g. missing model) so one turn reports each cause once. */
+    const advisorFailuresThisTurn = new Set<string>();
     /** Output-limit continuations this turn: counted for the whole turn, not per tool round. */
     let outputLimitRecoveries = 0;
     // Whether the loop would make another call once the one in flight has been counted: both
@@ -7288,7 +7298,7 @@ export class Agent {
             && !goalBudgetBlocked()
             && reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS
             && readGoal(this.sessionDir)?.status !== "complete") {
-            const reviewed = await this.autoReview("final", controller.signal);
+            const reviewed = await this.autoReview("final", controller.signal, advisorFailuresThisTurn);
             if (controller.signal.aborted) {
               this.observe("interrupted", {});
               this.writeResultReport("interrupted", finalReply || lastReply);
@@ -7441,7 +7451,7 @@ export class Agent {
         roundsSinceReview += 1;
         if (roundsSinceReview >= reviewEvery && roomForAnotherCall() && !goalBudgetBlocked()) {
           roundsSinceReview = 0;
-          const reviewed = await this.autoReview("periodic", controller.signal);
+          const reviewed = await this.autoReview("periodic", controller.signal, advisorFailuresThisTurn);
           if (controller.signal.aborted) {
             this.transcript.save();
             this.observe("interrupted", {});

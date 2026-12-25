@@ -16,6 +16,7 @@ import {
   Folder,
   FolderMinus,
   FolderOpen,
+  LayoutGrid,
   LoaderCircle,
   MessageSquare,
   MoreHorizontal,
@@ -91,6 +92,8 @@ export interface SidebarProps {
   schedulesOpen: boolean;
   /** Whether the automations workbench is showing, so its row reads as the current one. */
   automationsOpen: boolean;
+  /** Whether the plugins & marketplace view is showing, so its row reads as the current one. */
+  pluginsOpen: boolean;
   /** Whether the assistant's own conversation is the one open, so its fixed entry reads as current. */
   assistantOpen: boolean;
   /** Opens the assistant: the one conversation that belongs to no project and is never put away. */
@@ -106,6 +109,7 @@ export interface SidebarProps {
   onNew: (cwd?: string | null) => void;
   onSchedules: () => void;
   onAutomations: () => void;
+  onPlugins: () => void;
   onAddProject: () => void;
   onOpen: (id: string) => void;
   /** Starts a conversation in a project, or in the default folder when `cwd` is null. */
@@ -334,6 +338,7 @@ export function Sidebar({
   sessionId,
   schedulesOpen,
   automationsOpen,
+  pluginsOpen,
   assistantOpen,
   onAssistant,
   search,
@@ -344,6 +349,7 @@ export function Sidebar({
   onNew,
   onSchedules,
   onAutomations,
+  onPlugins,
   onAddProject,
   onOpen,
   onCreateIn,
@@ -709,7 +715,7 @@ export function Sidebar({
       row={row}
       level={level}
       displayTitle={renameOverrides[row.id] ?? (row.title || t("newConversation"))}
-      active={!schedulesOpen && !automationsOpen && !assistantOpen && sessionId === row.id}
+      active={!schedulesOpen && !automationsOpen && !pluginsOpen && !assistantOpen && sessionId === row.id}
       focused={effectiveFocusedId === row.id}
       renaming={renamingId === row.id}
       menuOpen={menuOpenId === row.id}
@@ -778,6 +784,11 @@ export function Sidebar({
           <AnimatedSidebarMenuItem data-testid="nav-automations">
             <AnimatedSidebarMenuButton icon={<Zap className="size-icon-s" />} isActive={automationsOpen} onSelect={onAutomations}>
               {t("automations")}
+            </AnimatedSidebarMenuButton>
+          </AnimatedSidebarMenuItem>
+          <AnimatedSidebarMenuItem data-testid="nav-plugins">
+            <AnimatedSidebarMenuButton icon={<LayoutGrid className="size-icon-s" />} isActive={pluginsOpen} onSelect={onPlugins}>
+              {t("plugins")}
             </AnimatedSidebarMenuButton>
           </AnimatedSidebarMenuItem>
           <AnimatedSidebarMenuItem data-testid="nav-folder">

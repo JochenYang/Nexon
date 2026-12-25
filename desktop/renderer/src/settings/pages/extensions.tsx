@@ -16,18 +16,21 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Info, LayoutGrid, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { api, withoutAddressSecrets, type MarketplaceEntry, type PluginPreview, type PluginRow, type SearchEngineStatus, type SearchStatus } from "../../api";
 import { announceExtensionsChanged } from "../../lib/extensions-changed";
 import { useI18n } from "../../i18n";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/motion/button";
 import { Loader } from "@/components/motion/loader";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
+import { MorphPopover, MorphPopoverContent, MorphPopoverTrigger } from "@/components/motion/popover-morph";
+import { TooltipButton } from "@/components/tooltip-button";
 import { ActionButton, Card, ConfirmButton, Empty, Input, Row, Value } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
-import { DetailBody, MarketItem, PluginIcon } from "./marketplace-cards";
+import { DetailBody, FeaturedPluginHero, MarketRow, PluginIcon } from "./marketplace-cards";
 
 type Contributes = { mcpServers: string[]; skills: string[]; commands: string[]; hooks: string[]; agents: string[] };
 
@@ -303,6 +306,31 @@ const GROUP_TEXT: Record<string, string> = {
   games: "marketplaceCategoryGames",
   utilities: "marketplaceCategoryUtilities",
 };
+const GROUP_HINT: Record<string, string> = {
+  "developer-tools": "marketplaceCategoryDeveloperToolsHint",
+  development: "marketplaceCategoryDevelopmentHint",
+  productivity: "marketplaceCategoryProductivityHint",
+  security: "marketplaceCategorySecurityHint",
+  finance: "marketplaceCategoryFinanceHint",
+  games: "marketplaceCategoryGamesHint",
+  utilities: "marketplaceCategoryUtilitiesHint",
+};
+
+const SURFACE_FILTER_KEYS: Array<{ id: string; labelKey: string }> = [
+  { id: "skills", labelKey: "marketplaceSurfaceSkills" },
+  { id: "commands", labelKey: "marketplaceSurfaceCommands" },
+  { id: "agents", labelKey: "marketplaceSurfaceAgents" },
+  { id: "hooks", labelKey: "marketplaceSurfaceHooks" },
+  { id: "mcp", labelKey: "marketplaceSurfaceMcp" },
+];
+
+const SURFACE_LABEL_KEYS: Record<string, string> = {
+  skills: "marketplaceSurfaceSkills",
+  commands: "marketplaceSurfaceCommands",
+  agents: "marketplaceSurfaceAgents",
+  hooks: "marketplaceSurfaceHooks",
+  mcp: "marketplaceSurfaceMcp",
+};
 
 /** The catalogue's own names for its categories, by the group they belong to. */
 const CATEGORY_GROUP: Record<string, string> = {
@@ -315,23 +343,33 @@ const CATEGORY_GROUP: Record<string, string> = {
   utilities: "utilities",
 };
 
-/** Past this many cards a section shows only the first ones until it is opened up. */
-const COLLAPSE_AT = 6;
+/** Past this many rows a section shows only the first ones until it is opened up. */
+const COLLAPSE_AT = 8;
 
 /** How long an update check stands: opening the page again is not a reason to ask upstream again. */
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 
 /** What the details panel is showing: an entry of the marketplace, on its way in or on its way up. */
 type Detail = { entry: MarketplaceEntry; mode: "install" | "update" };
+type ExtensionsTab = "market" | "installed";
 
 /** The group a plugin's section is named after: one of the known categories, or its own name. */
 function groupOf(entry: MarketplaceEntry): string {
   return CATEGORY_GROUP[entry.category] ?? entry.category;
 }
 
-export function ExtensionsPage() {
+export function ExtensionsPage({
+  variant = "settings",
+  onClose,
+}: {
+  variant?: "settings" | "page";
+  onClose?: () => void;
+} = {}) {
   const { t } = useSettingsStrings();
   const { locale } = useI18n();
+  const [tab, setTab] = useState<ExtensionsTab>("market");
+  const [surfaceFilter, setSurfaceFilter] = useState<string>("all");
+  const [useNpmMirror, setUseNpmMirror] = useState<boolean>(false);
   const [plugins, setPlugins] = useState<PluginRow[] | null>(null);
   /** Why the list could not be read; null while it is being read for the first time. */
   const [failure, setFailure] = useState<string | null>(null);
@@ -379,6 +417,17 @@ export function ExtensionsPage() {
     setCatalogue(data.catalogue);
     setMarketplaceFailure(null);
   };
+
+  useEffect(() => {
+    let alive = true;
+    void api.settings()
+      .then((data) => {
+        if (!alive) return;
+        setUseNpmMirror(data.values.mcp_npm_registry === "npmmirror");
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -582,15 +631,20 @@ export function ExtensionsPage() {
       ? t("marketplaceNeverChecked")
       : t("marketplaceChecked", { time: new Date(Math.max(...checkedAt)).toLocaleString() });
 
-  // The public entries, narrowed by the search and then grouped into sections.
+  // The public entries, narrowed by the search and surface filter and then grouped into sections.
   const wanted = query.trim().toLowerCase();
   const listed = marketplace ?? [];
+  const featuredPicks = useMemo(() => listed.filter((entry) => entry.origin === "pick"), [listed]);
+  const filtering = wanted !== "" || surfaceFilter !== "all";
   const sections = useMemo(() => {
     const byGroup = new Map<string, MarketplaceEntry[]>();
     for (const entry of listed) {
       if (wanted !== "" && !entry.name.toLowerCase().includes(wanted)
         && !entry.id.toLowerCase().includes(wanted)
         && !entry.description.toLowerCase().includes(wanted)) {
+        continue;
+      }
+      if (surfaceFilter !== "all" && !entry.surfaces.includes(surfaceFilter as MarketplaceEntry["surfaces"][number])) {
         continue;
       }
       const group = groupOf(entry);
@@ -603,11 +657,15 @@ export function ExtensionsPage() {
       return index === -1 ? GROUP_ORDER.length : index;
     };
     return [...byGroup.entries()].sort(([a], [b]) => rank(a) - rank(b));
-  }, [listed, wanted]);
+  }, [listed, wanted, surfaceFilter]);
   const shownCount = sections.reduce((sum, [, entries]) => sum + entries.length, 0);
-  // What a card says about where a plugin is from: one this app picked, or one of the catalogue.
+  const installedCount = plugins?.length ?? 0;
+  // What a row says about where a plugin is from: one this app picked, or one of the catalogue.
   const itemLabels = {
     install: t("pluginsInstallConfirm"),
+    add: t("marketplaceAdd"),
+    details: t("marketplaceDetails"),
+    featured: t("marketplaceFeatured"),
     update: t("marketplaceUpdate"),
     updateAvailable: t("marketplaceUpdateAvailable"),
     installed: t("marketplaceInstalled"),
@@ -615,8 +673,6 @@ export function ExtensionsPage() {
     pick: t("marketplaceSourcePick"),
   };
   const itemActions = {
-    // The details of a plugin that is already installed offer bringing it up to date, not an
-    // install: it is installed, and saying otherwise reads as the install having failed.
     onOpen: (entry: MarketplaceEntry) => void openDetail({ entry, mode: entry.installed ? "update" : "install" }),
     onInstall: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "install" }),
     onUpdate: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "update" }),
@@ -626,69 +682,228 @@ export function ExtensionsPage() {
     }),
   };
   const toggleSection = (group: string) => setExpanded((old) => ({ ...old, [group]: !(old[group] ?? false) }));
+  const surfaceLabel = (surface: string) => {
+    const key = SURFACE_LABEL_KEYS[surface];
+    return key ? t(key) : surface;
+  };
 
   const detailEntry = detail?.entry ?? null;
   const detailName = preview?.manifest.name ?? detailEntry?.name ?? "";
   const confirmLabel = detail?.mode === "update" ? t("marketplaceUpdate") : t("pluginsInstallConfirm");
 
   return (
-    <>
-      <Card>
-        {/* The title and what can be done for the marketplace as a whole, on one line. */}
-        <div className="flex items-center justify-between gap-3 px-4 py-3">
-          <h2 data-testid="marketplace-title" className="text-title font-semibold text-foreground">{t("cardMarketplace")}</h2>
-          <div className="flex items-center gap-2">
+    <div className="space-y-5">
+      {/* Header: title + segmented toggle (Marketplace / Installed) */}
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          {variant === "page" ? (
+            <LayoutGrid className="size-icon-m shrink-0 text-foreground" aria-hidden="true" />
+          ) : null}
+          <h2
+            data-testid="marketplace-title"
+            className={cn(
+              "text-title font-semibold text-foreground",
+              variant === "page" && "font-serif",
+            )}
+          >
+            {t("cardMarketplace")}
+          </h2>
+          <TooltipButton
+            label={t("marketplaceRefresh")}
+            variant="ghost"
+            size="icon"
+            data-testid="marketplace-refresh"
+            disabled={busy || refreshing}
+            aria-busy={refreshing}
+            onClick={() => void run(async () => {
+              setRefreshing(true);
+              try {
+                await readMarketplace(true);
+              } finally {
+                setRefreshing(false);
+              }
+            })}
+            className="size-7 rounded-full text-muted-foreground hover:text-foreground"
+          >
+            {refreshing
+              ? <Loader variant="spinner" size={14} label={t("marketplaceRefresh")} />
+              : <RefreshCw className="size-3.5" aria-hidden="true" />}
+          </TooltipButton>
+        </div>
+        <div className="flex items-center gap-2">
+          <div
+            role="tablist"
+            aria-label={t("cardMarketplace")}
+            className="inline-flex items-center rounded-full border border-border bg-sidebar p-0.5"
+          >
             <Button
+              type="button"
+              role="tab"
               size="sm"
-              variant="outline"
-              data-testid="marketplace-refresh"
-              disabled={busy || refreshing}
-              aria-label={t("marketplaceRefresh")}
-              aria-busy={refreshing}
-              onClick={() => void run(async () => {
-                setRefreshing(true);
-                try {
-                  await readMarketplace(true);
-                } finally {
-                  setRefreshing(false);
-                }
-              })}
+              variant="ghost"
+              aria-selected={tab === "market"}
+              data-testid="marketplace-tab-market"
+              onClick={() => setTab("market")}
+              className={cn(
+                "h-7 rounded-full px-3 text-caption font-medium transition-colors",
+                tab === "market"
+                  ? "bg-background text-foreground shadow-elevation-low hover:bg-background"
+                  : "text-muted-foreground hover:bg-transparent hover:text-foreground",
+              )}
             >
-              {refreshing
-                ? <Loader variant="spinner" size={14} label={t("marketplaceRefresh")} />
-                : <RefreshCw className="size-3.5" aria-hidden="true" />}
+              {t("marketplaceTabMarket")}
             </Button>
             <Button
+              type="button"
+              role="tab"
               size="sm"
-              variant="outline"
+              variant="ghost"
+              aria-selected={tab === "installed"}
               data-testid="marketplace-manage"
-              onClick={() => manageRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+              onClick={() => setTab("installed")}
+              className={cn(
+                "h-7 gap-1.5 rounded-full px-3 text-caption font-medium transition-colors",
+                tab === "installed"
+                  ? "bg-background text-foreground shadow-elevation-low hover:bg-background"
+                  : "text-muted-foreground hover:bg-transparent hover:text-foreground",
+              )}
             >
-              {t("marketplaceManage")}
+              <span>{t("marketplaceTabInstalled")}</span>
+              {installedCount > 0 ? (
+                <span className="tabular-nums text-[11px] text-tertiary">{installedCount}</span>
+              ) : null}
             </Button>
           </div>
+          {onClose ? (
+            <TooltipButton
+              label={t("close")}
+              variant="ghost"
+              size="icon"
+              data-testid="plugins-view-close"
+              onClick={onClose}
+              className="size-8 rounded-full"
+            >
+              <X className="size-icon-s" aria-hidden="true" />
+            </TooltipButton>
+          ) : null}
         </div>
-        <div className="flex justify-end border-t border-border px-4 py-2">
-          <Input
-            data-testid="marketplace-search"
-            className="w-64"
-            aria-label={t("marketplaceSearch")}
-            placeholder={t("marketplaceSearch")}
-            value={query}
-            onChange={setQuery}
-          />
-        </div>
+      </header>
 
-        {catalogue.failure !== null ? (
-          <p data-testid="marketplace-stale" className="px-4 pt-2 text-caption text-pen-pink">
-            {t("marketplaceCatalogueStale")} {catalogue.failure}
+      {tab === "market" ? (
+        <div className="space-y-6" role="tabpanel" data-testid="marketplace-panel">
+          {/* Full-width search bar with right-side filter popover */}
+          <div className="flex items-center gap-2">
+            <Input
+              data-testid="marketplace-search"
+              className="min-w-0 flex-1"
+              classNames={{ field: "h-10 rounded-full bg-sidebar/60 px-3.5", input: "text-body" }}
+              leftIcon={<Search className="size-icon-s text-tertiary" aria-hidden="true" />}
+              rightIcon={query ? (
+                <TooltipButton
+                  label={t("marketplaceFilterReset")}
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => setQuery("")}
+                  className="size-6 rounded-full text-tertiary hover:text-foreground"
+                >
+                  <X className="size-3.5" aria-hidden="true" />
+                </TooltipButton>
+              ) : undefined}
+              aria-label={t("marketplaceSearch")}
+              placeholder={t("marketplaceSearch")}
+              value={query}
+              onChange={setQuery}
+            />
+            <MorphPopover>
+              <MorphPopoverTrigger>
+                <Button
+                  type="button"
+                  variant={surfaceFilter !== "all" ? "secondary" : "outline"}
+                  size="icon"
+                  data-testid="marketplace-filter"
+                  aria-label={t("marketplaceFilter")}
+                  className="size-10 shrink-0 rounded-full"
+                >
+                  <SlidersHorizontal className="size-icon-s" aria-hidden="true" />
+                </Button>
+              </MorphPopoverTrigger>
+              <MorphPopoverContent align="end" className="w-60 space-y-3 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-caption font-medium text-foreground">{t("marketplaceFilter")}</span>
+                  {surfaceFilter !== "all" ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setSurfaceFilter("all")}
+                      className="h-6 px-2 text-caption text-muted-foreground"
+                    >
+                      {t("marketplaceFilterReset")}
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={surfaceFilter === "all" ? "primary" : "outline"}
+                    onClick={() => setSurfaceFilter("all")}
+                    className="h-7 rounded-full px-2.5 text-caption"
+                  >
+                    {t("marketplaceFilterAll")}
+                  </Button>
+                  {SURFACE_FILTER_KEYS.map((item) => (
+                    <Button
+                      key={item.id}
+                      type="button"
+                      size="sm"
+                      variant={surfaceFilter === item.id ? "primary" : "outline"}
+                      data-testid={`marketplace-filter-${item.id}`}
+                      onClick={() => setSurfaceFilter(item.id)}
+                      className="h-7 rounded-full px-2.5 text-caption"
+                    >
+                      {t(item.labelKey)}
+                    </Button>
+                  ))}
+                </div>
+                <div className="flex items-start justify-between gap-2 border-t border-border pt-3">
+                  <div className="min-w-0">
+                    <p className="text-caption font-medium text-foreground">{t("mcpNpmMirror")}</p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-tertiary">{t("mcpNpmMirrorHint")}</p>
+                  </div>
+                  <Switch
+                    checked={useNpmMirror}
+                    disabled={busy}
+                    ariaLabel={t("mcpNpmMirror")}
+                    data-testid="mcp-npm-mirror"
+                    onCheckedChange={(on) => {
+                      setUseNpmMirror(on);
+                      void run(async () => {
+                        await api.saveSetting("mcp_npm_registry", on ? "npmmirror" : "");
+                      }).then((ok) => {
+                        if (!ok) setUseNpmMirror(!on);
+                      });
+                    }}
+                  />
+                </div>
+              </MorphPopoverContent>
+            </MorphPopover>
+          </div>
+
+          <p className="flex items-center gap-2 text-caption text-muted-foreground">
+            <Info className="size-3.5 shrink-0 text-tertiary" aria-hidden="true" />
+            <span>{t("marketplaceLiveNote")}</span>
           </p>
-        ) : null}
-        {unreachable ? (
-          <p data-testid="marketplace-unreachable" className="px-4 pt-2 text-caption text-pen-pink">{t("marketplaceUnreachable")}</p>
-        ) : null}
-        {marketplaceFailure ? (
-          <div className="px-4 py-3">
+
+          {catalogue.failure !== null ? (
+            <p data-testid="marketplace-stale" className="text-caption text-pen-orange">
+              {t("marketplaceCatalogueStale")} {catalogue.failure}
+            </p>
+          ) : null}
+          {unreachable ? (
+            <p data-testid="marketplace-unreachable" className="text-caption text-pen-pink">{t("marketplaceUnreachable")}</p>
+          ) : null}
+          {marketplaceFailure ? (
             <Alert data-testid="marketplace-failure" variant="destructive">
               <AlertIcon />
               <AlertContent>
@@ -696,101 +911,117 @@ export function ExtensionsPage() {
                 <AlertDescription>{marketplaceFailure}</AlertDescription>
               </AlertContent>
             </Alert>
-          </div>
-        ) : null}
+          ) : null}
 
-        {marketplace === null ? null : shownCount === 0 ? (
-          <Empty>{t("marketplaceNoMatch")}</Empty>
-        ) : (
-          <div className="space-y-5 px-4 pb-4 pt-1">
-            {sections.map(([group, entries]) => {
-              const open = expanded[group] ?? false;
-              const shown = open || entries.length <= COLLAPSE_AT ? entries : entries.slice(0, COLLAPSE_AT);
-              return (
-                <section key={group} data-testid={`marketplace-group-${group}`} className="space-y-2">
-                  <div className="flex items-center gap-3 px-1">
-                    <h3 className="shrink-0 text-body font-semibold text-foreground">
-                      {GROUP_TEXT[group] !== undefined ? t(GROUP_TEXT[group] ?? group) : (group || t("marketplaceCategoryOther"))}
-                    </h3>
-                    <div className="h-px flex-1 bg-border" />
-                    {entries.length > COLLAPSE_AT ? (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        data-testid={`marketplace-group-${group}-toggle`}
-                        className="h-7 shrink-0 px-2 text-caption text-tertiary hover:text-foreground"
-                        onClick={() => toggleSection(group)}
-                      >
-                        {open ? t("marketplaceCollapse") : t("marketplaceShowMore", { count: entries.length - COLLAPSE_AT })}
-                      </Button>
-                    ) : null}
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    {shown.map((entry) => (
-                      <MarketItem
-                        key={entry.id}
-                        entry={entry}
-                        busy={busy}
-                        labels={itemLabels}
-                        useName={t("pluginsEnabled", { name: entry.name })}
-                        actions={itemActions}
-                      />
-                    ))}
-                  </div>
-                </section>
-              );
-            })}
-          </div>
-        )}
-      </Card>
+          {!filtering && featuredPicks.length > 0 ? (
+            <FeaturedPluginHero
+              entries={featuredPicks}
+              busy={busy}
+              labels={itemLabels}
+              surfaceLabel={surfaceLabel}
+              useName={(entry) => t("pluginsEnabled", { name: entry.name })}
+              actions={itemActions}
+            />
+          ) : null}
 
-      <div ref={manageRef}>
-        <Card
-          title={t("cardPlugins")}
-          actions={
-            <>
-              {checkedText ? (
-                <span data-testid="marketplace-checked" className="text-caption text-tertiary">{checkedText}</span>
-              ) : null}
-              <ActionButton
-                size="sm"
-                variant="outline"
-                data-testid="marketplace-check"
-                disabled={busy || checking || installedEntries.length === 0}
-                loadingText={t("marketplaceChecking")}
-                onAction={checkUpdates}
-              >
-                {t("marketplaceCheck")}
-              </ActionButton>
-            </>
-          }
-        >
-          {failure ? (
-            <Alert data-testid="plugins-failure" variant="destructive">
-              <AlertIcon />
-              <AlertContent>
-                <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
-                <AlertDescription>{failure}</AlertDescription>
-              </AlertContent>
-            </Alert>
-          ) : plugins === null ? null : plugins.length === 0 ? <Empty>{t("pluginsEmpty")}</Empty> : (
-            <>
-              {ownPlugins.length > 0 ? (
-                <>
-                  {folderPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeUser")}</div> : null}
-                  {ownPlugins.map(pluginRow)}
-                </>
-              ) : null}
-              {folderPlugins.length > 0 ? (
-                <>
-                  {ownPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeProject")}</div> : null}
-                  {folderPlugins.map(pluginRow)}
-                </>
-              ) : null}
-            </>
+          {marketplace === null ? null : shownCount === 0 ? (
+            <Empty>{t("marketplaceNoMatch")}</Empty>
+          ) : (
+            <div className="space-y-7">
+              {sections.map(([group, entries]) => {
+                const open = expanded[group] ?? false;
+                const shown = open || entries.length <= COLLAPSE_AT ? entries : entries.slice(0, COLLAPSE_AT);
+                const hintKey = GROUP_HINT[group];
+                return (
+                  <section key={group} data-testid={`marketplace-group-${group}`} className="space-y-3">
+                    <div className="flex items-end justify-between gap-3 px-1">
+                      <div className="min-w-0">
+                        <h3 className="text-subtitle font-semibold text-foreground">
+                          {GROUP_TEXT[group] !== undefined ? t(GROUP_TEXT[group] ?? group) : (group || t("marketplaceCategoryOther"))}
+                        </h3>
+                        <p className="mt-0.5 text-caption text-muted-foreground">
+                          {hintKey ? t(hintKey) : t("marketplaceCategoryOtherHint")}
+                        </p>
+                      </div>
+                      {entries.length > COLLAPSE_AT ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          data-testid={`marketplace-group-${group}-toggle`}
+                          className="h-7 shrink-0 px-2 text-caption text-tertiary hover:text-foreground"
+                          onClick={() => toggleSection(group)}
+                        >
+                          {open ? t("marketplaceCollapse") : t("marketplaceShowMore", { count: entries.length - COLLAPSE_AT })}
+                        </Button>
+                      ) : null}
+                    </div>
+                    <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 md:grid-cols-2">
+                      {shown.map((entry) => (
+                        <MarketRow
+                          key={entry.id}
+                          entry={entry}
+                          busy={busy}
+                          labels={itemLabels}
+                          useName={t("pluginsEnabled", { name: entry.name })}
+                          actions={itemActions}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
           )}
-        </Card>
-      </div>
+        </div>
+      ) : (
+        <div ref={manageRef} role="tabpanel" data-testid="marketplace-installed-panel" className="space-y-4">
+          <Card
+            title={t("cardPlugins")}
+            actions={
+              <>
+                {checkedText ? (
+                  <span data-testid="marketplace-checked" className="text-caption text-tertiary">{checkedText}</span>
+                ) : null}
+                <ActionButton
+                  size="sm"
+                  variant="outline"
+                  data-testid="marketplace-check"
+                  disabled={busy || checking || installedEntries.length === 0}
+                  loadingText={t("marketplaceChecking")}
+                  onAction={checkUpdates}
+                >
+                  {t("marketplaceCheck")}
+                </ActionButton>
+              </>
+            }
+          >
+            {failure ? (
+              <Alert data-testid="plugins-failure" variant="destructive">
+                <AlertIcon />
+                <AlertContent>
+                  <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
+                  <AlertDescription>{failure}</AlertDescription>
+                </AlertContent>
+              </Alert>
+            ) : plugins === null ? null : plugins.length === 0 ? <Empty>{t("pluginsEmpty")}</Empty> : (
+              <>
+                {ownPlugins.length > 0 ? (
+                  <>
+                    {folderPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeUser")}</div> : null}
+                    {ownPlugins.map(pluginRow)}
+                  </>
+                ) : null}
+                {folderPlugins.length > 0 ? (
+                  <>
+                    {ownPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeProject")}</div> : null}
+                    {folderPlugins.map(pluginRow)}
+                  </>
+                ) : null}
+              </>
+            )}
+          </Card>
+        </div>
+      )}
 
       {detail ? (
         <CenterMorphModal open onOpenChange={(next) => { if (!next) closeDetail(); }}>
@@ -799,7 +1030,7 @@ export function ExtensionsPage() {
             className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
           >
             <div className="flex items-start gap-3 p-5 pb-4 pr-12">
-              <PluginIcon name={detailName} icon={detailEntry?.icon} />
+              <PluginIcon name={detailEntry?.id ?? detailName} icon={detailEntry?.icon} />
               <div className="min-w-0 flex-1">
                 <h3 data-testid="plugin-detail-title" className="text-subtitle font-medium text-foreground">
                   {preview
@@ -869,7 +1100,7 @@ export function ExtensionsPage() {
           </AlertContent>
         </Alert>
       )}
-    </>
+    </div>
   );
 }
 

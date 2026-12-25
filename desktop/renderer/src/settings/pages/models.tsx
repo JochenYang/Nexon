@@ -53,7 +53,7 @@ export function ModelsPage({ settings, change, session, tabRequest }: {
   const { t } = useSettingsStrings();
   const effort = String(settings.reasoning_effort ?? "");
   const [tab, setTab] = useState<ModelsTab>("default");
-  const reviewOn = String(settings.review_mode ?? "off") !== "off";
+  const reviewOn = String(settings.review_mode ?? "off") !== "off" || settings.proactive_advisor === true;
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [fallbackProvider, setFallbackProvider] = useState("");
   const [providersError, setProvidersError] = useState(false);
@@ -505,8 +505,33 @@ function ReviewCard({ settings, change, session }: {
     return () => window.removeEventListener("focus", load);
   }, [providersReload]);
   const mode = String(settings.review_mode ?? "off");
-  const on = mode !== "off";
   const proactiveOn = settings.proactive_advisor === true;
+  type ReviewStrategy = "off" | "on_demand" | "auto" | "advisor";
+  const strategy: ReviewStrategy = proactiveOn
+    ? "advisor"
+    : mode === "auto"
+      ? "auto"
+      : mode === "on_demand"
+        ? "on_demand"
+        : "off";
+  const on = strategy !== "off";
+  const applyStrategy = (next: ReviewStrategy) => {
+    void (async () => {
+      if (next === "off") {
+        await change("proactive_advisor", false);
+        await change("review_mode", "off");
+      } else if (next === "on_demand") {
+        await change("proactive_advisor", false);
+        await change("review_mode", "on_demand");
+      } else if (next === "auto") {
+        await change("proactive_advisor", false);
+        await change("review_mode", "auto");
+      } else {
+        await change("proactive_advisor", true);
+        if (mode === "auto") await change("review_mode", "off");
+      }
+    })();
+  };
   const offered = providers.filter((row) => row.enabled !== false);
   const providerId = String(settings.review_provider ?? "");
   const model = String(settings.review_model ?? "");
@@ -549,22 +574,42 @@ function ReviewCard({ settings, change, session }: {
             </AlertAction>
           </Alert>
         ) : null}
-        <Row label={t("reviewEnabled")} hint={t("reviewEnabledHint")}>
-          <Switch
-            checked={on}
-            ariaLabel={t("reviewEnabled")}
-            onCheckedChange={(next) => void change("review_mode", next ? (mode === "auto" ? "auto" : "on_demand") : "off")}
-          />
+        <Row label={t("reviewStrategy")} hint={t("reviewStrategyHint")}>
+          <Select
+            value={strategy}
+            onValueChange={(value) => applyStrategy(value as ReviewStrategy)}
+          >
+            <SelectTrigger compact className="w-64" aria-label={t("reviewStrategy")} data-testid="review-strategy">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="off">{t("reviewStrategyOff")}</SelectItem>
+              <SelectItem value="on_demand">{t("reviewStrategyOnDemand")}</SelectItem>
+              <SelectItem value="auto">{t("reviewStrategyAuto")}</SelectItem>
+              <SelectItem value="advisor">{t("reviewStrategyAdvisor")}</SelectItem>
+            </SelectContent>
+          </Select>
         </Row>
-        <Row label={t("proactiveAdvisor")} hint={t("proactiveAdvisorHint")}>
-          <Switch
-            checked={proactiveOn}
-            ariaLabel={t("proactiveAdvisor")}
-            data-testid="proactive-advisor"
-            onCheckedChange={(next) => void change("proactive_advisor", next)}
-          />
-        </Row>
-        {on || proactiveOn ? (
+        {on ? (
+          <p className="border-t border-border/60 bg-sidebar/40 px-4 py-2 text-caption text-muted-foreground" data-testid="review-status-banner">
+            {strategy === "advisor"
+              ? t("reviewStatusActiveAdvisor")
+              : strategy === "auto"
+                ? t("reviewStatusActiveAuto")
+                : t("reviewStatusActiveOnDemand")}
+          </p>
+        ) : null}
+        {strategy === "advisor" ? (
+          <Row label={t("reviewAlsoOnDemand")} hint={t("reviewAlsoOnDemandHint")}>
+            <Switch
+              checked={mode === "on_demand"}
+              ariaLabel={t("reviewAlsoOnDemand")}
+              data-testid="review-also-on-demand"
+              onCheckedChange={(next) => void change("review_mode", next ? "on_demand" : "off")}
+            />
+          </Row>
+        ) : null}
+        {on ? (
           <>
             <Row label={t("reviewProvider")} hint={t("reviewProviderHint")}>
               <Select value={providerId} onValueChange={(value) => {
@@ -596,18 +641,7 @@ function ReviewCard({ settings, change, session }: {
                 onChange={(value) => void change("review_model", value || null)}
               />
             </Row>
-            {on ? (
-              <Row label={t("reviewMode")} hint={t("reviewModeHint")}>
-                <Select value={mode === "auto" ? "auto" : "on_demand"} onValueChange={(value) => void change("review_mode", value)}>
-                  <SelectTrigger compact className="w-44" aria-label={t("reviewMode")} data-testid="review-mode"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="on_demand">{t("reviewModeOnDemand")}</SelectItem>
-                    <SelectItem value="auto">{t("reviewModeAuto")}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Row>
-            ) : null}
-            {mode === "auto" || proactiveOn ? (
+            {strategy === "auto" || strategy === "advisor" ? (
               <Row label={t("reviewEvery")} hint={t("reviewEveryHint")}>
                 <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", value === "10" ? null : Number(value))}>
                   <SelectTrigger compact className="w-44" aria-label={t("reviewEvery")} data-testid="review-every"><SelectValue /></SelectTrigger>
