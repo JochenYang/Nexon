@@ -12,13 +12,14 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft } from "lucide-react";
 import { Alert, AlertAction, AlertContent, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Button } from "@/components/motion/button";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
 import { api, type ProviderRow } from "../../api";
-import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore } from "../shared";
+import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 import { EFFORTS, EFFORT_LABELS } from "./models";
 
@@ -169,10 +170,14 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
   /** The name the draft replaces; null when it is a new sub-agent. */
   const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const [reloading, setReloading] = useState(false);
   /** The form's removal is armed. */
   const [armed, setArmed] = useState(false);
-  useScrollRestore(draft !== null, "[data-testid=subagent-editor]");
+  // Editing is its own page: opening it starts at the top of the settings scroller, and so
+  // does the list back on return.
+  const editingOpen = draft !== null;
+  useEffect(() => {
+    document.querySelector("[data-settings-scroll]")?.scrollTo({ top: 0 });
+  }, [editingOpen]);
 
   const offered = providers.filter((row) => row.enabled !== false);
   /**
@@ -312,37 +317,42 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
           </AlertAction>
         </Alert>
       ) : null}
+      {draft !== null ? (
+        <div className="flex flex-col gap-4" data-testid="subagent-editor-page">
+          <div className="flex items-center gap-3">
+            <Button variant="ghost" size="sm" data-testid="subagent-back" onClick={close}>
+              <ArrowLeft className="size-icon-s" aria-hidden="true" />
+              {t("subagentBack")}
+            </Button>
+            <span className="font-mono text-body text-foreground">{editing ?? t("subagentAdd")}</span>
+          </div>
+          <Card>{editor(editing ?? "new")}</Card>
+        </div>
+      ) : (
+      <>
       <Card
         title={t("cardSubagentInstalled")}
         actions={(
           <div className="flex items-center gap-2">
             {reloadSettings ? (
-              <Button
+              <ActionButton
                 variant="ghost"
                 size="sm"
                 data-testid="subagent-reload"
-                disabled={draft !== null || reloading}
-                onClick={async () => {
-                  setReloading(true);
-                  try {
-                    await reloadSettings();
-                  } finally {
-                    setReloading(false);
-                  }
+                disabled={draft !== null}
+                onAction={async () => {
+                  await reloadSettings();
                 }}
               >
                 {t("subagentReload")}
-              </Button>
+              </ActionButton>
             ) : null}
             <Button variant="secondary" size="sm" data-testid="subagent-add" onClick={openNew}>{t("subagentAdd")}</Button>
           </div>
         )}
       >
-        {profiles.length === 0 && draft === null ? <Empty>{t("subagentNamedEmpty")}</Empty> : null}
+        {profiles.length === 0 ? <Empty>{t("subagentNamedEmpty")}</Empty> : null}
         {profiles.map((profile) => (
-          draft !== null && editing === profile.name ? (
-            editor(profile.name)
-          ) : (
             <Row
               key={profile.name}
               label={<span className="font-mono">{profile.name}</span>}
@@ -361,9 +371,7 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
                 <Button variant="ghost" size="sm" data-testid={`subagent-edit-${profile.name}`} onClick={() => openEdit(profile)}>{t("subagentEdit")}</Button>
               </div>
             </Row>
-          )
         ))}
-        {draft !== null && editing === null ? editor("new") : null}
       </Card>
 
       {problems.length ? (
@@ -423,6 +431,8 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
         })}
         <p className="px-4 py-3 text-caption text-tertiary" data-testid="subagent-note">{t("subagentNote")}</p>
       </Card>
+      </>
+      )}
     </>
   );
 }
@@ -440,9 +450,10 @@ function Chip({ children, testId }: { children: React.ReactNode; testId?: string
 }
 
 /**
- * One installed sub-agent, written in the row it replaces (or under the list for a new one), so the
- * page does not scroll away from the row that was pressed. Every control writes into the draft;
- * nothing is saved until Save, and the service checks the list again.
+ * One installed sub-agent, written on its own page (the list gives way to the form, with a back
+ * control at its head): a long form in a row would stretch the list page and lose the reading
+ * place. Every control writes into the draft; nothing is saved until Save, and the service
+ * checks the list again.
  */
 function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setArmed, onSave, onCancel, onDelete, t }: {
   draft: Profile;
@@ -539,7 +550,9 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
       </div>
       <Field label={t("subagentTools")} hint={t("subagentToolsHint")}>
         <div className="space-y-2">
+          {/* The width sits on the root: the panel spans the root, not the trigger. */}
           <Select
+            className="w-48"
             value={custom ? "custom" : "all"}
             onValueChange={(value) => {
               // Choosing the tools starts from every one of them, so a limit is a matter of taking
@@ -548,7 +561,7 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
               else setTools(tools.length ? tools : [...BUILTIN_TOOLS]);
             }}
           >
-            <SelectTrigger compact className="w-48" aria-label={t("subagentTools")} data-testid="subagent-tools-mode"><SelectValue /></SelectTrigger>
+            <SelectTrigger compact aria-label={t("subagentTools")} data-testid="subagent-tools-mode"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">{t("subagentToolsAll")}</SelectItem>
               <SelectItem value="custom">{t("subagentToolsCustom")}</SelectItem>
