@@ -533,3 +533,42 @@ export function runGc(opts: GcOptions & { dryRun?: boolean } = {}): GcPlan {
     categories,
   };
 }
+
+/**
+ * If `trash_auto_clean` is enabled in `<home>/settings.json`, permanently remove trash entries
+ * whose folder mtime is older than `trash_retention_days` (default 30, range 1–365).
+ * Active sessions under `<home>/sessions/` are never candidates here, and disabled is the default.
+ */
+export function maybeAutoCleanTrash(homeInput?: string): { removed: number; bytes: number } {
+  const home = nexonHome(homeInput);
+  let settings: Record<string, unknown> = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")) as unknown;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) settings = raw as Record<string, unknown>;
+  } catch {
+    return { removed: 0, bytes: 0 };
+  }
+  if (settings.trash_auto_clean !== true) return { removed: 0, bytes: 0 };
+  const rawDays = settings.trash_retention_days;
+  const days = typeof rawDays === "number" && Number.isInteger(rawDays) && rawDays >= 1 && rawDays <= 365 ? rawDays : 30;
+  let plan: GcPlan;
+  try {
+    plan = runGc({
+      home,
+      dryRun: false,
+      retention: {
+        sessions: { maxAgeDays: null, maxCount: null, maxBytes: null },
+        trash: { maxAgeDays: days, maxCount: null, maxBytes: null },
+      },
+    });
+  } catch (err) {
+    // runGc throws AggregateError after partially removing; report partial progress without throwing out of a timer.
+    process.stderr.write(`[nexon] trash auto-clean had failures: ${err instanceof Error ? err.message : String(err)}\n`);
+    return { removed: 0, bytes: 0 };
+  }
+  const trashItems = plan.remove.filter((item) => item.category === "trash");
+  return {
+    removed: trashItems.length,
+    bytes: trashItems.reduce((sum, item) => sum + item.bytes, 0),
+  };
+}

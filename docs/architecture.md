@@ -243,7 +243,14 @@ without touching its folder. Pointing at a conversation shows a pin in front of 
 conversation moves to the front of its project, and a project with a pinned conversation moves to
 the front of the sidebar. Each conversation's menu has open, pin, rename, export as Markdown,
 archive and delete; delete asks for a second click within three seconds and moves the conversation
-to the trash rather than erasing it. Which projects (and which sidebar sections) are folded is
+to `<home>/trash/<id>-<base36 timestamp>` rather than erasing it. Settings → 会话与工作区 (`DataPage`
+section `sessions`) lists `<home>/trash` via `GET /api/trash`, restores one entry back to `sessions/`
+via `POST /api/trash/restore` (renaming to a fresh id on collision, never overwriting an existing
+session), and permanently removes one or all via `POST /api/trash/purge`. Trash endpoints reject
+non-basename names and refuse symbolic links; junctions/links in `trash` are unlinked, never
+traversed. `trash_auto_clean` (Settings → 会话与工作区, off by default) runs `maybeAutoCleanTrash`
+from `src/gc.ts` on service startup (30s grace) and hourly to purge only trash folders older than
+`trash_retention_days` (1–365, default 30), never touching active sessions. Which projects (and which sidebar sections) are folded is
 saved in `sidebar_fold` in `NEXON_HOME/settings.json`, never in `localStorage` — the desktop window
 loads `http://127.0.0.1:<port>` on a fresh port each launch, so `localStorage` is a new origin every
 time. A folded project stays folded across restarts even when the conversation open at startup

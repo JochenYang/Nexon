@@ -55,6 +55,8 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   tool_window_freeze: { kind: "boolean", default: true, project: true },
   tool_inline_limit: { kind: "number", integer: true, min: 1, max: 100_000_000, project: true },
   tool_result_fold: { kind: "boolean", default: true, project: true },
+  trash_auto_clean: { kind: "boolean", default: false, project: false },
+  trash_retention_days: { kind: "number", integer: true, min: 1, max: 365, default: 30, project: false },
 
   // Models and providers
   model: { kind: "string" },

@@ -8,7 +8,7 @@
 
 import { Fragment, useEffect, useRef, useState } from "react";
 import { BookOpen, ChevronRight, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
-import { api, type AgentImportSource, type ApprovalGrantRow, type HookRow, type McpServerRow, type Overview, type SessionApprovalGrantRow, type SessionRow, type SessionState } from "../../api";
+import { api, type AgentImportSource, type ApprovalGrantRow, type HookRow, type McpServerRow, type Overview, type SessionApprovalGrantRow, type SessionRow, type SessionState, type TrashRow } from "../../api";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
@@ -1823,6 +1823,149 @@ function SessionDirsCard({ session }: { session: SessionState | null }) {
 
 export type DataPageSection = "sessions" | "import" | "advanced";
 
+function trashBytesLabel(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+/** Deleted conversations kept in `<home>/trash`: restore, purge one or all, and auto-clean after N days. */
+function TrashCard({
+  settings,
+  change,
+  onRestored,
+}: {
+  settings: Record<string, unknown>;
+  change: (key: string, value: unknown) => void;
+  onRestored: () => void;
+}) {
+  const { t } = useSettingsStrings();
+  const [items, setItems] = useState<TrashRow[] | null>(null);
+  const [totalBytes, setTotalBytes] = useState(0);
+  const [askingPurge, setAskingPurge] = useState<string | null>(null);
+  const [askingAll, setAskingAll] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [daysText, setDaysText] = useState(String(typeof settings.trash_retention_days === "number" ? settings.trash_retention_days : 30));
+
+  const reload = () => api.trash().then((data) => { setItems(data.items); setTotalBytes(data.totalBytes); }).catch(() => setItems([]));
+  useEffect(() => { void reload(); }, []);
+  useEffect(() => {
+    if (typeof settings.trash_retention_days === "number") setDaysText(String(settings.trash_retention_days));
+  }, [settings.trash_retention_days]);
+
+  const commitDays = () => {
+    const n = Number(daysText.trim());
+    if (!/^\d+$/.test(daysText.trim()) || !Number.isInteger(n) || n < 1 || n > 365) {
+      setDaysText(String(typeof settings.trash_retention_days === "number" ? settings.trash_retention_days : 30));
+      return;
+    }
+    if (n !== settings.trash_retention_days) change("trash_retention_days", n);
+  };
+
+  const doRestore = async (entryName: string) => {
+    setFailure(null);
+    try {
+      const res = await api.restoreTrash(entryName);
+      if (!res.ok) { setFailure(res.error || t("trashActionFailed")); return; }
+      await reload();
+      onRestored();
+    } catch (err) {
+      setFailure(why(err));
+    }
+  };
+  const doPurge = async (entryName?: string) => {
+    setFailure(null);
+    try {
+      const res = await api.purgeTrash(entryName);
+      if (!res.ok) { setFailure(res.error || t("trashActionFailed")); await reload(); return; }
+      await reload();
+    } catch (err) {
+      setFailure(why(err));
+    }
+  };
+
+  return (
+    <Card title={t("cardTrash")}>
+      <Row label={t("trashAutoClean")} hint={t("trashAutoCleanHint")}>
+        <Switch
+          checked={settings.trash_auto_clean === true}
+          ariaLabel={t("trashAutoClean")}
+          data-testid="trash-auto-clean"
+          onCheckedChange={(on) => change("trash_auto_clean", on)}
+        />
+      </Row>
+      {settings.trash_auto_clean === true ? (
+        <Row label={t("trashRetentionDays")} hint={t("trashRetentionDaysHint")}>
+          <Input
+            value={daysText}
+            onChange={setDaysText}
+            onBlur={commitDays}
+            onKeyDown={(event) => { if (event.key === "Enter") commitDays(); }}
+            className="w-24"
+            inputMode="numeric"
+            aria-label={t("trashRetentionDays")}
+            data-testid="trash-retention-days"
+          />
+        </Row>
+      ) : null}
+      {items !== null && items.length > 0 ? (
+        <Row
+          label={t("trashSummary", { count: items.length, size: trashBytesLabel(totalBytes) })}
+          hint={t("trashSummaryHint")}
+        >
+          <ConfirmButton
+            armed={askingAll}
+            label={t("trashEmptyAll")}
+            confirmLabel={t("trashEmptyAllAsk")}
+            onArm={() => setAskingAll(true)}
+            onConfirm={() => { setAskingAll(false); return doPurge(); }}
+            onDisarm={() => setAskingAll(false)}
+            testId="trash-purge-all"
+            confirmTestId="trash-purge-all-confirm"
+          />
+        </Row>
+      ) : null}
+      {items === null ? null : items.length === 0 ? <Empty>{t("trashEmpty")}</Empty> : items.map((row) => (
+        <Row
+          key={row.entryName}
+          label={row.title || t("archivedUntitled")}
+          hint={`${row.project ? `${row.project} · ` : ""}${trashBytesLabel(row.bytes)} · ${new Date(row.trashedAt).toLocaleDateString()}`}
+        >
+          <div className="flex gap-2">
+            <ActionButton
+              variant="secondary"
+              size="sm"
+              data-testid="trash-restore"
+              onAction={() => doRestore(row.entryName)}
+            >
+              {t("trashRestore")}
+            </ActionButton>
+            <ConfirmButton
+              armed={askingPurge === row.entryName}
+              label={t("archivedDelete")}
+              confirmLabel={t("archivedDeleteAsk")}
+              onArm={() => setAskingPurge(row.entryName)}
+              onConfirm={() => { setAskingPurge(null); return doPurge(row.entryName); }}
+              onDisarm={() => setAskingPurge(null)}
+              testId="trash-purge"
+              confirmTestId="trash-purge-confirm"
+            />
+          </div>
+        </Row>
+      ))}
+      {failure && (
+        <Alert data-testid="trash-failure" variant="destructive">
+          <AlertIcon />
+          <AlertContent>
+            <AlertTitle>{t("trashActionFailed")}</AlertTitle>
+            <AlertDescription>{failure}</AlertDescription>
+          </AlertContent>
+        </Alert>
+      )}
+    </Card>
+  );
+}
+
 export function DataPage({ overview, settings, session, change, section }: {
   overview: Overview | null;
   settings: Record<string, unknown>;
@@ -1926,6 +2069,7 @@ export function DataPage({ overview, settings, session, change, section }: {
           </Alert>
         )}
       </Card>
+      <TrashCard settings={settings} change={change} onRestored={() => {}} />
       <Card title={t("cardWorkspaces")}>
         {worktreeFailure ? (
           <Alert data-testid="worktree-failure" variant="destructive">

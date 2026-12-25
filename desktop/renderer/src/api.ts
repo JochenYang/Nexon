@@ -137,6 +137,16 @@ export interface BranchOrigin {
   label: string | null;
 }
 
+export interface TrashRow {
+  entryName: string;
+  id: string;
+  title: string;
+  project: string;
+  bytes: number;
+  trashedAt: number;
+  updated: number;
+}
+
 export interface SessionRow {
   id: string;
   title: string;
@@ -1555,6 +1565,12 @@ export const api = {
     request<{ state: SessionState }>(`/api/sessions/${id}/flag`, { name, on }),
   /** The conversations put away, for the settings page to restore or delete. */
   archived: () => request<{ sessions: SessionRow[] }>("/api/archived"),
+  /** Deleted conversations kept on disk under trash, newest trashed first. */
+  trash: () => request<{ items: TrashRow[]; totalBytes: number }>("/api/trash"),
+  restoreTrash: (entryName: string) =>
+    request<{ ok: boolean; id?: string; error?: string }>("/api/trash/restore", { id: entryName }),
+  purgeTrash: (entryName?: string) =>
+    request<{ ok: boolean; removed: number; bytes: number; error?: string }>("/api/trash/purge", entryName === undefined ? {} : { id: entryName }),
   usage: (params?: { range?: "7" | "30" | "90" | "365" | "all"; model?: string; date?: string }) => {
     const q = new URLSearchParams();
     if (params?.range) q.set("range", params.range);

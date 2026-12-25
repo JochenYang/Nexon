@@ -41,6 +41,7 @@ import { readGlobalInstructions, updateGlobalInstructions } from "./instructions
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
+import { maybeAutoCleanTrash } from "./gc.js";
 import { insideRoot } from "./boundary.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
@@ -632,6 +633,7 @@ export class WebHub {
   private readonly controllerLastUsed = new Map<string, number>();
   private readonly sessionWatchers = new Map<string, number>();
   private idleSweep?: ReturnType<typeof setInterval>;
+  private lastTrashAutoCleanAt = 0;
   readonly terminals = new Map<string, ShellTerminal>();
   private provider?: Provider;
   /** Applied on top of `loadConfig()` for every session this hub opens. */
@@ -776,8 +778,19 @@ export class WebHub {
     this.idleSweep = setInterval(() => {
       try { this.teams.sweepIdleWorkers(); } catch { /* best effort */ }
       try { this.sweepIdleControllers(); } catch { /* best effort */ }
+      // Check trash auto-clean at most once an hour (only removes entries when the setting is on).
+      if (Date.now() - this.lastTrashAutoCleanAt >= 60 * 60_000) {
+        this.lastTrashAutoCleanAt = Date.now();
+        try { maybeAutoCleanTrash(this.store.home); } catch { /* best effort */ }
+      }
     }, 60_000);
     this.idleSweep.unref?.();
+    // Run one pass at startup too (after a 30s grace period so startup is never slowed down).
+    const initialTrashClean = setTimeout(() => {
+      this.lastTrashAutoCleanAt = Date.now();
+      try { maybeAutoCleanTrash(this.store.home); } catch { /* best effort */ }
+    }, 30_000);
+    initialTrashClean.unref?.();
   }
 
   watchSession(id: string): void {
@@ -1790,6 +1803,8 @@ export class WebHub {
           ? s.tool_inline_limit
           : 0,
         tool_result_fold: s.tool_result_fold !== false,
+        trash_auto_clean: s.trash_auto_clean === true,
+        trash_retention_days: typeof s.trash_retention_days === "number" && Number.isInteger(s.trash_retention_days) && s.trash_retention_days >= 1 && s.trash_retention_days <= 365 ? s.trash_retention_days : 30,
         // Media limits read back as the effective values (saved override or built-in default),
         // so the settings page always has a concrete number to show and edit.
         media_max_image_bytes: media.maxImageBytes,
@@ -3260,6 +3275,22 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const catalog = buildCommandCatalog(listCommands({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) }));
     return json(res, 200, { catalog: queryCommandCatalog(catalog, { mode, text }) });
   }
+  if (parts.join("/") === "api/trash") {
+    const items = hub.store.listTrash();
+    return json(res, 200, {
+      items: items.map((item) => ({
+        entryName: item.entryName,
+        id: item.entryName, // address items by their unique folder entryName (ids may repeat)
+        title: item.title,
+        project: item.project,
+        bytes: item.bytes,
+        trashedAt: item.trashedAt,
+        updated: item.updated,
+      })),
+      totalBytes: items.reduce((sum, item) => sum + item.bytes, 0),
+    });
+  }
+
   if (parts.join("/") === "api/search") {
     const needle = q.get("q") ?? "";
     return json(res, 200, {
@@ -3454,6 +3485,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   };
   // Team routes share one error shape: a TeamError carries the status, stable code and any
   // conflict payload (the current templates); anything unexpected keeps the service's 500 path.
+  if (parts.join("/") === "api/trash/restore") {
+    const result = hub.store.restoreFromTrash(String(data.id ?? ""));
+    if (!result.ok) return json(res, result.error === "Trash entry not found." ? 404 : 400, result);
+    hub.invalidateSessionFolders();
+    return json(res, 200, result);
+  }
+  if (parts.join("/") === "api/trash/purge") {
+    const rawId = data.id;
+    const result = hub.store.purgeTrash(rawId === undefined || rawId === null ? undefined : String(rawId));
+    if (!result.ok) return json(res, result.error === "Invalid trash entry name." ? 400 : 500, result);
+    return json(res, 200, result);
+  }
+
   const teamReply = (fn: () => Record<string, unknown>): void => {
     try {
       json(res, 200, { ok: true, ...fn() });
@@ -3948,7 +3992,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
       "working_ledger",
-      "token_budget", "tool_policies", "close_action", "side_questions",
+      "token_budget", "tool_policies", "close_action", "side_questions", "trash_auto_clean", "trash_retention_days",
     ]);
     if (key === "tool_policies") {
       try {
@@ -4070,7 +4114,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ websearch_enabled: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
-    if (key === "loop_guard" || key === "read_before_write" || key === "tool_window_freeze" || key === "native_search" || key === "tool_result_fold") {
+    if (key === "trash_retention_days") {
+      if (value === null) {
+        saveSettings({ trash_retention_days: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      const days = typeof value === "number" ? value : Number.NaN;
+      if (!Number.isInteger(days) || days < 1 || days > 365) {
+        return json(res, 400, { error: "trash_retention_days must be an integer from 1 to 365." });
+      }
+      saveSettings({ trash_retention_days: days }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "loop_guard" || key === "read_before_write" || key === "tool_window_freeze" || key === "native_search" || key === "tool_result_fold" || key === "trash_auto_clean") {
       // Safety guards, on by default; `null` clears the override and means on again.
       if (value !== null && typeof value !== "boolean") {
         return json(res, 400, { error: `${key} must be a boolean.` });

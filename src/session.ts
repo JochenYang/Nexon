@@ -142,6 +142,35 @@ export interface SessionRecord {
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+/** Single folder name under `<home>/trash` — never a path, never `..`, never a hidden dotfile. */
+const TRASH_ENTRY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/;
+
+function validTrashEntryName(name: string): boolean {
+  return typeof name === "string" && TRASH_ENTRY.test(name) && !name.includes("..") && path.basename(name) === name;
+}
+
+/** Sum regular file bytes inside a folder without ever following symbolic links or junctions. */
+function directoryBytesNoLinks(dir: string): number {
+  let total = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) total += directoryBytesNoLinks(full);
+      else if (st.isFile()) total += st.size;
+    } catch {
+      // Entry vanished while measuring; skip.
+    }
+  }
+  return total;
+}
 
 /** Windows compares paths case-insensitively; folding elsewhere would merge distinct folders. */
 function fold(value: string): string {
@@ -1388,6 +1417,127 @@ export class SessionStore {
     return true;
   }
 
+  /** List deleted session folders under `<home>/trash`, newest trashed first. Never follows links. */
+  listTrash(): Array<{ entryName: string; id: string; title: string; project: string; updated: number; trashedAt: number; bytes: number }> {
+    const trashDir = path.join(this.home, "trash");
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(trashDir);
+    } catch {
+      return [];
+    }
+    const rows: Array<{ entryName: string; id: string; title: string; project: string; updated: number; trashedAt: number; bytes: number }> = [];
+    for (const entryName of names) {
+      if (!validTrashEntryName(entryName)) continue;
+      const dir = path.join(trashDir, entryName);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(dir);
+      } catch {
+        continue;
+      }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      const record = readVersionedJson(path.join(dir, "info.json"), SESSION_RECORD_STORAGE);
+      const info = record.status === "ok" ? record.data : null;
+      const id = info && ID.test(info.id) ? info.id : entryName.replace(/-[a-z0-9]{7,12}$/i, "");
+      rows.push({
+        entryName,
+        id,
+        title: info?.title ?? "",
+        project: info?.project ?? info?.cwd ?? "",
+        updated: info?.updated ?? stat.mtimeMs,
+        trashedAt: Math.floor(stat.mtimeMs),
+        bytes: directoryBytesNoLinks(dir),
+      });
+    }
+    rows.sort((a, b) => b.trashedAt - a.trashedAt);
+    return rows;
+  }
+
+  /**
+   * Move one trashed session folder back into `sessions/`. Never overwrites an existing session:
+   * on id collision the restored copy gets a fresh suffix id and its `info.json` id is updated.
+   */
+  restoreFromTrash(entryName: string): { ok: true; id: string } | { ok: false; error: string } {
+    if (!validTrashEntryName(entryName)) return { ok: false, error: "Invalid trash entry name." };
+    const trashDir = path.join(this.home, "trash");
+    const source = path.join(trashDir, entryName);
+    try {
+      const st = fs.lstatSync(source);
+      if (!st.isDirectory() || st.isSymbolicLink()) return { ok: false, error: "Trash entry is not a regular folder." };
+    } catch {
+      return { ok: false, error: "Trash entry not found." };
+    }
+    const record = readVersionedJson(path.join(source, "info.json"), SESSION_RECORD_STORAGE);
+    const recordedId = record.status === "ok" && record.data && ID.test(record.data.id) ? record.data.id : "";
+    const baseId = recordedId || entryName.replace(/-[a-z0-9]{7,12}$/i, "");
+    let targetId = ID.test(baseId) ? baseId : `restored-${Date.now().toString(36)}`;
+    if (fs.existsSync(this.dir(targetId))) {
+      targetId = `${targetId.slice(0, 90)}-${crypto.randomBytes(3).toString("hex")}`;
+    }
+    const target = this.dir(targetId);
+    try {
+      fs.renameSync(source, target);
+      const infoFile = path.join(target, "info.json");
+      const read = readVersionedJson(infoFile, SESSION_RECORD_STORAGE);
+      if (read.status === "ok" && read.data && read.data.id !== targetId) {
+        writeVersionedJson(infoFile, SESSION_RECORD_STORAGE, { ...read.data, id: targetId });
+      }
+      syncDirectory(trashDir);
+      syncDirectory(this.sessionsDir);
+      this.invalidateCacheFor(targetId);
+      return { ok: true, id: targetId };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Permanently delete one trash entry (`entryName` given) or every regular trash folder.
+   * Symbolic links are unlinked only (never traversed); invalid names are refused outright.
+   */
+  purgeTrash(entryName?: string): { ok: boolean; removed: number; bytes: number; error?: string } {
+    const trashDir = path.join(this.home, "trash");
+    if (entryName !== undefined && !validTrashEntryName(entryName)) {
+      return { ok: false, removed: 0, bytes: 0, error: "Invalid trash entry name." };
+    }
+    let names: string[] = [];
+    if (entryName !== undefined) {
+      names = [entryName];
+    } else {
+      try { names = fs.readdirSync(trashDir); } catch { return { ok: true, removed: 0, bytes: 0 }; }
+    }
+    let removed = 0;
+    let bytes = 0;
+    const errors: string[] = [];
+    for (const name of names) {
+      if (!validTrashEntryName(name)) {
+        errors.push(`Refusing unsafe trash name: ${name.slice(0, 40)}`);
+        continue;
+      }
+      const target = path.join(trashDir, name);
+      try {
+        const st = fs.lstatSync(target);
+        if (st.isDirectory() && !st.isSymbolicLink()) bytes += directoryBytesNoLinks(target);
+        // On Windows a junction must be removed with rmdir/unlink semantics before rmSync recurses:
+        if (st.isSymbolicLink()) fs.unlinkSync(target);
+        else fs.rmSync(target, { recursive: true, force: false });
+        removed += 1;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") continue;
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    syncDirectory(trashDir);
+    if (errors.length > 0) return { ok: false, removed, bytes, error: errors[0] };
+    return { ok: true, removed, bytes };
+  }
+
+  private invalidateCacheFor(_id: string): void {
+    // SessionStore keeps no record cache (get() always reads info.json under lock); method kept as hook point.
+  }
+
   /**
    * Explicit durability barrier: fsync this session's record, transcript and journal, or every
    * session when no id is given, and sync the folders that hold them. All writes in this store
@@ -1530,6 +1680,10 @@ export interface Settings {
   tool_inline_limit?: number | null;
   /** Fold old oversized tool results once context grows by a step, preserving recent turns; absent or true means on. */
   tool_result_fold?: boolean | null;
+  /** Automatically purge trash folders older than trash_retention_days; absent or false means manual only. */
+  trash_auto_clean?: boolean | null;
+  /** Days a trashed conversation is kept before auto-clean removes it; 1–365, default 30. */
+  trash_retention_days?: number | null;
   /** Largest single inline image in bytes; absent uses the default (20 MB). */
   media_max_image_bytes?: number | null;
   /** Most images one request may carry; absent uses the default (12). */

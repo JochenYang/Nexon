@@ -60,7 +60,7 @@ test("a tool row's picture opens the panel, a message picture opens the lightbox
   const steps = fs.readFileSync(path.join(PAGES, "components", "thread-steps.tsx"), "utf8");
   assert.match(steps, /function ReadImageFallback\(/, "an old row can still fetch its picture by path");
   assert.match(steps, /data-testid="tool-image"/, "the tool row draws the picture");
-  assert.match(steps, /onClick=\{\(\) => open\(src, alt, path, "panel"\)\}/, "a tool picture opens the side panel");
+  assert.match(steps, /onClick=\{\(\) => open\(src, alt, path, "lightbox"\)\}/, "a tool picture opens in the centred lightbox");
   assert.match(steps, /item\.images/, "multiple pictures returned by one call are drawn");
 
   const { reduceEvent } = await import("../desktop/renderer/src/lib/thread-items.js");
