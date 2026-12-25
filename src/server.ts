@@ -8,7 +8,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, loadEffectiveSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
-  isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath, clearProjectSettingOverride,
+  trustedFolders, isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath, clearProjectSettingOverride,
 } from "./session.js";
 import { validateSettingValue } from "./settings-schema.js";
 import { createSideSession, forkSession, ForkError } from "./fork.js";
@@ -53,7 +53,7 @@ import { expandCommandTemplate, listCommands } from "./commands.js";
 import { buildCommandCatalog, queryCommandCatalog } from "./command-catalog.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
-import { parseToolPolicies } from "./tool-policies.js";
+import { parseToolPolicies, toolPolicyApplicable } from "./tool-policies.js";
 import { listSshAliases } from "./ssh-config.js";
 import { ensureSshConnection, getSshConnection, listSshConnections, recordSshTest, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
 import { runSshCommand } from "./ssh-transport.js";
@@ -88,6 +88,7 @@ import {
 } from "./marketplace.js";
 import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
+import type { NexonConfigBridge } from "./tools/nexon-config.js";
 import {
   BUILTIN_SUBAGENTS, agentFileSlots, installedSubagentOverrides, installedSubagents, listSubagents, pluginAgentsHook, singleLine,
   takenSubagentNames, validateSubagentOverrides, validateSubagents,
@@ -677,6 +678,12 @@ export class WebHub {
    * when this process ends, and the desktop registers again on the next start.
    */
   browserBridge: BrowserBridge | null = null;
+  /**
+   * The address this service listens on, set by `startServer` once `listen` gave the port. It is the
+   * base for the assistant's own `nexon_config` calls; absent (a hub built with no listener, as a
+   * test does) means the tool cannot run.
+   */
+  internalBaseUrl: string | null = null;
   /** How a browser tool call is forwarded; absent means the global fetch. */
   readonly browserFetch?: typeof fetch;
   /** The update check running for this hub, shared by concurrent requests; null when none runs. */
@@ -1122,7 +1129,12 @@ export class WebHub {
         browser: {
           bridge: this.browserBridge,
           ...(this.browserFetch ? { fetch: this.browserFetch } : {}),
-        } });
+        },
+        // The assistant's configuration tool reaches this service's own API over loopback. Only the
+        // assistant uses it (controller and agent both gate on the session kind), and only when a
+        // listener exists to call.
+        ...(this.internalBaseUrl !== null ? { nexonConfig: this.nexonConfigBridge() } : {}),
+      });
       this.controllers.set(id, c);
       this.teams?.attachController(c);
       this.coordinatorTasks?.attachController(c);
@@ -1130,6 +1142,45 @@ export class WebHub {
     }
     this.controllerLastUsed.set(id, Date.now());
     return c;
+  }
+
+  /**
+   * The bridge the assistant's `nexon_config` tool calls: this service's own HTTP API over loopback,
+   * signed with its bearer token. Nothing here names a route: the tool's action whitelist builds
+   * every path, so this only carries the request and turns a non-2xx answer into an Error naming
+   * the service's own `error` text. Public so a test can exercise the real loopback round trip.
+   */
+  nexonConfigBridge(): NexonConfigBridge {
+    return {
+      request: async (method, path, body) => {
+        const base = this.internalBaseUrl;
+        if (base === null) throw new Error("the service is not listening yet");
+        const headers: Record<string, string> = { Authorization: `Bearer ${this.token}` };
+        if (body !== undefined) headers["content-type"] = "application/json";
+        const response = await fetch(`${base}${path}`, {
+          method,
+          headers,
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const raw = await response.text();
+        let payload: unknown = null;
+        if (raw !== "") {
+          try {
+            payload = JSON.parse(raw);
+          } catch {
+            payload = raw;
+          }
+        }
+        if (!response.ok) {
+          const message = payload && typeof payload === "object" && typeof (payload as { error?: unknown }).error === "string"
+            ? (payload as { error: string }).error
+            : `the service answered ${response.status}`;
+          throw new Error(message);
+        }
+        return payload;
+      },
+    };
   }
 
   /**
@@ -2308,6 +2359,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     if (!FETCH_REFUSED_PORTS.has(port)) break;
     await new Promise<void>((resolve) => { server.close(() => resolve()); });
   }
+  // The assistant's own configuration calls go back into this listener; the port is only known
+  // after `listen`, so the hub learns its base address here.
+  hub.internalBaseUrl = `http://127.0.0.1:${port}`;
   // The network rule is an environment switch, so nothing else in the app would say whether it is
   // on. One line on stderr (stdout carries the daemon's address): unset means every destination is
   // reachable, which is a state a person should know they are in.
@@ -2436,7 +2490,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: 
   const cookieAuth = cookieToken(req);
   const bearerAuth = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice("Bearer ".length) : null;
   const token = cookieAuth ?? bearerAuth;
-  if (token !== hub.token) {
+  // A preview frame's own resource requests carry no cookie: a sandboxed opaque origin sends
+  // none. The directory route is therefore reachable with its signed capability instead of the
+  // session token; the signature is checked inside fileDirGet before any file is read.
+  const previewAssetRequest = req.method === "GET" && parts[0] === "api" && parts[1] === "workbench"
+    && parts[2] === "file-dir" && parts.length >= 5;
+  if (token !== hub.token && !previewAssetRequest) {
     return text(res, 403, "Open Nexon with the address `nexon web` printed; this one carries no sign-in.\n");
   }
   // A write must come from this page. A browser sends Origin on every state-changing request; a
@@ -2650,6 +2709,144 @@ function terminalStream(req: http.IncomingMessage, res: http.ServerResponse, hub
   }
   req.on("close", close);
   req.on("error", close);
+}
+
+/**
+ * Whether a folder may supply a file preview's assets: the served folder, a conversation's folder,
+ * a trusted folder, or the store's own session folder. Containment is checked after links and
+ * junctions are followed, so a folder can only widen access to what the file routes already allow.
+ */
+function readablePreviewDir(hub: WebHub, dir: string): boolean {
+  if (insideRoot(hub.cwd, dir) || insideRoot(hub.store.sessionsDir, dir)) return true;
+  try {
+    if (hub.sessionFolders().some((folder) => insideRoot(folder, dir))) return true;
+  } catch {
+    // A store that cannot be listed offers no conversation folders.
+  }
+  for (const folder of trustedFolders(hub.store.home)) {
+    try {
+      if (isTrusted(folder, hub.store.home) && insideRoot(folder, dir)) return true;
+    } catch {
+      // A trust entry that cannot be checked grants nothing.
+    }
+  }
+  return false;
+}
+
+/** Whether `candidate` names a file strictly inside `base`, lexically. */
+function insideDirectory(base: string, candidate: string): boolean {
+  const relative = path.relative(base, candidate);
+  return relative !== "" && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+/**
+ * Serve one file from a preview page's folder so the sandboxed frame can load the CSS, scripts,
+ * fonts and pictures the page names with relative URLs. The URL carries a capability minted for
+ * this document directory, because a sandboxed frame's opaque origin sends no cookie with its
+ * own subresource requests and its `<base>` resolves them without a query string. The token is an
+ * HMAC over the folder path with the service's own secret and expires with the process; a guess
+ * without it is refused. Access follows the folder routes' rule (served, conversation, trusted or
+ * session storage), and every file must stay inside that folder once links and junctions are
+ * followed. Markup is refused and every answer carries `CSP: sandbox` and nosniff.
+ */
+const PREVIEW_CAPABILITY_WINDOW_MS = 60 * 60 * 1000;
+
+function previewCapability(dir: string, exp: number, hub: WebHub): string {
+  return crypto.createHmac("sha256", hub.token).update(`${path.resolve(dir)}\n${exp}`).digest("base64url").slice(0, 32);
+}
+
+function verifyPreviewCapability(dir: string, rawExp: string, sig: string, hub: WebHub): boolean {
+  if (!/^\d{10,16}$/.test(rawExp)) return false;
+  const exp = Number(rawExp);
+  if (!Number.isSafeInteger(exp) || exp < Date.now()) return false;
+  const expected = previewCapability(dir, exp, hub);
+  const left = Buffer.from(sig);
+  const right = Buffer.from(expected);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function fileDirGet(res: http.ServerResponse, hub: WebHub, raw: string[]): void {
+  const decodedDir = decodeSegment(raw[0] ?? "");
+  if (decodedDir === null) return json(res, 400, { error: "The preview folder is not a valid path." });
+  const check = checkWorkdirPath(decodedDir);
+  if (!check.ok) return json(res, 400, { error: check.error });
+  const dir = check.cwd;
+  // The capability travels in the path, not a query: a relative URL resolved against a base with
+  // a query drops that query, and the sandboxed frame's subresource requests carry no cookie.
+  const capability = raw[1] ?? "";
+  const dot = capability.lastIndexOf(".");
+  const exp = dot > 0 ? capability.slice(0, dot) : "";
+  const sig = dot > 0 ? capability.slice(dot + 1) : "";
+  if (!verifyPreviewCapability(dir, exp, sig, hub)) {
+    return json(res, 403, { error: "This preview link is not valid or has expired; open the file again." });
+  }
+  if (!readablePreviewDir(hub, dir)) {
+    return json(res, 403, { error: "This folder is outside the conversation and is not trusted; open it as a project or trust it before reading it." });
+  }
+  if (raw.length < 3) return json(res, 400, { error: "Select a file in this folder." });
+  const segments: string[] = [];
+  for (const item of raw.slice(2)) {
+    const value = decodeSegment(item);
+    // A segment that decodes to a separator, a dot name or a Windows device could step outside
+    // the folder or open a device on paper; the containment checks below also hold, this keeps
+    // the URL contract unambiguous.
+    if (value === null || value === "" || value === "." || value === ".." || /[\\/\0]/.test(value)
+      || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value)) {
+      return json(res, 400, { error: "Select a file in this folder." });
+    }
+    segments.push(value);
+  }
+  const file = path.resolve(dir, ...segments);
+  if (!insideDirectory(dir, file)) return json(res, 400, { error: "Select a file in this folder." });
+  // A link or junction inside the folder can name a file outside it; refuse those as well.
+  if (!insideRoot(dir, file)) return json(res, 403, { error: "Select a file in this folder." });
+  const extension = path.extname(file).toLowerCase();
+  const assetType = PREVIEW_ASSET[extension];
+  if (assetType === undefined) return json(res, 415, { error: "That file is not a static asset." });
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return json(res, 404, { error: "That file is not here." });
+  }
+  if (!stat.isFile()) return json(res, 404, { error: "That file is not here." });
+  if (stat.size > PREVIEW_ASSET_LIMIT) return json(res, 413, { error: "That file is too large to preview." });
+  let body: Buffer;
+  try {
+    body = fs.readFileSync(file);
+  } catch {
+    return json(res, 404, { error: "That file is not here." });
+  }
+  res.writeHead(200, {
+    "Content-Type": assetType,
+    "Content-Length": body.length,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+  });
+  res.end(body);
+}
+
+/** The directory URL a preview page resolves its relative resources against. */
+function previewAssetBase(file: string, hub: WebHub): string {
+  const dir = path.dirname(file);
+  const exp = Date.now() + PREVIEW_CAPABILITY_WINDOW_MS;
+  const sig = previewCapability(dir, exp, hub);
+  return `/api/workbench/file-dir/${encodeURIComponent(dir)}/${exp}.${sig}/`;
+}
+
+/**
+ * Puts the folder URL into an HTML page as its base. The base tag goes into an existing head,
+ * or a head is made right after `<html>`; a fragment with neither still resolves against the
+ * served URL's base when one is present.
+ */
+function injectPreviewBase(html: string, base: string): string {
+  const tag = `<base href="${base.replace(/"/g, "&quot;")}">`;
+  if (/<head\b[^>]*>/i.test(html)) return html.replace(/<head\b[^>]*>/i, (match) => `${match}${tag}`);
+  if (/<html\b[^>]*>/i.test(html)) return html.replace(/<html\b[^>]*>/i, (match) => `${match}<head>${tag}</head>`);
+  if (/<!doctype\b[^>]*>/i.test(html)) return html.replace(/<!doctype\b[^>]*>/i, (match) => `${match}<head>${tag}</head>`);
+  return `<head>${tag}</head>${html}`;
 }
 
 /**
@@ -3204,8 +3401,12 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return terminalStream(req, res, hub, q);
   }
 
+  if (parts[0] === "api" && parts[1] === "workbench" && parts[2] === "file-dir" && parts.length >= 5) {
+    return fileDirGet(res, hub, parts.slice(3));
+  }
+
   if (parts[0] === "api" && parts[1] === "workbench" && parts.length === 3) {
-    return workbenchGet(res, hub, parts[2], q);
+    return workbenchGet(req, res, hub, parts[2], q);
   }
   json(res, 404, { error: "Not found." });
 }
@@ -5224,7 +5425,7 @@ function configuredServerRow(config: ReturnType<typeof readMcpConfig>[number], s
 /** The one shape both the MCP read route and the manual reload answer with. */
 function mcpPayload(hub: WebHub, c: SessionController): Record<string, unknown> {
   const off = new Set(disabledTools(hub.store.home));
-  const builtin = builtinToolSummaries().map((tool) => ({ ...tool, disabled: off.has(tool.name) }));
+  const builtin = builtinToolSummaries().map((tool) => ({ ...tool, disabled: off.has(tool.name), policy: toolPolicyApplicable(tool.name) }));
   if (hub.mcpError) {
     // A read that failed is not "none configured", and the old list must not sit beside the
     // reason: all three lists are empty and `error` says why.
@@ -5271,7 +5472,7 @@ function mcpPayload(hub: WebHub, c: SessionController): Record<string, unknown> 
  */
 function mcpPayloadWithoutSession(hub: WebHub): Record<string, unknown> {
   const off = new Set(disabledTools(hub.store.home));
-  const builtin = builtinToolSummaries().map((tool) => ({ ...tool, disabled: off.has(tool.name) }));
+  const builtin = builtinToolSummaries().map((tool) => ({ ...tool, disabled: off.has(tool.name), policy: toolPolicyApplicable(tool.name) }));
   let servers: ReturnType<typeof readMcpConfig>;
   try {
     servers = readMcpConfig(pluginOptions(hub));
@@ -6316,7 +6517,7 @@ function exportHtml(res: http.ServerResponse, c: SessionController): void {
   text(res, 200, html, "text/html; charset=utf-8", { "Content-Disposition": "attachment; filename=\"nexon-session.html\"" });
 }
 
-async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: string, q: URLSearchParams): Promise<void> {
+async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, action: string, q: URLSearchParams): Promise<void> {
   const sid = q.get("session") ?? "";
   // The folder is checked like every other path from the page: an unresolvable path (UNC, device,
   // volume GUID) would block the service, and a folder nobody opened or trusted is not readable.
@@ -6336,6 +6537,55 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
     // A folder that leads out through a link or a Windows junction would name what lies beyond.
     if (!insideRoot(base, asked)) return json(res, 400, { error: "Select a directory." });
     return json(res, 200, listFolder(base, folder));
+  }
+  // An HTML page drawn in the sandboxed preview frame. A blob: document inherits the page's own
+  // CSP (base-uri 'none', default-src 'self'), which blocks both the base tag and the page's
+  // relative CSS/scripts; so the page is served here as its own HTTP document with a CSP that
+  // allows only this folder's asset route, plus the folder URL injected as its base.
+  if (action === "file-preview") {
+    const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
+    const asked = q.get("path") || ".";
+    const file = path.resolve(base, asked);
+    if (file !== path.resolve(base) && !file.startsWith(path.resolve(base) + path.sep)) {
+      return json(res, 400, { error: "Select a file in this folder." });
+    }
+    // A path can stay inside on paper and still lead out through a link or a Windows junction.
+    if (!insideRoot(base, asked)) return json(res, 400, { error: "Select a file in this folder." });
+    const extension = path.extname(file).toLowerCase();
+    if (extension !== ".html" && extension !== ".htm") {
+      return json(res, 415, { error: "Only an HTML page opens in the preview frame." });
+    }
+    let stat: fs.Stats;
+    try { stat = fs.statSync(file); } catch { return json(res, 404, { error: "That file is not here." }); }
+    if (!stat.isFile()) return json(res, 404, { error: "That file is not here." });
+    if (stat.size > 1_000_000) return json(res, 413, { error: "That page is too large to preview." });
+    let text: string;
+    try { text = fs.readFileSync(file, "utf8"); } catch { return json(res, 404, { error: "That file is not here." }); }
+    if (text.length > 200_000) text = text.slice(0, 200_000);
+    const assetBase = previewAssetBase(file, hub);
+    // The frame's own request names the loopback host the page was opened from: localhost and
+    // 127.0.0.1 are separate CSP origins, and the base href resolves against this same host.
+    const origin = `http://${String(req.headers.host ?? "127.0.0.1").trim().toLowerCase()}`;
+    const source = `${origin}/api/workbench/file-dir/`;
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": [
+        "default-src 'none'",
+        'sandbox allow-scripts',
+        `base-uri ${source}`,
+        `style-src ${source} 'unsafe-inline'`,
+        `script-src ${source} 'unsafe-inline'`,
+        `img-src ${source} data: blob:`,
+        `font-src ${source} data:`,
+        `media-src ${source} data:`,
+        "connect-src 'none'", "frame-src 'none'", "object-src 'none'", "form-action 'none'",
+      ].join("; "),
+    });
+    res.end(injectPreviewBase(text, assetBase));
+    return;
   }
   if (action === "file") {
     const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
@@ -6454,6 +6704,40 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
   }
   json(res, 404, { error: "Not found." });
 }
+
+/** Static files a previewed page may pull: the types a browser needs to draw or decode them. */
+const PREVIEW_ASSET: Record<string, string> = {
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+  ".flac": "audio/flac",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".m4v": "video/mp4",
+};
+/** Fonts run large; the cap keeps a preview page from pulling an arbitrarily large file into memory. */
+const PREVIEW_ASSET_LIMIT = 64 * 1024 * 1024;
 
 const PREVIEW_TEXT = new Set([
   ".txt", ".md", ".markdown", ".json", ".jsonl", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css",

@@ -12,6 +12,17 @@ export type ToolPolicy = "auto" | "always_ask" | "always_allow";
 export const TOOL_POLICY_VALUES: readonly ToolPolicy[] = ["auto", "always_ask", "always_allow"];
 /** Tools that do not pass the permission gate, so a per-tool permission policy cannot apply. */
 export const NON_GATED_TOOL_NAMES: ReadonlySet<string> = new Set(["agent", "send_message", "goal", "review", "tool_search"]);
+/**
+ * Tools the permission gate never asks about: read-only lookups and the conversation's own UI
+ * steps (the todo list, a question card, an inline widget or plan card). They are allowed in every
+ * mode, so a policy could only force an approval nobody needs or answer a question that never
+ * arises. The Tools page hides the selector for them, and an old saved entry is ignored.
+ */
+export const NO_POLICY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read", "grep", "find", "memory", "session_search", "skill_search",
+  "ask", "render_widget", "present_plan", "update_steps",
+  "space_list", "space_get", "space_context_read", "list_workers", "read_lead", "ssh_read",
+]);
 const MAX_POLICIES = 500;
 const MAX_NAME_LENGTH = 200;
 
@@ -19,7 +30,17 @@ function isPolicy(value: unknown): value is ToolPolicy {
   return value === "auto" || value === "always_ask" || value === "always_allow";
 }
 
-/** Parses and validates a saved policy map; a bad entry is an error, never silently ignored. */
+/** Whether a per-tool permission policy has any meaning for this tool. */
+export function toolPolicyApplicable(toolName: string): boolean {
+  const lower = toolName.toLowerCase();
+  return !NON_GATED_TOOL_NAMES.has(lower) && !NO_POLICY_TOOL_NAMES.has(lower);
+}
+
+/**
+ * Parses and validates a saved policy map; a bad entry is an error, never silently ignored.
+ * Entries for tools that never ask are dropped: they were only collectable before the Tools page
+ * stopped offering the selector, and keeping them would make an old settings file unusable.
+ */
 export function parseToolPolicies(value: unknown): Record<string, ToolPolicy> {
   if (value === null || value === undefined) return {};
   if (typeof value !== "object" || Array.isArray(value)) throw new Error("tool policies must be an object");
@@ -38,16 +59,19 @@ export function parseToolPolicies(value: unknown): Record<string, ToolPolicy> {
     if (NON_GATED_TOOL_NAMES.has(trimmed.toLowerCase())) {
       throw new Error(`"${trimmed}" does not go through the permission gate, so it has no policy`);
     }
-    if (!isPolicy(policy)) {
-      throw new Error(`tool policy for "${trimmed}" must be auto, always_ask or always_allow`);
+    if (!NO_POLICY_TOOL_NAMES.has(trimmed.toLowerCase())) {
+      if (!isPolicy(policy)) {
+        throw new Error(`tool policy for "${trimmed}" must be auto, always_ask or always_allow`);
+      }
+      out[trimmed] = policy;
     }
-    out[trimmed] = policy;
   }
   return out;
 }
 
 /** The saved policy for one tool, matching its name without case and never reading the prototype. */
 export function toolPolicyFor(policies: Record<string, ToolPolicy>, toolName: string): ToolPolicy {
+  if (!toolPolicyApplicable(toolName)) return "auto";
   if (Object.hasOwn(policies, toolName)) return policies[toolName];
   const lower = toolName.toLowerCase();
   for (const [name, policy] of Object.entries(policies)) {

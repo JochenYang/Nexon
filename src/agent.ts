@@ -80,6 +80,7 @@ import {
   type PlanCardPayload,
 } from "./tools/index.js";
 import { SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL } from "./tools/ssh.js";
+import type { NexonConfigBridge } from "./tools/nexon-config.js";
 import {
   TODO_MAX_ITEMS, TODO_STATUSES, TODO_TITLE_MAX, UPDATE_STEPS_CHECK_EVERY, hasOpenSteps,
   isUpdateStepsAppliedText, runUpdateSteps, stepCheckReminder, type TodoItem,
@@ -265,6 +266,11 @@ export interface AgentOptions {
   memoryScope?: MemoryScope;
   /** `assistant` adds the assistant's own tools; absent is an ordinary conversation. */
   sessionKind?: "assistant";
+  /**
+   * The local service's own API, for the assistant's `nexon_config` tool. An ordinary conversation
+   * ignores it: the configuration tool is offered and run only for the assistant.
+   */
+  nexonConfig?: NexonConfigBridge;
   /**
    * This run is a hidden side branch beside another conversation: it inherits no reviewer (the
    * `review` tool is not offered and the prompt says nothing about one).
@@ -543,7 +549,7 @@ const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["session_search"
  */
 const CODE_ONLY_TOP_LEVEL_TOOLS: ReadonlySet<string> = new Set([
   CODE_TOOL_NAME, "ask", "present_plan", "update_steps", "render_widget", "goal",
-  "agent", "send_message", "task", "skill_search", "plugin", TOOL_SEARCH_NAME, REVIEW_TOOL_NAME,
+  "agent", "send_message", "task", "skill_search", "plugin", "nexon_config", TOOL_SEARCH_NAME, REVIEW_TOOL_NAME,
 ]);
 
 /**
@@ -1021,6 +1027,10 @@ interface SteeredMessage {
   /** Present when the message came from a Lead or Worker rather than the person. */
   source?: TeamMessageSource;
   sender?: TeamMessageSender;
+  /** Attachments that travel with the message: pictures and files the person added to it. */
+  parts?: ContentPart[];
+  /** The names of those attachments, as the service kept them. */
+  names?: string[];
 }
 
 /** The whole harness: one ReAct loop, a small tool set, model-managed context. */
@@ -1136,6 +1146,8 @@ export class Agent {
   private coordinatorToolCalls = 0;
   private readonly coordinatorToolBudget: number;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
+  /** The service API behind `nexon_config`; present only for the assistant inside the service. */
+  private readonly nexonConfig: NexonConfigBridge | undefined;
   private readonly askHandler: AskHandler | undefined;
   private readonly renderWidgetEnabled: boolean;
   private readonly backgroundTasks: BackgroundTaskManager | undefined;
@@ -1642,6 +1654,9 @@ export class Agent {
       computer: tools.computer,
       ask: this.askHandler !== undefined,
       renderWidget: this.renderWidgetEnabled,
+      // The assistant's configuration tool: only the assistant has the service API behind it, and
+      // only the assistant may read or change the person's Nexon configuration.
+      nexonConfig: this.sessionKind === "assistant" && this.nexonConfig !== undefined,
     });
   }
 
@@ -1955,7 +1970,7 @@ export class Agent {
     for (const name of this.promptOnDemandNames()) names.add(name);
     const order = [
       "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "computer", "browser", "bash", "code", "read", "write", "edit",
-      "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin", "update_steps",
+      "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin", "nexon_config", "update_steps",
       "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
       "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
       "review", "tool_search",
@@ -2340,6 +2355,9 @@ export class Agent {
       ? Math.max(1, Math.floor(opts.coordinatorToolBudget))
       : 24;
     this.browser = opts.browser ?? { bridge: null };
+    // The configuration tool is the assistant's; an ordinary conversation must not see or run it,
+    // even if a caller hands it a bridge.
+    this.nexonConfig = this.sessionKind === "assistant" ? opts.nexonConfig : undefined;
     this.askHandler = opts.ask;
     this.renderWidgetEnabled = opts.renderWidget === true;
     this.backgroundTasks = opts.tasks;
@@ -2903,13 +2921,20 @@ export class Agent {
   }
 
   /** A message sent while the model works: it is read on the model's next call. */
-  steer(text: string, n?: number, meta?: { source?: TeamMessageSource; sender?: TeamMessageSender }): void {
+  steer(text: string, n?: number, meta?: {
+    source?: TeamMessageSource;
+    sender?: TeamMessageSender;
+    parts?: ContentPart[];
+    names?: string[];
+  }): void {
     if (text.trim()) {
       this.steerQueue.push({
         text,
         ...(n !== undefined ? { n } : {}),
         ...(meta?.source !== undefined ? { source: meta.source } : {}),
         ...(meta?.sender !== undefined ? { sender: meta.sender } : {}),
+        ...(meta?.parts?.length ? { parts: meta.parts } : {}),
+        ...(meta?.names?.length ? { names: meta.names } : {}),
       });
     }
   }
@@ -2954,7 +2979,12 @@ export class Agent {
       if (item.source !== undefined) {
         this.appendExternalTranscript(item.text, item.source);
       } else {
-        this.transcript.append({ role: "user", content: item.text });
+        // Attachments travel with the message the way they do on a turn's first message: the model
+        // reads the picture and the words in one user message.
+        const content = item.parts?.length
+          ? [{ type: "text" as const, text: item.text }, ...item.parts]
+          : item.text;
+        this.transcript.append({ role: "user", content });
       }
       this.observe("steer_read", { n: item.n });
     }
@@ -3417,6 +3447,9 @@ export class Agent {
               ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
               : undefined,
             space: this.sessionKind === "assistant" ? { home: this.home } : undefined,
+            // The configuration tool is the assistant's and needs the service behind it; a plain
+            // session gets no bridge here even if one were somehow attached.
+            nexonConfig: this.sessionKind === "assistant" ? this.nexonConfig : undefined,
             tasks: this.sessionKind === "assistant" && this.coordinatorTasks
               ? {
                   service: this.coordinatorTasks,

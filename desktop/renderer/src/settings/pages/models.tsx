@@ -111,7 +111,7 @@ export function ModelsPage({ settings, change, session, tabRequest }: {
   };
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <div role="tablist" aria-label={t("pageModels")} className="flex flex-col gap-3 sm:flex-row" onKeyDown={handleTabListKeyDown}>
         <TabCard
           selected={tab === "default"}
@@ -153,7 +153,7 @@ export function ModelsPage({ settings, change, session, tabRequest }: {
         id="models-panel-default"
         aria-labelledby="models-tab-default"
         data-testid="models-panel-default"
-        className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "default" ? "flex" : "hidden")}
+        className={cn("min-w-0 flex-col gap-4", tab === "default" ? "flex" : "hidden")}
       >
         {providersError ? (
           <Alert variant="destructive" data-testid="providers-load-failed">
@@ -230,7 +230,7 @@ export function ModelsPage({ settings, change, session, tabRequest }: {
         id="models-panel-providers"
         aria-labelledby="models-tab-providers"
         data-testid="models-panel-providers"
-        className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "providers" ? "flex" : "hidden")}
+        className={cn("min-w-0 flex-col gap-4", tab === "providers" ? "flex" : "hidden")}
       >
         <ProvidersCard settings={settings} change={change} />
       </div>
@@ -239,7 +239,7 @@ export function ModelsPage({ settings, change, session, tabRequest }: {
         id="models-panel-review"
         aria-labelledby="models-tab-review"
         data-testid="models-panel-review"
-        className={cn("min-h-0 min-w-0 flex-1 flex-col", tab === "review" ? "flex" : "hidden")}
+        className={cn("min-w-0 flex-col", tab === "review" ? "flex" : "hidden")}
       >
         <ReviewCard settings={settings} change={change} session={session} />
       </div>

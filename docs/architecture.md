@@ -12,7 +12,7 @@ format lives in [plugins.md](plugins.md).
 |---|---|---|
 | Kernel | `src/` | The agent loop, tools, providers, sessions, permissions, scheduler, teams, HTTP service |
 | Providers | `src/providers/` | Protocol adapters: Anthropic Messages, Chat Completions, Responses, Gemini API, Gemini Interactions |
-| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, `plugin`, `update_steps`, session search, assistant-only spaces (`space_*`) and coordinator tasks (`task_*`) |
+| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, `plugin`, `update_steps`, `ask`, `render_widget`, `present_plan`, session search, assistant-only `nexon_config` and spaces (`space_*`) / coordinator tasks (`task_*`) |
 | Desktop shell | `desktop/` | Electron main process, preloads, browser extension bridge, guard, updater wiring |
 | Desktop UI | `desktop/renderer/` | React + beUI page (conversation, composer, panels, settings) |
 | Tests | `tests/` | Node test runner suites (unit, server, feature, integration) |
@@ -130,7 +130,14 @@ browser bridge/guard, code cache, recovery, notices); `scripts/startup-chain.cjs
 `scripts/release-check.cjs` fails the build if any is missing from `app.asar`. The packaging file
 list in `electron-builder.yml` is a per-file whitelist — a new desktop module must be added there.
 
-**Right-hand panels and Git.** The Git panel has **Changes**, **Graph**, **Branches**, **Stash**,
+**Right-hand panels and Git.** The Files panel previews an HTML page in a script-allowed,
+same-origin-free iframe loaded from `GET /api/workbench/file-preview?cwd=…&path=…`: the service
+serves the page as its own document with the page's folder injected as `<base>` and a CSP that
+allows only that folder's asset route plus inline styles/scripts. Assets load through
+`GET /api/workbench/file-dir/<dir>/<capability>/<relative path>`, where the capability is an
+expiring HMAC of the folder path (a sandboxed frame sends no cookie for its subresource requests).
+Only files inside that folder after links/junctions are followed are served, markup is refused,
+and every answer carries `CSP: sandbox` and `nosniff`. The **Git** panel has **Changes**, **Graph**, **Branches**, **Stash**,
 **Worktrees** and **PR** tabs. The **Graph** tab requests commits from
 `GET /api/workbench/git-commits` (bounded by `maxCount`/`skip`) and draws a structured SVG lane
 graph (`desktop/renderer/src/panels/git-commit-graph.tsx`) with lanes, merge edges, refs and
@@ -420,7 +427,11 @@ stays denied, a deny rule beats every mode, `tool_policy` can force a question o
 mode keeps its questions, and a hidden side branch fails closed for anything but read-only tools
 (it has no approval card to show). When a person approves a card, the current mode, rules and tool
 policy are evaluated again before the call runs; a fresh denial is reported as `policy recheck
-after approval` and the call is not executed or remembered.
+after approval` and the call is not executed or remembered. A per-tool policy exists only for
+tools the gate can ask about; read-only and conversation tools that never ask (`read`, `grep`,
+`find`, `memory`, `session_search`, `skill_search`, `ask`, `render_widget`, `present_plan`,
+`update_steps`) always run in every mode, have no selector in Settings → Tools, and drop a stale
+saved entry on load.
 
 Three rules sit on top of the table. A command that reads a credential file (`credentials.json`,
 `.env`, `id_rsa`, `*.pem`, `*.key`, …) is refused in **every** mode: a key that reaches the model
@@ -1092,6 +1103,15 @@ printed therefore never becomes the person's own statement.
   disk and searchable) and a fresh assistant session becomes active; global memory, spaces and
   task records live outside the session and carry over. Coordinator tools share a per-turn budget
   (24 calls) so a turn reports its state instead of chaining dispatches forever.
+- **Assistant configuration (`nexon_config`).** The assistant conversation alone is offered
+  `nexon_config` (`src/tools/nexon-config.ts`), a whitelisted action tool over the service's own
+  HTTP API called through the hub's loopback address with its bearer token. Reads (`settings_get`,
+  `mcp_list`, `plugins_list`, `providers_list`, `provider_templates`, `skills_list`,
+  `personalization_get`) are allowed in every mode; writes (`settings_set`, `mcp_add`/`update`/
+  `remove`, `plugin_enable`/`disable`/`remove`, `provider_save`/`set_key`/`clear_key`/`delete`/
+  `default_model`/`probe`, `personalization_set`) follow the write rule. A provider key is only
+  written by `provider_set_key` and never read back or echoed; approval cards, journals and
+  traces show `***` for keys and MCP `env`/`headers` values.
 - **New conversation page.** With no conversation open, the page hides the conversation header and
   shows a large brand mark over a composer that sits above the vertical centre (no slogan or
   principle cards). Between them sits a single-sentence greeting that scales like a headline

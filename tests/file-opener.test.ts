@@ -36,7 +36,7 @@ test("default file opener preference is unified across Settings, Files, Review, 
   assert.match(filesPanel, /const \[opener, setOpener\] = useFileOpener\(\)/);
 
   const imagePanel = read("desktop/renderer/src/panels/image-panel.tsx");
-  assert.match(imagePanel, /await openFileWithOpener\(cwd, source\.path\)/);
+  assert.match(imagePanel, /await openFileWithOpener\(cwd, active\.path\)/, "the selected history picture opens with the preferred app");
 
   const reviewPanel = read("desktop/renderer/src/panels/review-panel.tsx");
   assert.match(reviewPanel, /void openFileWithOpener\(cwd, file\.path\)/);

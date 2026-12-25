@@ -35,7 +35,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { Overview, ProviderRow, ReviewSource, SavedTeamView, SessionState, TeamView } from "../api";
-import type { ImagePanelSource } from "./image-panel";
+import type { ImagePanelItem, ImagePanelSource } from "./image-panel";
 import { PanelShell, PanelEmpty } from "./shared";
 import { usePanelStrings, type PanelTranslate } from "./use-panel-strings";
 
@@ -134,6 +134,8 @@ export interface SidePanelProps {
   onOpenPanel: (id: PanelId) => void;
   /** The picture the image panel shows; the app sets it when a tool row's picture is pressed. */
   imageSource?: ImagePanelSource | null;
+  /** Every picture in the open conversation, oldest first, for the image panel's history. */
+  imageHistory?: readonly ImagePanelItem[];
   /** Whether a finished thought stays as a row that opens, as in the conversation. */
   showThinking?: boolean;
   /** Agent Teams data for the Team panel. */
@@ -179,6 +181,7 @@ export function SidePanel({
   reviewFocus = null,
   onOpenPanel,
   imageSource = null,
+  imageHistory = [],
   showThinking = false,
   teams = [],
   teamProviders = [],
@@ -216,7 +219,7 @@ export function SidePanel({
         ) : null}
         {panel === "review" && !cwd && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
         {panel === "files" && cwd ? <FilesPanel cwd={cwd} refreshKey={refreshKey} /> : null}
-        {panel === "image" ? <ImagePanel source={imageSource} cwd={cwd} /> : null}
+        {panel === "image" ? <ImagePanel key={sessionId ?? "no-session"} source={imageSource} images={imageHistory} cwd={cwd} /> : null}
         {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
         {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} refreshKey={refreshKey} injection={session?.injection} ledger={session?.ledger} /> : null}
         {panel === "activity" ? (

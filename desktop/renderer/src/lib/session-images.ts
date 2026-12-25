@@ -1,0 +1,140 @@
+/**
+ * Every picture the open conversation has shown: the files the person attached, the screenshots
+ * and images a tool returned, and the pictures in a reply's Markdown. Kept apart from the page so
+ * a plain Node test can check it.
+ */
+
+export type SessionImageSource = "user" | "tool" | "assistant";
+
+export interface SessionImage {
+  id: string;
+  src?: string;
+  path?: string;
+  name?: string;
+  alt: string;
+  source: SessionImageSource;
+}
+
+interface AttachmentLike {
+  id: string;
+  name: string;
+  kind: string;
+  degraded_reason?: string;
+}
+
+interface ItemLike {
+  id?: string;
+  kind?: string;
+  text?: string;
+  command?: string;
+  description?: string;
+  target?: string;
+  image?: string;
+  images?: unknown[];
+  attachments?: unknown[];
+}
+
+const MARKDOWN_IMAGE = /!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g;
+
+function usableImageSrc(src: string): boolean {
+  return src.startsWith("data:image/")
+    || src.startsWith("blob:")
+    || src.startsWith("/api/")
+    || src.startsWith("http://")
+    || src.startsWith("https://");
+}
+
+function basename(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+export function collectSessionImages(
+  items: readonly unknown[],
+  attachments: readonly AttachmentLike[],
+  sessionId: string | null,
+): SessionImage[] {
+  const result: SessionImage[] = [];
+  const seen = new Set<string>();
+  const add = (image: SessionImage) => {
+    const key = image.src ? `src:${image.src}` : image.path ? `path:${image.path}` : "";
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    result.push(image);
+  };
+
+  const byName = new Map<string, AttachmentLike>();
+  if (sessionId) {
+    for (const row of attachments) {
+      if (row.kind === "image" && !row.degraded_reason) byName.set(row.name, row);
+    }
+  }
+
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as ItemLike;
+    if (item.kind === "user") {
+      if (!sessionId || !Array.isArray(item.attachments)) continue;
+      for (const name of item.attachments) {
+        if (typeof name !== "string") continue;
+        const row = byName.get(name);
+        if (!row) continue;
+        add({
+          id: `user:${row.id}`,
+          src: `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(row.id)}`,
+          name: row.name,
+          alt: row.name,
+          source: "user",
+        });
+      }
+      continue;
+    }
+    if (item.kind === "tool") {
+      const sources: string[] = [];
+      if (Array.isArray(item.images)) {
+        for (const row of item.images) {
+          if (typeof row === "string" && row && !sources.includes(row)) sources.push(row);
+        }
+      }
+      if (typeof item.image === "string" && item.image && !sources.includes(item.image)) sources.push(item.image);
+      const alt = item.description || item.command || basename(item.target ?? "") || "image";
+      sources.forEach((src, index) => {
+        if (!usableImageSrc(src)) return;
+        const path = index === 0 && item.target ? item.target : undefined;
+        add({
+          id: `tool:${item.id ?? result.length}:${index}`,
+          src,
+          ...(path ? { path } : {}),
+          ...(item.target ? { name: basename(item.target) } : {}),
+          alt,
+          source: "tool",
+        });
+      });
+      continue;
+    }
+    if (item.kind === "assistant" && typeof item.text === "string" && item.text.includes("![")) {
+      MARKDOWN_IMAGE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      let index = 0;
+      while ((match = MARKDOWN_IMAGE.exec(item.text)) !== null) {
+        const src = match[2];
+        if (!usableImageSrc(src)) continue;
+        const alt = match[1] || "image";
+        add({
+          id: `assistant:${item.id ?? result.length}:${index++}`,
+          src,
+          alt,
+          source: "assistant",
+        });
+      }
+    }
+  }
+  return result;
+}
+
+/** Whether two pictures name the same source, so the panel can mark the one it was opened with. */
+export function sameSessionImage(a: { src?: string; path?: string }, b: { src?: string; path?: string }): boolean {
+  if (a.src && b.src && a.src === b.src) return true;
+  if (a.path && b.path && a.path === b.path) return true;
+  return false;
+}

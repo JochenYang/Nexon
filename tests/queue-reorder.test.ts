@@ -45,10 +45,17 @@ function userTexts(messages: ChatMessage[]): string[] {
 /** A provider that holds its first turn until the test has finished arranging the queue. */
 class Held implements Provider {
   seen: string[][] = [];
+  /** The text of every user message, parts included, by call. */
+  contents: string[][] = [];
   release: (() => void) | null = null;
   async chat(messages: ChatMessage[]): Promise<ModelReply> {
     if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     this.seen.push(userTexts(messages));
+    this.contents.push(messages
+      .filter((message) => message.role === "user" && !isInjectedContext(message))
+      .map((message) => (Array.isArray(message.content)
+        ? message.content.map((part) => (part.type === "text" ? part.text : `[${part.type}]`)).join("\n")
+        : String(message.content ?? ""))));
     if (this.seen.length === 1) {
       await new Promise<void>((resolve) => {
         this.release = resolve;
@@ -155,7 +162,7 @@ test("promoting a queued message sends it into the running turn before the rest"
   }
 });
 
-test("a promotion is refused when there is no turn or the message carries an attachment", async () => {
+test("a promotion is refused when there is no turn, and carries attachments when there is", async () => {
   const { controller, provider, home, project } = setup();
   try {
     const idle = controller.promoteQueue("anything");
@@ -166,11 +173,15 @@ test("a promotion is refused when there is no turn or the message carries an att
     controller.addAttachment("note.txt", Buffer.from("hello").toString("base64"), "text/plain");
     controller.send("with a file", "queue");
     const entry = queued(controller)[0];
-    const refused = controller.promoteQueue(entry.id);
-    assert.equal(refused.ok, false);
-    assert.equal(refused.ok === false ? refused.code : "", "queue-attachments",
-      "steering carries text only, so the files are not dropped silently");
-    assert.deepEqual(queued(controller).map((item) => item.text), ["with a file"], "it stays queued");
+    const promoted = controller.promoteQueue(entry.id);
+    assert.equal(promoted.ok, true, "a queued message with an attachment can be steered");
+    assert.deepEqual(queued(controller).map((item) => item.text), [], "it leaves the queue");
+    await until(() => provider.seen.length === 1);
+    provider.release?.();
+    await until(() => !controller.busy && queued(controller).length === 0);
+    const steered = provider.contents.flat().find((text) => text.includes("with a file")) ?? "";
+    assert.match(steered, /note\.txt/, "the model reads the attachment with the steered message");
+    assert.match(steered, /hello/);
   } finally {
     provider.release?.();
     controller.close();

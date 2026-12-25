@@ -34,6 +34,10 @@ import { ASK_TOOL, runAsk, type AskHandler, type AskOutcome } from "./ask.js";
 import { RENDER_WIDGET_TOOL, runRenderWidget, type RenderWidgetOutcome, type RenderWidgetPayload } from "./render-widget.js";
 import { PRESENT_PLAN_TOOL, runPresentPlan, type PlanCardPayload, type PresentPlanOutcome } from "./present-plan.js";
 import { PLUGIN_TOOL, runPluginTool, type PluginToolOptions } from "./plugin.js";
+import {
+  NEXON_CONFIG_TOOL, NEXON_CONFIG_READ_ACTIONS, NEXON_CONFIG_WRITE_ACTIONS, runNexonConfigTool,
+  type NexonConfigBridge, type NexonConfigOutcome,
+} from "./nexon-config.js";
 import { UPDATE_STEPS_TOOL, runUpdateSteps, type TodoItem } from "./steps.js";
 import {
   COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
@@ -79,6 +83,10 @@ export type { BrowserBridge, BrowserOutcome } from "./browser.js";
 export { COMPUTER_TOOL } from "../computer.js";
 export { PLUGIN_TOOL, runPluginTool } from "./plugin.js";
 export type { PluginToolOptions } from "./plugin.js";
+export {
+  NEXON_CONFIG_READ_ACTIONS, NEXON_CONFIG_TOOL, NEXON_CONFIG_WRITE_ACTIONS, runNexonConfigTool,
+} from "./nexon-config.js";
+export type { NexonConfigBridge, NexonConfigOutcome } from "./nexon-config.js";
 export { UPDATE_STEPS_TOOL, runUpdateSteps, isUpdateStepsAppliedText, TODO_STATUSES, TODO_MAX_ITEMS, TODO_TITLE_MAX, UPDATE_STEPS_MAX_ITEMS } from "./steps.js";
 export type { TodoItem, TodoStatus, UpdateStepsOutcome } from "./steps.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
@@ -141,6 +149,8 @@ export function builtinToolDefinitions(opts: {
   computer?: boolean;
   ask?: boolean;
   renderWidget?: boolean;
+  /** The assistant's configuration tool; it is not part of the ordinary built-in list. */
+  nexonConfig?: boolean;
 } = {}): unknown[] {
   const base = BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
@@ -161,6 +171,9 @@ export function builtinToolDefinitions(opts: {
     ...base,
     ...(opts.spaces === true ? SPACE_TOOL_DEFINITIONS : []),
     ...(opts.tasks === true ? COORDINATOR_TASK_TOOL_DEFINITIONS : []),
+    // The assistant's configuration tool travels with the assistant's other flags, never with the
+    // ordinary built-in list: no other session may read or change the person's Nexon configuration.
+    ...(opts.nexonConfig === true ? [NEXON_CONFIG_TOOL] : []),
   ];
 }
 
@@ -169,7 +182,7 @@ export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
     || name === "ask" || name === "render_widget" || name === "present_plan"
-    || name === "plugin" || name === "update_steps"
+    || name === "plugin" || name === "update_steps" || name === "nexon_config"
     || SSH_TOOL_NAMES.has(name) || SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
 
@@ -345,6 +358,84 @@ function redactArgs(name: string, args: unknown): unknown {
   if (COORDINATOR_TASK_TOOL_NAMES.has(name)) {
     return { ...(typeof args.task_id === "string" ? { task_id: args.task_id } : {}) };
   }
+  // The configuration tool may carry a provider key or MCP `env`/`headers` values: the card, the
+  // journal and the approval reviewer must show what is being changed without the secrets. A
+  // setting's value is shown only as its type and size, since it can be anything the person stored.
+  if (name === "nexon_config") {
+    const action = typeof args.action === "string" ? args.action : "";
+    const safe: Record<string, unknown> = { action };
+    if (typeof args.key === "string") safe.key = args.key.slice(0, 200);
+    if (typeof args.name === "string") safe.name = args.name.slice(0, 120);
+    if (typeof args.id === "string") safe.id = args.id.slice(0, 120);
+    if (typeof args.model === "string") safe.model = args.model.slice(0, 200);
+    else if (action === "provider_default_model" && args.model === null) safe.model = null;
+    if (typeof args.enabled === "boolean") safe.enabled = args.enabled;
+    if (action === "provider_set_key") {
+      safe.api_key = typeof args.api_key === "string" && args.api_key !== "" ? "***" : "(missing)";
+    }
+    if (action === "settings_set") {
+      // Only ordinary preferences pass the tool's write list, so the card names what is being
+      // changed rather than hiding it; long values still show bounded.
+      const raw = args.value;
+      safe.value = raw === null || raw === undefined
+        ? raw ?? null
+        : typeof raw === "string"
+          ? raw.slice(0, 160)
+          : typeof raw === "object"
+            ? JSON.stringify(raw).slice(0, 200)
+            : raw;
+    }
+    if (action === "personalization_set") {
+      safe.instructions = { chars: typeof args.instructions === "string" ? args.instructions.length : 0 };
+    }
+    const config = args.config;
+    if (isRecord(config)) {
+      const shapes: Record<string, unknown> = {};
+      if (Object.hasOwn(config, "type")) shapes.type = config.type;
+      if (Object.hasOwn(config, "command")) shapes.command = typeof config.command === "string" ? config.command.slice(0, 200) : config.command;
+      if (Object.hasOwn(config, "url")) shapes.url = typeof config.url === "string" ? sanitizeUrl(config.url, { keepParams: true }) : config.url;
+      if (Object.hasOwn(config, "cwd")) shapes.cwd = config.cwd;
+      if (Object.hasOwn(config, "enabled")) shapes.enabled = config.enabled;
+      if (Array.isArray(config.args)) {
+        // Arguments say what the server will run; a credential-shaped flag hides its value so the
+        // card and the journal never carry it.
+        const secretFlag = /^--?[A-Za-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|apikey|auth)[A-Za-z0-9_-]*$/i;
+        let hideNext = false;
+        shapes.args = config.args.slice(0, 8).map((arg) => {
+          const text = typeof arg === "string" ? arg : JSON.stringify(arg);
+          if (hideNext) {
+            hideNext = false;
+            return "***";
+          }
+          if (secretFlag.test(text)) {
+            hideNext = true;
+            return text.slice(0, 120);
+          }
+          return text
+            .replace(/^((?:--?[A-Za-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|apikey|auth)[A-Za-z0-9_-]*)=)(.+)$/i, "$1***")
+            .replace(/\bsk-[A-Za-z0-9._-]{4,}/g, "***")
+            .slice(0, 120);
+        });
+      }
+      if (isRecord(config.env)) shapes.env = Object.keys(config.env).map((key) => `${key}=***`);
+      if (isRecord(config.headers)) shapes.headers = Object.keys(config.headers).map((key) => `${key}: ***`);
+      safe.config = shapes;
+    }
+    if (isRecord(args.provider)) {
+      const provider = args.provider as Record<string, unknown>;
+      safe.provider = {
+        ...(typeof provider.id === "string" ? { id: provider.id.slice(0, 200) } : {}),
+        ...(typeof provider.name === "string" ? { name: provider.name.slice(0, 200) } : {}),
+        ...(typeof provider.protocol === "string" ? { protocol: provider.protocol } : {}),
+        ...(typeof provider.apiBase === "string" ? { apiBase: sanitizeUrl(provider.apiBase) } : {}),
+        ...(Array.isArray(provider.models) ? { models: `${provider.models.length} item(s)` } : {}),
+        ...(typeof provider.defaultModel === "string" ? { defaultModel: provider.defaultModel.slice(0, 200) } : {}),
+        ...(typeof provider.pinned === "boolean" ? { pinned: provider.pinned } : {}),
+        ...(typeof provider.enabled === "boolean" ? { enabled: provider.enabled } : {}),
+      };
+    }
+    return safe;
+  }
   if (name !== "fetch") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
   // visible to the person reading the card, even though the value itself never shows. A POST
@@ -401,6 +492,11 @@ export interface BuiltinToolOptions {
   renderWidget?: boolean;
   /** Applies the complete replacement step list to the session's todo state. */
   updateSteps?: (steps: TodoItem[]) => void;
+  /**
+   * The local service's own API, when this session is the assistant running inside it. Absent means
+   * `nexon_config` cannot run; present, every action still goes through a whitelist.
+   */
+  nexonConfig?: NexonConfigBridge;
 }
 
 /** One external page a tool read, for the conversation's per-turn citation list. */
@@ -446,6 +542,13 @@ export async function runBuiltinTool(
     }
     options.updateSteps(outcome.steps);
     return { ok: true, text: outcome.text };
+  }
+  if (name === "nexon_config") {
+    if (!options.nexonConfig) {
+      return { ok: false, text: "[nexon_config] Nexon configuration is only editable from the assistant inside the running service." };
+    }
+    const outcome: NexonConfigOutcome = await runNexonConfigTool(args, options.nexonConfig);
+    return { ok: outcome.ok, text: outcome.text };
   }
   if (name === "plugin") {
     const outcome = await runPluginTool(args, {

@@ -184,12 +184,15 @@ function WorkspaceStatusBadge({
   hasChildren,
   testId,
   idleClassName,
+  showCounts = true,
 }: {
   summary: WorkspaceSummary;
   open: boolean;
   hasChildren: boolean;
   testId: (kind: "approval" | "running" | "error" | "count") => string;
   idleClassName?: string;
+  /** Workspace rows show state icons only; numeric badges are kept for task rows. */
+  showCounts?: boolean;
 }) {
   const { t } = useI18n();
   const hasAlert = summary.approval > 0 || summary.running > 0 || summary.error > 0;
@@ -201,7 +204,7 @@ function WorkspaceStatusBadge({
         className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-orange/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-orange"
       >
         <ShieldAlert className="size-3" aria-hidden="true" />
-        <span>{summary.approval}</span>
+        {showCounts ? <span>{summary.approval}</span> : null}
       </span>
     );
   }
@@ -213,7 +216,7 @@ function WorkspaceStatusBadge({
         className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-blue/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-blue"
       >
         <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-        <span>{summary.running}</span>
+        {showCounts ? <span>{summary.running}</span> : null}
       </span>
     );
   }
@@ -221,14 +224,15 @@ function WorkspaceStatusBadge({
     return (
       <span
         data-testid={testId("error")}
+        aria-label={t("toolResult.error")}
         className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-pink/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-pink"
       >
         <CircleAlert className="size-3" aria-hidden="true" />
-        <span>{summary.error}</span>
+        {showCounts ? <span>{summary.error}</span> : null}
       </span>
     );
   }
-  if (!open && hasChildren && !hasAlert) {
+  if (showCounts && !open && hasChildren && !hasAlert) {
     return (
       <span
         data-testid={testId("count")}
@@ -1180,7 +1184,7 @@ function WorkspaceHeaderRow({
         summary={summary}
         open={open}
         hasChildren={hasChildren}
-        idleClassName="group-hover/resource:hidden group-data-[menu-open=true]/resource:hidden"
+        showCounts={false}
         testId={(kind) => (kind === "count" ? `project-count-${id}` : `project-status-${kind}-${id}`)}
       />
 

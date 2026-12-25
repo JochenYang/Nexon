@@ -34,9 +34,6 @@ const STATE_LABELS: Record<string, string> = {
   stopped: "stateStopped",
 };
 
-/** Tools that do not pass the permission gate, so a per-tool permission policy does not apply. */
-const NON_GATED_TOOLS = new Set(["agent", "send_message", "goal", "review", "tool_search"]);
-
 /** The events a hook can run on; the service ignores any other name. */
 const HOOK_EVENTS = [
   "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "TurnEnd",
@@ -604,11 +601,17 @@ function ToolsCard({ mcp, change, note, policies }: {
     change("tool_policies", next);
   };
   const rows = [
-    ...(mcp.builtin ?? []).map((tool) => ({ name: tool.name, description: tool.description, disabled: tool.disabled })),
+    ...(mcp.builtin ?? []).map((tool) => ({
+      name: tool.name, description: tool.description, disabled: tool.disabled,
+      // The service says whether a per-tool permission policy can apply: tools that never ask
+      // (the todo list, a widget, reading, searching) have no selector to offer.
+      policy: tool.policy !== false,
+    })),
     ...mcp.tools.map((tool) => ({
       name: tool.qualified,
       description: tool.description,
       disabled: tool.disabled === true,
+      policy: true,
     })),
   ];
   /**
@@ -637,7 +640,7 @@ function ToolsCard({ mcp, change, note, policies }: {
       {rows.length === 0 ? <Empty>{t("toolsNone")}</Empty> : rows.map((row) => (
         <Row key={row.name} label={row.name} hint={row.description}>
           <div className="flex items-center gap-2">
-            {NON_GATED_TOOLS.has(row.name.toLowerCase()) ? null : (
+            {row.policy ? (
               <Select value={policies[row.name] ?? "auto"} onValueChange={(next) => setPolicy(row.name, next)}>
                 <SelectTrigger compact className="w-44" aria-label={t("toolsPolicyLabel", { name: row.name })} data-testid={`tool-policy-${row.name}`}>
                   <SelectValue />
@@ -648,7 +651,7 @@ function ToolsCard({ mcp, change, note, policies }: {
                   <SelectItem value="always_allow">{t("toolsPolicyAllow")}</SelectItem>
                 </SelectContent>
               </Select>
-            )}
+            ) : null}
             <Switch
               checked={!row.disabled}
               ariaLabel={t("toolsUse", { name: row.name })}

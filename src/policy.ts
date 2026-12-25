@@ -8,6 +8,7 @@ import { contentFingerprint, nexonHome, type FingerprintScope } from "./session.
 import { shellMountsDrivesAtSlash } from "./shell-kind.js";
 import { isBlockedAddress, isForbiddenTarget } from "./providers/probe.js";
 import { computerBatchForbidden, computerBatchRisk, parseComputerBatch } from "./computer.js";
+import { NEXON_CONFIG_READ_ACTIONS, NEXON_CONFIG_WRITE_ACTIONS } from "./tools/nexon-config.js";
 
 export type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 
@@ -3909,7 +3910,9 @@ const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
   "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
   "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
-  "ask", "render_widget", "ssh_read", "ssh_write", "ssh_exec", "plugin", "update_steps",
+  "ask", "render_widget", "present_plan", "ssh_read", "ssh_write", "ssh_exec", "plugin", "update_steps", "nexon_config",
+  // The assistant's configuration tool: its reads are allowed in every mode, a write follows the
+  // mode's rule, and an unknown action is refused.
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
   // and managing members follow the permission mode (plan denies, confirm asks).
   "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "claim_reports", "team_control", "send_to_lead", "read_lead",
@@ -3965,9 +3968,9 @@ export function decideBuiltinTool(
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
-  // Interactive UI prompts, inline widgets and the step checklist neither modify files nor touch
-  // the network, so they stay directly usable across every mode (including plan mode).
-  if (name === "ask" || name === "render_widget" || name === "update_steps") return { action: "allow" };
+  // Interactive UI prompts, inline widgets, plan cards and the step checklist neither modify
+  // files nor touch the network, so they stay directly usable across every mode (including plan).
+  if (name === "ask" || name === "render_widget" || name === "present_plan" || name === "update_steps") return { action: "allow" };
   if (name === "list_workers" || name === "read_lead") return { action: "allow" };
   if (name === "send_to_lead" || name === "send_to_worker" || name === "claim_reports") {
     // Sending starts a Worker turn or wakes the Lead, and claiming delivers conclusions to the
@@ -4046,6 +4049,17 @@ export function decideBuiltinTool(
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
+  if (name === "nexon_config") {
+    // A read of the person's own configuration changes nothing, so it is allowed in every mode.
+    // A write follows the write rule below; an action this build does not know is refused rather
+    // than run through a fallback, the way an unknown built-in name is.
+    const action = typeof row.action === "string" ? row.action : "";
+    if (NEXON_CONFIG_READ_ACTIONS.has(action)) return { action: "allow" };
+    if (!NEXON_CONFIG_WRITE_ACTIONS.has(action)) return { action: "deny" };
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
   if (name === "write" || name === "edit" || name === "schedule"
     || name === "space_create" || name === "space_update" || name === "space_context_write"
     || name === "task_create" || name === "task_send" || name === "task_stop" || name === "task_cancel"
@@ -4084,7 +4098,7 @@ export function isBrowserReadAction(action: unknown): boolean {
  */
 const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read", "grep", "find", "fetch", "websearch", "session_search", "schedule", "ask", "render_widget",
-  "update_steps", "space_list", "space_get", "space_context_read",
+  "present_plan", "update_steps", "space_list", "space_get", "space_context_read",
 ]);
 
 /**
@@ -4092,6 +4106,12 @@ const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
  * action-sensitive rule and the plain name list cannot drift apart.
  */
 export function isReadOnlyToolCall(name: string, args?: unknown): boolean {
+  if (name === "nexon_config") {
+    const row = args && typeof args === "object" && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : {};
+    return typeof row.action === "string" && NEXON_CONFIG_READ_ACTIONS.has(row.action);
+  }
   if (name === "browser") {
     const row = args && typeof args === "object" && !Array.isArray(args)
       ? args as Record<string, unknown>

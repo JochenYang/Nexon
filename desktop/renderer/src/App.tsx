@@ -83,6 +83,7 @@ import {
 import { openFileWithOpener } from "@/lib/file-opener";
 import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { createMarkdownComponents } from "@/lib/markdown";
+import { collectSessionImages } from "@/lib/session-images";
 import { stepRuns, threadTurns, turnProcessFold, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
@@ -656,6 +657,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
   // The same for taking a message back: the confirmation names the conversation it was opened for,
   // and a conversation the person has left is not one they are confirming anything about.
   useEffect(() => { setRetractAsk(null); }, [sessionId]);
+  // A picture opened from one conversation belongs to that conversation, not the next one.
+  useEffect(() => { setPanelImage(null); }, [sessionId]);
   useEffect(() => {
     setConfirmAction((current) => (current && current.kind !== "remove-project" && current.id !== sessionId ? null : current));
   }, [sessionId]);
@@ -831,6 +834,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [pendingItems, setPendingItems] = useState<Attachment[]>([]);
   /** Every attachment of the conversation, so that a message that carried one can show it. */
   const [attachmentItems, setAttachmentItems] = useState<Attachment[]>([]);
+  /** Every picture this conversation has shown, oldest first, for the image panel's history. */
+  const conversationImages = useMemo(
+    () => collectSessionImages(items, attachmentItems, sessionId),
+    [items, attachmentItems, sessionId],
+  );
   /**
    * Whether the conversation has been put at its end. Until it has, following is done at once:
    * a smooth scroll from the top of a long conversation is its whole history flying past.
@@ -3794,13 +3802,18 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 />
               );
             })}
-            {/* What the agent is doing while the turn runs: one line that stays for the whole turn
-                and says which of its states it is in — thinking, running a command, waiting for an
-                answer, writing the reply. */}
-            {(busy || compacting) && (
-              <TurnProgress items={items} />
-            )}
+            {/* The running-turn status line belongs to the conversation area, not to its
+                transcript: it stays pinned at the lower-left just above the composer bar so
+                scrolling the thread never carries it away. */}
           </MessageScroller>
+
+          {sessionId && (busy || compacting) ? (
+            <div data-testid="turn-progress-fixed" className="shrink-0 pl-10 pr-5">
+              <div className="mx-auto w-full max-w-[var(--conversation-width)]">
+                <TurnProgress items={items} />
+              </div>
+            </div>
+          ) : null}
 
           <div className={cn(!sessionId
             ? "flex min-h-0 flex-1 flex-col justify-center px-5 pb-[11dvh] pt-8"
@@ -4665,6 +4678,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 reviewFocus={reviewFocus}
                 onOpenPanel={openPanel}
                 imageSource={panelImage}
+                imageHistory={conversationImages}
                 showThinking={settings.show_thinking === true}
                 teams={teamsPayload?.teams ?? []}
                 teamProviders={providerRows}

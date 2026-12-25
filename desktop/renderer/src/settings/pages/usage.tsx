@@ -362,6 +362,7 @@ const TrendChartCard = memo(function TrendChartCard({
     <Card
       title={t("usageCardTrend")}
       className="lg:col-span-7"
+      fill
       actions={metric === "tokens" ? (
         <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
           <span className="inline-flex items-center gap-1">
@@ -379,10 +380,12 @@ const TrendChartCard = memo(function TrendChartCard({
         </div>
       ) : null}
     >
-      <div className="flex flex-col gap-2 p-4">
-        {/* Data-visualization bars use plain buttons with event delegation for smooth 60fps hover. */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 p-4">
+        {/* Data-visualization bars use plain buttons with event delegation for smooth 60fps hover.
+            The plot grows to the card's height so the bars' baseline sits close to the bottom border,
+            leaving the same small inset as the other edges rather than a blank band under the dates. */}
         <div
-          className="flex h-44 items-end gap-1 border-b border-border pt-3 [contain:layout_style_paint]"
+          className="flex min-h-44 flex-1 items-end gap-1 pt-3 [contain:layout_style_paint]"
           data-testid="usage-daily-chart"
           onMouseOver={(event) => {
             const hit = targetBar(event.target);
@@ -460,7 +463,7 @@ const ModelsCard = memo(function ModelsCard({
   const { t } = useSettingsStrings();
   return (
     <Card title={t("usageCardModels")} className="lg:col-span-5">
-      <div className="flex flex-col gap-1.5 p-3 tabular-nums" data-testid="usage-models-list">
+      <div className="scrollbar-visible flex max-h-[18rem] flex-col gap-1.5 overflow-y-auto p-3 tabular-nums" data-testid="usage-models-list">
         {models.length === 0 ? (
           <p className="px-2 py-8 text-center text-caption text-tertiary">{t("usageEmpty")}</p>
         ) : (
@@ -535,8 +538,8 @@ const SessionsCard = memo(function SessionsCard({
       {sessions.length === 0 ? (
         <p className="px-4 py-8 text-center text-caption text-tertiary">{t("usageEmpty")}</p>
       ) : (
-        <div className="divide-y divide-border tabular-nums" data-testid="usage-sessions-list">
-          <div className="grid grid-cols-[minmax(0,1fr)_9rem_4.5rem_5rem_5.5rem_6rem] items-center gap-2 px-4 py-2 text-[11px] font-medium text-tertiary">
+        <div className="scrollbar-visible max-h-[18rem] divide-y divide-border overflow-y-auto tabular-nums" data-testid="usage-sessions-list">
+          <div className="sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_9rem_4.5rem_5rem_5.5rem_6rem] items-center gap-2 bg-background px-4 py-2 text-[11px] font-medium text-tertiary">
             <span>{t("usageColSession")}</span>
             <span>{t("usageColModel")}</span>
             <span className="text-right">{t("usageColCalls")}</span>

@@ -430,7 +430,8 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
     () => /\.(html?|svg|md|markdown)$/i.test(file?.name ?? "") || isJsonFormatted,
     [file?.name, isJsonFormatted],
   );
-  const drawsFrame = previewable && view === "preview" && /\.(html?|svg)$/i.test(file?.name ?? "");
+  const drawsHtmlFrame = previewable && view === "preview" && /\.html?$/i.test(file?.name ?? "");
+  const drawsSvgFrame = previewable && view === "preview" && /\.svg$/i.test(file?.name ?? "");
   const drawsMarkdown = previewable && view === "preview" && /\.(md|markdown)$/i.test(file?.name ?? "");
   const markdownComponents = useMemo(() => createMarkdownComponents(), []);
   /** The blob a sandboxed frame reads; revoked when the file changes or the panel closes. */
@@ -439,16 +440,14 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
   useEffect(() => { setImageSize(null); }, [path]);
   useEffect(() => {
-    if (!drawsFrame || !file?.text) {
+    if (!drawsSvgFrame || !file?.text) {
       setFrameUrl(null);
       return;
     }
-    const url = URL.createObjectURL(new Blob([file.text], {
-      type: /\.svg$/i.test(file.name) ? "image/svg+xml" : "text/html",
-    }));
+    const url = URL.createObjectURL(new Blob([file.text], { type: "image/svg+xml" }));
     setFrameUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [drawsFrame, file?.name, file?.text]);
+  }, [drawsSvgFrame, file?.text]);
 
   const delimited = useMemo(() => {
     if (!file || file.kind !== "text" || !file.text) return null;
@@ -616,8 +615,19 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           ) : null}
 
           {file.kind === "text" && !delimited ? (
-            drawsFrame && frameUrl ? (
-              // No scripts, no same-origin: the page is drawn, and it cannot touch this one.
+            drawsHtmlFrame ? (
+              // The page is served by the service as its own document with a CSP that only allows
+              // this folder's asset route; the frame stays sandboxed with scripts and no
+              // same-origin, so it can draw and run its own scripts but never touch this app.
+              <iframe
+                title={file.name}
+                data-testid="files-preview-frame"
+                sandbox="allow-scripts"
+                src={api.htmlPreviewUrl(cwd, path)}
+                className="min-h-0 flex-1 rounded-md border border-border bg-card"
+              />
+            ) : drawsSvgFrame && frameUrl ? (
+              // No same-origin, no scripts: an SVG preview stays a static drawing.
               <iframe
                 title={file.name}
                 data-testid="files-preview-frame"

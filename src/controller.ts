@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { spawnSync } from "node:child_process";
 import { Agent, type GateContext, type GateVerdict, type TeamMessageSender, type TeamMessageSource } from "./agent.js";
 import type { AskAnswerRow, AskRequestPayload, AskResultPayload } from "./tools/ask.js";
+import type { NexonConfigBridge } from "./tools/nexon-config.js";
 import type { TeamLink } from "./team.js";
 import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
 import { storedRuleVerdict } from "./permission-rules.js";
@@ -233,6 +234,11 @@ export interface ControllerOptions {
   taskDelivery?: { windowMs?: number; maxPerWindow?: number; now?: () => number };
   /** Optional explicit telemetry context; absent disables recording. */
   telemetry?: TelemetryContext;
+  /**
+   * The local service's own API, for the assistant's `nexon_config` tool. Absent (a CLI run, a
+   * test with no service) means the tool cannot run; it is never offered outside the assistant.
+   */
+  nexonConfig?: NexonConfigBridge;
 }
 
 /** What a team session (Lead or Worker) gives its controller. */
@@ -1148,6 +1154,9 @@ export class SessionController {
       ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
       ...(opts.coordinatorTasks ? { coordinatorTasks: opts.coordinatorTasks } : {}),
       ...(opts.browser ? { browser: opts.browser } : {}),
+      // The configuration tool belongs to the assistant alone: an ordinary conversation never sees
+      // it, even when the hub could hand it an API bridge.
+      ...(this.kind === "assistant" && opts.nexonConfig ? { nexonConfig: opts.nexonConfig } : {}),
       ...(this.teamCtx?.link.role !== "worker" ? {
         ask: (req: AskRequestPayload, signal?: AbortSignal) => this.askQuestion(req, signal),
         renderWidget: true,
@@ -3103,12 +3112,19 @@ export class SessionController {
     if (this.overlapsHome()) return { result: "blocked", error: this.overlapReason() };
     if (this.busy) {
       if (mode === "steer") {
-        // Steering carries text only: attachments stay pending for the next message.
-        this.agent.steer(this.expand(clean), this.asked + 1);
+        // A steered message carries its attachments too: the model reads the words and the pictures
+        // in one user message on its next call, and the page must stop showing them as pending.
+        const attached = this.takePendingAttachments();
+        this.agent.steer(this.expand(clean), this.asked + 1, {
+          ...(attached.parts.length ? { parts: attached.parts, names: attached.names } : {}),
+        });
         this.asked += 1;
         this.patch({ asked: this.asked });
         // Said in the record as a steer: it belongs to the turn that is running, and does not start another.
-        const ev: UiEvent = { type: "user", text: clean, n: this.asked, at: Date.now() / 1000, steer: true };
+        const ev: UiEvent = {
+          type: "user", text: clean, n: this.asked, at: Date.now() / 1000, steer: true,
+          ...(attached.names.length ? { attachments: attached.names } : {}),
+        };
         this.emit(ev);
         return { result: "steered" };
       }
@@ -4626,9 +4642,8 @@ export class SessionController {
    * event says `promoted` so the page can tell where it came from, and carries `replaces` when the
    * message was itself an earlier steer that no call read, so its old row becomes this one.
    *
-   * A message with attachments stays queued: steering carries text only, and dropping the files
-   * silently would be worse than refusing. When the message was already waiting for the turn to
-   * end, the same reason is the way forward: take it back and send it as the next message.
+   * Attachments travel with it: a steer carries the pictures and files the person added, the same
+   * way it does when the message is typed while the turn runs.
    */
   promoteQueue(queueId: unknown): { ok: true; result: "steered"; n: number; state: Record<string, unknown> } | { ok: false; code: string; error: string } {
     if (typeof queueId !== "string" || queueId === "") {
@@ -4641,9 +4656,6 @@ export class SessionController {
     const at = this.queue.findIndex((entry) => entry.id === queueId);
     if (at < 0) return { ok: false, code: "queue-not-found", error: "That message is not in the queue." };
     const entry = this.queue[at];
-    if (entry.parts !== undefined && entry.parts.length) {
-      return { ok: false, code: "queue-attachments", error: "A message with attachments cannot be sent into the running turn; take it back and send it as the next message." };
-    }
     this.queue.splice(at, 1);
     const external = entry.source !== undefined;
     if (!external) {
@@ -4654,10 +4666,16 @@ export class SessionController {
     this.agent.steer(
       this.expand(entry.text),
       external ? undefined : n,
-      external ? { source: entry.source!, ...(entry.sender ? { sender: entry.sender } : {}) } : undefined,
+      external
+        ? { source: entry.source!, ...(entry.sender ? { sender: entry.sender } : {}) }
+        : {
+            ...(entry.parts?.length ? { parts: entry.parts } : {}),
+            ...(entry.names?.length ? { names: entry.names } : {}),
+          },
     );
     this.emit({
       type: "user", text: entry.text, ...(external ? {} : { n }), at: Date.now() / 1000, steer: true, promoted: true,
+      ...(entry.names?.length ? { attachments: entry.names } : {}),
       ...(external ? { source: entry.source } : {}),
       ...(external && entry.sender ? { sender: entry.sender } : {}),
       // The row an earlier steer drew is the same message: the page takes it as this one.
@@ -5468,6 +5486,8 @@ export class SessionController {
             id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
             text: item.text, mode: "steer",
             ...(item.n !== undefined ? { steerN: item.n } : {}),
+            ...(item.parts?.length ? { parts: item.parts } : {}),
+            ...(item.names?.length ? { names: item.names } : {}),
             ...(item.source !== undefined ? { source: item.source } : {}),
             ...(item.sender !== undefined ? { sender: item.sender } : {}),
           });

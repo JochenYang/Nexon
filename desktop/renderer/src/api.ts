@@ -1541,6 +1541,9 @@ export const api = {
       `/api/workbench/file?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
     ),
   /** Opens a path in an editor the machine has: VS Code, Cursor, Windsurf or Zed. */
+  /** A page rendered by the service for the sandboxed preview frame, with its folder as base. */
+  htmlPreviewUrl: (cwd: string, path: string) =>
+    `/api/workbench/file-preview?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
   openWith: (cwd: string, editor: string, path: string) =>
     request<{ ok: true }>(`/api/workbench/editor?cwd=${encodeURIComponent(cwd)}`, { editor, path }),
   /** Shows a path in the system's file manager, with the file picked. */
@@ -1683,8 +1686,9 @@ export const api = {
   mcp: (id: string) =>
     request<{ servers: McpServerRow[];
       tools: { server: string; name: string; description: string; qualified: string; disabled?: boolean }[];
-      /** The tools Nexon itself provides, with whether the person has switched each one off. */
-      builtin?: { name: string; description: string; disabled: boolean }[];
+      /** The tools Nexon itself provides, with whether the person has switched each one off, and
+       * whether a per-tool permission policy applies (tools that never ask have none). */
+      builtin?: { name: string; description: string; disabled: boolean; policy?: boolean }[];
       /** Why the configuration could not be read at all; the list is empty then, and that is not the same as none configured. */
       error?: string }>(`/api/sessions/${id}/mcp`),
   /** Starts every server again from the files as they are now; the page reads the list again after it. */
@@ -1693,7 +1697,7 @@ export const api = {
   mcpWithoutSession: () =>
     request<{ servers: McpServerRow[];
       tools: { server: string; name: string; description: string; qualified: string; disabled?: boolean }[];
-      builtin?: { name: string; description: string; disabled: boolean }[];
+      builtin?: { name: string; description: string; disabled: boolean; policy?: boolean }[];
       error?: string }>("/api/mcp"),
   reloadMcpWithoutSession: () => request<{ ok: true }>("/api/mcp/reload", {}),
   skillsWithoutSession: () =>

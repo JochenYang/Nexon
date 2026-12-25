@@ -458,7 +458,7 @@ export function SettingsWindow({
         <div className="relative min-h-0 flex-1">
           <div
             ref={contentScrollRef}
-            className={cn("scrollbar-hide h-full px-5 py-4", page === "models" ? "flex overflow-y-auto" : "overflow-y-auto")}
+            className={cn("scrollbar-hide h-full px-5 py-4", page === "models" ? "flex items-start overflow-y-auto" : "overflow-y-auto")}
             // The page's own scroller: an editor that opens or closes puts its position back here.
             data-settings-scroll
           >

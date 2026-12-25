@@ -419,6 +419,7 @@ export function ProvidersCard({ settings, change }: {
   return (
       <Card
         title={t("cardProviders")}
+        className="shrink-0"
         actions={(
           <Button
             variant={catalogue && !creating ? "secondary" : "outline"}

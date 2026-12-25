@@ -8,7 +8,7 @@ import { Agent } from "../src/agent.js";
 import { clipMessagesForSummary, compactTranscript } from "../src/compact.js";
 import { SessionController } from "../src/controller.js";
 import { instructionContextText } from "../src/instructions.js";
-import { parseToolPolicies, storedToolPolicies, toolPolicyFor } from "../src/tool-policies.js";
+import { parseToolPolicies, storedToolPolicies, toolPolicyApplicable, toolPolicyFor } from "../src/tool-policies.js";
 import { RUNTIME_PROMPT, GOAL_TOOL } from "../src/prompt.js";
 import { REVIEW_NOTE, REVIEW_TOOL } from "../src/review.js";
 import { saveSettings, SessionStore, trustFolder } from "../src/session.js";
@@ -77,14 +77,17 @@ test("parallel: two read calls run together and their results keep call order", 
   }
 });
 
-test("parallel: a read policy that asks keeps the calls one at a time", async () => {
+test("parallel: an old saved read policy is ignored, so the reads still run without cards", async () => {
   const home = tmp("nexon-parallel-policy-home-");
   const work = tmp("nexon-parallel-policy-work-");
   fs.writeFileSync(path.join(work, "a.txt"), "alpha\n", "utf8");
   fs.writeFileSync(path.join(work, "b.txt"), "beta\n", "utf8");
   try {
     trustFolder(work, home);
+    // A settings file from before the Tools page stopped offering policies for tools that never
+    // ask: read is in that set, so its entry is dropped and both reads run together.
     saveSettings({ tool_policies: { read: "always_ask" } }, home);
+    assert.equal(storedToolPolicies(home).policies.read, undefined, "the read entry is dropped on load");
     const store = new SessionStore(home);
     const record = store.create(work);
     const controller = new SessionController({
@@ -102,22 +105,11 @@ test("parallel: a read policy that asks keeps the calls one at a time", async ()
     try {
       controller.send("read both");
       const deadline = Date.now() + 10_000;
-      let approved = 0;
-      let maxOpen = 0;
       while (!events.some((event) => event.type === "idle") && Date.now() < deadline) {
-        const requests = events.filter((event) => event.type === "approval_request");
-        const answers = events.filter((event) => event.type === "approval_result");
-        maxOpen = Math.max(maxOpen, requests.length - answers.length);
-        const next = requests[approved];
-        if (next && answers.length <= approved) {
-          controller.approve(String(next.id), true);
-          approved += 1;
-        }
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       assert.ok(events.some((event) => event.type === "idle"), "the turn ended");
-      assert.equal(approved, 2, "both reads asked");
-      assert.equal(maxOpen, 1, "no second approval card appears while the first is unanswered");
+      assert.equal(events.filter((event) => event.type === "approval_request").length, 0, "no read asks for approval");
     } finally {
       unsubscribe();
       controller.close();
@@ -128,7 +120,7 @@ test("parallel: a read policy that asks keeps the calls one at a time", async ()
   }
 });
 
-test("parallel: an Agent without a callback still honors an always_ask read policy", async () => {
+test("parallel: an Agent without a callback runs reads together when only a no-policy entry is saved", async () => {
   const home = tmp("nexon-parallel-default-home-");
   const dir = tmp("nexon-parallel-default-");
   fs.writeFileSync(path.join(dir, "a.txt"), "alpha\n", "utf8");
@@ -159,7 +151,7 @@ test("parallel: an Agent without a callback still honors an always_ask read poli
       },
     });
     assert.equal((await agent.run()).status, "done");
-    assert.equal(maxActive, 1, "a stored always_ask read policy keeps the calls serial even without the callback");
+    assert.equal(maxActive, 2, "the read entry is ignored, so both reads open together");
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(dir, { recursive: true, force: true });
@@ -488,7 +480,14 @@ test("retry events are reported, tool policies validate, and stop reasons are no
     assert.throws(() => parseToolPolicies([]), /object/);
     assert.throws(() => parseToolPolicies({ "*": "always_ask" }), /\* is not supported/);
     assert.throws(() => parseToolPolicies({ agent: "always_ask" }), /does not go through the permission gate/);
+    // A tool that never asks has no policy: an old saved entry is dropped, not carried or refused.
+    assert.deepEqual(parseToolPolicies({ read: "always_ask", update_steps: "always_allow", tool: "always_ask" }), { tool: "always_ask" });
+    assert.deepEqual(parseToolPolicies({ ask: "always_ask", present_plan: "always_allow", render_widget: "always_ask" }), {});
     assert.equal(toolPolicyFor({ Bash: "always_ask" }, "bash"), "always_ask");
+    assert.equal(toolPolicyFor({ read: "always_ask" }, "read"), "auto", "a no-policy tool ignores a saved entry");
+    assert.equal(toolPolicyApplicable("update_steps"), false);
+    assert.equal(toolPolicyApplicable("read"), false);
+    assert.equal(toolPolicyApplicable("bash"), true);
     assert.equal(toolPolicyFor({}, "toString"), "auto");
     assert.equal(stopReasonFor("done"), "completed");
     assert.equal(stopReasonFor("interrupted"), "cancelled");
