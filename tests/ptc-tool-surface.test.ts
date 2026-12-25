@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
 import { toolsSdkText } from "../src/code-sdk.js";
+import { memoryContextText, onDemandToolNote, TOOL_SEARCH_TOOL } from "../src/prompt.js";
 import type { Provider } from "../src/provider.js";
 import { startServer } from "../src/server.js";
 import { saveSettings, SessionStore, trustFolder } from "../src/session.js";
@@ -133,6 +134,13 @@ test("code_only declares only code and interactive controls, refuses direct inne
     assert.match(system, /## Writing code for `code`/);
     assert.match(system, /tools\.read: \(args: \{/);
     assert.match(system, /declared directly|offered directly|only `code`/i, "the SDK explains the code-only routing");
+    assert.match(system, /Code-only surface: only `code` and the interactive control tools are declared at top level/,
+      "the main tool guidance itself warns that direct inner-tool calls are refused");
+    assert.match(system, /a direct top-level call to one is refused with an error/);
+    assert.match(system, /Inside a `code` program use `await tools\.read\(\.\.\.\)`/, "file guidance routes through code");
+    assert.match(system, /Inside a `code` program use `await tools\.computer\(\.\.\.\)`/, "computer guidance routes through code");
+    assert.match(system, /call loaded tools inside a `code` program as `await tools\.<name>\(args\)`/, "on-demand note routes through code");
+    assert.doesNotMatch(system, /^Use read for file contents/m, "no direct-tool file guidance in code-only mode");
 
     // A control tool named by the model still runs directly: only operational tools are routed.
     const steps = endings.find((row) => row.name === "update_steps");
@@ -383,6 +391,9 @@ test("code_only never declares an inner tool beyond the sandbox limit", () => {
     agent.setGate(async () => "allow");
     const names = (agent as unknown as { codeInnerToolNames(): string[] }).codeInnerToolNames();
     assert.equal(names.length, 64, "the inner set is trimmed to the sandbox limit");
+    for (const essential of ["read", "grep", "find", "write", "edit", "bash"]) {
+      assert.ok(names.includes(essential), `${essential} stays inside the sandbox even with 80 extra tools`);
+    }
     const sdk = (agent as unknown as { codeSdkSection(): string }).codeSdkSection();
     const declared = [...sdk.matchAll(/^### tools\.([A-Za-z0-9_.-]+)/gm)].map((match) => match[1]);
     assert.equal(declared.length, 64, "the SDK declares exactly the trimmed set");
@@ -432,4 +443,46 @@ test("toolsSdkText compacts each tool section and adds the code-only routing not
   assert.match(codeOnly, /only `code` and the interactive|declared directly/i, "code_only explains the routing");
   assert.ok(codeOnly.indexOf("only `code`") < codeOnly.indexOf("### tools.read"), "the routing note comes before the declarations");
   assert.equal(toolsSdkText(defs).includes("offered directly"), false, "standard mode has no code-only note");
+});
+
+test("code_only wording routes assistant, memory, tool_search and on-demand notes through code", async () => {
+  const home = tmp("nexon-surface-wording-home-");
+  const cwd = tmp("nexon-surface-wording-cwd-");
+  try {
+    trustFolder(cwd, home);
+    saveSettings({ tool_surface: "code_only" }, home);
+    const provider = new ScriptProvider([reply("done")]);
+    const agent = new Agent({
+      sessionDir: path.join(home, "session"),
+      task: "hi",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      sessionKind: "assistant",
+      memoryScope: "global",
+    });
+    agent.setGate(async () => "allow");
+    await agent.run();
+    const system = systemText(provider.messagesSeen[0] ?? []);
+    assert.match(system, /await tools\.fetch\(\.\.\.\)/, "assistant web guidance routes fetch through code");
+    assert.match(system, /await tools\.websearch\(\.\.\.\)/, "assistant web guidance routes websearch through code");
+    assert.match(system, /await tools\.memory\(\.\.\.\)/, "assistant memory guidance routes through code");
+    assert.match(system, /await tools\.schedule\(\.\.\.\)/, "assistant schedule guidance routes through code");
+    assert.doesNotMatch(system, /available directly on the first request/, "no direct-first-request promise in code-only mode");
+
+    const searchCodeOnly = (TOOL_SEARCH_TOOL({ codeOnly: true }) as { function: { description: string } }).function.description;
+    assert.match(searchCodeOnly, /tools\.<name>/, "tool_search says loaded tools are callable inside code");
+    const searchStandard = (TOOL_SEARCH_TOOL() as { function: { description: string } }).function.description;
+    assert.doesNotMatch(searchStandard, /tools\.<name>/, "standard tool_search keeps direct wording");
+    assert.match(onDemandToolNote(true), /await tools\.<name>\(args\)/);
+    assert.doesNotMatch(onDemandToolNote(false), /tools\.<name>/);
+
+    const memoryBlock = memoryContextText(path.join(home, "session", "transcript.json"), { home, cwd }, true);
+    assert.match(memoryBlock, /await tools\.memory\(\.\.\.\)/, "memory block routes through code in code-only mode");
+    const standardMemory = memoryContextText(path.join(home, "session", "transcript.json"), { home, cwd }, false);
+    assert.doesNotMatch(standardMemory, /tools\.memory/, "standard memory block keeps the direct memory tool wording");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });

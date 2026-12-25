@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, onDemandToolNote, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
 import { toolsSdkText } from "./code-sdk.js";
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText, invalidateGitEnvironmentCache } from "./environment.js";
@@ -1797,7 +1797,9 @@ export class Agent {
       // It stays offered even when loading is off: the prompt written at construction may tell the
       // model to call it, and a call then simply answers that the tool is already available. A
       // sub-agent's explicit list never gets it, since loading does not apply to that list.
-      ...(allowed !== null || off.has(TOOL_SEARCH_NAME) ? [] : [TOOL_SEARCH_TOOL()]),
+      ...(allowed !== null || off.has(TOOL_SEARCH_NAME) ? [] : [TOOL_SEARCH_TOOL({
+        codeOnly: this.codeOnlyRequested() && !off.has(CODE_TOOL_NAME) && !denied.has(CODE_TOOL_NAME.toLowerCase()),
+      })]),
       ...(this.team?.definitions ?? []),
       ...(reviewOnDemand
         ? this.extraTools.filter((definition) => toolDefinitionName(definition) !== REVIEW_TOOL_NAME)
@@ -2356,7 +2358,7 @@ export class Agent {
           // A prompt written before on-demand loading existed lists tools this request no longer
           // carries. Say how they come back once, so a resumed conversation is not a silent change.
           if (this.loadingOn() && !refreshed.includes(TOOL_SEARCH_NAME)) {
-            refreshed = `${refreshed}\n\n${ON_DEMAND_TOOL_NOTE}`;
+            refreshed = `${refreshed}\n\n${onDemandToolNote(this.codeOnlySurface())}`;
           }
           if (refreshed !== first.content) {
             this.transcript.replaceAll([{ ...first, content: refreshed }, ...this.transcript.get().slice(1)]);
@@ -3536,7 +3538,14 @@ export class Agent {
         const name = toolDefinitionName(definition);
         if (name !== null && name !== CODE_TOOL_NAME && !this.codeOnlyTopLevelTool(name)) names.add(name);
       }
-      return [...names].sort().slice(0, CODE_INNER_TOOL_LIMIT);
+      // Keep the frequently used tools first so a large MCP/plugin tool set cannot push
+      // read/write/bash/fetch/websearch/memory past the sandbox limit and out of `tools.<name>`.
+      const preferred = ["read", "grep", "find", "write", "edit", "bash", "computer", "fetch", "websearch", "memory"];
+      const rank = (name: string): number => {
+        const at = preferred.indexOf(name);
+        return at === -1 ? preferred.length : at;
+      };
+      return [...names].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).slice(0, CODE_INNER_TOOL_LIMIT);
     }
     names.add("bash");
     names.add("computer");
@@ -4505,7 +4514,7 @@ export class Agent {
       home: this.home,
       cwd: this.cfg.workdir,
       ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
-    });
+    }, this.codeOnlySurface());
   }
 
   /**
@@ -6468,6 +6477,7 @@ export class Agent {
     if (!items[0] || items[0].role !== "system" || typeof items[0].content !== "string") return;
     const key = JSON.stringify([
       this.promptToolNames(), this.promptOnDemandNames(), this.loadingOn(), this.hasLazyMcpTools(),
+      this.codeOnlySurface(),
       this.reviewOffered(), this.memoryTrusted(), this.teamKey(),
       // The SDK block changes when tool_search or a program's search loads a tool inside `code`.
       this.codeInnerToolNames().sort(),
@@ -6542,6 +6552,7 @@ export class Agent {
         this.promptToolNames(),
         this.promptOnDemandNames(),
         this.hasLazyMcpTools(),
+        this.codeOnlySurface(),
       ) + (sdk ? `\n\n${sdk}` : "") + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
         + this.teamPromptBlock() + (this.sideBranch ? `\n\n${SIDE_QUESTION_NOTE}` : ""), bindings),
     };

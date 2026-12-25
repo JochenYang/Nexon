@@ -993,7 +993,9 @@ conversation with extended code tools available, only `code` and the interactive
 (`ask`, `present_plan`, `update_steps`, `render_widget`, `goal`, `agent`, `send_message`, `task`,
 `skill_search`, `plugin`, `tool_search`, `review`, team and coordinator tools) are declared at top
 level, and every operational tool is called inside a program as `tools.<name>`. A direct call to
-a hidden operational tool is refused with that instruction. The SDK lists the callable inner set,
+a hidden operational tool is refused with that instruction. The main tool guidance itself states
+the code-only routing (so the model does not try direct `fetch`/`websearch` calls and waste a
+round), in addition to the note at the top of the SDK section. The SDK lists the callable inner set,
 adds a routing note, refreshes after `tool_search` loads a tool, and keeps each tool compact (one
 line description and one signature). Sub-agents, side questions and sessions with extended code
 tools off keep the standard surface.
