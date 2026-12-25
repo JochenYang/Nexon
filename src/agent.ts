@@ -38,7 +38,7 @@ import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, loadEffectiveSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
-import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
+import { resolveSubagent, listSubagents, userSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { planToolLoadRequest, rankTools, toolNamespace, type DeferredTool } from "./tool-search.js";
@@ -91,7 +91,9 @@ import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import { isReadOnlyToolCall } from "./policy.js";
 import {
-  isReadOnlyShellCommand, bashTouchesGitRefs, TOOL_RESULT_FOLD_STEP_TOKENS, foldOldToolResults,
+  isReadOnlyShellCommand, bashTouchesGitRefs,
+  TOOL_RESULT_FOLD_STEP_TOKENS, foldOldToolResults,
+  applyToolResultFold, decideToolResultFold, planToolResultFold, toolResultFoldDue,
   textTokens, headTokens, tailTokens, outputFileName, fingerprintRequest, classifyRequestPrefix, shortHash,
   type RequestFingerprint,
 } from "./agent-context-utils.js";
@@ -108,7 +110,7 @@ import { approvedPlanContextText, readPlanSnapshot } from "./plan-snapshot.js";
 import type { MemoryScope, } from "./memory.js";
 import { MemoryStore, redactSecrets } from "./memory.js";
 import { MemoryLedgerStore } from "./memory-ledger.js";
-import { artifactReceiptText, artifactFailureText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
+import { artifactDir, artifactReceiptText, artifactFailureText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
 import {
   appendTraceLine,
   newSubagentId,
@@ -1102,7 +1104,11 @@ export class Agent {
   private currentTodos: TodoItem[] = [];
   /** Top-level tool calls since the model last updated a still-open checklist. */
   private toolCallsSinceStepUpdate = 0;
-  /** Transcript token estimate at the last step-wise old tool-result fold (0 = never folded yet). */
+  /**
+   * The transcript's local estimate after the last due step-fold pass (0 = none yet). Only an
+   * unknown context window measures growth from it; a known window places passes by how full the
+   * context is.
+   */
   private lastToolFoldTokens = 0;
   /** The session's permission mode, asked at turn time; defaults to a mode that is not plan. */
   private readonly permissionMode: () => string;
@@ -2488,7 +2494,7 @@ export class Agent {
     const settings = loadSettings(this.home);
     addProfile(settings.worker_provider);
     addProfile(process.env.NEXON_WORKER_PROVIDER);
-    for (const row of installedSubagents(this.home)) addProfile(row.provider);
+    for (const row of userSubagents(this.home)) addProfile(row.provider);
     for (const row of Object.values(installedSubagentOverrides(this.home))) addProfile(row.provider);
     let profiles: ReturnType<typeof listProviders> = [];
     try {
@@ -3339,6 +3345,9 @@ export class Agent {
           execute: () => runBuiltinTool(tc.name, executionArgs, signal, {
             workdir: this.cfg.workdir,
             extraDirs: this.extraDirs,
+            // The session's saved tool outputs are readable by `read`/`grep` only: a folded or
+            // oversized result names its file there, and the model reads it back in pieces.
+            readonlyDirs: [artifactDir(this.sessionDir)],
             nativeSearch: this.nativeSearchEnabled,
             wide: this.subcallScope.getStore() !== undefined,
             websearch: this.searchOptions(),
@@ -6055,7 +6064,7 @@ export class Agent {
         ? shortenStructured(value, Math.min(400, limit))
         : truncateMiddle(value, Math.min(400, limit)).text);
       return {
-        text: `${artifactReceiptText(receipt, path.basename(this.sessionDir), legacyPath)}\n[nexon] bounded preview: ${preview}`,
+        text: `${artifactReceiptText(receipt, legacyPath)}\n[nexon] bounded preview: ${preview}`,
         artifact: receipt,
       };
     } catch (err) {
@@ -6791,27 +6800,39 @@ export class Agent {
         // Refresh the trailing context after the tools of the previous round: its git status
         // describes the working tree as it is now, not as it was when the turn began. Stable
         // sections become durable snapshots only when their text changed.
-        // Step-wise old tool-result folding: only once transcript size has grown by another step
-        // since the previous fold, fold oversized tool results outside the recent tail into artifact
-        // pointers. Running on a step keeps the request prefix byte-stable between folds.
-        if (loadSettings(this.home).tool_result_fold !== false && this.meta.turn > 0) {
+        // Step-wise old tool-result folding. A pass rewrites old messages, and a provider's prefix
+        // cache ends at the first message that changed: the request after a pass is billed whole
+        // again. So a pass runs only where that pays for itself — near the window, and only when it
+        // takes out enough — never merely because the conversation grew (`toolResultFoldDue`).
+        if (loadSettings(this.home).tool_result_fold !== false) {
           const estimated = this.transcript.estimateTokens();
-          if (this.lastToolFoldTokens === 0) this.lastToolFoldTokens = estimated;
-          else if (estimated - this.lastToolFoldTokens >= TOOL_RESULT_FOLD_STEP_TOKENS) {
-            const folded = foldOldToolResults(this.transcript.get(), {
-              keepRecentItems: 24,
-              minChars: 6000,
-              sessionDir: this.sessionDir,
+          const compactThreshold = this.compactThreshold();
+          const contextTokens = this.contextTokens();
+          const due = toolResultFoldDue({ contextTokens, compactThreshold, estimatedTokens: estimated, anchorTokens: this.lastToolFoldTokens });
+          if (due) {
+            // Planning only reads: nothing is written unless the pass is worth a cache rebuild.
+            const plan = planToolResultFold(this.transcript.get(), { keepRecentItems: 24, minChars: 6000 });
+            const decision = decideToolResultFold({
+              contextTokens, compactThreshold, estimatedTokens: estimated, anchorTokens: this.lastToolFoldTokens, savableTokens: plan.savedTokens,
             });
-            if (folded.changed) {
-              this.transcript.replaceAll(folded.items);
-              this.transcript.save();
-              this.observe("context_edit", { tokens: this.contextTokens(), source: "tool_result_fold" });
-              this.invalidateContextUsageAnchor();
+            if (decision.fold) {
+              const folded = applyToolResultFold(this.transcript.get(), plan, { sessionDir: this.sessionDir });
+              if (folded.changed) {
+                this.transcript.replaceAll(folded.items);
+                this.transcript.save();
+                this.observe("context_edit", {
+                  tokens: this.contextTokens(),
+                  source: "tool_result_fold",
+                  foldedCount: folded.foldedCount,
+                });
+                this.invalidateContextUsageAnchor();
+              }
             }
-            // Anchor on the post-fold estimate so the next fold triggers after another ~32k tokens
-            // of net growth from the compacted size, rather than accumulating the folded savings.
-            this.lastToolFoldTokens = folded.changed ? this.transcript.estimateTokens() : estimated;
+            // Measured from here whether or not this pass folded: an unknown window waits for
+            // another full step of growth, and a known one is past its watermark either way.
+            this.lastToolFoldTokens = this.transcript.estimateTokens();
+          } else if (this.lastToolFoldTokens === 0) {
+            this.lastToolFoldTokens = estimated;
           }
         }
         // Keep the git branch / dirty tree fresh after the model just edited files or ran a

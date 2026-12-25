@@ -1,7 +1,6 @@
-import path from "node:path";
 import crypto from "node:crypto";
 import { inspectCommand } from "./policy.js";
-import { artifactReceiptText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
+import { MAX_ARTIFACT_BYTES, artifactReceiptText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
 import type { ChatMessage, RequestPrefix } from "./types.js";
 
 /**
@@ -56,32 +55,129 @@ export function bashTouchesGitRefs(command: string): boolean {
   return /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|checkout|switch|branch|reset|rebase|merge|cherry-pick|revert|tag|add|stage|restore|stash|fetch|pull|push|worktree|update-ref|gc|prune)\b/.test(command);
 }
 
-/** Step size (approximate tokens) between two step-wise tool-result folding passes. */
-export const TOOL_RESULT_FOLD_STEP_TOKENS = 32_000;
-
-const FOLDED_TOOL_MARKER = "[nexon:folded-tool]";
+/**
+ * Step size (approximate tokens) between two step-wise tool-result folding passes while the model's
+ * context window is unknown. With a window the passes are placed by how full the context is
+ * instead (`toolResultFoldDue`); this step only keeps an unknown window in check.
+ */
+export const TOOL_RESULT_FOLD_STEP_TOKENS = 64_000;
 
 /**
- * Pure step-wise fold of oversized OLD tool results, keeping recent items and tool_call pairings intact.
- * Writes each folded result to an artifact file first so nothing is lost, then replaces the message
- * body with a bounded head/tail preview plus the artifact path (and original tool_call_id).
- * Already-folded messages carry a marker and are skipped so repeated calls are idempotent.
+ * Where the step fold starts with a known window: this share of the compaction threshold, so 72%
+ * of the window at the default 90%. A pass rewrites old messages, and a provider's prefix cache
+ * ends at the first message that changed, so the request after a pass is billed whole again. That
+ * price is worth paying only to keep a nearly full conversation away from a summarizing
+ * compaction; lower down, nothing is rewritten and the cache keeps hitting.
  */
-export function foldOldToolResults(
+export const TOOL_RESULT_FOLD_START_RATIO = 0.8;
+
+/**
+ * The least a pass may take out of the conversation, in the meter's tokens. A smaller saving is
+ * charged once as a whole-context cache miss and earned back a few hundred tokens per request.
+ */
+export const TOOL_RESULT_FOLD_MIN_SAVED_TOKENS = 16_000;
+
+/**
+ * With a known window the minimum grows with the conversation: this share of the compaction
+ * threshold, since the cache rebuild a pass costs grows with it too.
+ */
+export const TOOL_RESULT_FOLD_MIN_SAVED_RATIO = 0.1;
+
+/** Whether a step fold pass is due before the next call. */
+export function toolResultFoldDue(input: {
+  /** The context as the meter shows it. */
+  contextTokens: number;
+  /** Where summarizing compaction starts; 0 when the window is unknown. */
+  compactThreshold: number;
+  /** The transcript's local estimate at this pass. */
+  estimatedTokens: number;
+  /** The local estimate after the last due pass; 0 before the first. */
+  anchorTokens: number;
+}): boolean {
+  if (input.compactThreshold > 0) return input.contextTokens >= Math.floor(input.compactThreshold * TOOL_RESULT_FOLD_START_RATIO);
+  return input.anchorTokens > 0 && input.estimatedTokens - input.anchorTokens >= TOOL_RESULT_FOLD_STEP_TOKENS;
+}
+
+/**
+ * Whether a due pass is worth what it costs: one whole-context cache miss. The saving a plan
+ * promises is in the transcript's local estimate and is read in the meter's units here.
+ */
+export function decideToolResultFold(input: {
+  contextTokens: number;
+  compactThreshold: number;
+  estimatedTokens: number;
+  anchorTokens: number;
+  /** What the planned pass takes out, in the transcript's local estimate. */
+  savableTokens: number;
+}): { fold: boolean; due: boolean; savedTokens: number; minSavedTokens: number } {
+  const due = toolResultFoldDue(input);
+  const scale = input.contextTokens > 0 && input.estimatedTokens > 0 ? input.contextTokens / input.estimatedTokens : 1;
+  const savedTokens = input.savableTokens * scale;
+  const minSavedTokens = input.compactThreshold > 0
+    ? Math.max(TOOL_RESULT_FOLD_MIN_SAVED_TOKENS, Math.round(input.compactThreshold * TOOL_RESULT_FOLD_MIN_SAVED_RATIO))
+    : TOOL_RESULT_FOLD_MIN_SAVED_TOKENS;
+  return { fold: due && savedTokens >= minSavedTokens, due, savedTokens, minSavedTokens };
+}
+
+const FOLDED_TOOL_MARKER = "[nexon:folded-tool]";
+/** An upper bound for what one folded message keeps: its receipt, a head and a tail. */
+const FOLDED_RECEIPT_CHARS = 1600;
+const FOLDED_RECEIPT_TOKENS = 500;
+
+/** What one pass of the step fold would rewrite, found without touching the disk. */
+export interface ToolResultFoldPlan {
+  /** Indexes of the tool messages the pass would fold, in order. */
+  indexes: number[];
+  /** The characters the pass takes out of the transcript. */
+  savedChars: number;
+  /** The same saving in the transcript's own token estimate. */
+  savedTokens: number;
+}
+
+/**
+ * List the oversized OLD tool results a pass would fold: outside the recent tail, over the line and
+ * not folded before. Only lengths are read, so a pass can be judged before anything is written. A
+ * result too large for an artifact is left out: the pass could not store it, so it promises nothing.
+ */
+export function planToolResultFold(
   items: readonly ChatMessage[],
-  opts: { keepRecentItems: number; minChars: number; sessionDir: string },
-): { changed: boolean; items: ChatMessage[]; foldedCount: number; savedChars: number } {
+  opts: { keepRecentItems: number; minChars: number },
+): ToolResultFoldPlan {
   const keepRecent = Math.max(1, Math.floor(opts.keepRecentItems));
   const minChars = Math.max(500, Math.floor(opts.minChars));
   const cutoff = Math.max(0, items.length - keepRecent);
+  const indexes: number[] = [];
+  let savedChars = 0;
+  let savedTokens = 0;
+  items.forEach((msg, index) => {
+    if (index >= cutoff || msg.role !== "tool" || typeof msg.content !== "string") return;
+    if (msg.content.includes(FOLDED_TOOL_MARKER)) return;
+    if (msg.content.length < minChars || msg.content.length > MAX_ARTIFACT_BYTES) return;
+    indexes.push(index);
+    savedChars += Math.max(0, msg.content.length - FOLDED_RECEIPT_CHARS);
+    savedTokens += Math.max(0, textTokens(msg.content) - FOLDED_RECEIPT_TOKENS);
+  });
+  return { indexes, savedChars, savedTokens };
+}
+
+/**
+ * Run a planned pass: each listed result is written to an artifact file first so nothing is lost,
+ * then its body is replaced by a bounded head/tail preview plus the receipt that says how to read
+ * the file back. A result whose write fails stays whole.
+ */
+export function applyToolResultFold(
+  items: readonly ChatMessage[],
+  plan: ToolResultFoldPlan,
+  opts: { sessionDir: string },
+): { changed: boolean; items: ChatMessage[]; foldedCount: number; savedChars: number } {
+  const wanted = new Set(plan.indexes);
   let changed = false;
   let foldedCount = 0;
   let savedChars = 0;
   const next = items.map((msg, index) => {
-    if (index >= cutoff || msg.role !== "tool" || typeof msg.content !== "string") return msg;
+    if (!wanted.has(index) || msg.role !== "tool" || typeof msg.content !== "string") return msg;
+    // The plan may have been made against an older transcript: a folded message is never folded twice.
     if (msg.content.includes(FOLDED_TOOL_MARKER)) return msg;
-    if (msg.content.length < minChars) return msg;
-    // Refuse to fold if it is already an artifact receipt (already small or bounded by cutToolOutput).
     let receipt: ArtifactReceipt | undefined;
     try {
       receipt = writeArtifact(opts.sessionDir, msg.content);
@@ -89,18 +185,29 @@ export function foldOldToolResults(
       return msg; // Could not persist full output: never drop information.
     }
     if (!receipt) return msg;
-    const sessionId = path.basename(path.resolve(opts.sessionDir));
     const head = msg.content.slice(0, 240);
     const tail = msg.content.slice(-240);
     const replacement = `${FOLDED_TOOL_MARKER} older tool output folded (${msg.content.length} chars; full text saved so you do not need to re-run the command unless the artifact is unreadable):`
-      + `\n${artifactReceiptText(receipt, sessionId, receipt.path)}`
+      + `\n${artifactReceiptText(receipt, receipt.path)}`
       + `\n--- head ---\n${head}\n--- tail ---\n${tail}`;
     changed = true;
     foldedCount += 1;
-    savedChars += msg.content.length - replacement.length;
+    savedChars += Math.max(0, msg.content.length - replacement.length);
     return { ...msg, content: replacement };
   });
   return { changed, items: changed ? next : [...items], foldedCount, savedChars };
+}
+
+/**
+ * Pure step-wise fold of oversized OLD tool results, keeping recent items and tool_call pairings
+ * intact: the plan and the pass in one call, for a caller that has already decided to fold.
+ * Already-folded messages carry a marker and are skipped so repeated calls are idempotent.
+ */
+export function foldOldToolResults(
+  items: readonly ChatMessage[],
+  opts: { keepRecentItems: number; minChars: number; sessionDir: string },
+): { changed: boolean; items: ChatMessage[]; foldedCount: number; savedChars: number } {
+  return applyToolResultFold(items, planToolResultFold(items, opts), { sessionDir: opts.sessionDir });
 }
 
 /**

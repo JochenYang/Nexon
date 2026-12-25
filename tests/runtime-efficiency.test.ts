@@ -301,6 +301,270 @@ test("B1: foldOldToolResults folds only old large tool outputs, keeps recent one
   }
 });
 
+test("B1: a step fold is reported as the harness's own fold, apart from the model trimming its context", async () => {
+  const home = tmp("nexon-fold-report-");
+  // The working folder sits outside NEXON_HOME: a folder inside it is refused as unsafe to run in.
+  const work = tmp("nexon-fold-work-");
+  try {
+    const store = new SessionStore(home);
+    const created = store.create(work, work, { title: "fold report" });
+    const { TOOL_RESULT_FOLD_STEP_TOKENS } = await import("../src/agent-context-utils.js") as { TOOL_RESULT_FOLD_STEP_TOKENS: number };
+    assert.equal(TOOL_RESULT_FOLD_STEP_TOKENS, 64_000, "the fold step is 64k tokens: fewer, larger folds");
+
+    // The first turn grows the conversation past one fold step with oversized tool outputs; the
+    // second turn's first loop pass folds them.
+    let calls = 0;
+    let controller!: SessionController;
+    const provider: Provider = {
+      async chat(messages: ChatMessage[]): Promise<ModelReply> {
+        if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
+        calls += 1;
+        if (calls === 1) {
+          // The first loop pass skips the fold check and the second establishes its baseline, so
+          // this call only keeps the turn going; the growth below then counts against that baseline.
+          return {
+            content: "starting",
+            toolCalls: [{ id: "steps_1", name: "update_steps", arguments: { steps: [{ title: "grow", status: "in_progress" }] } }],
+            usage,
+          };
+        }
+        if (calls === 2) {
+          const agent = controller.agent;
+          // 50 oversized outputs clear one 64k step above the baseline (the system prompt alone is
+          // worth roughly ten thousand tokens); the fold runs on the next loop pass of this turn.
+          for (let i = 0; i < 50; i += 1) {
+            agent.transcript.append({
+              role: "assistant", content: "",
+              tool_calls: [{ id: `fold_${i}`, name: "bash", arguments: { command: `echo ${i}`, description: "x" } }],
+            });
+            agent.transcript.append({ role: "tool", tool_call_id: `fold_${i}`, content: "x".repeat(9000) });
+          }
+          // A control tool keeps the turn going without asking for an approval.
+          return {
+            content: "grown",
+            toolCalls: [{ id: "steps_2", name: "update_steps", arguments: { steps: [{ title: "grow", status: "done" }] } }],
+            usage: { ...usage, promptTokens: agent.transcript.estimateTokens() * 3 },
+          };
+        }
+        return { content: "done", toolCalls: [], usage: { ...usage, promptTokens: controller.agent.transcript.estimateTokens() * 3 } };
+      },
+    };
+    controller = new SessionController({ id: created.id, cwd: work, store, provider, configOverride: { workdir: work, stallThreshold: 0 } });
+    controller.trust();
+    const idle = () => new Promise<void>((resolve) => {
+      const off = controller.subscribe((event) => { if (event.type === "turn_end") { off(); resolve(); } });
+    });
+    try {
+      assert.equal(controller.send("grow and fold").result, "sent");
+      await idle();
+    } finally {
+      controller.close();
+    }
+
+    const journal = path.join(store.dir(created.id), "log", "journal.jsonl");
+    const events = fs.readFileSync(journal, "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as { type?: string; source?: string; foldedCount?: number; tokens?: number })
+      .filter((event) => event.type === "context_edit");
+    const fold = events.find((event) => event.source === "tool_result_fold");
+    assert.ok(fold, `the fold reaches the journal with its source: ${JSON.stringify(events)}`);
+    assert.ok((fold.foldedCount ?? 0) >= 10, `it says how many outputs it folded: ${fold.foldedCount}`);
+    assert.ok((fold.tokens ?? 0) > 0, "it reports the calibrated size");
+
+    // The page words the two apart: a step fold is not the model trimming its own context.
+    const { reduceEvent } = await import("../desktop/renderer/src/lib/thread-items.js") as { reduceEvent: (items: unknown[], ev: unknown, live?: boolean) => Array<{ note?: string; count?: number }> };
+    const foldedRow = reduceEvent([], { type: "context_edit", tokens: 5, source: "tool_result_fold", foldedCount: 3 })[0]!;
+    assert.equal(foldedRow.note, "context-folded");
+    assert.equal(foldedRow.count, 3);
+    const modelRow = reduceEvent([], { type: "context_edit", tokens: 5 })[0]!;
+    assert.equal(modelRow.note, "context-edited");
+    assert.equal(modelRow.count, undefined);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+interface FoldDecisionApi {
+  TOOL_RESULT_FOLD_START_RATIO: number;
+  TOOL_RESULT_FOLD_MIN_SAVED_RATIO: number;
+  TOOL_RESULT_FOLD_MIN_SAVED_TOKENS: number;
+  TOOL_RESULT_FOLD_STEP_TOKENS: number;
+  toolResultFoldDue(input: { contextTokens: number; compactThreshold: number; estimatedTokens: number; anchorTokens: number }): boolean;
+  decideToolResultFold(input: { contextTokens: number; compactThreshold: number; estimatedTokens: number; anchorTokens: number; savableTokens: number }): { fold: boolean; due: boolean; savedTokens: number; minSavedTokens: number };
+}
+
+async function foldDecisionApi(): Promise<FoldDecisionApi> {
+  return await import("../src/agent-context-utils.js") as unknown as FoldDecisionApi;
+}
+
+test("F1: a big window at a low watermark is never folded, however much a pass could save", async () => {
+  const api = await foldDecisionApi();
+  assert.equal(api.TOOL_RESULT_FOLD_START_RATIO, 0.8, "the fold starts at 80% of the compaction threshold");
+  assert.equal(api.TOOL_RESULT_FOLD_MIN_SAVED_RATIO, 0.1, "a pass must save a tenth of the compaction threshold");
+  const compactThreshold = 900_000; // a million-token window at the default 90%
+  const at = (contextTokens: number, savableTokens: number) => ({
+    due: api.toolResultFoldDue({ contextTokens, compactThreshold, estimatedTokens: Math.round(contextTokens / 3), anchorTokens: 10_000 }),
+    ...api.decideToolResultFold({ contextTokens, compactThreshold, estimatedTokens: Math.round(contextTokens / 3), anchorTokens: 10_000, savableTokens }),
+  });
+  const low = at(400_000, 200_000);
+  assert.equal(low.due, false, "400k of a million is not near the limit");
+  assert.equal(low.fold, false, "so 600k of savings do not tempt a pass: it would cost a full cache rebuild");
+});
+
+test("F1: at the watermark a pass folds only when it saves enough to pay for one cache rebuild", async () => {
+  const api = await foldDecisionApi();
+  const compactThreshold = 900_000;
+  const decide = (contextTokens: number, savableTokens: number) =>
+    api.decideToolResultFold({ contextTokens, compactThreshold, estimatedTokens: Math.round(contextTokens / 3), anchorTokens: 10_000, savableTokens });
+  // Due at exactly 80% of the threshold, not one token below.
+  assert.equal(api.toolResultFoldDue({ contextTokens: 719_999, compactThreshold, estimatedTokens: 240_000, anchorTokens: 0 }), false);
+  assert.equal(api.toolResultFoldDue({ contextTokens: 720_000, compactThreshold, estimatedTokens: 240_000, anchorTokens: 0 }), true);
+  // The saving is read in the meter's units: at a 3x calibration 30k local tokens are 90k, the minimum here.
+  const thin = decide(720_000, 29_000);
+  assert.equal(thin.due, true);
+  assert.equal(thin.savedTokens, 87_000);
+  assert.equal(thin.minSavedTokens, 90_000);
+  assert.equal(thin.fold, false, "a pass that saves too little is skipped: the next request would re-bill the whole context");
+  assert.equal(decide(720_000, 30_000).fold, true);
+  // A small window scales down: 10% of a 180k threshold (a 200k window) is 18k, read at a 2.4x calibration.
+  const smallWindow = (savableTokens: number) =>
+    api.decideToolResultFold({ contextTokens: 144_000, compactThreshold: 180_000, estimatedTokens: 60_000, anchorTokens: 0, savableTokens });
+  assert.equal(smallWindow(7_499).minSavedTokens, 18_000);
+  assert.equal(smallWindow(7_499).fold, false);
+  assert.equal(smallWindow(7_500).fold, true);
+  // Below a tenth of 160k the floor of 16k holds.
+  const floor = (savableTokens: number) =>
+    api.decideToolResultFold({ contextTokens: 100_000, compactThreshold: 100_000, estimatedTokens: 100_000, anchorTokens: 0, savableTokens });
+  assert.equal(floor(15_999).fold, false);
+  assert.equal(floor(16_000).fold, true);
+});
+
+test("F1: an unknown window keeps the growth step, with the same minimum saving", async () => {
+  const api = await foldDecisionApi();
+  const step = api.TOOL_RESULT_FOLD_STEP_TOKENS;
+  const due = (estimatedTokens: number, anchorTokens: number) =>
+    api.toolResultFoldDue({ contextTokens: 0, compactThreshold: 0, estimatedTokens, anchorTokens });
+  assert.equal(due(100_000, 0), false, "the first pass only sets the baseline");
+  assert.equal(due(100_000, 100_000 - step + 1), false);
+  assert.equal(due(100_000, 100_000 - step), true);
+  const decide = (savableTokens: number) =>
+    api.decideToolResultFold({ contextTokens: 0, compactThreshold: 0, estimatedTokens: 100_000, anchorTokens: 100_000 - step, savableTokens });
+  assert.equal(decide(api.TOOL_RESULT_FOLD_MIN_SAVED_TOKENS - 1).fold, false);
+  assert.equal(decide(api.TOOL_RESULT_FOLD_MIN_SAVED_TOKENS).fold, true);
+});
+
+/**
+ * One session whose provider weighs the context as a chosen number of tokens: the second call pads
+ * the transcript with oversized tool outputs, then outputs just under the fold line, then thirteen
+ * small rounds, so the big outputs sit outside the recent tail a fold keeps. The next loop pass
+ * then decides.
+ */
+async function paddedSession(options: { contextWindow: number; contextTokens: number; bigOutputs: number; bigChars: number; fillerOutputs?: number }): Promise<{
+  foldEvents: Array<{ foldedCount?: number }>;
+  /** Artifact files after the turn: one per folded output. */
+  artifacts: string[];
+  foldedMarkers: number;
+}> {
+  const home = tmp("nexon-fold-band-");
+  const work = tmp("nexon-fold-band-work-");
+  try {
+    const store = new SessionStore(home);
+    const created = store.create(work, work, { title: "fold band" });
+    let calls = 0;
+    let controller!: SessionController;
+    const provider: Provider = {
+      async chat(messages: ChatMessage[]): Promise<ModelReply> {
+        if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
+        calls += 1;
+        const agent = controller.agent;
+        if (calls === 1) {
+          return {
+            content: "starting",
+            toolCalls: [{ id: "steps_1", name: "update_steps", arguments: { steps: [{ title: "grow", status: "in_progress" }] } }],
+            usage,
+          };
+        }
+        if (calls === 2) {
+          // What the request weighed, as the loop measured it just before this call.
+          const before = agent.transcript.estimateTokens();
+          const round = (id: string, output: string): void => {
+            agent.transcript.append({
+              role: "assistant", content: "",
+              tool_calls: [{ id, name: "bash", arguments: { command: `echo ${id}`, description: "x" } }],
+            });
+            agent.transcript.append({ role: "tool", tool_call_id: id, content: output });
+          };
+          for (let i = 0; i < options.bigOutputs; i += 1) round(`big_${i}`, "x".repeat(options.bigChars));
+          // 5000 characters is under the fold line: it grows the context but is never a candidate.
+          for (let i = 0; i < (options.fillerOutputs ?? 0); i += 1) round(`fill_${i}`, "y".repeat(5000));
+          for (let j = 0; j < 13; j += 1) round(`small_${j}`, "ok");
+          return {
+            content: "grown",
+            toolCalls: [{ id: "steps_2", name: "update_steps", arguments: { steps: [{ title: "grow", status: "done" }] } }],
+            // The meter scales the local estimate by what the request really weighed.
+            usage: { ...usage, promptTokens: Math.round(options.contextTokens * before / agent.transcript.estimateTokens()) },
+          };
+        }
+        return { content: "done", toolCalls: [], usage: { ...usage, promptTokens: options.contextTokens } };
+      },
+    };
+    controller = new SessionController({
+      id: created.id, cwd: work, store, provider,
+      configOverride: { workdir: work, stallThreshold: 0, contextWindow: options.contextWindow },
+    });
+    controller.trust();
+    const idle = () => new Promise<void>((resolve) => {
+      const off = controller.subscribe((event) => { if (event.type === "turn_end") { off(); resolve(); } });
+    });
+    try {
+      assert.equal(controller.send("grow and decide").result, "sent");
+      await idle();
+    } finally {
+      controller.close();
+    }
+    const dir = store.dir(created.id);
+    const events = fs.readFileSync(path.join(dir, "log", "journal.jsonl"), "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as { type?: string; source?: string; foldedCount?: number })
+      .filter((event) => event.type === "context_edit" && event.source === "tool_result_fold");
+    const artifactsDir = path.join(dir, "artifacts");
+    const transcript = fs.readFileSync(path.join(dir, "transcript.json"), "utf8");
+    return {
+      foldEvents: events,
+      artifacts: fs.existsSync(artifactsDir) ? fs.readdirSync(artifactsDir).filter((name) => name.endsWith(".txt")) : [],
+      foldedMarkers: transcript.split("[nexon:folded-tool]").length - 1,
+    };
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+test("F1: at the watermark a pass that can save little is skipped, writes nothing and reports nothing", async () => {
+  // Twelve old 7000-character outputs are about 17k of a 220k-token conversation: under an eighth,
+  // the share at which a pass pays for the cache rebuild it costs. The growth step is passed many
+  // times over, so a step-triggered fold would have folded them.
+  const run = await paddedSession({ contextWindow: 1_000_000, contextTokens: 750_000, bigOutputs: 13, bigChars: 7000, fillerOutputs: 150 });
+  assert.equal(run.foldEvents.length, 0, `no fold event: ${JSON.stringify(run.foldEvents)}`);
+  assert.equal(run.artifacts.length, 0, "a skipped pass writes no artifact");
+  assert.equal(run.foldedMarkers, 0, "history is left byte-stable, so the provider cache still hits");
+});
+
+test("F1: at the watermark a pass that can save a lot folds once", async () => {
+  // Sixty 9000-character outputs are over 100k local tokens, several times the minimum.
+  const run = await paddedSession({ contextWindow: 1_000_000, contextTokens: 750_000, bigOutputs: 60, bigChars: 9000 });
+  assert.equal(run.foldEvents.length, 1, `one pass: ${JSON.stringify(run.foldEvents)}`);
+  assert.ok((run.foldEvents[0]?.foldedCount ?? 0) >= 40, `it folds every old oversized output: ${JSON.stringify(run.foldEvents)}`);
+  assert.equal(run.foldedMarkers, run.foldEvents[0]?.foldedCount, "each folded output left its marker in the transcript");
+  assert.equal(run.artifacts.length, run.foldEvents[0]?.foldedCount, "and its artifact file");
+});
+
+test("F1: the same long conversation is left alone while the window is far from full", async () => {
+  // The same sixty outputs at a quarter of the window: nothing to protect yet, so nothing is rewritten.
+  const run = await paddedSession({ contextWindow: 1_000_000, contextTokens: 250_000, bigOutputs: 60, bigChars: 9000 });
+  assert.equal(run.foldEvents.length, 0);
+  assert.equal(run.foldedMarkers, 0);
+});
+
 test("B1: tool_result_fold setting is accepted by schema and settingsFromStorage, default on", async () => {
   const { SETTINGS_KEYS } = await import("../src/settings-schema.js").then((m) => ({ SETTINGS_KEYS: Object.keys(m.SETTINGS_SCHEMA ?? m.SETTINGS ?? {}) })).catch(() => ({ SETTINGS_KEYS: [] as string[] }));
   const home = tmp("nexon-settings-fold-");

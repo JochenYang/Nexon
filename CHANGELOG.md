@@ -9,12 +9,22 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ### 中文
 
+#### Changed
+- 台阶折叠改为按缓存代价触发，不再「每涨约 6.4 万 token 就折一次」：模型上下文窗口已知时，只有上下文到达压缩线的 80%、且这一趟能省下至少 1.6 万 token 或压缩线的 10%（取较大者）才折叠；窗口未知时保留 6.4 万 token 的增长台阶作为兜底。原因：每折叠一次都会改写旧消息，供应商的前缀缓存从被改写的那条消息起失效，下一次请求整段按未命中计费。实测一个上下文窗口 100 万的长会话：3 次折叠只让每次请求少了约 3.8 万 token，却带来约 56 万 token 的缓存未命中，而上下文离压缩线还很远。规划阶段只读不写，收益不够时历史保持逐字节不变。
+
 #### Fixed
+- 折叠后保存的工具输出现在能真正读回：`read` 与 `grep` 接受本会话 `artifacts/` 目录下的绝对路径（只读根，`write` / `edit` 不能写入，`..`、`~`、指向目录外的链接一律拒绝）；回执直接给出可照抄的 `read(path=…, offset, limit)` 与 `grep(pattern, path=…)` 调用，不再写模型无法调用的 HTTP 路由，路径统一用 `/` 分隔，贴进 JSON 字符串不会被当成转义符。
+- 台阶折叠在会话里显示的提示改为「已折叠 N 条早期工具输出。」，不再与「模型精简了自己的上下文」共用同一句，一眼能分清是程序自动折叠还是模型自己改了上下文。
 - 修复「模型精简了自己的上下文。现在是 N 个令牌」一行与底部上下文面板口径不一致的问题：该行此前显示未校准的本地字符估算（中文内容下约为真实值的两倍），现在改用经真实模型调用校准的上下文大小，与面板百分比是同一口径；台阶折叠触发的同一行此前误把字符数当作令牌数，一并修正。
 
 ### English
 
+#### Changed
+- Step-wise folding now triggers by what it costs the cache instead of once per ~64k tokens of growth. With a known context window a pass runs only when the context has reached 80% of the compaction threshold and the pass would take out at least the larger of 16k tokens and 10% of the threshold; with an unknown window the 64k growth step remains as the backstop. Reason: every pass rewrites old messages, the provider's prefix cache ends at the first message that changed, and the next request is billed whole again. Measured on one long conversation with a million-token window: three passes removed about 38k tokens from each later request, cost about 558k tokens of cache misses, and the context was nowhere near its compaction line. Planning only reads, so a pass that is not worth it leaves history byte-identical.
+
 #### Fixed
+- A folded tool output can now be read back for real: `read` and `grep` accept an absolute path inside the session's own `artifacts/` folder (a read-only root that `write` and `edit` never gain; `..`, `~` and links leading outside are refused). The receipt gives calls the model can copy — `read(path=…, offset, limit)` and `grep(pattern, path=…)` — instead of an HTTP route it could not call, and the path uses `/` separators so pasting it into a JSON string starts no escape.
+- The conversation line for a step fold now reads "Folded N earlier tool outputs." instead of sharing "The model trimmed its own context", so an automatic fold is told apart from the model editing its own context at a glance.
 - Fixed the "The model trimmed its own context. Now N tokens" line disagreeing with the context meter: it showed the uncalibrated local character estimate (about twice the real size for Chinese text) and now reports the size calibrated by the last real model call, the same figure behind the meter's percentage; the same line emitted by step-wise tool-result folding passed a character count off as tokens and is corrected too.
 
 ## [2.2.0] - 2026-12-25

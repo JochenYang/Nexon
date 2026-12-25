@@ -5280,6 +5280,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
           : item.note === "auto-compacted"
             ? t("autoCompacted", { percent: item.window ? Math.round(((item.usage ?? 0) / item.window) * 100) : 0 })
             : item.note === "context-edited" ? `${t("contextEdited")} ${t("tokensNow", { count: item.tokens ?? 0 })}`
+              : item.note === "context-folded" ? `${t("contextFolded", { count: item.count ?? 0 })} ${t("tokensNow", { count: item.tokens ?? 0 })}`
               : item.note === "compact-failed" ? t("compactFailed", { error: item.text })
                 : item.note === "retracted" ? t("messageRetracted")
                   : item.note === "retract-failed" ? t("retractFailed", { error: item.text })

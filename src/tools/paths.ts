@@ -7,8 +7,10 @@
  * path (so a symlink, a directory junction, an alternate data stream or a
  * differently cased path cannot point outside). An 8.3 short name is not a
  * link and is expanded by the filesystem; it cannot leave the directory without
- * `..`, which is refused. Absolute paths and `~` are refused outright: the
- * model is told to use a path relative to the working directory.
+ * `..`, which is refused. An absolute path is accepted only inside an added
+ * directory or a read-only root (the session's saved tool outputs, which only
+ * the reading tools pass); `~` is refused outright and the model is told to
+ * use a path relative to the working directory.
  *
  * File enumeration for `grep` and `find` delegates to `git ls-files` when the
  * root is inside a work tree, which makes `.gitignore`, nested `.gitignore`
@@ -112,8 +114,17 @@ export function canonicalTargetOf(absolute: string): string {
   return canonicalizeTarget(path.resolve(absolute));
 }
 
-/** An absolute argument may only name a file inside one of the session's added directories. */
-function absoluteRootFor(raw: string, extraDirs: readonly string[]): { lexical: string; root: string; absolute: string; walkTarget: string } {
+/**
+ * An absolute argument may only name a file inside one of the session's added directories, or
+ * inside a read-only root (the session's own saved tool outputs, which `read` and `grep` may open
+ * but nothing may write). The same link walk applies to both: a junction inside the root that
+ * leads outside is refused.
+ */
+function absoluteRootFor(
+  raw: string,
+  extraDirs: readonly string[],
+  readonlyDirs: readonly string[] = [],
+): { lexical: string; root: string; absolute: string; walkTarget: string } {
   if (raw.includes("\0")) toolError("the path contains a NUL byte");
   if (raw.startsWith("~")) {
     toolError('paths starting with "~" are not allowed; use a path inside an added directory');
@@ -127,18 +138,35 @@ function absoluteRootFor(raw: string, extraDirs: readonly string[]): { lexical: 
   }
   const lexicalAbsolute = path.resolve(raw);
   const walkTarget = canonicalizeTarget(lexicalAbsolute);
-  for (const extra of extraDirs) {
-    if (typeof extra !== "string" || extra.trim() === "") continue;
-    const lexical = path.resolve(extra);
-    const root = canonical(lexical) ?? lexical;
+  const roots: Array<{ lexical: string; root: string }> = [];
+  for (const [list, readonly] of [[extraDirs, false], [readonlyDirs, true]] as const) {
+    for (const candidate of list) {
+      if (typeof candidate !== "string" || candidate.trim() === "") continue;
+      const lexical = path.resolve(candidate);
+      // A read-only root is a folder the harness made itself. A link in its place was put there
+      // afterwards and names somewhere else, so it is not a root at all.
+      if (readonly && isLink(lexical)) continue;
+      roots.push({ lexical, root: canonical(lexical) ?? lexical });
+    }
+  }
+  for (const { lexical, root } of roots) {
     // Match by the resolved target: a junction inside the added folder that leads outside fails.
     if (inside(root, walkTarget)) {
       return { lexical, root, absolute: lexicalAbsolute, walkTarget };
     }
   }
-  toolError(extraDirs.some((extra) => typeof extra === "string" && extra.trim() !== "")
-    ? "absolute paths are only allowed inside an added directory"
+  toolError(roots.length > 0
+    ? "absolute paths are only allowed inside an added directory or this session's saved tool outputs"
     : "absolute paths are not allowed; use a path relative to the working directory");
+}
+
+/** Whether the path itself is a symbolic link or a junction; false when nothing is there. */
+function isLink(absolute: string): boolean {
+  try {
+    return fs.lstatSync(absolute).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 /** The components of `absolute` below the root, keeping the lexical spelling where possible so links stay visible. */
@@ -159,9 +187,15 @@ function componentsBelow(lexical: string, root: string, absolute: string, target
 /**
  * Resolve one model-supplied path against the workdir (or an added directory, for an absolute
  * path). The lexical check runs before the disk is touched; the component walk then proves that
- * every existing link on the way stays inside that same root.
+ * every existing link on the way stays inside that same root. `readonlyDirs` are roots that only
+ * the reading tools accept: a caller that never passes them (write, edit, find) keeps refusing.
  */
-export function resolvePath(workdir: string, raw: unknown, extraDirs: readonly string[] = []): ResolvedPath {
+export function resolvePath(
+  workdir: string,
+  raw: unknown,
+  extraDirs: readonly string[] = [],
+  readonlyDirs: readonly string[] = [],
+): ResolvedPath {
   if (typeof workdir !== "string" || workdir.trim() === "") {
     toolError("the working directory is not configured");
   }
@@ -173,7 +207,7 @@ export function resolvePath(workdir: string, raw: unknown, extraDirs: readonly s
   let absolute: string;
   let walkTarget = "";
   if (isAbsolute) {
-    const chosen = absoluteRootFor(raw, extraDirs);
+    const chosen = absoluteRootFor(raw, extraDirs, readonlyDirs);
     lexicalRoot = chosen.lexical;
     root = chosen.root;
     // The returned path keeps the spelling the model gave, so a link stays visible to the

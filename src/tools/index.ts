@@ -456,6 +456,8 @@ export interface BuiltinToolOptions {
   workdir?: string;
   /** Extra writable directories: absolute paths inside them are accepted by the five file tools. */
   extraDirs?: string[];
+  /** Read-only roots that only `read` and `grep` accept: the session's saved tool outputs. */
+  readonlyDirs?: string[];
   /** Let grep and the non-Windows find walk use a native search engine when one is available. */
   nativeSearch?: boolean;
   /**
@@ -586,7 +588,7 @@ export async function runBuiltinTool(
     if (!options.workdir) return missingWorkdir(name);
     // A local file the model opened is working material, not an external source: the turn's
     // source list is for pages the reader can open and check, so read returns no sources.
-    return runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal, wide: options.wide === true });
+    return runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, readonlyDirs: options.readonlyDirs, signal, wide: options.wide === true });
   }
   if (name === "write") {
     if (!options.workdir) return missingWorkdir(name);
@@ -598,7 +600,7 @@ export async function runBuiltinTool(
   }
   if (name === "grep") {
     if (!options.workdir) return missingWorkdir(name);
-    return runGrep(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal, nativeSearch: options.nativeSearch === true });
+    return runGrep(args, { workdir: options.workdir, extraDirs: options.extraDirs, readonlyDirs: options.readonlyDirs, signal, nativeSearch: options.nativeSearch === true });
   }
   if (name === "find") {
     if (!options.workdir) return missingWorkdir(name);

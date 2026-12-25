@@ -45,7 +45,7 @@ export const READ_TOOL = {
       + "The first line names the file, the line range and the total line count. "
       + `Files over ${MAX_TEXT_BYTES / (1024 * 1024)} MB are refused; files that are not valid UTF-8 or contain NUL bytes are refused as binary; a directory is an error. `
       + `A png, jpeg, gif or webp image is returned as an image part (up to ${MAX_IMAGE_BYTES / (1024 * 1024)} MB; larger images are only described). `
-      + "Paths are relative to the working directory; absolute paths and paths containing .. are refused.",
+      + "Paths are relative to the working directory; an absolute path is accepted only inside an added directory or for a saved tool output (its receipt names the path), and paths containing .. are refused.",
     parameters: {
       type: "object",
       properties: {
@@ -66,6 +66,8 @@ export interface ReadOptions {
   workdir: string;
   /** Extra writable directories: absolute paths inside them are accepted too. */
   extraDirs?: string[];
+  /** Read-only roots (the session's saved tool outputs): absolute paths inside them are accepted. */
+  readonlyDirs?: string[];
   /** The turn's abort signal: stops reading and truncating a large file. */
   signal?: AbortSignal;
   /** A call from inside a `code` program: use the program's wide read budget instead of the page cap. */
@@ -209,7 +211,7 @@ export function runRead(rawArgs: unknown, options: ReadOptions): ReadOutcome {
     if (options.signal?.aborted) {
       return { ok: false, text: "[read] the turn was interrupted." };
     }
-    const resolved = resolvePath(options.workdir, args.path, options.extraDirs);
+    const resolved = resolvePath(options.workdir, args.path, options.extraDirs, options.readonlyDirs);
     let stat: fs.Stats;
     try {
       stat = fs.statSync(resolved.absolute);

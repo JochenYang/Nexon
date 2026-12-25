@@ -94,14 +94,21 @@ export function readArtifact(sessionDir: string, id: string, offset = 0, limit =
   };
 }
 
-/** The transcript receipt for an artifact. It names the fields and says how to continue reading. */
-export function artifactReceiptText(receipt: ArtifactReceipt, sessionId: string, legacyPath?: string): string {
-  const route = `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(receipt.id)}`;
+/**
+ * The transcript receipt for an artifact. It names the fields and says how to continue reading
+ * with the tools the model has: `read` and `grep` accept an absolute path inside this session's
+ * artifacts folder, so the examples can be copied as they are. The path is written with `/`
+ * separators on every platform, because the model pastes it into a JSON or JavaScript string,
+ * where a `\` starts an escape.
+ */
+export function artifactReceiptText(receipt: ArtifactReceipt, legacyPath?: string): string {
+  const file = receipt.path.split(path.sep).join("/");
   return [
     `[nexon] tool result too large; stored as artifact ${receipt.id}.`,
-    `artifact: id=${receipt.id} bytes=${receipt.bytes} digest=sha256:${receipt.digest} path=${receipt.path}`,
-    `continuation: first search the artifact (grep / bounded search), then read it in bounded pieces with offset and limit — 先有界检索、再有界读取，不要一次读完。 Do not read the whole artifact at once.`,
-    `read: GET ${route}?offset=0&limit=4000`,
+    `artifact: id=${receipt.id} bytes=${receipt.bytes} digest=sha256:${receipt.digest} path=${file}`,
+    `continuation: first search the artifact, then read it in bounded pieces — 先有界检索、再有界读取，不要一次读完。 Do not read the whole artifact at once.`,
+    `search: grep(pattern="<text to find>", path="${file}")`,
+    `read: read(path="${file}", offset=1, limit=400) — offset is the first line (1-based); a cut read ends with next_offset, continue from it`,
     ...(legacyPath ? [`full output: ${legacyPath}`] : []),
   ].join("\n");
 }

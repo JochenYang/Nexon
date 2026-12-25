@@ -235,7 +235,7 @@ export const GREP_TOOL = {
       + "Files are taken from git when possible, so .gitignore applies; otherwise a bounded walk is used and the result says so. "
       + "Regex matching runs in a worker: one match is stopped after 10 seconds and the whole search after 60 seconds; use literal: true or a simpler pattern if it times out. "
       + "Binary files, files over 2 MB and credential files are skipped, including links that resolve to one; links pointing outside are skipped too, and the counts are reported. "
-      + `Output is capped at ${MAX_GREP_OUTPUT_BYTES / 1024} KB. Paths are relative to the working directory; absolute paths and paths containing .. are refused.`,
+      + `Output is capped at ${MAX_GREP_OUTPUT_BYTES / 1024} KB. Paths are relative to the working directory; an absolute path is accepted only inside an added directory or for a saved tool output, and paths containing .. are refused.`,
     parameters: {
       type: "object",
       properties: {
@@ -263,6 +263,8 @@ export interface GrepOptions {
   workdir: string;
   /** Extra writable directories: absolute paths inside them are accepted too. */
   extraDirs?: string[];
+  /** Read-only roots (the session's saved tool outputs): absolute paths inside them are accepted. */
+  readonlyDirs?: string[];
   /** Use a native search engine when one is available; false keeps the built-in implementation. */
   nativeSearch?: boolean;
   /** Test seam: runs after the native engine returns and before matched files are read here. */
@@ -385,7 +387,7 @@ async function collectSearchFiles(
   bfsBinary: string | null,
 ): Promise<GrepSetupResult> {
   const signal = options.signal;
-  const root: ResolvedPath = resolvePath(options.workdir, args.path, options.extraDirs);
+  const root: ResolvedPath = resolvePath(options.workdir, args.path, options.extraDirs, options.readonlyDirs);
   const relToWorkdir = path.relative(path.resolve(options.workdir), root.absolute);
   const inWorkdir = relToWorkdir === "" || (!relToWorkdir.startsWith("..") && !path.isAbsolute(relToWorkdir));
   const boundary = inWorkdir ? options.workdir : root.absolute;

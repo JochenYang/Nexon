@@ -99,7 +99,7 @@ export type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion" | "hook-message" | "mode-notice"; tokens?: number; summary?: string; usage?: number; window?: number;
+  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "context-folded" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion" | "hook-message" | "mode-notice"; tokens?: number; summary?: string; usage?: number; window?: number;
       /** A media degradation note: its enumerated reason and where it came from. */
       reason?: string; source?: string;
       /** A hook display message: the hook event that produced it. */
@@ -654,8 +654,19 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         files: (ev.files as { path: string; added: number; deleted: number }[]) ?? [],
         ...(ev.label === "snapshot" ? { source: "snapshot" as const } : {}),
       }];
-    case "context_edit":
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "context-edited", tokens: Number(ev.tokens ?? 0) }];
+    case "context_edit": {
+      // An automatic step fold and the model trimming its own context share one event; the page
+      // must word them apart or the fold reads as something the model did.
+      const stepFold = ev.source === "tool_result_fold";
+      return [...items, {
+        id: nextId("n"),
+        kind: "note",
+        text: "",
+        note: stepFold ? "context-folded" : "context-edited",
+        tokens: Number(ev.tokens ?? 0),
+        ...(stepFold ? { count: Number(ev.foldedCount ?? 0) } : {}),
+      }];
+    }
     case "stall_warning":
     case "stall_stop":
       // The harness stepped in because the model was repeating itself. The person watching could

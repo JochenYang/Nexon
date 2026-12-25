@@ -27,8 +27,10 @@ format lives in [plugins.md](plugins.md).
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
   `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` (GET, or POST
   with a UTF-8 JSON body up to 64 KiB) and `websearch`.
-  Every path is resolved inside the working directory; `..`, absolute paths and links that leave
-  the folder are refused. `browser` drives the desktop app's own browser through a loopback
+  Every path is resolved inside the working directory; `..`, `~` and links that leave the folder
+  are refused. An absolute path is accepted only inside an added directory, or inside the
+  session's own `artifacts/` folder for `read` and `grep` alone (a read-only root that `write`,
+  `edit` and `find` never gain). `browser` drives the desktop app's own browser through a loopback
   bridge; a standalone service has none.
 - `src/tools/steps.ts` — the `update_steps` tool keeps the model's live step checklist: every call
   sends the full ordered list (at most 24 steps, guidance is 3–8 deliverable phases; each title plus
@@ -66,8 +68,18 @@ format lives in [plugins.md](plugins.md).
   change does not expand those placeholders. Before reverting to an older build, re-save sessions
   through the new `Transcript.load` so images are inlined back into `transcript.json`. `adoptEdit()` skips reading the file when its size, mtime, ctime and inode match the
   last write, falling back to full sha1 comparison when metadata changes. Old oversized tool
-  results outside the recent 24-item tail are folded into artifact receipts (with a readable file
-  path) in 32K-token steps while `tool_result_fold` (Settings → Tools, on by default) is on.
+  results outside the recent 24-item tail can be folded into artifact receipts that name a
+  readable file, while `tool_result_fold` (Settings → Tools, on by default) is on. A pass
+  rewrites old messages and a provider's prefix cache ends at the first message that changed, so
+  the request after a pass is billed whole again: a pass runs only when the calibrated context
+  has reached 80% of the compaction threshold and the pass would take out at least
+  `max(16k, 10% of the threshold)` tokens. Planning only reads, so a pass that is not worth that
+  writes nothing and leaves history byte-stable. While the window is unknown the 64K-token growth
+  step remains as the backstop, with the same 16k minimum. `read` and `grep` open a receipt's file
+  by its absolute path (see `src/tools/` above); the path is written with `/` separators because
+  the model pastes it into a string. The conversation line for a fold reads "Folded N earlier
+  tool outputs" and carries `source: tool_result_fold` with `foldedCount` in the journal, apart
+  from the line for the model trimming its own `transcript.json`.
 - `src/bash.ts` — real bash execution in its own process group with a hard timeout, environment
   filtering (drops `*KEY*`/`*SECRET*`/`*TOKEN*` by default) and middle-truncation of long output.
   Commands that pass the policy layer's read-only classification (`inspectCommand` non-mutating,

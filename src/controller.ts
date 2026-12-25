@@ -2391,6 +2391,11 @@ export class SessionController {
           tokens: Number(d.tokens ?? 0),
           context_tokens: this.agent.contextTokens(),
           context_window: this.agent.cfg.contextWindow,
+          // The page words an automatic step fold differently from the model trimming its own
+          // context; without the source both read as the model's own doing.
+          ...(d.source === "tool_result_fold"
+            ? { source: "tool_result_fold" as const, foldedCount: Number(d.foldedCount ?? 0) }
+            : {}),
         });
         break;
       case "compaction": {
