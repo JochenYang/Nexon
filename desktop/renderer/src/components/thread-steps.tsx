@@ -439,7 +439,7 @@ export type StepRowRenderer = (item: Item, live: boolean) => ReactNode;
  */
 export function StepGroup({ rows, onApprove, showThinking, active = false, renderRow }: {
   rows: { item: Item }[];
-  onApprove: (id: string, allow: boolean | "scope") => Promise<void>;
+  onApprove: (id: string, allow: boolean | "scope" | "session" | "always") => Promise<void>;
   /** A thought inside the stretch is drawn in its panel, and folds with it like every other row. */
   showThinking: boolean;
   /** True while the enclosing turn is still executing this trailing stretch of work. */
@@ -645,22 +645,70 @@ export function ThoughtRow({ item, current, show }: { item: ReasoningRow; curren
   );
 }
 
+type ApprovalTranslate = ReturnType<typeof useI18n>["t"];
+
+function approvalActionLabel(t: ApprovalTranslate, action: string | undefined): string {
+  switch (action) {
+    case "read": return t("approvalActionRead");
+    case "write": return t("approvalActionWrite");
+    case "edit": return t("approvalActionEdit");
+    case "execute": return t("approvalActionExecute");
+    case "network": return t("approvalActionNetwork");
+    case "desktop": return t("approvalActionDesktop");
+    case "mcp": return t("approvalActionMcp");
+    case "schedule": return t("approvalActionSchedule");
+    case "team": return t("approvalActionTeam");
+    case "settings": return t("approvalActionSettings");
+    default: return t("approvalTitle");
+  }
+}
+
+function approvalCapabilityLabel(t: ApprovalTranslate, capability: string): string | null {
+  switch (capability) {
+    case "read-only": return t("approvalCapReadOnly");
+    case "writes-files": return t("approvalCapWritesFiles");
+    case "runs-commands": return t("approvalCapRunsCommands");
+    case "network": return t("approvalCapNetwork");
+    case "controls-app": return t("approvalCapControlsApp");
+    case "changes-team": return t("approvalCapChangesTeam");
+    case "writes-schedule": return t("approvalCapWritesSchedule");
+    case "changes-settings": return t("approvalCapChangesSettings");
+    case "external-tool": return t("approvalCapExternalTool");
+    default: return null;
+  }
+}
+
 /** One approval request as a card, with the same reason wording wherever a row draws it. */
-export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "approval" }>; onApprove: (id: string, allow: boolean | "scope") => void }) {
+export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "approval" }>; onApprove: (id: string, allow: boolean | "scope" | "session" | "always") => void }) {
   const { t } = useI18n();
+  const capabilities = (item.capabilities ?? [])
+    .map((capability) => approvalCapabilityLabel(t, capability))
+    .filter((label): label is string => Boolean(label));
   return (
     <ToolApproval
       // A question as short as its command: the card is as wide as what it asks, up to a cap
       // that keeps a long command readable.
       className="w-fit max-w-[min(36rem,100%)]"
       tool={item.command}
-      title={item.stale ? t("approvalStaleTitle") : t("approvalTitle")}
+      title={item.stale ? t("approvalStaleTitle") : approvalActionLabel(t, item.action)}
       description={
         <div className="grid min-w-0 grid-cols-1 gap-0.5">
+          {/* The target names what the call acts on, so the grant is given to an object rather
+              than to a tool name alone. */}
+          {item.target ? (
+            <span data-testid="approval-target" className="break-all text-foreground">
+              {t("approvalTarget", { target: item.target.label })}
+            </span>
+          ) : null}
           {/* A computer batch names the application it will drive, so the grant is given for it. */}
           {item.app ? (
             <span data-testid="approval-app" className="break-all font-mono text-[11px] text-muted-foreground">
               {t("approvalApp", { name: item.app.name, path: item.app.path })}
+            </span>
+          ) : null}
+          {capabilities.length > 0 ? (
+            <span data-testid="approval-impact" className="text-[11px] text-muted-foreground">
+              {t("approvalImpact", { list: capabilities.join(" · ") })}
             </span>
           ) : null}
           {/* A grant the person gave before no longer covers what this command would touch now:
@@ -706,9 +754,15 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
       ) : undefined}
       status={item.terminal ? "denied" : item.status === "pending" ? "pending" : item.status === "approved" ? "approved" : "denied"}
       terminal={item.terminal === true}
-      labels={item.sessionScope ? { alwaysAllow: t("approvalSessionAllow") } : undefined}
+      labels={{
+        allowOnce: t("approvalAllow"),
+        allowSession: t("approvalSessionAllow"),
+        alwaysAllow: t("approvalAllowAlways"),
+        deny: t("approvalDeny"),
+      }}
       onApprove={() => onApprove(item.approvalId, true)}
-      onAlwaysAllow={item.sessionScope ? () => onApprove(item.approvalId, "scope") : undefined}
+      onAllowSession={item.allowSession || item.sessionScope ? () => onApprove(item.approvalId, "session") : undefined}
+      onAlwaysAllow={item.allowAlways ? () => onApprove(item.approvalId, "always") : undefined}
       onDeny={() => onApprove(item.approvalId, false)}
     />
   );

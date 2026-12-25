@@ -17,7 +17,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowLeft, Check, ChevronDown, Code2, Download, ExternalLink, Eye, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Code2, Copy, Download, ExternalLink, Eye, Folder, FolderOpen, FolderUp, Maximize2, MessageCircleQuestion, Minimize2, RefreshCw } from "lucide-react";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CodeBlock } from "@/components/agents/code-block";
@@ -30,7 +30,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { TooltipButton } from "@/components/tooltip-button";
-import { api, type FileEntry } from "../api";
+import { api, type FileEntry, type PreviewDescriptor } from "../api";
+import { currentPreviewPath, pushPreviewHistory, stepPreviewHistory, type PreviewHistory } from "@/lib/preview-history";
 import {
   IconButton,
   PanelEmpty,
@@ -43,6 +44,8 @@ import { usePanelStrings } from "./use-panel-strings";
 
 /** How much of a text file the panel reads into the browser. */
 const MAX_TEXT_CHARS = 20_000;
+/** The service cuts a preview page at this many characters; the frame says so when it does. */
+const MAX_PREVIEW_CHARS = 200_000;
 /** How much of a delimited file the table draws. */
 const MAX_ROWS = 500;
 const MAX_COLUMNS = 40;
@@ -87,10 +90,12 @@ type Preview = {
   /** A recording's own kind, and the type the element is given. */
   media?: "audio" | "video";
   mime?: string;
+  /** The service's descriptor of how to draw this file and which header actions apply. */
+  preview?: PreviewDescriptor;
 };
 
 const filesListingCache = new Map<string, FilesListing>();
-const filesNavCache = new Map<string, { stack: string[]; previewPath: string | null }>();
+const filesNavCache = new Map<string, { stack: string[]; previewPath: string | null; history: PreviewHistory }>();
 const filesPreviewCache = new Map<string, Preview>();
 
 function cacheSet<K, V>(map: Map<K, V>, key: K, value: V): void {
@@ -176,6 +181,7 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
   const [scope, setScope] = useState(cwd);
   const [stack, setStack] = useState<string[]>(() => filesNavCache.get(cwd)?.stack ?? ["."]);
   const [previewPath, setPreviewPath] = useState<string | null>(() => filesNavCache.get(cwd)?.previewPath ?? null);
+  const [history, setHistory] = useState<PreviewHistory>(() => filesNavCache.get(cwd)?.history ?? { paths: [], index: -1 });
   const [keptListing, setKeptListing] = useState<{ cwd: string; data: FilesListing | null }>({
     cwd,
     data: null,
@@ -190,12 +196,25 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
     setScope(cwd);
     setStack(saved?.stack ?? ["."]);
     setPreviewPath(saved?.previewPath ?? null);
+    setHistory(saved?.history ?? { paths: [], index: -1 });
     setKeptListing({ cwd, data: null });
   }
 
   useEffect(() => {
-    cacheSet(filesNavCache, cwd, { stack, previewPath });
-  }, [cwd, stack, previewPath]);
+    cacheSet(filesNavCache, cwd, { stack, previewPath, history });
+  }, [cwd, stack, previewPath, history]);
+
+  const showPreview = (path: string) => {
+    setHistory((previous) => pushPreviewHistory(previous, path));
+    setPreviewPath(path);
+  };
+  const historyStep = (delta: -1 | 1) => {
+    const next = stepPreviewHistory(history, delta);
+    if (next === history) return;
+    const path = currentPreviewPath(next);
+    setHistory(next);
+    if (path) setPreviewPath(path);
+  };
 
   const cacheKey = filesCacheKey(cwd, current);
   const cachedListing = filesListingCache.get(cacheKey) ?? null;
@@ -250,12 +269,18 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
       setStack((visited) => [...visited, entry.path]);
       return;
     }
-    setPreviewPath(entry.path);
+    showPreview(entry.path);
   };
 
   if (previewPath) {
     return (
-      <FilePreview cwd={cwd} path={previewPath} onBack={() => setPreviewPath(null)} />
+      <FilePreview
+        cwd={cwd}
+        path={previewPath}
+        onBack={() => setPreviewPath(null)}
+        history={history}
+        onHistoryStep={historyStep}
+      />
     );
   }
 
@@ -376,7 +401,13 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
   );
 }
 
-function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack: () => void }) {
+function FilePreview({ cwd, path, onBack, history, onHistoryStep }: {
+  cwd: string;
+  path: string;
+  onBack: () => void;
+  history: PreviewHistory;
+  onHistoryStep: (delta: -1 | 1) => void;
+}) {
   const { t } = usePanelStrings();
   const previewKey = filesCacheKey(cwd, path);
   const state = useAsync<Preview>(() => api.file(cwd, path), [cwd, path]);
@@ -398,8 +429,13 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   const inline = api.fileUrl(cwd, path);
   /** Why the file could not be opened in another application. */
   const [openFailure, setOpenFailure] = useState<string | null>(null);
+  /** Copies of the path, with a short confirmation beside the name. */
+  const [copied, setCopied] = useState(false);
+  /** Whether the preview fills the window instead of the right column. */
+  const [fullscreen, setFullscreen] = useState(false);
   /** The tool a file opens with by default: shared with Settings → General and other panels. */
   const [opener, setOpener] = useFileOpener();
+  useEffect(() => { setFullscreen(false); setCopied(false); }, [path]);
   const openExternally = async (choice: FileOpenerId): Promise<void> => {
     setOpenFailure(null);
     try {
@@ -408,15 +444,31 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
       setOpenFailure(t("filesOpenFailed", { error: error instanceof Error ? error.message : String(error) }));
     }
   };
+  const refresh = (): void => {
+    filesPreviewCache.delete(previewKey);
+    state.reload();
+  };
+  const copyPath = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // A clipboard the page may not write needs no error line; the path is still visible above.
+    }
+  };
   /**
-   * The code the file was written as, or the page it makes. A review reads the code; a preview
-   * shows what a browser would draw. A preview runs in a sandboxed frame with no scripts and no
-   * access to this page, so a file in the folder can never act on the app.
+   * The code the file was written as, or the page it makes. The service's descriptor says which
+   * renderer and actions apply; a review reads the code, a preview shows what a browser draws.
    */
-  const [view, setView] = useState<"code" | "preview">(() => (/\.(html?|svg|md|markdown|json)$/i.test(path) ? "preview" : "code"));
-  useEffect(() => {
-    setView(/\.(html?|svg|md|markdown|json)$/i.test(path) ? "preview" : "code");
-  }, [path]);
+  const descriptor: PreviewDescriptor = file?.preview ?? { renderer: "none", actions: [] };
+  const [view, setView] = useState<"code" | "preview">("preview");
+  useEffect(() => { setView("preview"); }, [path]);
+  const askNexon = (): void => {
+    window.dispatchEvent(new CustomEvent("nexon:composer-fill", {
+      detail: { prompt: t("filesAskPrompt", { path, cwd }) },
+    }));
+  };
   const prettyJson = useMemo(() => {
     if (!file || file.kind !== "text" || !/\.json$/i.test(file.name) || !file.text) return null;
     try {
@@ -426,13 +478,11 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
     }
   }, [file]);
   const isJsonFormatted = prettyJson !== null;
-  const previewable = useMemo(
-    () => /\.(html?|svg|md|markdown)$/i.test(file?.name ?? "") || isJsonFormatted,
-    [file?.name, isJsonFormatted],
-  );
-  const drawsHtmlFrame = previewable && view === "preview" && /\.html?$/i.test(file?.name ?? "");
-  const drawsSvgFrame = previewable && view === "preview" && /\.svg$/i.test(file?.name ?? "");
-  const drawsMarkdown = previewable && view === "preview" && /\.(md|markdown)$/i.test(file?.name ?? "");
+  const canCodePreview = descriptor.actions.includes("code") && descriptor.actions.includes("preview");
+  const previewable = canCodePreview;
+  const drawsHtmlFrame = previewable && view === "preview" && descriptor.renderer === "html";
+  const drawsSvgFrame = previewable && view === "preview" && descriptor.renderer === "svg";
+  const drawsMarkdown = previewable && view === "preview" && descriptor.renderer === "markdown";
   const markdownComponents = useMemo(() => createMarkdownComponents(), []);
   /** The blob a sandboxed frame reads; revoked when the file changes or the panel closes. */
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
@@ -456,11 +506,23 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   }, [file]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2">
+    <div className={fullscreen
+      ? "fixed inset-0 z-50 flex min-h-0 flex-col gap-2 bg-background p-3"
+      : "flex h-full min-h-0 flex-col gap-2"}>
       <div className="flex shrink-0 items-center gap-1">
         <TooltipButton label={t("filesBack")} data-testid="files-back" variant="ghost" size="sm"
           onClick={onBack} className="size-7 shrink-0 rounded-md px-0">
           <ArrowLeft className="size-icon-s" aria-hidden="true" />
+        </TooltipButton>
+        <TooltipButton label={t("filesHistoryBack")} data-testid="files-history-back" variant="ghost" size="sm"
+          disabled={history.index <= 0}
+          onClick={() => onHistoryStep(-1)} className="size-7 shrink-0 rounded-md px-0">
+          <ChevronDown className="size-icon-s rotate-90" aria-hidden="true" />
+        </TooltipButton>
+        <TooltipButton label={t("filesHistoryForward")} data-testid="files-history-forward" variant="ghost" size="sm"
+          disabled={history.index < 0 || history.index >= history.paths.length - 1}
+          onClick={() => onHistoryStep(1)} className="size-7 shrink-0 rounded-md px-0">
+          <ChevronDown className="size-icon-s -rotate-90" aria-hidden="true" />
         </TooltipButton>
         {/* The name reads first, as the reference does; the actions sit together at the end. */}
         <Tooltip>
@@ -472,6 +534,9 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           </TooltipTrigger>
           <TooltipContent side="bottom" interactive={false}>{file?.name ?? ""}</TooltipContent>
         </Tooltip>
+        {copied ? (
+          <span data-testid="files-path-copied" className="shrink-0 text-caption text-tertiary">{t("filesPathCopied")}</span>
+        ) : null}
         {/* Code or the page it makes. Only a file the browser would draw gets the choice. */}
         {previewable ? (
           <div className="ml-1 flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5" role="group" aria-label={t("filesView")}>
@@ -491,57 +556,92 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
             </Button>
           </div>
         ) : null}
-        <DropdownMenu>
-          <div className="flex shrink-0 items-center">
-            {/* The main button opens with the tool chosen last; the arrow offers the others. */}
-            <Button
-              variant="ghost" size="sm" data-testid="files-open-with"
-              onClick={() => void openExternally(opener)}
-              className="min-w-0 gap-1 whitespace-nowrap rounded-r-none px-2 pr-1 text-caption"
-            >
-              {opener === "explorer" ? <FolderOpen className="size-icon-s shrink-0" aria-hidden="true" />
-                : opener === "system" ? <ExternalLink className="size-icon-s shrink-0" aria-hidden="true" />
-                  : <Code2 className="size-icon-s shrink-0" aria-hidden="true" />}
-              <span className="truncate">{openerLabel(opener, t)}</span>
-            </Button>
-            <DropdownMenuTrigger>
-              <Button variant="ghost" size="sm" data-testid="files-open-with-menu" aria-label={t("filesOpenWith")} className="shrink-0 rounded-l-none px-1 text-caption">
-                <ChevronDown className="size-icon-s text-tertiary" aria-hidden="true" />
-              </Button>
-            </DropdownMenuTrigger>
-          </div>
-          <DropdownMenuContent align="end" sideOffset={6} className="min-w-44">
-            {OPENERS.map((row) => (
-              <DropdownMenuItem
-                key={row.id}
-                onSelect={() => { setOpener(row.id); void openExternally(row.id); }}
-                textValue={openerLabel(row.id, t)}
-                data-testid={`files-open-with-${row.id}`}
-                className="gap-2"
+        {descriptor.actions.includes("open-browser") ? (
+          <DropdownMenu>
+            <div className="flex shrink-0 items-center">
+              {/* The main button opens with the tool chosen last; the arrow offers the others. */}
+              <Button
+                variant="ghost" size="sm" data-testid="files-open-with"
+                onClick={() => void openExternally(opener)}
+                className="min-w-0 gap-1 whitespace-nowrap rounded-r-none px-2 pr-1 text-caption"
               >
-                <row.icon className="size-3.5 text-tertiary" aria-hidden="true" />
-                <span className="min-w-0 flex-1 truncate">{openerLabel(row.id, t)}</span>
-                {opener === row.id ? <Check className="size-3 text-muted-foreground" aria-hidden="true" /> : null}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <ButtonLink
-              href={download}
-              download={file?.name}
-              data-testid="files-download"
-              variant="ghost"
-              size="sm"
-              aria-label={t("download")}
-              className="size-7 shrink-0 rounded-md px-0"
-            >
-              <Download className="size-icon-s" aria-hidden="true" />
-            </ButtonLink>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" interactive={false}>{t("download")}</TooltipContent>
-        </Tooltip>
+                {opener === "explorer" ? <FolderOpen className="size-icon-s shrink-0" aria-hidden="true" />
+                  : opener === "system" ? <ExternalLink className="size-icon-s shrink-0" aria-hidden="true" />
+                    : <Code2 className="size-icon-s shrink-0" aria-hidden="true" />}
+                <span className="truncate">{openerLabel(opener, t)}</span>
+              </Button>
+              <DropdownMenuTrigger>
+                <Button variant="ghost" size="sm" data-testid="files-open-with-menu" aria-label={t("filesOpenWith")} className="shrink-0 rounded-l-none px-1 text-caption">
+                  <ChevronDown className="size-icon-s text-tertiary" aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+            </div>
+            <DropdownMenuContent align="end" sideOffset={6} className="min-w-44">
+              {OPENERS.map((row) => (
+                <DropdownMenuItem
+                  key={row.id}
+                  onSelect={() => { setOpener(row.id); void openExternally(row.id); }}
+                  textValue={openerLabel(row.id, t)}
+                  data-testid={`files-open-with-${row.id}`}
+                  className="gap-2"
+                >
+                  <row.icon className="size-3.5 text-tertiary" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate">{openerLabel(row.id, t)}</span>
+                  {opener === row.id ? <Check className="size-3 text-muted-foreground" aria-hidden="true" /> : null}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
+        {descriptor.actions.includes("download") ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <ButtonLink
+                href={download}
+                download={file?.name}
+                data-testid="files-download"
+                variant="ghost"
+                size="sm"
+                aria-label={t("download")}
+                className="size-7 shrink-0 rounded-md px-0"
+              >
+                <Download className="size-icon-s" aria-hidden="true" />
+              </ButtonLink>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" interactive={false}>{t("download")}</TooltipContent>
+          </Tooltip>
+        ) : null}
+        {descriptor.actions.includes("refresh") ? (
+          <TooltipButton label={t("filesRefresh")} data-testid="files-refresh" variant="ghost" size="sm"
+            onClick={refresh} className="size-7 shrink-0 rounded-md px-0">
+            <RefreshCw className="size-icon-s" aria-hidden="true" />
+          </TooltipButton>
+        ) : null}
+        {descriptor.actions.includes("copy-path") ? (
+          <TooltipButton label={t("filesCopyPath")} data-testid="files-copy-path" variant="ghost" size="sm"
+            onClick={() => void copyPath()} className="size-7 shrink-0 rounded-md px-0">
+            <Copy className="size-icon-s" aria-hidden="true" />
+          </TooltipButton>
+        ) : null}
+        {descriptor.actions.includes("ask") ? (
+          <TooltipButton label={t("filesAsk")} data-testid="files-ask" variant="ghost" size="sm"
+            onClick={askNexon} className="size-7 shrink-0 rounded-md px-0">
+            <MessageCircleQuestion className="size-icon-s" aria-hidden="true" />
+          </TooltipButton>
+        ) : null}
+        {descriptor.actions.includes("fullscreen") ? (
+          <TooltipButton
+            label={fullscreen ? t("filesExitFullscreen") : t("filesFullscreen")}
+            data-testid="files-fullscreen"
+            variant="ghost" size="sm"
+            onClick={() => setFullscreen((value) => !value)}
+            className="size-7 shrink-0 rounded-md px-0"
+          >
+            {fullscreen
+              ? <Minimize2 className="size-icon-s" aria-hidden="true" />
+              : <Maximize2 className="size-icon-s" aria-hidden="true" />}
+          </TooltipButton>
+        ) : null}
       </div>
       {openFailure ? (
         <p className="shrink-0 text-caption text-destructive" role="alert" data-testid="files-open-failure">
@@ -583,6 +683,8 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
             <iframe
               title={file.name}
               data-testid="files-pdf"
+              allow=""
+              referrerPolicy="no-referrer"
               src={`${inline}#view=FitH`}
               className="min-h-0 flex-1 rounded-md border border-border bg-card"
             />
@@ -619,22 +721,40 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
               // The page is served by the service as its own document with a CSP that only allows
               // this folder's asset route; the frame stays sandboxed with scripts and no
               // same-origin, so it can draw and run its own scripts but never touch this app.
-              <iframe
-                title={file.name}
-                data-testid="files-preview-frame"
-                sandbox="allow-scripts"
-                src={api.htmlPreviewUrl(cwd, path)}
-                className="min-h-0 flex-1 rounded-md border border-border bg-card"
-              />
+              <>
+                <iframe
+                  title={file.name}
+                  data-testid="files-preview-frame"
+                  sandbox="allow-scripts"
+                  allow=""
+                  referrerPolicy="no-referrer"
+                  src={api.htmlPreviewUrl(cwd, path)}
+                  className="min-h-0 flex-1 rounded-md border border-border bg-card"
+                />
+                {file.truncated ? (
+                  <p className="shrink-0 text-caption text-tertiary" data-testid="files-preview-truncated">
+                    {t("filesTruncated", { count: MAX_PREVIEW_CHARS })}
+                  </p>
+                ) : null}
+              </>
             ) : drawsSvgFrame && frameUrl ? (
               // No same-origin, no scripts: an SVG preview stays a static drawing.
-              <iframe
-                title={file.name}
-                data-testid="files-preview-frame"
-                sandbox=""
-                src={frameUrl}
-                className="min-h-0 flex-1 rounded-md border border-border bg-card"
-              />
+              <>
+                <iframe
+                  title={file.name}
+                  data-testid="files-preview-frame"
+                  sandbox=""
+                  allow=""
+                  referrerPolicy="no-referrer"
+                  src={frameUrl}
+                  className="min-h-0 flex-1 rounded-md border border-border bg-card"
+                />
+                {file.truncated ? (
+                  <p className="shrink-0 text-caption text-tertiary" data-testid="files-preview-truncated">
+                    {t("filesTruncated", { count: MAX_PREVIEW_CHARS })}
+                  </p>
+                ) : null}
+              </>
             ) : drawsMarkdown ? (
               <div
                 data-testid="files-preview-markdown"

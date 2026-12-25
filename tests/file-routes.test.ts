@@ -214,6 +214,8 @@ test("a PDF, a video and a recording are served as themselves; a page or a pictu
       assert.equal(res.status, 200);
       assert.equal(res.headers.get("content-type"), type, `${name} is handed over as its own type`);
       assert.equal(res.headers.get("content-disposition"), `inline; filename="${name}"`, `${name} is drawn, not saved`);
+      assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()", `${name} delegates no browser capabilities`);
+      assert.equal(res.headers.get("referrer-policy"), "no-referrer");
     }
     for (const name of ["page.html", "pic.svg"]) {
       const res = await ask(name, true);
@@ -224,6 +226,7 @@ test("a PDF, a video and a recording are served as themselves; a page or a pictu
     const plain = await ask("doc.pdf", false);
     assert.equal(plain.headers.get("content-type"), "application/octet-stream", "a download stays a download");
     assert.equal(plain.headers.get("content-disposition"), 'attachment; filename="doc.pdf"');
+    assert.equal(plain.headers.get("content-security-policy"), "sandbox; default-src 'none'");
   } finally {
     env.running.hub.close();
     env.running.http.close();

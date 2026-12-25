@@ -19,6 +19,7 @@
 |---|---|---|
 | [agent-harness-consolidation.md](agent-harness-consolidation.md) | Agent harness 巩固与交互去入场动画 | done |
 | [agent-teams.md](agent-teams.md) | Agent Teams（Lead + 持久 Worker 协作） | done |
+| [approval-ux-and-preview-shell.md](approval-ux-and-preview-shell.md) | 权限审批体验与预览壳（P0） | done |
 | [assistant-and-perf-polish.md](assistant-and-perf-polish.md) | 精灵写脚本治理与运行态动画降耗 | done |
 | [assistant-bot.md](assistant-bot.md) | 侧边栏常驻助手与本地事务 | done |
 | [background-tasks.md](background-tasks.md) | 后台命令任务与完成通知（含通知弹窗与会话名、通知设置开关） | done |

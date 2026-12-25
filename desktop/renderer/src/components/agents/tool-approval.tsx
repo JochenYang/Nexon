@@ -36,6 +36,7 @@ export const toolApprovalMessages = {
   title: "Allow this tool to run?",
   viewDetails: "View details",
   allowOnce: "Allow once",
+  allowSession: "Allow for this session",
   alwaysAllow: "Always allow",
   deny: "Deny",
   pending: "Approval required",
@@ -92,6 +93,8 @@ export interface ToolApprovalProps {
   onOpenChange?: (open: boolean) => void;
   /** Called when the "Allow once" button is pressed. */
   onApprove?: () => void;
+  /** Called when "Allow for this session" is pressed. The button shows only when set. */
+  onAllowSession?: () => void;
   /** Called when "Always allow" is pressed. The button shows only when set. */
   onAlwaysAllow?: () => void;
   /**
@@ -150,6 +153,7 @@ export function ToolApproval({
   defaultOpen = false,
   onOpenChange,
   onApprove,
+  onAllowSession,
   onAlwaysAllow,
   terminal = false,
   onDeny,
@@ -292,7 +296,7 @@ export function ToolApproval({
           nothing when pressed is worse than none — the approval window draws the same card to
           show the question and answers it with its own controls. */}
       <AnimatePresence initial={false}>
-        {pending && (onApprove || onDeny || onAlwaysAllow) ? (
+        {pending && (onApprove || onDeny || onAllowSession || onAlwaysAllow) ? (
           <motion.div
             initial={reduce ? { opacity: 0 } : { opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
@@ -309,6 +313,17 @@ export function ToolApproval({
             >
               {t("allowOnce")}
             </motion.button>
+            {onAllowSession && !terminal ? (
+              <motion.button
+                type="button"
+                onClick={onAllowSession}
+                whileTap={reduce ? undefined : { scale: 0.97 }}
+                transition={SPRING_PRESS}
+                className="rounded-full border border-border/60 bg-background px-3 py-1.5 text-xs font-medium text-foreground outline-none transition-colors hover:bg-foreground/[0.06]  "
+              >
+                {t("allowSession")}
+              </motion.button>
+            ) : null}
             {onAlwaysAllow && !terminal ? (
               <motion.button
                 type="button"

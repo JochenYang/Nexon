@@ -93,6 +93,8 @@ export interface SessionRecord {
   provider_id?: string;
   /** plan | confirm | autonomous | full */
   mode?: string;
+  /** A mode asked for while the folder was untrusted; applied once the person trusts it. */
+  requested_mode?: string;
   /**
    * The effort this conversation last used when it is carried into a fork. A session's own pick
    * lives in memory; this field records it only where a new session must start with the same one.

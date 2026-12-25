@@ -23,6 +23,11 @@ import {
 import { approvalOutcomeAllows, normalizeApprovalOutcome, type ApprovalOutcome } from "./harness-contracts.js";
 import { resolveGateAction, recheckAfterApproval } from "./permission-gate.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
+import { approvalGrantKey, describeApproval, type ApprovalDescription } from "./approval-description.js";
+import {
+  findApprovalGrant, newApprovalGrant, revokeApprovalGrant, storedApprovalGrants, upsertApprovalGrant,
+  type ApprovalGrant,
+} from "./approval-grants.js";
 import { costOf, loadConfig } from "./config.js";
 import { listSkills, skillPrompt, skillListPayload, expandSkill, searchSkills, type Skill, type SkillListPayload } from "./skills.js";
 import { SkillCatalogWindow, type SkillCatalogWindowReason } from "./skill-catalog-window.js";
@@ -281,6 +286,8 @@ const HISTORY_TYPES = new Set([
   "goal_continuation_limit", "goal_continuation_held",
   // Background work the person stopped stays unread until they acknowledge it.
   "background_unread", "background_read",
+  // A requested mode that could not take effect, with the mode the session actually uses.
+  "mode_notice",
 ]);
 
 /**
@@ -378,11 +385,33 @@ function approvalForPage(event: UiEvent): UiEvent {
     hidden += name.count + appPath.count;
     safeApp = { name: name.text, path: appPath.text };
   }
+  const rawTarget = event.target && typeof event.target === "object" && !Array.isArray(event.target)
+    ? event.target as { kind?: unknown; label?: unknown }
+    : null;
+  let safeTarget: { kind: string; label: string } | null = null;
+  if (rawTarget && typeof rawTarget.kind === "string") {
+    const label = redactSecretsWithCount(String(rawTarget.label ?? ""));
+    hidden += label.count;
+    safeTarget = { kind: rawTarget.kind, label: label.text };
+  }
+  const rawSummary = typeof event.summary === "string" ? redactSecretsWithCount(event.summary) : null;
+  if (rawSummary) hidden += rawSummary.count;
+  const capabilities = Array.isArray(event.capabilities)
+    ? event.capabilities.filter((value): value is string => typeof value === "string")
+    : [];
+  const { target: _target, summary: _summary, capabilities: _capabilities, action: _action, allowSession: _allowSession, allowAlways: _allowAlways, ...rest } = event;
+  void _target; void _summary; void _capabilities; void _action; void _allowSession; void _allowAlways;
   return {
-    ...event,
+    ...rest,
     command: command.text,
     description: description.text,
     ...(safeApp ? { app: safeApp } : {}),
+    ...(safeTarget ? { target: safeTarget } : {}),
+    ...(rawSummary ? { summary: rawSummary.text } : {}),
+    ...(capabilities.length > 0 ? { capabilities } : {}),
+    ...(typeof event.action === "string" ? { action: event.action } : {}),
+    allowSession: event.allowSession === true,
+    allowAlways: event.allowAlways === true,
     // The preview is replaced whenever the record carries one: a shape this does not recognise
     // must not reach the page as it was stored.
     ...(preview !== undefined ? { preview: safePreview ?? null } : {}),
@@ -813,6 +842,15 @@ export class SessionController {
   private readonly contextWindowTokens: number;
   /** Grants the person gave this session, each tied to the content it was given for. */
   private readonly approvalLedger: ApprovalLedger;
+  /** Session-scoped ranges chosen on approval cards; they disappear with this controller. */
+  private sessionGrants: ApprovalGrant[] = [];
+  /** Grants waiting for the approved call to finish so their fingerprint is taken after its write. */
+  private pendingApprovalGrants: Array<{
+    outcome: ApprovalOutcome;
+    command: string;
+    tool: { name: string; args: unknown } | undefined;
+    described: ApprovalDescription;
+  }> = [];
   private provider: Provider | undefined;
   /** The profile `provider` was built from; "" when there is none. Follows a model switch. */
   private providerId: string;
@@ -2310,6 +2348,7 @@ export class SessionController {
         // drops it whatever the result: a failed, refused or interrupted call may already have
         // written part of its work, and the next approval check must see the content that is there.
         if (!NON_WRITING_TOOLS.has(String(d.name ?? "bash"))) this.approvalLedger.invalidate();
+        this.flushApprovalGrants(String(d.name ?? "bash"), d.ok !== false);
         // A bash or agent call's `tool` line is written now, so a start held while it ran can follow
         // it in the record. Then a run that also ended meanwhile is read and announced in order. The
         // folder keeps being read for a moment after the call: one started in the background
@@ -2852,6 +2891,8 @@ export class SessionController {
       command: `ssh ${alias}`,
       description: `First connection from Nexon to ${where}. Nexon never accepts a new host key on your behalf: if this host is not already trusted by ssh, connect once by hand to verify it.`,
       reason: "network", mode: (this.info()?.mode ?? "confirm") as PermissionMode,
+      action: "network", target: { kind: "name", label: where }, capabilities: ["network"],
+      summary: "Connect to a remote host", allowSession: false, allowAlways: false,
       ssh_first_connect: alias,
     };
     this.emit(request, approvalForPage(request));
@@ -4406,7 +4447,12 @@ export class SessionController {
       throw Object.assign(new Error(this.overlapReason()), { status: 400 });
     }
     trustFolder(this.cwd, this.store.home);
-    this.patch({ trusted: true });
+    const requested = this.store.get(this.id)?.requested_mode;
+    const applyRequested = typeof requested === "string" && ["plan", "confirm", "autonomous", "full"].includes(requested);
+    this.patch({
+      trusted: true,
+      ...(applyRequested ? { mode: requested, requested_mode: undefined } : {}),
+    });
     // A folder's own skills are its configuration, so trusting it can bring new ones in. They were
     // left out while it was untrusted; read them again and add what is new or changed to the system
     // prompt. A running turn owns the transcript, so the block waits for the turn to end.
@@ -4686,6 +4732,111 @@ export class SessionController {
     return { ok: true, result: "steered", n, state };
   }
 
+  /**
+   * Whether a session or standing grant already answers this ask. The grant is checked against
+   * the content fingerprint it was given for; a changed target drops the grant and tells the
+   * card the earlier approval is stale, never silently reuses it.
+   */
+  private grantDecision(
+    command: string,
+    tool: { name: string; args: unknown } | undefined,
+    described: ApprovalDescription,
+  ): { allowed: boolean; stale: boolean } {
+    // A grant answers only the kind of range this request still offers: a request whose current
+    // reason or tool may no longer be remembered (for example a destructive command in
+    // autonomous mode) is not answered by an older grant.
+    if (!described.allowSession) return { allowed: false, stale: false };
+    const sessionGrant = findApprovalGrant(this.sessionGrants, {
+      grantKey: described.grantKey, cwd: this.cwd, sessionId: this.id,
+    });
+    const stored = sessionGrant ? null : storedApprovalGrants(this.store.home);
+    if (stored?.error) return { allowed: false, stale: false };
+    const grant = sessionGrant ?? findApprovalGrant(stored?.grants ?? [], { grantKey: described.grantKey, cwd: this.cwd });
+    if (!grant) return { allowed: false, stale: false };
+    if (grant.scope === "always" && !described.allowAlways) return { allowed: false, stale: false };
+    const target = tool ? { name: tool.name, args: tool.args } : undefined;
+    const scope = approvalScope(command, target, this.cwd);
+    if (scope.kind === "unresolvable") return { allowed: false, stale: false };
+    const current = this.approvalLedger.currentFingerprint(this.cwd, scope);
+    if (!current) return { allowed: false, stale: false };
+    if (grant.fingerprint === current) {
+      // The allowed call may change its own target (a write, a creating command); refresh the
+      // grant's fingerprint once the call ends so the next identical operation is not stale.
+      this.pendingApprovalGrants.push({
+        outcome: grant.scope === "always" ? "allow-always" : "allow-session",
+        command, tool, described,
+      });
+      return { allowed: true, stale: false };
+    }
+    if (grant.scope === "session") {
+      this.sessionGrants = this.sessionGrants.filter((row) => row.id !== grant.id);
+    } else {
+      revokeApprovalGrant(this.store.home, grant.id);
+    }
+    return { allowed: false, stale: true };
+  }
+
+  /** Record a session or standing grant after the approval passed the post-approval recheck. */
+  private rememberApprovalGrant(
+    outcome: ApprovalOutcome,
+    command: string,
+    tool: { name: string; args: unknown } | undefined,
+    described: ApprovalDescription,
+  ): void {
+    if (tool?.name === "computer") return;
+    if (outcome === "allow-session" && !described.allowSession) return;
+    if (outcome === "allow-always" && !described.allowAlways) return;
+    // The fingerprint is taken when the approved tool ends: a write or a command that creates
+    // its target changes the content it was approved against, and a pre-execution fingerprint
+    // would make every standing write grant stale on the next call.
+    this.pendingApprovalGrants.push({ outcome, command, tool, described });
+  }
+
+  /** Commit the grants approved earlier once the tool that was allowed has finished. */
+  private flushApprovalGrants(toolName = "bash", ok = true): void {
+    if (this.pendingApprovalGrants.length === 0) return;
+    const pending = this.pendingApprovalGrants;
+    const remaining: typeof pending = [];
+    this.pendingApprovalGrants = [];
+    for (const item of pending) {
+      const itemName = item.tool?.name ?? "bash";
+      if (itemName !== toolName) {
+        remaining.push(item);
+        continue;
+      }
+      if (!ok) continue;
+      const target = item.tool ? { name: item.tool.name, args: item.tool.args } : undefined;
+      const scope = approvalScope(item.command, target, this.cwd);
+      if (scope.kind === "unresolvable") continue;
+      const fingerprint = this.approvalLedger.currentFingerprint(this.cwd, scope);
+      if (!fingerprint) continue;
+      const scopeKind = item.outcome === "allow-always" ? "always" : "session";
+      // The label and key are stored on disk and shown in Settings: neither may carry a credential
+      // that the card hid. The target label is redacted; the key is a digest of the operation.
+      const label = redactSecrets(`${item.described.summary} — ${item.described.target.label}`);
+      const grant = newApprovalGrant({
+        tool: item.tool?.name ?? "bash",
+        label,
+        grantKey: item.described.grantKey,
+        scope: scopeKind,
+        fingerprint,
+        cwd: this.cwd,
+        expiresAt: scopeKind === "session" ? Date.now() + 24 * 60 * 60 * 1000 : null,
+        ...(scopeKind === "session" ? { sessionId: this.id } : {}),
+      });
+      if (scopeKind === "session") {
+        this.sessionGrants = this.sessionGrants.filter((row) => !(row.grantKey === grant.grantKey && row.sessionId === this.id));
+        this.sessionGrants.push(grant);
+      } else {
+        // A standing grant covers the same operation for this session too; drop a session grant
+        // that would otherwise shadow it and make revoking the standing one look ineffective.
+        this.sessionGrants = this.sessionGrants.filter((row) => row.grantKey !== grant.grantKey);
+        upsertApprovalGrant(this.store.home, grant);
+      }
+    }
+    if (remaining.length > 0) this.pendingApprovalGrants.push(...remaining);
+  }
+
   /** The permission mode decides; an unanswered change waits here for the page. */
   private async gate(command: string, tool?: { name: string; args: unknown }, context?: GateContext): Promise<GateVerdict> {
     const info = this.info();
@@ -4723,6 +4874,10 @@ export class SessionController {
     const verdict = gated
       ? decideBuiltinTool(toolName, tool.args, mode, this.cwd, this.approvalLedger, this.store.home, this.agent.sessionDir)
       : decide(command, mode, this.cwd, this.approvalLedger, this.store.home);
+    const described = describeApproval({
+      tool, command, cwd: this.cwd, app: context?.app ?? null, reason: verdict.reason ?? null,
+    });
+    let grantStale = false;
     // The person's own rules sit on top of the mode's answer: a deny refuses in every mode, an ask
     // adds a question, an allow answers one the policy asked but could place. The ordering lives in
     // one pure function so the approval recheck below uses exactly the same rules.
@@ -4743,6 +4898,14 @@ export class SessionController {
       readOnlyTool,
     });
     if (ruled.action === "allow") return "allow";
+    // A session or standing grant answers only the mode's ordinary ask: an explicit deny, an
+    // always-ask tool policy, a stored ask rule and plan mode still decide before it.
+    if (ruled.action === "ask" && ruled.source === "policy" && decided === undefined
+      && toolPolicy !== "always_ask" && mode !== "plan") {
+      const grant = this.grantDecision(command, tool, described);
+      if (grant.allowed) return "allow";
+      if (grant.stale) grantStale = true;
+    }
     // Hard refusals above (deny) are never turned into an allow by a per-tool policy, and plan
     // mode's own network question is kept: the mode is the person's read-only promise.
     // Automatic approval review: an ask may be handed to the reviewer model when the person
@@ -4783,6 +4946,8 @@ export class SessionController {
       const request: UiEvent = {
         type: "approval_request", id, command, description,
         reason: verdict.reason ?? "terminal", mode, terminal: true,
+        action: described.action, target: described.target, capabilities: described.capabilities,
+        summary: described.summary, allowSession: false, allowAlways: false,
       };
       const safe = approvalForPage(request);
       this.emit(safe);
@@ -4818,6 +4983,10 @@ export class SessionController {
     // command as written, and the journal keeps that same original command.
     const request: UiEvent = {
       type: "approval_request", id, command, description, reason: verdict.reason, mode,
+      action: described.action, target: described.target, capabilities: described.capabilities,
+      summary: described.summary,
+      allowSession: described.allowSession || (context?.app && context.allowScope ? true : false),
+      allowAlways: described.allowAlways,
       // A computer batch names the application it targets so the card can say what it will drive;
       // `session_scope` offers a grant that lasts for this session only and only for that app.
       ...(context?.app ? { app: { name: context.app.name, path: context.app.path } } : {}),
@@ -4825,7 +4994,7 @@ export class SessionController {
       // A first-time question carries no flag. `stale: true` means the person had granted this
       // operation before and the content it covered changed since, so the card says the earlier
       // approval no longer applies instead of drawing it as a new question.
-      ...(verdict.stale ? { stale: true } : {}),
+      ...(grantStale || verdict.stale ? { stale: true } : {}),
       ...(preview ? { preview } : {}),
     };
     this.emit(request, approvalForPage(request));
@@ -4859,7 +5028,7 @@ export class SessionController {
     // A session-scoped grant for a desktop app is recorded only after the approval recheck passed
     // and only when the agent offered one (known app, non-risky batch). It lives in this session's
     // memory and is keyed by the app instance (path + start time).
-    if (allowed && outcome === "allow-scope" && context?.allowScope) context.allowScope();
+    if (allowed && (outcome === "allow-session" || outcome === "allow-scope") && context?.allowScope) context.allowScope();
     // A team tool can create sessions or change permissions; its approval is for this one call,
     // never a standing grant the next call would reuse unseen. A computer batch's approval covers
     // one batch (the app grant above is the explicit session option), so it is not remembered in
@@ -4868,13 +5037,8 @@ export class SessionController {
       && ["start_team", "create_workers", "interrupt_worker", "team_control",
         "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
         "space_create", "space_update", "space_context_write"].includes(tool.name);
-    if (allowed && rememberableReason(verdict.reason) && !teamMutating && tool?.name !== "computer") {
-      // Remember the grant against the content it was given for. The same operation on unchanged
-      // content then runs without a card; a change drops the grant, and the next attempt says so.
-      // A network call or a broad read is never remembered, so its answer is not even fingerprinted.
-      const key = tool ? approvalKey("", tool) : approvalKey(command);
-      const scope = tool ? approvalScope("", tool, this.cwd) : approvalScope(command, undefined, this.cwd);
-      this.approvalLedger.approve(key, scope, this.cwd);
+    if (allowed && (outcome === "allow-session" || outcome === "allow-always")) {
+      this.rememberApprovalGrant(outcome, command, tool, described);
     }
     this.emit({ type: "approval_result", id, allow: allowed, outcome });
     return allowed ? "allow" : "deny";
@@ -4897,6 +5061,18 @@ export class SessionController {
     this.approvals.delete(id);
     pending.resolve(normalizeApprovalOutcome(allow));
     return true;
+  }
+
+  /** The session-scoped grants this controller still holds, for tests and the session's own state. */
+  activeSessionGrants(): ApprovalGrant[] {
+    return [...this.sessionGrants];
+  }
+
+  /** Revokes one session grant, or all of them; returns the removed count. */
+  clearSessionGrants(id?: string): number {
+    const before = this.sessionGrants.length;
+    this.sessionGrants = id === undefined ? [] : this.sessionGrants.filter((grant) => grant.id !== id);
+    return before - this.sessionGrants.length;
   }
 
   /** Pause the model turn on an interactive question card until the user responds or dismisses. */
@@ -5159,6 +5335,7 @@ export class SessionController {
     // The gate emits the result once its promise settles; interrupt only ends the wait.
     for (const pending of this.approvals.values()) pending.resolve("no-answer");
     this.approvals.clear();
+    this.pendingApprovalGrants = [];
     for (const pending of this.asks.values()) pending.resolve({ answers: [], cancelled: true });
     this.asks.clear();
     this.agent.interrupt();
@@ -5191,6 +5368,7 @@ export class SessionController {
       set: { NEXON_SESSION: this.id },
     });
     const r = await runBash(command, this.cwd, 120, env);
+    this.flushApprovalGrants("bash", r.exitCode === 0);
     this.emit({
       type: "shell", command, rc: r.exitCode,
       output: r.output.slice(0, 40_000), shared: share,
@@ -5573,7 +5751,18 @@ export class SessionController {
       }
     }
     if (key === "mode" && typeof value === "string" && ["plan", "confirm", "autonomous", "full"].includes(value)) {
-      this.patch({ mode: value });
+      // A requested mode that cannot take effect is not active yet: an untrusted or overlapping
+      // folder keeps every tool behind the trust gate, so the session stays on confirm and the
+      // page shows the reason. The request is kept and applied when the folder is trusted.
+      if (value !== "confirm" && !this.mayRun()) {
+        this.patch({ requested_mode: value });
+        this.emit({
+          type: "mode_notice", requested: value, effective: "confirm",
+          reason: this.overlapsHome() ? "overlap" : "untrusted", at: Date.now() / 1000,
+        });
+      } else {
+        this.patch({ mode: value, requested_mode: undefined });
+      }
     }
     if (key === "reasoning_effort") {
       // Session-scoped: `session.ts` owns the persisted settings keys, so this

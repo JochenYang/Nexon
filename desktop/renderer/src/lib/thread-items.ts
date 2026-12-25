@@ -99,7 +99,7 @@ export type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion" | "hook-message"; tokens?: number; summary?: string; usage?: number; window?: number;
+  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion" | "hook-message" | "mode-notice"; tokens?: number; summary?: string; usage?: number; window?: number;
       /** A media degradation note: its enumerated reason and where it came from. */
       reason?: string; source?: string;
       /** A hook display message: the hook event that produced it. */
@@ -128,7 +128,13 @@ export type Item =
       /** The desktop app a computer batch targets, when the helper identified it. */
       app?: { name: string; path: string };
       /** The card offers a session-scoped grant for this app. */
-      sessionScope?: true }
+      sessionScope?: true;
+      /** The structured action the service described, rendered through the page's translations. */
+      action?: string;
+      target?: { kind: string; label: string };
+      capabilities?: string[];
+      allowSession?: true;
+      allowAlways?: true }
   | { id: string; kind: "ask"; askId: string; questions: AskCardQuestion[];
       status: "pending" | "answered" | "dismissed"; answers?: AskCardAnswer[] }
   | { id: string; kind: "widget"; title: string; html: string; height?: number }
@@ -825,6 +831,17 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ? { app: { name: (ev.app as { name: string }).name, path: (ev.app as { path: string }).path } }
           : {}),
         ...(ev.session_scope === true ? { sessionScope: true as const } : {}),
+        ...(typeof ev.action === "string" ? { action: ev.action } : {}),
+        ...(ev.target && typeof ev.target === "object" && !Array.isArray(ev.target)
+          && typeof (ev.target as { kind?: unknown }).kind === "string"
+          && typeof (ev.target as { label?: unknown }).label === "string"
+          ? { target: { kind: (ev.target as { kind: string }).kind, label: (ev.target as { label: string }).label } }
+          : {}),
+        ...(Array.isArray(ev.capabilities)
+          ? { capabilities: ev.capabilities.filter((value): value is string => typeof value === "string") }
+          : {}),
+        ...(ev.allowSession === true ? { allowSession: true as const } : {}),
+        ...(ev.allowAlways === true ? { allowAlways: true as const } : {}),
       }];
     case "scheduled_run":
       // A task that ran on its own: it is drawn where it happened, with the prompt it was given
@@ -850,6 +867,11 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-limit" }];
     case "goal_continuation_held":
       return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-held" }];
+    case "mode_notice":
+      // The requested mode could not take effect; the session stays on the effective one.
+      return [...items, {
+        id: nextId("n"), kind: "note", text: String(ev.reason ?? ""), note: "mode-notice",
+      }];
     case "hook_message":
       // A hook's display-only systemMessage: a line for the person, never model context.
       return [...items, {

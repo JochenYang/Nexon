@@ -652,12 +652,21 @@ export class ApprovalLedger {
 
   /** Record the person's allow for one operation against the content as it is right now. */
   approve(key: string, scope: ApprovalScope, cwd: string): void {
+    this.approveAndFingerprint(key, scope, cwd);
+  }
+
+  /**
+   * Record the allow and return the content fingerprint it was given for, or null when the
+   * target cannot be fingerprinted. A standing grant keeps this value so a later process can
+   * compare the content it covered with what is on disk now.
+   */
+  approveAndFingerprint(key: string, scope: ApprovalScope, cwd: string): string | null {
     const normalized = normalizeScope(scope);
     if (normalized.kind === "unresolvable") {
       // The real target is outside the fingerprint (a shell-expanded path, a variable, a process
       // substitution). No grant can be checked later, so none is stored: the next attempt asks.
       this.records.delete(key);
-      return;
+      return null;
     }
     // The answer describes what the person saw, so it is taken from the disk now even when a
     // cached value exists. Otherwise a stale cache entry would be written into the new record.
@@ -667,9 +676,17 @@ export class ApprovalLedger {
       // A target too large to judge completely cannot be granted: a later check could not prove it
       // unchanged, so any older grant for this key is dropped rather than trusted again.
       this.records.delete(key);
-      return;
+      return null;
     }
     this.records.set(key, { scope: normalized, fingerprint });
+    return fingerprint;
+  }
+
+  /** The current fingerprint for a scope, or null when it cannot be vouched for. */
+  currentFingerprint(cwd: string, scope: ApprovalScope): string | null {
+    const normalized = normalizeScope(scope);
+    if (normalized.kind === "unresolvable") return null;
+    return this.compute(cwd, normalized);
   }
 
   /** Whether this operation was approved and the content it relied on is unchanged. */

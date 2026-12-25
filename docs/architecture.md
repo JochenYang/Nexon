@@ -89,8 +89,11 @@ format lives in [plugins.md](plugins.md).
   repository is never touched, and a folder without Git gets its changes read against them too.
 
 Additional modules: `src/server.ts` and `src/web.ts` (the local HTTP/SSE service and page
-protocol), `src/policy.ts` / `src/permission-rules.ts` / `src/approval-preview.ts` (permission
-modes and approval classification), `src/team*.ts` (persistent Agent Teams), `src/subagents.ts` /
+protocol), `src/policy.ts` / `src/permission-rules.ts` / `src/approval-preview.ts` /
+`src/approval-description.ts` / `src/approval-grants.ts` (permission modes, approval
+classification and plain-language description, and standing approvals stored in
+`approval-grants.json`), `src/preview-types.ts` (the preview descriptor and CSP),
+`src/team*.ts` (persistent Agent Teams), `src/subagents.ts` /
 `src/subagent-runs.ts` (sub-agents), `src/mcp.ts`, `src/plugins.ts`, `src/marketplace.ts`,
 `src/scheduler.ts` (scheduled runs), `src/memory.ts` (cross-session memory), `src/memory-ledger.ts`
 (append-only working-state ledger), `src/git.ts`,
@@ -130,14 +133,24 @@ browser bridge/guard, code cache, recovery, notices); `scripts/startup-chain.cjs
 `scripts/release-check.cjs` fails the build if any is missing from `app.asar`. The packaging file
 list in `electron-builder.yml` is a per-file whitelist — a new desktop module must be added there.
 
-**Right-hand panels and Git.** The Files panel previews an HTML page in a script-allowed,
-same-origin-free iframe loaded from `GET /api/workbench/file-preview?cwd=…&path=…`: the service
-serves the page as its own document with the page's folder injected as `<base>` and a CSP that
-allows only that folder's asset route plus inline styles/scripts. Assets load through
+**Right-hand panels and Git.** `src/preview-types.ts` is the single preview description: the
+file kinds and extensions, the `PREVIEW_ASSET` allowlist, the `previewDescriptor` sent with a
+`GET /api/workbench/file` response (renderer, header actions, frame `sandbox`/`allow`/
+`referrerpolicy`), the HTML document CSP, the `<base>` injection and the link/form navigation
+guard. The Files panel draws the preview shell from that descriptor: back/forward history of
+opened paths (`lib/preview-history.ts`), refresh, copy path, browser open, download, full screen,
+and an `Ask Nexon` action that prefills the composer without sending; browser open and download
+are gated by the descriptor's action list, and a page or SVG cut at 200KB says so. HTML pages open
+in a script-allowed, same-origin-free iframe from `GET /api/workbench/file-preview?cwd=…&path=…`;
+SVG stays a script-free frame; PDF, media and markdown use their own renderers. Assets load through
 `GET /api/workbench/file-dir/<dir>/<capability>/<relative path>`, where the capability is an
 expiring HMAC of the folder path (a sandboxed frame sends no cookie for its subresource requests).
 Only files inside that folder after links/junctions are followed are served, markup is refused,
-and every answer carries `CSP: sandbox` and `nosniff`. The **Git** panel has **Changes**, **Graph**, **Branches**, **Stash**,
+and preview answers carry `CSP: sandbox`/`nosniff`/`Referrer-Policy: no-referrer`,
+`Permissions-Policy` with camera/microphone/geolocation/payment/usb/serial/bluetooth denied, and
+`Cross-Origin-Resource-Policy: same-origin` (assets use `cross-origin` so the sandboxed frame's
+opaque origin can load them; PDF and media inline responses carry the same `Permissions-Policy`
+and `Referrer-Policy`). The **Git** panel has **Changes**, **Graph**, **Branches**, **Stash**,
 **Worktrees** and **PR** tabs. The **Graph** tab requests commits from
 `GET /api/workbench/git-commits` (bounded by `maxCount`/`skip`) and draws a structured SVG lane
 graph (`desktop/renderer/src/panels/git-commit-graph.tsx`) with lanes, merge edges, refs and
@@ -432,6 +445,21 @@ tools the gate can ask about; read-only and conversation tools that never ask (`
 `find`, `memory`, `session_search`, `skill_search`, `ask`, `render_widget`, `present_plan`,
 `update_steps`) always run in every mode, have no selector in Settings → Tools, and drop a stale
 saved entry on load.
+
+An approval card carries a plain-language description from `src/approval-description.ts`: the
+action (`read`, `write`, `edit`, `execute`, `network`, `desktop`, `mcp`, `schedule`, `team`,
+`settings`), the target (path, URL, app, name or command), the capabilities it asks for, and
+whether a session or standing range may be offered. The four answers are `allow-once`,
+`allow-session` (up to 24 hours in this session's memory), `allow-always` (written to
+`approval-grants.json` and listed under Settings → Tools → Always allowed, where it can be
+revoked) and `deny`. A grant is keyed by the tool and target (never by file content) and keeps
+the content fingerprint it was given for; a changed target drops the grant and the next card
+says `stale`. Network reads, broad reads, terminal refusals, plan mode, team mutations,
+`computer` batches and unresolvable targets never offer a session or standing range, and an
+`always_ask` tool policy, a deny rule or plan mode still decides before any grant. A requested
+mode that cannot take effect (untrusted or overlapping folder) emits `mode_notice` with the
+requested and effective mode and its reason; approving a plan card records only the plan
+snapshot and never creates a tool grant.
 
 Three rules sit on top of the table. A command that reads a credential file (`credentials.json`,
 `.env`, `id_rsa`, `*.pem`, `*.key`, …) is refused in **every** mode: a key that reaches the model

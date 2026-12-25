@@ -8,7 +8,7 @@
 
 import { Fragment, useEffect, useRef, useState } from "react";
 import { BookOpen, ChevronRight, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
-import { api, type AgentImportSource, type HookRow, type McpServerRow, type Overview, type SessionRow, type SessionState } from "../../api";
+import { api, type AgentImportSource, type ApprovalGrantRow, type HookRow, type McpServerRow, type Overview, type SessionApprovalGrantRow, type SessionRow, type SessionState } from "../../api";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
@@ -575,6 +575,116 @@ function McpCard({ sessionId, servers, failure, reload }: {
 // Tools
 // ---------------------------------------------------------------------------
 
+/** Standing approvals chosen on an approval card; revoking one makes the next call ask again. */
+function ApprovalGrantsCard() {
+  const { t } = useSettingsStrings();
+  const [data, setData] = useState<{ grants: ApprovalGrantRow[]; session_grants?: SessionApprovalGrantRow[]; error?: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    void api.approvalGrants()
+      .then((next) => { if (alive) { setData(next); setProblem(null); } })
+      .catch((error: unknown) => { if (alive) { setData({ grants: [], session_grants: [] }); setProblem(why(error)); } });
+    return () => { alive = false; };
+  }, [tick]);
+  const revoke = async (id?: string) => {
+    setBusy(id ?? "all");
+    try {
+      const next = id ? await api.revokeApprovalGrant(id) : await api.revokeAllApprovalGrants();
+      setData((prev) => ({ grants: next.grants, session_grants: prev?.session_grants ?? [], ...(next.error ? { error: next.error } : {}) }));
+      setProblem(null);
+    } catch (error) {
+      setProblem(why(error));
+    } finally {
+      setBusy(null);
+      setTick((value) => value + 1);
+    }
+  };
+  const revokeSession = async (sessionId: string, id: string) => {
+    setBusy(`session:${id}`);
+    try {
+      const next = await api.revokeSessionApprovalGrant(sessionId, id);
+      setData((prev) => ({ grants: prev?.grants ?? [], session_grants: next.session_grants }));
+      setProblem(null);
+    } catch (error) {
+      setProblem(why(error));
+    } finally {
+      setBusy(null);
+      setTick((value) => value + 1);
+    }
+  };
+  const grants = data?.grants ?? [];
+  const sessionGrants = data?.session_grants ?? [];
+  return (
+    <Card title={t("cardApprovalGrants")}>
+      <p className="px-4 pb-2 text-caption text-tertiary" data-testid="approval-grants-note">{t("approvalGrantsNote")}</p>
+      {problem || data?.error ? (
+        <Alert data-testid="approval-grants-failure" variant="destructive">
+          <AlertIcon />
+          <AlertContent>
+            <AlertTitle>{t("cardApprovalGrants")}</AlertTitle>
+            <AlertDescription>{t("approvalGrantsFailure", { error: problem ?? data?.error ?? "" })}</AlertDescription>
+          </AlertContent>
+        </Alert>
+      ) : null}
+      {grants.length === 0 && sessionGrants.length === 0 && !problem && !data?.error ? (
+        <Empty>{t("approvalGrantsEmpty")}</Empty>
+      ) : grants.map((grant) => (
+        <Row key={grant.id} label={grant.label} hint={grant.tool}>
+          <div className="flex items-center gap-2">
+            <span className="text-caption text-tertiary" data-testid="approval-grant-created">
+              {t("approvalGrantsCreated", { date: new Date(grant.createdAt).toLocaleString() })}
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy !== null}
+              data-testid={`approval-grant-revoke-${grant.id}`}
+              onClick={() => void revoke(grant.id)}
+            >
+              {t("approvalGrantsRevoke")}
+            </Button>
+          </div>
+        </Row>
+      ))}
+      {grants.length > 0 ? (
+        <div className="flex justify-end px-4 pb-3">
+          <Button variant="outline" size="sm" disabled={busy !== null} data-testid="approval-grants-revoke-all" onClick={() => void revoke()}>
+            {t("approvalGrantsRevokeAll")}
+          </Button>
+        </div>
+      ) : null}
+      {sessionGrants.length > 0 ? (
+        <>
+          <p className="px-4 pb-1 pt-2 text-caption font-medium text-secondary" data-testid="approval-session-grants-title">
+            {t("approvalSessionGrants")}
+          </p>
+          {sessionGrants.map(({ session_id, grant }) => (
+            <Row key={`${session_id}:${grant.id}`} label={grant.label} hint={grant.tool}>
+              <div className="flex items-center gap-2">
+                <span className="text-caption text-tertiary" data-testid="approval-session-grant-created">
+                  {t("approvalGrantsCreated", { date: new Date(grant.createdAt).toLocaleString() })}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy !== null}
+                  data-testid={`approval-session-grant-revoke-${grant.id}`}
+                  onClick={() => void revokeSession(session_id, grant.id)}
+                >
+                  {t("approvalGrantsRevoke")}
+                </Button>
+              </div>
+            </Row>
+          ))}
+        </>
+      ) : null}
+    </Card>
+  );
+}
+
 /**
  * Every tool this conversation offers the model, with a switch for each. The switches show what
  * the service applies, so a save it refused leaves the tool as it was.
@@ -660,6 +770,7 @@ function ToolsCard({ mcp, change, note, policies }: {
           </div>
         </Row>
       ))}
+      <p className="px-4 pb-3 text-caption text-tertiary" data-testid="tools-policy-note">{t("toolsPolicyNote")}</p>
       {note ? <p className="px-4 pb-3 text-caption text-tertiary" data-testid="tools-note">{note}</p> : null}
     </Card>
   );
@@ -1478,6 +1589,7 @@ export function ToolsPage({ session, settings, change, section }: {
                 policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
                   ? settings.tool_policies as Record<string, string> : {}} />
             : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>}
+          <ApprovalGrantsCard />
         </>
       ) : null}
       {active === "skills" ? skillsCard : null}

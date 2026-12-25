@@ -6,19 +6,19 @@
 
 import crypto from "node:crypto";
 
-/** Four closed outcomes of one approval request: only an explicit allow lets the call run. */
-export type ApprovalOutcome = "allow-once" | "allow-scope" | "deny" | "no-answer";
+/** Closed outcomes of one approval request: only an explicit allow lets the call run. */
+export type ApprovalOutcome = "allow-once" | "allow-session" | "allow-always" | "allow-scope" | "deny" | "no-answer";
 
 export function normalizeApprovalOutcome(value: unknown): ApprovalOutcome {
-  if (value === true || value === "allow-once" || value === "allow-scope") {
-    return value === "allow-scope" ? "allow-scope" : "allow-once";
-  }
+  if (value === true || value === "allow-once") return "allow-once";
+  if (value === "allow-session" || value === "allow-scope" || value === "session" || value === "scope") return "allow-session";
+  if (value === "allow-always" || value === "always") return "allow-always";
   if (value === "no-answer") return "no-answer";
   return "deny";
 }
 
 export function approvalOutcomeAllows(outcome: ApprovalOutcome): boolean {
-  return outcome === "allow-once" || outcome === "allow-scope";
+  return outcome === "allow-once" || outcome === "allow-session" || outcome === "allow-always" || outcome === "allow-scope";
 }
 
 /** Stable codes for tool failures; UI, retry and replay route on these, never on text. */

@@ -665,7 +665,14 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const applyMode = useCallback((next: PermissionMode) => {
     setMode(next);
     if (!sessionId) modeTouchedOnBlank.current = true;
-    if (sessionId) void api.config(sessionId, "mode", next);
+    if (sessionId) {
+      void api.config(sessionId, "mode", next).then((data) => {
+        // The service may refuse a mode that cannot take effect (an untrusted folder stays on
+        // confirm); the selector follows what the session actually uses, not the request.
+        const actual = data.state?.mode;
+        if (typeof actual === "string" && (MODES as string[]).includes(actual)) setMode(actual as PermissionMode);
+      }).catch(() => undefined);
+    }
   }, [sessionId]);
   /**
    * Closing keeps the column's content while it animates shut, then drops it: a panel left mounted
@@ -3069,7 +3076,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   );
   // The rows of a turn keep their own identity, so a row that did not change is not drawn again
   // when the turn's reply grows: this has to be one function for every row to see.
-  const approve = useCallback(async (id: string, allow: boolean | "scope") => {
+  const approve = useCallback(async (id: string, allow: boolean | "scope" | "session" | "always") => {
     if (!sessionId) return;
     await api.approve(sessionId, id, allow);
   }, [sessionId]);
@@ -5212,6 +5219,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                                     : item.waitSource === "rate-limit-reset" ? "retryWaitReset"
                                       : item.waitSource === "retry-after-ms" || item.waitSource === "retry-after" ? "retryWaitServer"
                                         : "retryWaitBackoff", { seconds: Math.max(1, Math.ceil((item.waitMs ?? 0) / 1000)) }))
+                              : item.note === "mode-notice" ? t("modeNotice")
                               : item.note === "tool-window" ? t("toolWindowChanged", { count: item.count ?? 0, names: item.text })
                               : item.note === "media-degraded"
                                 ? item.source === "request" && item.reason === "images_per_request_exceeded" && (item.count ?? 0) > 0
@@ -5753,7 +5761,7 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   current: boolean;
   /** Every attachment of the conversation, for the pictures a message carried. */
   attachments: Attachment[];
-  onApprove: (id: string, allow: boolean | "scope") => Promise<void>;
+  onApprove: (id: string, allow: boolean | "scope" | "session" | "always") => Promise<void>;
   /** Takes the person's own message back, by the number the service gave it. */
   onRetract?: (n: number) => void;
   /** Starts a new conversation from the end of this turn; the reason it was refused, if it was. */
@@ -6616,7 +6624,7 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
   item: Item;
   /** Whether this is the row the running turn is producing right now. */
   live: boolean;
-  onApprove: (id: string, allow: boolean | "scope") => Promise<void>;
+  onApprove: (id: string, allow: boolean | "scope" | "session" | "always") => Promise<void>;
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking?: boolean;
 }) {

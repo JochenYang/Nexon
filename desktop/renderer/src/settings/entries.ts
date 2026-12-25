@@ -244,6 +244,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ]),
   ...page("tools", "tools.tsx", [
     ["cardTools", ["tool", "disable", "enable", "工具"]],
+    ["cardApprovalGrants", ["approval", "allow", "always", "grant", "审批", "允许", "授权"]],
     ["cardToolRuntime", ["tool", "load", "window", "output", "工具", "加载", "输出"]],
     ["toolSurface", ["surface", "code", "route", "ptc", "工具", "调用", "方式"]],
     ["toolSurfaceHint", ["surface", "code", "route", "ptc", "工具", "调用", "方式"]],

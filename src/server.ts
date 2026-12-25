@@ -24,7 +24,7 @@ import {
 import { Transcript } from "./transcript.js";
 import { CoordinatorTaskService, TaskError } from "./coordinator-tasks.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
-import { MemoryStore, MemoryError } from "./memory.js";
+import { MemoryStore, MemoryError, redactSecrets } from "./memory.js";
 import {
   MemoryLedgerStore, LedgerError, ledgerReviewRequest, resolveLedgerKind,
   type LedgerReviewer, type LedgerStatus,
@@ -54,6 +54,12 @@ import { buildCommandCatalog, queryCommandCatalog } from "./command-catalog.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
 import { parseToolPolicies, toolPolicyApplicable } from "./tool-policies.js";
+import { revokeAllApprovalGrants, revokeApprovalGrant, storedApprovalGrants, type ApprovalGrant } from "./approval-grants.js";
+import {
+  PREVIEW_ASSET, PREVIEW_ASSET_CROSS_ORIGIN_RESOURCE_POLICY, PREVIEW_ASSET_LIMIT, PREVIEW_AUDIO,
+  PREVIEW_CROSS_ORIGIN_RESOURCE_POLICY, PREVIEW_IMAGE, PREVIEW_PERMISSIONS_POLICY, PREVIEW_TEXT,
+  PREVIEW_VIDEO, injectPreviewBase, injectPreviewGuard, previewDescriptor, previewDocumentCsp,
+} from "./preview-types.js";
 import { listSshAliases } from "./ssh-config.js";
 import { ensureSshConnection, getSshConnection, listSshConnections, recordSshTest, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
 import { runSshCommand } from "./ssh-transport.js";
@@ -1665,6 +1671,27 @@ export class WebHub {
     return removed;
   }
 
+  /** Session-scoped approval grants held by live sessions; memory-only. */
+  sessionApprovalGrants(): Array<{ session_id: string; grant: ApprovalGrant }> {
+    const rows: Array<{ session_id: string; grant: ApprovalGrant }> = [];
+    for (const [sessionId, controller] of this.controllers) {
+      for (const grant of controller.activeSessionGrants()) {
+        rows.push({ session_id: sessionId, grant: { ...grant, label: redactSecrets(grant.label) } });
+      }
+    }
+    return rows;
+  }
+
+  /** Revokes one session grant (by id within a session) or all session grants of a live session. */
+  clearSessionApprovalGrants(sessionId: string, id?: string): number {
+    let removed = 0;
+    for (const [controllerId, controller] of this.controllers) {
+      if (controllerId !== sessionId) continue;
+      removed += controller.clearSessionGrants(id);
+    }
+    return removed;
+  }
+
   settings(): Record<string, unknown> {
     const effective = loadEffectiveSettings(this.cwd, this.store.home);
     const s = effective.values;
@@ -2823,6 +2850,8 @@ function fileDirGet(res: http.ServerResponse, hub: WebHub, raw: string[]): void 
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": PREVIEW_PERMISSIONS_POLICY,
+    "Cross-Origin-Resource-Policy": PREVIEW_ASSET_CROSS_ORIGIN_RESOURCE_POLICY,
     "Content-Security-Policy": "sandbox; default-src 'none'",
   });
   res.end(body);
@@ -2834,19 +2863,6 @@ function previewAssetBase(file: string, hub: WebHub): string {
   const exp = Date.now() + PREVIEW_CAPABILITY_WINDOW_MS;
   const sig = previewCapability(dir, exp, hub);
   return `/api/workbench/file-dir/${encodeURIComponent(dir)}/${exp}.${sig}/`;
-}
-
-/**
- * Puts the folder URL into an HTML page as its base. The base tag goes into an existing head,
- * or a head is made right after `<html>`; a fragment with neither still resolves against the
- * served URL's base when one is present.
- */
-function injectPreviewBase(html: string, base: string): string {
-  const tag = `<base href="${base.replace(/"/g, "&quot;")}">`;
-  if (/<head\b[^>]*>/i.test(html)) return html.replace(/<head\b[^>]*>/i, (match) => `${match}${tag}`);
-  if (/<html\b[^>]*>/i.test(html)) return html.replace(/<html\b[^>]*>/i, (match) => `${match}<head>${tag}</head>`);
-  if (/<!doctype\b[^>]*>/i.test(html)) return html.replace(/<!doctype\b[^>]*>/i, (match) => `${match}<head>${tag}</head>`);
-  return `<head>${tag}</head>${html}`;
 }
 
 /**
@@ -2960,6 +2976,17 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     }
   }
   if (parts.join("/") === "api/computer/grants") return json(res, 200, { grants: hub.computerGrants() });
+  if (parts.join("/") === "api/approval/grants") {
+    const stored = storedApprovalGrants(hub.store.home);
+    // A label written before redaction was added may still carry a credential; redact on the
+    // way out as well, and report a read failure by a stable code rather than a path.
+    const grants = stored.grants.map((grant) => ({ ...grant, label: redactSecrets(grant.label) }));
+    return json(res, 200, {
+      grants,
+      session_grants: hub.sessionApprovalGrants(),
+      ...(stored.error ? { error: "The always-allowed list could not be read." } : {}),
+    });
+  }
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
   if (parts.join("/") === "api/personalization") return json(res, 200, readGlobalInstructions(hub.store.home));
   if (parts.join("/") === "api/permission-rules") {
@@ -3853,6 +3880,39 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     } catch (err) {
       return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
     }
+  }
+  if (parts.join("/") === "api/approval/grants/revoke") {
+    if (data.session_id !== undefined) {
+      if (typeof data.session_id !== "string" || !data.session_id.trim() || data.session_id.length > 300) {
+        return json(res, 400, { error: "session_id must be a non-empty string." });
+      }
+      const id = data.id;
+      if (id !== undefined && (typeof id !== "string" || !id.trim() || id.length > 100)) {
+        return json(res, 400, { error: "id must be the grant id shown in the list." });
+      }
+      const removed = hub.clearSessionApprovalGrants(data.session_id, typeof id === "string" ? id : undefined);
+      return json(res, 200, { ok: true, removed, session_grants: hub.sessionApprovalGrants() });
+    }
+    if (data.all === true) {
+      const removed = revokeAllApprovalGrants(hub.store.home);
+      const stored = storedApprovalGrants(hub.store.home);
+      return json(res, 200, {
+        ok: true, removed,
+        grants: stored.grants.map((grant) => ({ ...grant, label: redactSecrets(grant.label) })),
+        ...(stored.error ? { error: "The always-allowed list could not be read." } : {}),
+      });
+    }
+    const id = data.id;
+    if (typeof id !== "string" || !id.trim() || id.length > 100) {
+      return json(res, 400, { error: "id must be the grant id shown in the list." });
+    }
+    const removed = revokeApprovalGrant(hub.store.home, id) ? 1 : 0;
+    const stored = storedApprovalGrants(hub.store.home);
+    return json(res, 200, {
+      ok: true, removed,
+      grants: stored.grants.map((grant) => ({ ...grant, label: redactSecrets(grant.label) })),
+      ...(stored.error ? { error: "The always-allowed list could not be read." } : {}),
+    });
   }
   if (parts.join("/") === "api/computer/grants/clear") {
     const sessionId = data.session_id;
@@ -4772,8 +4832,8 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { ok: true });
     }
     if (action === "approve") {
-      const outcome = data.outcome === "allow-once" || data.outcome === "allow-scope"
-        || data.outcome === "deny" || data.outcome === "no-answer"
+      const outcome = data.outcome === "allow-once" || data.outcome === "allow-session" || data.outcome === "allow-always"
+        || data.outcome === "allow-scope" || data.outcome === "deny" || data.outcome === "no-answer"
         ? data.outcome
         : data.allow === true;
       return json(res, 200, { ok: c.approve(String(data.id ?? ""), outcome) });
@@ -6572,19 +6632,11 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": [
-        "default-src 'none'",
-        'sandbox allow-scripts',
-        `base-uri ${source}`,
-        `style-src ${source} 'unsafe-inline'`,
-        `script-src ${source} 'unsafe-inline'`,
-        `img-src ${source} data: blob:`,
-        `font-src ${source} data:`,
-        `media-src ${source} data:`,
-        "connect-src 'none'", "frame-src 'none'", "object-src 'none'", "form-action 'none'",
-      ].join("; "),
+      "Permissions-Policy": PREVIEW_PERMISSIONS_POLICY,
+      "Cross-Origin-Resource-Policy": PREVIEW_CROSS_ORIGIN_RESOURCE_POLICY,
+      "Content-Security-Policy": previewDocumentCsp(source),
     });
-    res.end(injectPreviewBase(text, assetBase));
+    res.end(injectPreviewGuard(injectPreviewBase(text, assetBase)));
     return;
   }
   if (action === "file") {
@@ -6645,7 +6697,9 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
       "Content-Length": body.length,
       "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${name}"`,
       "X-Content-Type-Options": "nosniff",
-      ...(inline ? {} : { "Content-Security-Policy": "sandbox; default-src 'none'" }),
+      ...(inline
+        ? { "Permissions-Policy": PREVIEW_PERMISSIONS_POLICY, "Referrer-Policy": "no-referrer" }
+        : { "Content-Security-Policy": "sandbox; default-src 'none'" }),
       "Cache-Control": "no-store",
     });
     res.end(body);
@@ -6705,71 +6759,27 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
   json(res, 404, { error: "Not found." });
 }
 
-/** Static files a previewed page may pull: the types a browser needs to draw or decode them. */
-const PREVIEW_ASSET: Record<string, string> = {
-  ".css": "text/css; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".cjs": "text/javascript; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".avif": "image/avif",
-  ".bmp": "image/bmp",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-  ".ttf": "font/ttf",
-  ".otf": "font/otf",
-  ".eot": "application/vnd.ms-fontobject",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".m4a": "audio/mp4",
-  ".ogg": "audio/ogg",
-  ".opus": "audio/opus",
-  ".flac": "audio/flac",
-  ".mp4": "video/mp4",
-  ".mov": "video/quicktime",
-  ".webm": "video/webm",
-  ".m4v": "video/mp4",
-};
-/** Fonts run large; the cap keeps a preview page from pulling an arbitrarily large file into memory. */
-const PREVIEW_ASSET_LIMIT = 64 * 1024 * 1024;
-
-const PREVIEW_TEXT = new Set([
-  ".txt", ".md", ".markdown", ".json", ".jsonl", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css",
-  ".html", ".htm", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".csv", ".tsv", ".log", ".sh", ".bash",
-  ".py", ".rb", ".rs", ".go", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".php", ".sql", ".xml",
-]);
-/** A file's first page: text to read, an image to show, or a note that it is neither. */
-const PREVIEW_IMAGE: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml" };
-const PREVIEW_AUDIO: Record<string, string> = { ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/opus", ".flac": "audio/flac" };
-const PREVIEW_VIDEO: Record<string, string> = { ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".m4v": "video/mp4" };
-
 function readPreview(file: string): Record<string, unknown> {
   const name = path.basename(file);
   let stat: fs.Stats;
-  try { stat = fs.statSync(file); } catch { return { kind: "missing", name, path: file }; }
-  if (!stat.isFile()) return { kind: "directory", name, path: file };
+  try { stat = fs.statSync(file); } catch { return { kind: "missing", name, path: file, preview: previewDescriptor(name, "missing") }; }
+  if (!stat.isFile()) return { kind: "directory", name, path: file, preview: previewDescriptor(name, "directory") };
   const extension = path.extname(file).toLowerCase();
   const image = PREVIEW_IMAGE[extension];
   if (image && stat.size <= 4 * 1024 * 1024) {
-    return { kind: "image", name, path: file, dataUrl: `data:${image};base64,${fs.readFileSync(file).toString("base64")}` };
+    return { kind: "image", name, path: file, dataUrl: `data:${image};base64,${fs.readFileSync(file).toString("base64")}`, preview: previewDescriptor(name, "image") };
   }
   // A PDF and a recording are drawn by the page from the same bytes a download would get; neither
   // is read into memory here.
-  if (extension === ".pdf") return { kind: "pdf", name, path: file, bytes: stat.size };
-  if (PREVIEW_AUDIO[extension]) return { kind: "media", media: "audio", mime: PREVIEW_AUDIO[extension], name, path: file, bytes: stat.size };
-  if (PREVIEW_VIDEO[extension]) return { kind: "media", media: "video", mime: PREVIEW_VIDEO[extension], name, path: file, bytes: stat.size };
-  if (stat.size > 1_000_000) return { kind: "large", name, path: file, bytes: stat.size };
+  if (extension === ".pdf") return { kind: "pdf", name, path: file, bytes: stat.size, preview: previewDescriptor(name, "pdf") };
+  if (PREVIEW_AUDIO[extension]) return { kind: "media", media: "audio", mime: PREVIEW_AUDIO[extension], name, path: file, bytes: stat.size, preview: previewDescriptor(name, "media", "audio") };
+  if (PREVIEW_VIDEO[extension]) return { kind: "media", media: "video", mime: PREVIEW_VIDEO[extension], name, path: file, bytes: stat.size, preview: previewDescriptor(name, "media", "video") };
+  if (stat.size > 1_000_000) return { kind: "large", name, path: file, bytes: stat.size, preview: previewDescriptor(name, "large") };
   if (PREVIEW_TEXT.has(extension) || !extension) {
     const text = fs.readFileSync(file, "utf8");
-    return { kind: "text", name, path: file, text: text.slice(0, 200_000), truncated: text.length > 200_000 };
+    return { kind: "text", name, path: file, text: text.slice(0, 200_000), truncated: text.length > 200_000, preview: previewDescriptor(name, "text") };
   }
-  return { kind: "binary", name, path: file, bytes: stat.size };
+  return { kind: "binary", name, path: file, bytes: stat.size, preview: previewDescriptor(name, "binary") };
 }
 
 function listFolder(base: string, folder: string): Record<string, unknown> {

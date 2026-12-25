@@ -767,6 +767,15 @@ export interface FileEntry {
   modified: number;
 }
 
+/** How the preview draws a file and which header actions it offers. */
+export interface PreviewDescriptor {
+  renderer: string;
+  actions: string[];
+  sandbox?: string;
+  allow?: string;
+  referrerPolicy?: string;
+}
+
 export interface GitStatus {
   root: string;
   branch: string;
@@ -1343,6 +1352,26 @@ export interface ComputerGrantRow {
   startedAt: number;
 }
 
+/** One standing approval the person chose to remember across sessions. */
+export interface ApprovalGrantRow {
+  id: string;
+  tool: string;
+  label: string;
+  grantKey: string;
+  scope: "session" | "always";
+  fingerprint: string;
+  cwd: string;
+  createdAt: number;
+  expiresAt: number | null;
+  sessionId?: string;
+}
+
+/** A session-only approval grant held in memory by a live session. */
+export interface SessionApprovalGrantRow {
+  session_id: string;
+  grant: ApprovalGrantRow;
+}
+
 export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
@@ -1483,10 +1512,21 @@ export const api = {
       `/api/sessions/${id}/queue/promote`,
       { queue_id: queueId },
     ),
-  approve: (id: string, approvalId: string, allow: boolean | "scope") =>
-    request<{ ok: true }>(`/api/sessions/${id}/approve`, allow === "scope"
-      ? { id: approvalId, outcome: "allow-scope" }
-      : { id: approvalId, allow }),
+  approve: (id: string, approvalId: string, allow: boolean | "scope" | "session" | "always") =>
+    request<{ ok: true }>(`/api/sessions/${id}/approve`, allow === "scope" || allow === "session"
+      ? { id: approvalId, outcome: "allow-session" }
+      : allow === "always"
+        ? { id: approvalId, outcome: "allow-always" }
+        : { id: approvalId, allow }),
+  approvalGrants: () => request<{ grants: ApprovalGrantRow[]; session_grants?: SessionApprovalGrantRow[]; error?: string }>("/api/approval/grants"),
+  revokeApprovalGrant: (id: string) =>
+    request<{ ok: true; removed: number; grants: ApprovalGrantRow[]; error?: string }>("/api/approval/grants/revoke", { id }),
+  revokeAllApprovalGrants: () =>
+    request<{ ok: true; removed: number; grants: ApprovalGrantRow[]; error?: string }>("/api/approval/grants/revoke", { all: true }),
+  revokeSessionApprovalGrant: (sessionId: string, id?: string) =>
+    request<{ ok: true; removed: number; session_grants: SessionApprovalGrantRow[] }>("/api/approval/grants/revoke", {
+      session_id: sessionId, ...(id ? { id } : {}),
+    }),
   computerGrants: () => request<{ grants: ComputerGrantRow[] }>("/api/computer/grants"),
   clearComputerGrants: (filter: { session_id?: string; key?: string } = {}) =>
     request<{ ok: true; removed: number; grants: ComputerGrantRow[] }>("/api/computer/grants/clear", filter),
@@ -1537,7 +1577,7 @@ export const api = {
       `/api/files?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}&limit=${encodeURIComponent(String(limit))}`,
     ),
   file: (cwd: string, path: string) =>
-    request<{ kind: string; name: string; path: string; text?: string; dataUrl?: string; bytes?: number }>(
+    request<{ kind: string; name: string; path: string; text?: string; dataUrl?: string; bytes?: number; preview?: PreviewDescriptor }>(
       `/api/workbench/file?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
     ),
   /** Opens a path in an editor the machine has: VS Code, Cursor, Windsurf or Zed. */

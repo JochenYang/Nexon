@@ -106,6 +106,8 @@ test("a preview page's local CSS, script and font load with their own type and s
     assert.match(csp, /script-src http:\/\/127\.0\.0\.1:\d+\/api\/workbench\/file-dir\/ 'unsafe-inline'/);
     assert.match(csp, /connect-src 'none'/);
     assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(page.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()");
+    assert.equal(page.headers.get("cross-origin-resource-policy"), "same-origin");
     const baseMatch = /<base href="([^"]+)">/.exec(pageHtml);
     assert.ok(baseMatch, "the page carries an injected base tag");
     const base = baseMatch[1];
@@ -114,6 +116,7 @@ test("a preview page's local CSS, script and font load with their own type and s
     assert.ok(pageHtml.startsWith("<!doctype html><head><base "), "the base sits in the page's head");
     assert.ok(pageHtml.includes('<link rel="stylesheet" href="assets/site.css">'), "the page body is unchanged");
     assert.ok(pageHtml.includes('<script src="assets/site.js"></script>'), "the page script is unchanged");
+    assert.ok(pageHtml.includes("document.addEventListener(\"click\",block,true)"), "the preview page blocks link navigation");
 
     const assetUrl = (rel: string) => `${env.origin}${base}${rel}`;
     const cases: Array<[string, string, Buffer]> = [
@@ -128,6 +131,8 @@ test("a preview page's local CSS, script and font load with their own type and s
       assert.equal(res.headers.get("x-content-type-options"), "nosniff", `${rel} is not sniffed`);
       assert.equal(res.headers.get("cache-control"), "no-store", `${rel} is not cached`);
       assert.equal(res.headers.get("referrer-policy"), "no-referrer", `${rel} sends no referrer`);
+      assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()", `${rel} delegates no browser capabilities`);
+      assert.equal(res.headers.get("cross-origin-resource-policy"), "cross-origin", `${rel} is loadable by the sandboxed frame; the capability in the URL is the boundary`);
       assert.equal(res.headers.get("content-security-policy"), "sandbox; default-src 'none'", `${rel} cannot run as a page`);
       assert.deepEqual(Buffer.from(await res.arrayBuffer()), expected, `${rel} bytes match the file`);
     }
