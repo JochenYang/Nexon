@@ -13,12 +13,15 @@ export interface SessionImage {
   name?: string;
   alt: string;
   source: SessionImageSource;
+  /** Size in bytes when known: attachments carry it and a data URL is measured from its payload. */
+  bytes?: number;
 }
 
 interface AttachmentLike {
   id: string;
   name: string;
   kind: string;
+  bytes?: number;
   degraded_reason?: string;
 }
 
@@ -47,6 +50,15 @@ function usableImageSrc(src: string): boolean {
 function basename(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+function dataUrlBytes(src: string): number | undefined {
+  const match = /^data:image\/[^;]+;base64,(.*)$/i.exec(src);
+  if (!match) return undefined;
+  const payload = match[1].replace(/\s+/g, "");
+  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+  const bytes = Math.floor((payload.length * 3) / 4) - padding;
+  return bytes > 0 ? bytes : undefined;
 }
 
 export function collectSessionImages(
@@ -85,6 +97,7 @@ export function collectSessionImages(
           name: row.name,
           alt: row.name,
           source: "user",
+          ...(typeof row.bytes === "number" && row.bytes > 0 ? { bytes: row.bytes } : {}),
         });
       }
       continue;
@@ -101,6 +114,7 @@ export function collectSessionImages(
       sources.forEach((src, index) => {
         if (!usableImageSrc(src)) return;
         const path = index === 0 && item.target ? item.target : undefined;
+        const bytes = dataUrlBytes(src);
         add({
           id: `tool:${item.id ?? result.length}:${index}`,
           src,
@@ -108,6 +122,7 @@ export function collectSessionImages(
           ...(item.target ? { name: basename(item.target) } : {}),
           alt,
           source: "tool",
+          ...(bytes ? { bytes } : {}),
         });
       });
       continue;
@@ -120,11 +135,13 @@ export function collectSessionImages(
         const src = match[2];
         if (!usableImageSrc(src)) continue;
         const alt = match[1] || "image";
+        const bytes = dataUrlBytes(src);
         add({
           id: `assistant:${item.id ?? result.length}:${index++}`,
           src,
           alt,
           source: "assistant",
+          ...(bytes ? { bytes } : {}),
         });
       }
     }

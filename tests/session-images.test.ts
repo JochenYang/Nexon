@@ -4,7 +4,7 @@ import { collectSessionImages, sameSessionImage } from "../desktop/renderer/src/
 
 test("collects user attachments only when the message carried them and they are usable images", () => {
   const attachments = [
-    { id: "a1", name: "shot.png", kind: "image" as const },
+    { id: "a1", name: "shot.png", kind: "image" as const, bytes: 1234 },
     { id: "a2", name: "notes.txt", kind: "text" as const },
     { id: "a3", name: "broken.png", kind: "image" as const, degraded_reason: "too_large" },
     { id: "a4", name: "pending.png", kind: "image" as const },
@@ -17,6 +17,7 @@ test("collects user attachments only when the message carried them and they are 
   assert.equal(images[0].source, "user");
   assert.equal(images[0].name, "shot.png");
   assert.equal(images[0].src, "/api/sessions/sess%2F1/attachments/a1");
+  assert.equal(images[0].bytes, 1234, "the attachment size travels to the gallery");
 });
 
 test("keeps user, tool and reply images in conversation order and drops duplicate sources", () => {
@@ -47,6 +48,8 @@ test("keeps user, tool and reply images in conversation order and drops duplicat
   assert.equal(images[2].path, undefined);
   assert.equal(images[1].alt, "screenshot");
   assert.equal(images[3].alt, "chart");
+  assert.equal(images[1].bytes, 2, "a data URL reports its decoded byte length");
+  assert.equal(images[3].bytes, 2);
 });
 
 test("skips non-image markdown targets and finds same picture by source or path", () => {

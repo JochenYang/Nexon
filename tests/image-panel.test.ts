@@ -20,20 +20,27 @@ test("the picture panel is listed in the launcher and asks for a picture", () =>
 
   const panel = fs.readFileSync(path.join(PAGES, "panels", "image-panel.tsx"), "utf8");
   assert.match(panel, /data-testid="panel-image"/);
-  assert.match(panel, /api\.file\(cwd, active\.path\)/, "a path is read from the conversation's folder");
+  assert.match(panel, /api\.file\(cwd, item\.path\)/, "a path is read from the conversation's folder");
   assert.match(panel, /panelImageEmpty/, "an empty panel says how to open a picture in it");
-  assert.match(panel, /data-testid="image-panel-history"/, "the panel keeps the conversation's pictures as thumbnails");
-  assert.match(panel, /data-testid="image-history-prev"/, "and steps through them");
-  assert.match(panel, /data-testid="image-history-item"/, "each picture in the strip is selectable");
+  assert.match(panel, /data-testid="image-panel-gallery"/, "the panel draws the conversation's pictures as a gallery");
+  assert.match(panel, /data-testid="image-tile"/, "each picture is a tile");
+  assert.match(panel, /setLightboxId\(item\.id\)/, "pressing a tile opens the centred lightbox");
+  assert.match(panel, /data-testid="image-lightbox"/, "the lightbox is centred over the page");
+  assert.match(panel, /data-testid="image-lightbox-prev"/, "and steps through the pictures");
+  assert.match(panel, /data-testid="image-lightbox-next"/, "and steps forward");
+  assert.match(panel, /hover:bg-muted/, "the lightbox arrows keep an opaque hover surface over a dark picture in both themes");
+  assert.doesNotMatch(panel, /openFileWithOpener|openImageSystem/, "pressing a picture never hands it to a system application");
 
   // Every language names the panel, or the launcher draws an empty row.
   const strings = fs.readFileSync(path.join(PAGES, "panels", "strings.ts"), "utf8");
   const stringsCount = (key: string) => (strings.match(new RegExp(`^\\s+${key}: `, "gm")) ?? []).length;
-  assert.equal(stringsCount("image"), 6, "six languages name the panel");
-  assert.equal(stringsCount("imageDesc"), 6, "six languages describe it");
-  assert.equal(stringsCount("panelImageHistory"), 6, "six languages label the history");
-  assert.equal(stringsCount("panelImagePrevious"), 6, "six languages label previous");
-  assert.equal(stringsCount("panelImageNext"), 6, "six languages label next");
+  for (const key of [
+    "image", "imageDesc", "panelImageHistory", "panelImagePrevious", "panelImageNext",
+    "panelImageOpen", "panelImageClose", "panelImagePreview",
+    "panelImageSourceUser", "panelImageSourceTool", "panelImageSourceAssistant",
+  ]) {
+    assert.equal(stringsCount(key), 6, `six languages carry ${key}`);
+  }
 });
 
 test("a tool row's picture opens the panel, a message picture opens the lightbox, and a reload keeps the picture", async () => {

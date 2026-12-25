@@ -2,19 +2,20 @@
 
 /**
  * The conversation's pictures, in the right column: every image the person sent, a tool saw, or
- * a reply carried, with a strip of thumbnails so earlier ones stay one press away.
+ * a reply carried, drawn as a gallery grid. Pressing a tile opens the centred lightbox; the
+ * picture is never handed to a system application from here.
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
+import { ChevronLeft, ChevronRight, Image as ImageIcon } from "lucide-react";
 import { Button } from "@/components/motion/button";
-import { cn } from "@/lib/utils";
-import { FileTypeIcon, splitFilePath } from "@/lib/file-badge";
-import { openFileWithOpener } from "@/lib/file-opener";
+import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
+import { TooltipButton } from "@/components/tooltip-button";
+import { splitFilePath } from "@/lib/file-badge";
 import { sameSessionImage, type SessionImage } from "../lib/session-images";
 import { api } from "../api";
-import { PanelEmpty, PanelLoading } from "./shared";
-import { usePanelStrings } from "./use-panel-strings";
+import { PanelEmpty, PanelLoading, formatBytes } from "./shared";
+import { usePanelStrings, type PanelTranslate } from "./use-panel-strings";
 
 export interface ImagePanelSource {
   /** A data URL already in hand (the tool event carried it). */
@@ -26,23 +27,115 @@ export interface ImagePanelSource {
 
 export type ImagePanelItem = ImagePanelSource & SessionImage;
 
-function desktopBridge(): { openImageSystem?: (payload: { dataUrl: string; name?: string }) => Promise<{ ok: boolean; note?: string }> } | null {
-  if (typeof window === "undefined") return null;
-  const found = (window as { nexonDesktop?: { openImageSystem?: (payload: { dataUrl: string; name?: string }) => Promise<{ ok: boolean; note?: string }> } }).nexonDesktop;
-  return found && typeof found === "object" ? found : null;
+function imageName(item: ImagePanelItem, t: PanelTranslate): string {
+  if (item.name) return item.name;
+  if (item.path) return splitFilePath(item.path).name;
+  return item.alt && item.alt !== t("panelImage") ? item.alt : t("panelImage");
 }
 
-async function toDataUrl(src: string): Promise<string | null> {
-  if (src.startsWith("data:image/")) return src;
-  const res = await fetch(src);
-  if (!res.ok) return null;
-  const blob = await res.blob();
-  return await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
-    reader.onerror = () => reject(reader.error ?? new Error("read failed"));
-    reader.readAsDataURL(blob);
-  });
+function sourceLabel(item: ImagePanelItem, t: PanelTranslate): string {
+  if (item.source === "user") return t("panelImageSourceUser");
+  if (item.source === "tool") return t("panelImageSourceTool");
+  return t("panelImageSourceAssistant");
+}
+
+function metaLine(item: ImagePanelItem, t: PanelTranslate): string {
+  const parts = [sourceLabel(item, t)];
+  if (item.bytes && item.bytes > 0) parts.push(formatBytes(item.bytes));
+  return parts.join(" · ");
+}
+
+/** The picture, centred over the page with its details beside it; arrows step through the list. */
+function ImageLightbox({ items, activeId, srcOf, onSelect, onClose, t }: {
+  items: readonly ImagePanelItem[];
+  activeId: string | null;
+  srcOf: (item: ImagePanelItem) => string | null;
+  onSelect: (id: string) => void;
+  onClose: () => void;
+  t: PanelTranslate;
+}) {
+  const activeIndex = activeId ? items.findIndex((item) => item.id === activeId) : -1;
+  const active = activeIndex >= 0 ? items[activeIndex] : null;
+  const step = (delta: number) => {
+    if (items.length < 2 || activeIndex < 0) return;
+    const next = items[(activeIndex + delta + items.length) % items.length];
+    if (next) onSelect(next.id);
+  };
+  const name = active ? imageName(active, t) : "";
+  const where = active?.path || active?.alt || t("panelImage");
+  const parts = splitFilePath(where);
+  const src = active ? srcOf(active) : null;
+  return (
+    <CenterMorphModal
+      open={Boolean(active)}
+      onOpenChange={(open) => { if (!open) onClose(); }}
+    >
+      <CenterMorphModalContent
+        ariaLabel={t("panelImagePreview", { name })}
+        closeButtonLabel={t("panelImageClose")}
+        className="w-[min(92vw,68rem)] max-w-none border-0 bg-transparent p-0 shadow-none"
+      >
+        {active ? (
+          <div
+            data-testid="image-lightbox"
+            className="flex max-h-[84vh] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl sm:flex-row"
+          >
+            <div className="relative flex min-h-[36vh] min-w-0 flex-1 items-center justify-center bg-black/95 p-3">
+              {src ? (
+                <img
+                  data-testid="image-lightbox-image"
+                  src={src}
+                  alt={name}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[76vh] max-w-full rounded-lg object-contain"
+                />
+              ) : (
+                <PanelLoading />
+              )}
+              {items.length > 1 ? (
+                <>
+                  <TooltipButton
+                    label={t("panelImagePrevious")}
+                    data-testid="image-lightbox-prev"
+                    variant="secondary"
+                    size="icon"
+                    onClick={() => step(-1)}
+                    className="absolute left-2 top-1/2 -translate-y-1/2 border-border bg-card text-foreground shadow-md hover:border-border-hover hover:bg-muted hover:text-foreground"
+                  >
+                    <ChevronLeft className="size-4" aria-hidden="true" />
+                  </TooltipButton>
+                  <TooltipButton
+                    label={t("panelImageNext")}
+                    data-testid="image-lightbox-next"
+                    variant="secondary"
+                    size="icon"
+                    onClick={() => step(1)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 border-border bg-card text-foreground shadow-md hover:border-border-hover hover:bg-muted hover:text-foreground"
+                  >
+                    <ChevronRight className="size-4" aria-hidden="true" />
+                  </TooltipButton>
+                </>
+              ) : null}
+            </div>
+            <aside className="flex w-full shrink-0 flex-col gap-2 border-t border-border bg-card p-4 sm:w-64 sm:border-l sm:border-t-0">
+              <div className="min-w-0 pr-8">
+                <p className="truncate text-subtitle font-semibold text-foreground" data-testid="image-lightbox-name">{name}</p>
+                <p className="mt-0.5 text-caption text-tertiary" data-testid="image-lightbox-meta">{metaLine(active, t)}</p>
+              </div>
+              {parts.dir ? (
+                <p className="break-all text-caption text-tertiary" data-testid="image-lightbox-dir">{parts.dir}</p>
+              ) : null}
+              <div className="mt-auto flex items-center justify-between gap-2 pt-2 text-caption tabular-nums text-tertiary">
+                {items.length > 1 ? (
+                  <span data-testid="image-lightbox-count">{activeIndex + 1}/{items.length}</span>
+                ) : <span />}
+              </div>
+            </aside>
+          </div>
+        ) : null}
+      </CenterMorphModalContent>
+    </CenterMorphModal>
+  );
 }
 
 export function ImagePanel({ source, images = [], cwd }: {
@@ -51,13 +144,11 @@ export function ImagePanel({ source, images = [], cwd }: {
   cwd: string;
 }) {
   const { t } = usePanelStrings();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [src, setSrc] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [openError, setOpenError] = useState<string | null>(null);
-  const stripRef = useRef<HTMLDivElement | null>(null);
+  const [lightboxId, setLightboxId] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<Record<string, string>>({});
+  const requested = useRef<Set<string>>(new Set());
 
-  // The opened picture joins the history when it is not already one of its rows (a changed file
+  // The opened picture joins the gallery when it is not already one of its rows (a changed file
   // opened from the change card, for instance).
   const history = useMemo<readonly ImagePanelItem[]>(() => {
     const list = images.filter((item) => Boolean(item.src || item.path));
@@ -66,172 +157,102 @@ export function ImagePanel({ source, images = [], cwd }: {
     }
     return list;
   }, [images, source]);
-  // A newly opened picture becomes the active one; a thumbnail press keeps its choice.
-  useEffect(() => { setSelectedId(null); }, [source]);
-  const activeId = useMemo(() => {
-    if (selectedId && history.some((item) => item.id === selectedId)) return selectedId;
-    if (source) {
-      const hit = history.find((item) => sameSessionImage(item, source));
-      if (hit) return hit.id;
-    }
-    return history[history.length - 1]?.id ?? null;
-  }, [history, selectedId, source]);
-  const active = history.find((item) => item.id === activeId) ?? null;
-  const activeIndex = active ? history.findIndex((item) => item.id === active.id) : -1;
-  // Stepping with the arrows keeps the active thumbnail in the strip's view.
-  useEffect(() => {
-    const strip = stripRef.current;
-    const thumb = strip?.querySelector<HTMLElement>('[data-active="true"]');
-    if (!strip || !thumb) return;
-    const stripBox = strip.getBoundingClientRect();
-    const thumbBox = thumb.getBoundingClientRect();
-    if (thumbBox.left < stripBox.left) strip.scrollLeft -= stripBox.left - thumbBox.left;
-    else if (thumbBox.right > stripBox.right) strip.scrollLeft += thumbBox.right - stripBox.right;
-  }, [activeId]);
 
+  // A path-only picture is read from the conversation folder the first time the gallery sees it.
   useEffect(() => {
-    setSrc(active?.src ?? null);
-    setFailed(false);
-    setOpenError(null);
-    if (!active || active.src || !active.path || !cwd) return;
     let alive = true;
-    void api.file(cwd, active.path)
-      .then((file) => { if (alive) { if (file.dataUrl) setSrc(file.dataUrl); else setFailed(true); } })
-      .catch(() => { if (alive) setFailed(true); });
-    return () => { alive = false; };
-  }, [active, cwd]);
-
-  if (!active) return <PanelEmpty>{t("panelImageEmpty")}</PanelEmpty>;
-  if (failed) return <PanelEmpty>{t("panelImageMissing")}</PanelEmpty>;
-  if (!src) return <PanelLoading />;
-  const label = active.path || (active.alt && active.alt !== t("panelImage") ? active.alt : active.name || t("panelImage"));
-  const { name, dir } = splitFilePath(label);
-  const canOpenSystem = Boolean((cwd && active.path) || src);
-  const selectRelative = (delta: number) => {
-    if (history.length < 2) return;
-    const next = history[(activeIndex + delta + history.length) % history.length];
-    if (next) setSelectedId(next.id);
-  };
-  const openInSystem = async () => {
-    setOpenError(null);
-    try {
-      if (cwd && active.path) {
-        await openFileWithOpener(cwd, active.path);
-        return;
-      }
-      const bridge = desktopBridge();
-      if (bridge?.openImageSystem && src) {
-        const dataUrl = await toDataUrl(src);
-        if (dataUrl) {
-          const res = await bridge.openImageSystem({ dataUrl, name });
-          if (res?.ok) return;
-          if (res?.note) { setOpenError(res.note); return; }
-        }
-      }
-      if (src) window.open(src, "_blank", "noopener,noreferrer");
-    } catch (error) {
-      setOpenError(error instanceof Error ? error.message : String(error));
+    for (const item of history) {
+      if (item.src || !item.path || !cwd || requested.current.has(item.path)) continue;
+      requested.current.add(item.path);
+      void api.file(cwd, item.path)
+        .then((file) => {
+          if (alive && file.dataUrl) setResolved((current) => ({ ...current, [item.id]: file.dataUrl! }));
+        })
+        .catch(() => undefined);
     }
-  };
+    return () => { alive = false; };
+  }, [history, cwd]);
+
+  const srcOf = (item: ImagePanelItem): string | null => item.src ?? resolved[item.id] ?? null;
+
+  // A new source from the thread closes any older lightbox and resets the loaded paths.
+  useEffect(() => { setLightboxId(null); }, [source]);
+
+  // Arrow keys step through the gallery while the lightbox is open.
+  useEffect(() => {
+    if (!lightboxId) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const index = history.findIndex((item) => item.id === lightboxId);
+      if (index < 0 || history.length < 2) return;
+      event.preventDefault();
+      const next = history[(index + (event.key === "ArrowRight" ? 1 : -1) + history.length) % history.length];
+      if (next) setLightboxId(next.id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxId, history]);
+
+  if (history.length === 0) return <PanelEmpty>{t("panelImageEmpty")}</PanelEmpty>;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2" data-testid="panel-image">
-      <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-border bg-card/70 px-2.5 py-1.5">
-        <div className="flex min-w-0 flex-1 items-baseline gap-2">
-          <FileTypeIcon isImage />
-          <span className="shrink-0 truncate text-caption font-medium text-foreground">{name}</span>
-          {dir ? <span className="min-w-0 truncate text-caption text-tertiary">{dir}</span> : null}
-        </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          {history.length > 1 ? (
-            <>
+      <div className="flex shrink-0 items-center justify-between gap-2 px-0.5">
+        <span className="inline-flex min-w-0 items-center gap-1.5 text-caption font-medium text-secondary">
+          <ImageIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+          <span className="truncate" data-testid="image-panel-count">{t("panelImageHistory", { count: history.length })}</span>
+        </span>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto" data-testid="image-panel-gallery">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(104px,1fr))] gap-2.5 pb-1">
+          {history.map((item) => {
+            const name = imageName(item, t);
+            const src = srcOf(item);
+            return (
               <Button
+                key={item.id}
+                type="button"
                 variant="ghost"
-                size="icon"
-                data-testid="image-history-prev"
-                aria-label={t("panelImagePrevious")}
-                onClick={() => selectRelative(-1)}
-                className="size-6"
+                size="sm"
+                data-testid="image-tile"
+                data-image-source={item.source}
+                aria-label={t("panelImageOpen", { name })}
+                onClick={() => setLightboxId(item.id)}
+                className="group h-auto min-w-0 w-full flex-col items-stretch justify-start gap-1.5 rounded-xl p-0 text-start font-normal text-foreground hover:bg-transparent"
               >
-                <ChevronLeft className="size-3.5" aria-hidden="true" />
+                <span className="block aspect-[4/3] w-full overflow-hidden rounded-lg border border-border bg-muted">
+                  {src ? (
+                    <img
+                      src={src}
+                      alt={name}
+                      loading="lazy"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      className="size-full object-cover transition-transform duration-200 group-hover:scale-[1.02] motion-reduce:transform-none"
+                    />
+                  ) : (
+                    <span className="grid size-full place-items-center text-tertiary">
+                      <ImageIcon className="size-5" aria-hidden="true" />
+                    </span>
+                  )}
+                </span>
+                <span className="block min-w-0 px-0.5">
+                  <span className="block truncate text-caption font-medium text-foreground">{name}</span>
+                  <span className="block truncate text-caption text-tertiary">{metaLine(item, t)}</span>
+                </span>
               </Button>
-              <span className="min-w-8 text-center text-caption tabular-nums text-tertiary" data-testid="image-history-count">
-                {activeIndex + 1}/{history.length}
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                data-testid="image-history-next"
-                aria-label={t("panelImageNext")}
-                onClick={() => selectRelative(1)}
-                className="size-6"
-              >
-                <ChevronRight className="size-3.5" aria-hidden="true" />
-              </Button>
-            </>
-          ) : null}
-          {canOpenSystem ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              data-testid="image-open-system"
-              onClick={() => void openInSystem()}
-              className="h-6 shrink-0 gap-1 px-2 text-caption"
-            >
-              <ExternalLink className="size-3" aria-hidden="true" />
-              <span>{t("filesOpenPreferred")}</span>
-            </Button>
-          ) : null}
+            );
+          })}
         </div>
       </div>
-      {history.length > 1 ? (
-        <div
-          ref={stripRef}
-          className="scrollbar-visible flex shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5"
-          data-testid="image-panel-history"
-          aria-label={t("panelImageHistory", { count: history.length })}
-        >
-          {history.map((item, index) => (
-            <button
-              key={item.id}
-              type="button"
-              data-testid="image-history-item"
-              data-active={item.id === active.id ? "true" : "false"}
-              aria-label={item.name || item.alt || t("panelImage")}
-              aria-pressed={item.id === active.id}
-              onClick={() => setSelectedId(item.id)}
-              className={cn(
-                "relative size-11 shrink-0 overflow-hidden rounded-md border bg-background outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-                item.id === active.id ? "border-primary ring-2 ring-primary/30" : "border-border hover:border-foreground/40",
-              )}
-            >
-              {item.src ? (
-                <img
-                  src={item.src}
-                  alt=""
-                  loading="lazy"
-                  decoding="async"
-                  referrerPolicy="no-referrer"
-                  className="size-full object-cover"
-                />
-              ) : (
-                <span className="grid size-full place-items-center text-caption text-tertiary">{index + 1}</span>
-              )}
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {openError ? <p className="px-1 text-caption text-destructive">{openError}</p> : null}
-      <div
-        className="flex min-w-0 flex-1 items-center justify-center overflow-auto rounded-lg border border-border p-2"
-        style={{ backgroundImage: "repeating-conic-gradient(rgba(127,127,127,0.12) 0% 25%, transparent 0% 50%)", backgroundSize: "16px 16px" }}
-      >
-        <img
-          src={src}
-          alt={active.alt}
-          onDoubleClick={() => void openInSystem()}
-          className="max-h-full max-w-full object-contain"
-        />
-      </div>
+      <ImageLightbox
+        items={history}
+        activeId={lightboxId}
+        srcOf={srcOf}
+        onSelect={setLightboxId}
+        onClose={() => setLightboxId(null)}
+        t={t}
+      />
     </div>
   );
 }
