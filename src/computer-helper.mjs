@@ -29,6 +29,104 @@ import { normalizeKeyChord, unknownKeyError } from "./computer-keys.mjs";
 
 const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 
+function startMenuDirs(env = process.env) {
+  const dirs = [];
+  if (env.APPDATA) dirs.push(path.join(env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs"));
+  if (env.ProgramData) dirs.push(path.join(env.ProgramData, "Microsoft", "Windows", "Start Menu", "Programs"));
+  return dirs;
+}
+
+function listShortcutFiles(dirs, limit = 500) {
+  const files = [];
+  const walk = (dir, depth) => {
+    if (files.length >= limit || depth > 6) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (files.length >= limit) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full, depth + 1);
+      else if (entry.isFile() && entry.name.toLowerCase().endsWith(".lnk")) files.push(full);
+    }
+  };
+  for (const dir of dirs) walk(dir, 0);
+  return files;
+}
+
+const SHORTCUT_TARGETS_SCRIPT = [
+  "$ErrorActionPreference='SilentlyContinue'",
+  "$ms=New-Object IO.MemoryStream",
+  "[Console]::OpenStandardInput().CopyTo($ms)",
+  "$lines=[Text.Encoding]::UTF8.GetString($ms.ToArray()).Split(\"`n\")",
+  "$w=New-Object -ComObject WScript.Shell",
+  "$out=@()",
+  "for($i=0;$i -lt $lines.Count;$i++){",
+  "  $p=$lines[$i].Trim(); if(!$p){continue}",
+  "  try{ $s=$w.CreateShortcut($p); $t=$s.TargetPath; if($t -and (Test-Path -LiteralPath $t)){ $out += ([string]$i + \"`t\" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t))) } }catch{}",
+  "}",
+  "[Console]::Out.Write(($out -join \"`n\"))",
+].join("\n");
+
+function resolveShortcutTargets(shortcuts, runPowerShell = defaultRunPowerShell) {
+  const targets = new Map();
+  if (shortcuts.length === 0) return targets;
+  let output;
+  try { output = runPowerShell(shortcuts); } catch { return targets; }
+  for (const line of String(output ?? "").split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab <= 0) continue;
+    const index = Number(line.slice(0, tab));
+    if (!Number.isInteger(index) || index < 0 || index >= shortcuts.length) continue;
+    const target = Buffer.from(line.slice(tab + 1).trim(), "base64").toString("utf8");
+    if (target) targets.set(index, target);
+  }
+  return targets;
+}
+
+function defaultRunPowerShell(shortcuts) {
+  return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", SHORTCUT_TARGETS_SCRIPT], {
+    encoding: "utf8",
+    input: shortcuts.join("\n"),
+    windowsHide: true,
+    timeout: 8000,
+    env: process.env,
+  });
+}
+
+/**
+ * Resolves a launch target that does not exist as written through the installed app's Start
+ * Menu shortcut. Models often know the app name or a guessed Program Files path, while the app
+ * is installed on another drive and only registered by a shortcut; matching the target's program
+ * name (or the shortcut's own name) finds the real executable without opening the Start Menu.
+ */
+export function launchResolution(requested, options = {}) {
+  const clean = String(requested ?? "").trim().replace(/^"(.*)"$/, "$1");
+  if (!clean || clean.includes("\0")) return "";
+  if ((options.platform ?? process.platform) !== "win32") return "";
+  const exists = options.exists ?? fs.existsSync;
+  if (/\.lnk$/i.test(clean) && exists(clean)) {
+    const targets = resolveShortcutTargets([clean], options.runPowerShell);
+    return targets.get(0) ?? "";
+  }
+  if (exists(clean)) return "";
+  const stem = path.win32.basename(clean).replace(/\.[^.]+$/, "").toLowerCase();
+  if (!stem) return "";
+  const dirs = options.startMenuDirs ?? startMenuDirs(options.env ?? process.env);
+  const shortcuts = listShortcutFiles(dirs, options.maxShortcuts ?? 500);
+  const targets = resolveShortcutTargets(shortcuts, options.runPowerShell);
+  let byShortcutName = "";
+  for (const [index, shortcut] of shortcuts.entries()) {
+    const target = targets.get(index);
+    if (!target) continue;
+    const targetStem = path.win32.basename(target).replace(/\.[^.]+$/, "").toLowerCase();
+    if (targetStem === stem) return target;
+    const shortcutStem = path.win32.basename(shortcut).replace(/\.[^.]+$/, "").toLowerCase();
+    if (shortcutStem === stem && !byShortcutName) byShortcutName = target;
+  }
+  return byShortcutName;
+}
+
 const INPUT_STRUCT_FIELDS = {
   type: "uint32_t", padding: "uint32_t",
   dx: "int32_t", dy: "int32_t", mouseData: "uint32_t", dwFlags: "uint32_t", time: "uint32_t", dwExtraInfo: "uintptr_t",
@@ -1098,25 +1196,39 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
             return `"${escaped}"`;
           };
-          const commandLine = [quote(action.path), ...(Array.isArray(action.args) ? action.args : []).map(quote)].join(" ");
-          const { STARTUPINFOW: LaunchInfo, PROCESS_INFORMATION: LaunchProcess } = types;
-          const siPtr = koffi.alloc(LaunchInfo, 1);
-          // encode writes into the allocation; a decode view is a snapshot and its writes are lost.
-          koffi.encode(siPtr, LaunchInfo, { cb: koffi.sizeof(LaunchInfo) });
-          const piPtr = koffi.alloc(LaunchProcess, 1);
-          const created = CreateProcessW(null, commandLine, null, null, 0, 0x08000000, null, null, siPtr, piPtr);
-          koffi.free(siPtr);
-          const pi = koffi.decode(piPtr, LaunchProcess);
-          koffi.free(piPtr);
-          if (!created) {
+          const launchOnce = (program) => {
+            const commandLine = [quote(program), ...(Array.isArray(action.args) ? action.args : []).map(quote)].join(" ");
+            const { STARTUPINFOW: LaunchInfo, PROCESS_INFORMATION: LaunchProcess } = types;
+            const siPtr = koffi.alloc(LaunchInfo, 1);
+            // encode writes into the allocation; a decode view is a snapshot and its writes are lost.
+            koffi.encode(siPtr, LaunchInfo, { cb: koffi.sizeof(LaunchInfo) });
+            const piPtr = koffi.alloc(LaunchProcess, 1);
+            const created = CreateProcessW(null, commandLine, null, null, 0, 0x08000000, null, null, siPtr, piPtr);
+            koffi.free(siPtr);
+            const pi = koffi.decode(piPtr, LaunchProcess);
+            koffi.free(piPtr);
+            if (!created) return null;
+            try { if (pi.hThread) CloseHandle(pi.hThread); } catch { /* closed */ }
+            try { if (pi.hProcess) CloseHandle(pi.hProcess); } catch { /* closed */ }
+            return Number(pi.dwProcessId) || 0;
+          };
+          let launchedPid = launchOnce(action.path);
+          if (launchedPid === null) {
+            // A guessed Program Files path or a bare program name is not a command line path;
+            // resolve it through an installed app's Start Menu shortcut and try once more.
+            const resolved = launchResolution(action.path);
+            if (resolved && resolved !== action.path) {
+              action.path = resolved;
+              launchedPid = launchOnce(action.path);
+            }
+          }
+          if (launchedPid === null) {
             return { ok: false, error: `launch could not start ${action.path}; the batch stopped there`, ran };
           }
-          lastLaunchedPid = Number(pi.dwProcessId) || 0;
+          lastLaunchedPid = launchedPid;
           // The window a launch opens is the one this batch now works on, not the one clicked before.
           lastTopHwnd = null;
           lastTargetHwnd = null;
-          try { if (pi.hThread) CloseHandle(pi.hThread); } catch { /* closed */ }
-          try { if (pi.hProcess) CloseHandle(pi.hProcess); } catch { /* closed */ }
         } else if (kind === "activate") {
           const wins = listTopWindows();
           if (wins.length === 0) {

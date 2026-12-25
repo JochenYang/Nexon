@@ -1157,7 +1157,7 @@ export const COMPUTER_TOOL = {
               keys: { type: "string", description: "Key chord for a key action, e.g. ctrl+s, enter, alt+tab." },
               ms: { type: "number", description: "Milliseconds for a wait action (max timeout when `until_stable` is true)." },
               until_stable: { type: "boolean", description: "For `wait`: return as soon as the screen changes and finishes settling instead of sleeping the full `ms`." },
-              path: { type: "string", description: "Program path for a launch action, started on the desktop." },
+              path: { type: "string", description: "Program path or app name for a launch action, started on the desktop. When the path does not exist, an installed app's Start Menu shortcut target with the same program name is used." },
               args: { type: "array", items: { type: "string" }, description: "Arguments for a launch action." },
             },
             required: ["kind"],

@@ -7,6 +7,16 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- `computer` 的 `launch` 在传入的路径不存在时，会从开始菜单快捷方式解析已安装应用的真实可执行文件（按目标程序名或快捷方式名匹配，支持中文路径）；模型只猜应用名或常见安装路径时不再误报无法启动。
+
+### English
+
+#### Fixed
+- `computer` `launch` now resolves a missing path through Start Menu shortcuts to the installed app's real executable (matching the target program name or shortcut name, including non-ASCII paths), so a guessed app name or common install path no longer reports that the app cannot start.
+
 ## [2.1.0] - 2026-12-25
 
 ### 中文

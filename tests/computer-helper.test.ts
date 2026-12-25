@@ -1,13 +1,62 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { deflateSync, inflateSync } from "node:zlib";
 
-import { encodePng, pngCrc32, settleRegion } from "../src/computer-helper.mjs";
+import { encodePng, launchResolution, pngCrc32, settleRegion } from "../src/computer-helper.mjs";
 
 /**
  * The helper's picture framing, without a desktop: CRC-32 over chunk type+data, BGRA rows
  * flipped to RGBA, and a PNG whose IDAT inflates back to exactly those rows.
  */
+
+test("a guessed launch path resolves to an installed app's Start Menu target", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-launch-resolution-"));
+  try {
+    const shortcutDir = path.join(dir, "腾讯软件", "QQ音乐");
+    fs.mkdirSync(shortcutDir, { recursive: true });
+    const shortcut = path.join(shortcutDir, "QQ音乐.lnk");
+    fs.writeFileSync(shortcut, "stub");
+    const target = "D:\\Program Files (x86)\\Tencent\\QQMusic\\QQMusic2293.00.29.20\\QQMusic.exe";
+    const seen: string[] = [];
+    const runPowerShell = (shortcuts: string[]) => {
+      seen.push(...shortcuts);
+      return shortcuts.map((_, index) => `${index}\t${Buffer.from(target, "utf8").toString("base64")}`).join("\n");
+    };
+    const options = { platform: "win32", exists: () => false, startMenuDirs: [dir], runPowerShell };
+    assert.equal(launchResolution("C:\\Program Files (x86)\\Tencent\\QQMusic\\QQMusic.exe", options), target);
+    assert.equal(launchResolution("QQMusic.exe", options), target, "a bare app name resolves by target name");
+    assert.equal(launchResolution("QQ音乐", options), target, "the shortcut's own name resolves too");
+    assert.ok(seen.some((file) => file.toLowerCase().endsWith(".lnk")), "the resolver reads Start Menu shortcuts");
+    assert.equal(launchResolution("C:\\Apps\\notes.exe", { ...options, exists: () => true }), "", "an existing path is used as written");
+    assert.equal(launchResolution("QQMusic.exe", { ...options, platform: "linux" }), "", "only Windows shortcuts are resolved");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("launchResolution reads a real Windows shortcut target", { skip: process.platform !== "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-launch-lnk-"));
+  try {
+    const shortcutDir = path.join(dir, "腾讯软件", "记事本");
+    fs.mkdirSync(shortcutDir, { recursive: true });
+    const shortcut = path.join(shortcutDir, "NotepadProbe.lnk");
+    const target = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "notepad.exe");
+    execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-Command",
+      "$w=New-Object -ComObject WScript.Shell;$s=$w.CreateShortcut($env:NEXON_LNK);$s.TargetPath=$env:NEXON_TARGET;$s.Save()",
+    ], { env: { ...process.env, NEXON_LNK: shortcut, NEXON_TARGET: target }, windowsHide: true, timeout: 8000 });
+    const resolved = launchResolution("NotepadProbe.exe", {
+      platform: "win32", exists: () => false, startMenuDirs: [dir],
+    });
+    assert.equal(resolved.toLowerCase(), target.toLowerCase());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("pngCrc32 matches the standard check value", () => {
   // CRC-32/ISO-HDLC of "123456789" is the canonical 0xCBF43926.
