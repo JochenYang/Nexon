@@ -8,6 +8,7 @@ import type { SubagentOverride, SubagentSetting } from "./subagents.js";
 import type { PermissionRule } from "./permission-rules.js";
 import type { TeamLink } from "./team.js";
 import type { ChatMessage, ToolCall } from "./types.js";
+import type { TodoItem } from "./tools/steps.js";
 import { SETTING_KEYS, SETTINGS_SCHEMA, isProjectSettingKey, validateSettingValue } from "./settings-schema.js";
 import { resolveNexonHome } from "./profile.js";
 import { withFileLock } from "./file-lock.js";
@@ -95,6 +96,11 @@ export interface SessionRecord {
   mode?: string;
   /** A mode asked for while the folder was untrusted; applied once the person trusts it. */
   requested_mode?: string;
+  /**
+   * A step list the person changed from the page (marked complete or dismissed). Absent follows
+   * the model's `update_steps` plan; a stored empty list hides it until the model updates again.
+   */
+  todos?: TodoItem[];
   /**
    * The effort this conversation last used when it is carried into a fork. A session's own pick
    * lives in memory; this field records it only where a new session must start with the same one.

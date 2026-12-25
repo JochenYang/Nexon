@@ -4876,6 +4876,26 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       }
       return json(res, 200, result);
     }
+    if (action === "todos") {
+      if (!Array.isArray(data.todos) || data.todos.length > 50) {
+        return json(res, 400, { error: "todos must be a list of at most 50 items." });
+      }
+      const allowed = new Set(["pending", "in-progress", "completed", "cancelled"]);
+      const todos: Array<{ id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }> = [];
+      for (let index = 0; index < data.todos.length; index += 1) {
+        const row = data.todos[index];
+        if (!row || typeof row !== "object" || Array.isArray(row)) return json(res, 400, { error: "each todo must be an object." });
+        const entry = row as Record<string, unknown>;
+        const title = typeof entry.title === "string" ? entry.title.trim() : "";
+        if (!title || title.length > 200) return json(res, 400, { error: "each todo needs a title of at most 200 characters." });
+        if (typeof entry.status !== "string" || !allowed.has(entry.status)) {
+          return json(res, 400, { error: "each todo needs a known status." });
+        }
+        todos.push({ id: String(index), title, status: entry.status as "pending" | "in-progress" | "completed" | "cancelled" });
+      }
+      c.setTodosFromPage(todos);
+      return json(res, 200, { ok: true, state: c.state() });
+    }
     if (action === "unqueue") return json(res, 200, c.unqueue(String(data.text ?? ""), String(data.queue_id ?? "")));
     if (action === "shell") {
       const result = await c.shell(String(data.command ?? ""), data.share !== false);

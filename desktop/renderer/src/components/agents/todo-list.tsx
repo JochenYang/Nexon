@@ -1,10 +1,11 @@
 "use client";
 // beui.dev/components/agents/chat-app
 
-import { ChevronRight, ListTodo } from "lucide-react";
+import { ChevronRight, ListTodo, X } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
 import { ClipResizeFrame } from "@/components/agents/clip-resize-frame";
+import { TooltipButton } from "@/components/tooltip-button";
 import { ActionSwapRollText } from "@/components/motion/action-swap-roll";
 import {
   EASE_OUT,
@@ -44,6 +45,9 @@ export const todoListMessages = {
   inProgress: "In progress",
   completed: "Completed",
   cancelled: "Cancelled",
+  dismiss: "Dismiss list",
+  markComplete: "Mark complete",
+  markPending: "Mark as not done",
 };
 
 export type TodoListMessages = typeof todoListMessages;
@@ -68,6 +72,10 @@ export interface TodoListProps {
   defaultOpen?: boolean;
   /** Called with the new state when the list expands or collapses. */
   onOpenChange?: (open: boolean) => void;
+  /** Clears the list for the person; omitted hides the dismiss control. */
+  onDismiss?: () => void;
+  /** Toggles one item between completed and pending; omitted leaves rows read-only. */
+  onToggleItem?: (item: TodoItem) => void;
   /** Collapses the list once every task is completed. Default: true */
   collapseOnComplete?: boolean;
   /** Reopens the list when finished work gets a new item. Default: true */
@@ -239,6 +247,8 @@ export function TodoList({
   open,
   defaultOpen = true,
   onOpenChange,
+  onDismiss,
+  onToggleItem,
   collapseOnComplete = true,
   autoOpenOnNewWork = true,
   maxHeight = 248,
@@ -298,47 +308,61 @@ export function TodoList({
   }, [itemCount, activeKey, currentOpen, reduce]);
 
   const header = (
-    <button
-      id={triggerId}
-      type="button"
-      aria-expanded={currentOpen}
-      aria-controls={contentId}
-      onClick={() => setOpen(!currentOpen)}
-      className="group flex h-11 w-full items-center gap-2.5 rounded-2xl px-3.5 text-start outline-none  "
-    >
-      <TodoHeaderIcon complete={allComplete} />
-      <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/90">
-        {title ?? t("title")}
-        {summary ? <span className="ml-1.5 text-xs font-normal text-muted-foreground">· {summary}</span> : null}
-      </h3>
-      <span
-        className={cn(
-          "shrink-0 text-xs font-medium tabular-nums text-muted-foreground",
-          allComplete && "text-emerald-600 dark:text-emerald-400",
-        )}
+    <div className="flex items-center gap-1 pr-1.5">
+      <button
+        id={triggerId}
+        type="button"
+        aria-expanded={currentOpen}
+        aria-controls={contentId}
+        onClick={() => setOpen(!currentOpen)}
+        className="group flex h-11 min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-3.5 text-start outline-none  "
       >
-        <span className="sr-only">
-          {t("progress", { completed, total: items.length })}
+        <TodoHeaderIcon complete={allComplete} />
+        <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/90">
+          {title ?? t("title")}
+          {summary ? <span className="ml-1.5 text-xs font-normal text-muted-foreground">· {summary}</span> : null}
+        </h3>
+        <span
+          className={cn(
+            "shrink-0 text-xs font-medium tabular-nums text-muted-foreground",
+            allComplete && "text-emerald-600 dark:text-emerald-400",
+          )}
+        >
+          <span className="sr-only">
+            {t("progress", { completed, total: items.length })}
+          </span>
+          <span aria-hidden="true" className="inline-flex">
+            <ActionSwapRollText value={String(completed)}>
+              {formatNumber(completed, locale)}
+            </ActionSwapRollText>
+            <span>/</span>
+            <span>{formatNumber(items.length, locale)}</span>
+          </span>
         </span>
-        <span aria-hidden="true" className="inline-flex">
-          <ActionSwapRollText value={String(completed)}>
-            {formatNumber(completed, locale)}
-          </ActionSwapRollText>
-          <span>/</span>
-          <span>{formatNumber(items.length, locale)}</span>
-        </span>
-      </span>
-      {/* Local patch: every disclosure in Nexon points along its row when closed and down when
-          open. The library turns a closed one down and an open one up. */}
-      <motion.span
-        aria-hidden="true"
-        animate={{ rotate: currentOpen ? 90 : 0 }}
-        transition={reduce ? { duration: 0 } : SPRING_SWAP}
-        className="text-muted-foreground/50 transition-colors group-hover:text-muted-foreground"
-      >
-        <ChevronRight className="size-3.5" />
-      </motion.span>
-    </button>
+        {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+            open. The library turns a closed one down and an open one up. */}
+        <motion.span
+          aria-hidden="true"
+          animate={{ rotate: currentOpen ? 90 : 0 }}
+          transition={reduce ? { duration: 0 } : SPRING_SWAP}
+          className="text-muted-foreground/50 transition-colors group-hover:text-muted-foreground"
+        >
+          <ChevronRight className="size-3.5" />
+        </motion.span>
+      </button>
+      {onDismiss ? (
+        <TooltipButton
+          label={t("dismiss")}
+          data-testid="todo-dismiss"
+          variant="ghost"
+          size="sm"
+          onClick={onDismiss}
+          className="size-7 shrink-0 rounded-xl px-0"
+        >
+          <X className="size-icon-s" aria-hidden="true" />
+        </TooltipButton>
+      ) : null}
+    </div>
   );
 
   const listBody = (
@@ -352,25 +376,8 @@ export function TodoList({
         <AnimatePresence initial={false} mode="popLayout">
           {items.map((item) => {
             const status = item.status ?? "pending";
-            return (
-              <motion.li
-                layout="position"
-                key={item.id}
-                initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
-                transition={
-                  reduce
-                    ? { duration: 0 }
-                    : {
-                        opacity: { duration: 0.18, ease: EASE_OUT },
-                        y: SPRING_LAYOUT,
-                        layout: SPRING_LAYOUT,
-                      }
-                }
-                data-active={status === "in-progress" ? "true" : undefined}
-                className="flex min-h-9 items-center gap-2.5 rounded-xl px-1.5 py-1"
-              >
+            const row = (
+              <>
                 <TodoStatusIcon status={status} progress={item.progress} />
                 <span className="sr-only">{t(STATUS_MESSAGE[status])}: </span>
                 <span
@@ -405,6 +412,38 @@ export function TodoList({
                     {item.detail}
                   </span>
                 ) : null}
+              </>
+            );
+            return (
+              <motion.li
+                layout="position"
+                key={item.id}
+                initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
+                transition={
+                  reduce
+                    ? { duration: 0 }
+                    : {
+                        opacity: { duration: 0.18, ease: EASE_OUT },
+                        y: SPRING_LAYOUT,
+                        layout: SPRING_LAYOUT,
+                      }
+                }
+                data-active={status === "in-progress" ? "true" : undefined}
+                className="flex min-h-9 items-center gap-2.5 rounded-xl px-1.5 py-1"
+              >
+                {onToggleItem ? (
+                  <button
+                    type="button"
+                    onClick={() => onToggleItem(item)}
+                    aria-label={status === "completed" ? t("markPending") : t("markComplete")}
+                    data-testid={`todo-item-${item.id}`}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg text-start outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {row}
+                  </button>
+                ) : row}
               </motion.li>
             );
           })}

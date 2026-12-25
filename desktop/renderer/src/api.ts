@@ -1518,6 +1518,8 @@ export const api = {
       : allow === "always"
         ? { id: approvalId, outcome: "allow-always" }
         : { id: approvalId, allow }),
+  setTodos: (id: string, todos: Array<{ id?: string; title: string; status: string }>) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/todos`, { todos }),
   approvalGrants: () => request<{ grants: ApprovalGrantRow[]; session_grants?: SessionApprovalGrantRow[]; error?: string }>("/api/approval/grants"),
   revokeApprovalGrant: (id: string) =>
     request<{ ok: true; removed: number; grants: ApprovalGrantRow[]; error?: string }>("/api/approval/grants/revoke", { id }),

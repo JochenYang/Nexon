@@ -801,6 +801,9 @@ const en: Dictionary = {
     inProgress: "In progress",
     completed: "Completed",
     cancelled: "Cancelled",
+    dismiss: "Dismiss list",
+    markComplete: "Mark complete",
+    markPending: "Mark as not done",
   },
   animatedSidebar: {
     label: "Sidebar",
@@ -1683,6 +1686,9 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       inProgress: "进行中",
       completed: "已完成",
       cancelled: "已取消",
+      dismiss: "关闭待办",
+      markComplete: "标记为完成",
+      markPending: "标记为未完成",
     },
     animatedSidebar: {
       label: "侧栏",
@@ -2560,6 +2566,9 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       inProgress: "進行中",
       completed: "完了",
       cancelled: "キャンセル",
+      dismiss: "リストを閉じる",
+      markComplete: "完了にする",
+      markPending: "未完了に戻す",
     },
     animatedSidebar: {
       label: "サイドバー",
@@ -3437,6 +3446,9 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       inProgress: "진행 중",
       completed: "완료",
       cancelled: "취소됨",
+      dismiss: "목록 닫기",
+      markComplete: "완료로 표시",
+      markPending: "미완료로 표시",
     },
     animatedSidebar: {
       label: "사이드바",
@@ -4314,6 +4326,9 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       inProgress: "En cours",
       completed: "Terminée",
       cancelled: "Annulée",
+      dismiss: "Fermer la liste",
+      markComplete: "Marquer comme terminée",
+      markPending: "Marquer comme non terminée",
     },
     animatedSidebar: {
       label: "Barre latérale",
@@ -5191,6 +5206,9 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       inProgress: "En curso",
       completed: "Completada",
       cancelled: "Cancelada",
+      dismiss: "Cerrar la lista",
+      markComplete: "Marcar como completada",
+      markPending: "Marcar como no completada",
     },
     animatedSidebar: {
       label: "Barra lateral",

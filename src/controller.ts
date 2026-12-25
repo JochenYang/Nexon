@@ -29,6 +29,7 @@ import {
   type ApprovalGrant,
 } from "./approval-grants.js";
 import { costOf, loadConfig } from "./config.js";
+import type { TodoItem } from "./tools/steps.js";
 import { listSkills, skillPrompt, skillListPayload, expandSkill, searchSkills, type Skill, type SkillListPayload } from "./skills.js";
 import { SkillCatalogWindow, type SkillCatalogWindowReason } from "./skill-catalog-window.js";
 import { listSubagents } from "./subagents.js";
@@ -2440,7 +2441,9 @@ export class SessionController {
         break;
       case "todo":
         // The plan the model keeps in its replies; the page draws it from here
-        // and from `state().todos`, so it needs no journal entry of its own.
+        // and from `state().todos`, so it needs no journal entry of its own. A page-side override
+        // (marking done or dismissing) gives way as soon as the model updates the list again.
+        if (this.store.get(this.id)?.todos !== undefined) this.patch({ todos: undefined });
         this.emit({ type: "todo", todos: Array.isArray(d.todos) ? d.todos : [] });
         break;
       case "goal":
@@ -2472,6 +2475,24 @@ export class SessionController {
   }
 
   /** What the page shows around the conversation. */
+  /** The step list the page draws: a person's page-side edit wins over the model's last plan. */
+  private todosForState(): readonly TodoItem[] {
+    const stored = this.store.get(this.id)?.todos;
+    return Array.isArray(stored) ? stored : this.agent.todos;
+  }
+
+  /**
+   * Replaces the visible step list from the page: a person may mark an item done or dismiss a
+   * stale/errored list without waiting for the model. The model's next update_steps event clears
+   * this override by arriving as a fresh `todo` event.
+   */
+  setTodosFromPage(todos: TodoItem[]): readonly TodoItem[] {
+    const next = todos.map((todo, index) => ({ id: String(index), title: todo.title, status: todo.status }));
+    this.patch({ todos: next });
+    this.emit({ type: "todo", todos: next });
+    return next;
+  }
+
   state(): Record<string, unknown> {
     const info = this.info();
     const cfg = this.agent.cfg;
@@ -2546,7 +2567,7 @@ export class SessionController {
         ...(q.source ? { source: q.source } : {}),
         ...(q.sender ? { sender: q.sender } : {}),
       })),
-      todos: this.agent.todos,
+      todos: this.todosForState(),
       /** The plan snapshot for this conversation; null when none was approved. */
       plan: readPlanSnapshot(this.agent.sessionDir),
       goal: readGoal(this.agent.sessionDir),
@@ -5279,6 +5300,7 @@ export class SessionController {
       };
     }
     clearGoal(this.agent.sessionDir);
+    this.patch({ todos: undefined });
     this.agent.resetTranscript();
     try { fs.rmSync(diffCachePath(this.journal), { force: true }); } catch { /* stale cache only */ }
     try { fs.rmSync(this.mediaDir, { recursive: true, force: true }); } catch { /* cleared */ }

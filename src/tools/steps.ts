@@ -42,6 +42,7 @@ export const UPDATE_STEPS_TOOL = {
       + "- Mark the step you are working on \"in_progress\"; the rest are \"pending\", \"done\", \"skipped\" or \"failed\". When you work on several steps at once (for example, parallel subagents), mark each of them \"in_progress\".\n"
       + "- Call it in parallel with the first tool call of a step, so it adds no extra turn: once at the start (first step in_progress), then each time you move on (mark the finished step done and the next one in_progress in the same call).\n"
       + "- When the last step is finished, call it once more with every step done before writing your final reply.\n"
+      + "- When the user asks to close, dismiss or clear the checklist, or the work ends with skipped/failed steps and the list should go away, call update_steps with an empty steps array (`steps: []`); saying it in text alone leaves the list on screen.\n"
       + "- Each time you mark a step done, tell the user in one or two sentences what you did and what comes next, in your message alongside that call.\n"
       + "- A tool result that includes a `[nexon] step check` note means this list is overdue: call update_steps with the full list alongside your next tool call.\n\n"
       + "Titles:\n"

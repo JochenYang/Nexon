@@ -9,6 +9,7 @@ import { SessionController, type UiEvent } from "../src/controller.js";
 import { decideBuiltinTool, hasBuiltinVerdict, isReadOnlyToolCall } from "../src/policy.js";
 import type { Provider } from "../src/provider.js";
 import { SessionStore, trustFolder } from "../src/session.js";
+import { startServer } from "../src/server.js";
 import { builtinToolDefinitions, isBuiltinTool } from "../src/tools/index.js";
 import { runUpdateSteps, stepCheckReminder, UPDATE_STEPS_CHECK_EVERY } from "../src/tools/steps.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
@@ -204,6 +205,120 @@ test("update_steps refuses malformed calls without changing the previous plan, a
     assert.deepEqual(todosOf(f), []);
   } finally {
     cleanup(f);
+  }
+});
+
+test("a person can mark steps done or dismiss the list, and the next update_steps replaces it", async () => {
+  const f = fixture([
+    toolReply("steps-1", [
+      { title: "Open the app", status: "in_progress" },
+      { title: "Play the song", status: "pending" },
+    ]),
+    textReply("ready"),
+    toolReply("steps-2", [{ title: "Search the song", status: "pending" }]),
+    textReply("done"),
+  ]);
+  try {
+    await turn(f, "start");
+    assert.deepEqual(todosOf(f), [
+      { id: "0", title: "Open the app", status: "in-progress" },
+      { id: "1", title: "Play the song", status: "pending" },
+    ]);
+
+    const events: UiEvent[] = [];
+    const off = f.controller.subscribe((event) => events.push(event));
+    try {
+      f.controller.setTodosFromPage([
+        { id: "0", title: "Open the app", status: "completed" },
+        { id: "1", title: "Play the song", status: "cancelled" },
+      ]);
+      assert.deepEqual(todosOf(f), [
+        { id: "0", title: "Open the app", status: "completed" },
+        { id: "1", title: "Play the song", status: "cancelled" },
+      ]);
+      assert.equal(events.filter((event) => event.type === "todo").length, 1, "the page is told at once");
+      assert.equal(f.store.get(f.controller.id)?.todos?.length, 2, "the person's edit is kept on the record");
+
+      const reopened = new SessionStore(path.join(f.dir, "home"));
+      const reloaded = new SessionController({
+        id: f.controller.id, cwd: f.controller.cwd, store: reopened, provider: new ScriptProvider([]),
+      });
+      try {
+        assert.deepEqual(reloaded.state().todos, todosOf(f), "a reopened session shows the person's edit");
+      } finally {
+        reloaded.close();
+      }
+
+      await turn(f, "next");
+      assert.deepEqual(todosOf(f), [{ id: "0", title: "Search the song", status: "pending" }], "the model's new list wins");
+      assert.equal(f.store.get(f.controller.id)?.todos, undefined, "the override is cleared by the model update");
+
+      f.controller.setTodosFromPage([]);
+      assert.deepEqual(todosOf(f), []);
+      const afterClear = new SessionController({
+        id: f.controller.id, cwd: f.controller.cwd, store: new SessionStore(path.join(f.dir, "home")), provider: new ScriptProvider([]),
+      });
+      try {
+        assert.deepEqual(afterClear.state().todos, [], "a dismissed list stays dismissed after reopening");
+      } finally {
+        afterClear.close();
+      }
+    } finally {
+      off();
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("session todos API accepts a manual edit, persists it and refuses bad shapes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-todos-api-"));
+  const home = path.join(dir, "home");
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  trustFolder(work, home);
+  const store = new SessionStore(home);
+  const record = store.create(work);
+  const running = await startServer({ store, cwd: work, mcp: false, provider: new ScriptProvider([]) });
+  const url = new URL(running.url);
+  const token = url.searchParams.get("token") ?? "";
+  const call = async (method: string, target: string, body?: unknown) => {
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(`${url.origin}${target}`, {
+      method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    return { status: res.status, body: (text ? JSON.parse(text) : null) as Record<string, unknown> };
+  };
+  try {
+    const ok = await call("POST", `/api/sessions/${record.id}/todos`, {
+      todos: [
+        { title: "Open the app", status: "in-progress" },
+        { title: "Play the song", status: "completed" },
+      ],
+    });
+    assert.equal(ok.status, 200);
+    assert.deepEqual((ok.body.state as { todos: unknown }).todos, [
+      { id: "0", title: "Open the app", status: "in-progress" },
+      { id: "1", title: "Play the song", status: "completed" },
+    ]);
+    const read = await call("GET", `/api/sessions/${record.id}`);
+    assert.deepEqual((read.body.state as { todos: unknown }).todos, (ok.body.state as { todos: unknown }).todos);
+
+    const cleared = await call("POST", `/api/sessions/${record.id}/todos`, { todos: [] });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual((cleared.body.state as { todos: unknown }).todos, []);
+
+    for (const bad of [{ todos: "nope" }, { todos: [{ title: "", status: "pending" }] }, { todos: [{ title: "x", status: "doing" }] }]) {
+      const refused = await call("POST", `/api/sessions/${record.id}/todos`, bad);
+      assert.equal(refused.status, 400, `refused ${JSON.stringify(bad)}`);
+    }
+  } finally {
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    await new Promise<void>((resolve) => running.http.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

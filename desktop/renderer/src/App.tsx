@@ -3246,6 +3246,20 @@ function Workbench({ settings, changeSetting, setSettings }: {
 
   const todoItems = todos ?? [];
   const activeTodo = todoItems.find((row) => row.status === "in-progress");
+  /** A person's edit to the step list (mark done or dismiss); the model's next update replaces it. */
+  const saveTodos = (next: TodoRow[]): void => {
+    if (!sessionId) return;
+    const target = sessionId;
+    void api.setTodos(target, next.map((row) => ({
+      id: row.id,
+      title: typeof row.title === "string" ? row.title : String(row.title ?? ""),
+      status: row.status ?? "pending",
+    }))).then((data) => {
+      if (sessionIdRef.current !== target) return;
+      setSession(data.state);
+      setTodos(readTodos(data.state));
+    }, () => undefined);
+  };
   // The step list is folded by default and remembers its toggle per conversation; a finished list
   // folds itself. Kept here rather than left to the list's own status hook so a session switch or
   // a completion transition is deterministic.
@@ -3952,6 +3966,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
                     expandOverlay
                     open={todoExpanded}
                     onOpenChange={(open) => setTodoOpen({ for: sessionId, open })}
+                    onDismiss={() => saveTodos([])}
+                    onToggleItem={(item) => saveTodos(todoItems.map((row) =>
+                      row.id === item.id
+                        ? { ...row, status: row.status === "completed" ? "pending" : "completed" }
+                        : row))}
                     collapseOnComplete={false}
                     autoOpenOnNewWork={false}
                     maxHeight="min(224px, 32dvh)"
