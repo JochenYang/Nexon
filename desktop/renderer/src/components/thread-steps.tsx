@@ -313,7 +313,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
         {item.outputTruncated ? (
           <span
             data-testid="step-output-truncated"
-            className="shrink-0 rounded-full bg-pen-orange/15 px-1.5 py-0.5 text-caption text-pen-orange"
+            className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-caption text-tertiary"
           >
             {t("stepCodeOutputTruncated")}
           </span>

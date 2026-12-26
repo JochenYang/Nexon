@@ -7,6 +7,18 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-26
+
+### 中文
+
+#### Fixed
+- `code` 步骤的「输出已截断」徽标改为中性表述「全文已存档」并使用中性灰底：超长输出是全文写入会话 artifact 后以回执分页读回（不是丢失或出错），旧的橙色「截断」字样容易被误读为失败。本次仅改文案与徽标颜色，截断与回执机制不变。
+
+### English
+
+#### Fixed
+- The "Output truncated" badge on `code` steps now reads "Full text saved" in a neutral style: over-long output is stored whole as a session artifact and read back in bounded pieces (nothing is lost or failed), so the old orange "truncated" wording invited a misreading. Wording and badge colour only; the shortening and receipt mechanism is unchanged.
+
 ## [2.4.1] - 2026-12-26
 
 ### 中文
@@ -807,7 +819,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.4.2...HEAD
+[2.4.2]: https://github.com/JochenYang/Nexon/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/JochenYang/Nexon/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/JochenYang/Nexon/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/JochenYang/Nexon/compare/v2.2.0...v2.3.0
