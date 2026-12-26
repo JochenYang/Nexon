@@ -513,6 +513,12 @@ export default function App() {
   );
 }
 
+/** Keep a trailing space on a bare leading invocation token so it restores as a composer chip. */
+function withTokenTrailingSpace(text: string): string {
+  const trimmed = text.trim();
+  return /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+$/.test(trimmed) ? `${trimmed} ` : text;
+}
+
 function Workbench({ settings, changeSetting, setSettings }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
@@ -593,7 +599,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     const fill = (event: Event) => {
       const prompt = (event as CustomEvent<{ prompt?: unknown }>).detail?.prompt;
       if (typeof prompt !== "string" || !prompt.trim()) return;
-      setDraft(prompt);
+      setDraft(withTokenTrailingSpace(prompt));
       setSettingsOpen(false);
     };
     window.addEventListener("nexon:composer-fill", fill);
@@ -1725,7 +1731,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       // It never reached the service: take it off the screen and give the words back, unless the
       // person has typed something since.
       setItems((current) => current.filter((item) => !(item.kind === "user" && item.optimistic && item.text === clean)));
-      setDraft((current) => (current.trim() === "" ? clean : current));
+      setDraft((current) => (current.trim() === "" ? withTokenTrailingSpace(clean) : current));
       showToast({
         title: t("sendFailed"),
         description: failure instanceof Error ? failure.message : String(failure),
@@ -2196,11 +2202,22 @@ function Workbench({ settings, changeSetting, setSettings }: {
       window.removeEventListener("resize", measure);
     };
   }, [sessionId, slashOpen, mentionOpen, addOpen, teamPickerOpen, pickerOpen]);
-  // A retry, conversation switch, or trust change reads the available skills afresh.
+  // A retry, conversation switch, or trust change reads the available skills afresh without
+  // wiping them first, so skill chips in the composer and thread do not drop to plain text.
   useEffect(() => {
-    skillsLoaded.current = false;
-    setSkills([]);
-  }, [sessionId, reconnect, session?.trusted]);
+    if (sessionFailure !== null) {
+      skillsLoaded.current = false;
+      setSkills([]);
+      return;
+    }
+    skillsLoaded.current = true;
+    void loadSkills(sessionId);
+    if (sessionId === null) {
+      void api.commandCatalog({ cwd: mentionCwd || undefined })
+        .then((data) => setCommands(commandItems(data.catalog.commands)))
+        .catch(() => undefined);
+    }
+  }, [sessionId, reconnect, session?.trusted, sessionFailure, mentionCwd, loadSkills]);
   // Custom sub-agents live in user settings; reload when they change.
   useEffect(() => {
     subagentsLoaded.current = false;
@@ -3107,7 +3124,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     await api.ask(sessionId, askId, answers, cancelled);
   }, [sessionId]);
   const sendWidgetPrompt = useCallback((text: string) => {
-    setDraft(text);
+    setDraft(withTokenTrailingSpace(text));
   }, []);
   const planAct = useCallback(async (
     action: "approve" | "revise" | "dismiss",
@@ -3190,7 +3207,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
       // The message is back in the composer: what the person wrote is theirs to edit and send
       // again. A draft already there keeps its place, with the restored words after it.
       if (retractedText.trim()) {
-        setDraft((current) => (current.trim() ? `${current.replace(/\s+$/, "")}\n${retractedText}` : retractedText));
+        const restored = withTokenTrailingSpace(retractedText);
+        setDraft((current) => (current.trim() ? `${current.replace(/\s+$/, "")}\n${restored}` : restored));
       }
       // Everything after the message is gone, and the line that says so is what the person was
       // looking at: the thread is put at its end again. The meter follows the context that is left.
