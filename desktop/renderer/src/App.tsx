@@ -128,7 +128,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { updateSurfaceVisible } from "@/lib/update-surface";
 import { cn } from "@/lib/utils";
-import { api, eventSource, globalEvents, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SavedTeamView, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
+import { api, eventSource, globalEvents, type Attachment, type Overview, type ProviderRow, type ReviewSource, type ReviewTarget, type SavedTeamView, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -728,9 +728,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
   }, [session?.cwd, openPanel]);
   /** Which changes the review panel shows; the thread's change card opens it on this turn's. */
   const [reviewSource, setReviewSource] = useState<ReviewSource>("unstaged");
+  const [reviewTarget, setReviewTarget] = useState<ReviewTarget | null>(null);
   const [reviewFocus, setReviewFocus] = useState<{ path: string; nonce: number } | null>(null);
-  const openReview = useCallback((source: ReviewSource, focusPath?: string) => {
+  const openReview = useCallback((source: ReviewSource, focusPath?: string, target?: ReviewTarget) => {
     setReviewSource(source);
+    setReviewTarget(source === "turn" ? (target ?? null) : null);
     if (focusPath) {
       setReviewFocus((prev) => ({ path: focusPath, nonce: (prev?.nonce ?? 0) + 1 }));
     }
@@ -2473,6 +2475,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const openSession = useCallback(async (id: string) => {
     setView("chat");
     setDraftSshId(null);
+    setReviewTarget(null);
     location.hash = id;
     setSessionId(id);
   }, []);
@@ -4793,6 +4796,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 refreshKey={folderRefresh}
                 reviewSource={reviewSource}
                 onReviewSourceChange={setReviewSource}
+                reviewTarget={reviewTarget}
+                onReviewTargetChange={setReviewTarget}
                 reviewFocus={reviewFocus}
                 onOpenPanel={openPanel}
                 imageSource={panelImage}
@@ -5143,8 +5148,9 @@ function FullAccessDialog({ open, onOpenChange, onConfirm }: {
  * One changed file in the conversation's change card: clicking an image opens it in the right
  * Image panel, and clicking a code/text file opens the right Review panel focused on that file.
  */
-function ChangedFile({ file }: {
+function ChangedFile({ file, target }: {
   file: { path: string; added: number; deleted: number };
+  target?: ReviewTarget;
 }) {
   const { t } = useI18n();
   const cwd = useContext(ConversationCwdContext);
@@ -5158,7 +5164,7 @@ function ChangedFile({ file }: {
       openPicture("", file.path, file.path);
       return;
     }
-    openReview("turn", file.path);
+    openReview("turn", file.path, target);
   };
   return (
     <div data-testid="changed-file" data-path={file.path} className="flex w-full min-w-0 items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-hover/70">
@@ -5194,8 +5200,9 @@ function ChangedFile({ file }: {
 }
 
 /** The files a turn changed, presented as a collapsible card with a review entry. */
-function ChangesCard({ files }: {
+function ChangesCard({ files, target }: {
   files: { path: string; added: number; deleted: number }[];
+  target?: ReviewTarget;
 }) {
   const { t } = useI18n();
   const openReview = useContext(OpenReviewContext);
@@ -5224,7 +5231,7 @@ function ChangesCard({ files }: {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => openReview("turn")}
+          onClick={() => openReview("turn", undefined, target)}
           data-testid="changes-review"
           className="h-7 shrink-0 gap-1.5 rounded-lg border border-border bg-background/80 px-2.5 text-caption font-medium text-foreground shadow-none hover:bg-hover"
         >
@@ -5234,7 +5241,7 @@ function ChangesCard({ files }: {
       </div>
       <AgentDisclosure open={open}>
         <div className="grid min-w-0 grid-cols-1 gap-0.5 px-1.5 py-1.5">
-          {files.map((file) => <ChangedFile key={file.path} file={file} />)}
+          {files.map((file) => <ChangedFile key={file.path} file={file} target={target} />)}
         </div>
       </AgentDisclosure>
     </div>
@@ -5939,16 +5946,28 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   const hasChanges = shown.some((row) => row.kind === "changes" && row.files.length > 0);
   const lastReplyItem = lastReply >= 0 ? shown[lastReply] : undefined;
   const sources = useMemo(() => collectTurnSources(shown), [shown]);
+  const turnMessage = user?.kind === "user" && typeof user.n === "number" ? user.n : undefined;
   const turnFiles = useMemo(() => {
     const seen = new Map<string, { path: string; added: number; deleted: number }>();
     for (const row of shown) {
+      if (row.kind !== "tool" || row.status !== "success") continue;
       // Only what a call actually changed: a refused or failed write changed nothing, and a path
-      // it named may lead anywhere.
-      if (row.kind !== "tool" || (row.name !== "write" && row.name !== "edit") || !row.target || row.status !== "success") continue;
-      const held = seen.get(row.target) ?? { path: row.target, added: 0, deleted: 0 };
-      held.added += row.diff?.additions ?? 0;
-      held.deleted += row.diff?.deletions ?? 0;
-      seen.set(row.target, held);
+      // it named may lead anywhere. Include inner write/edit diffs emitted by `code` (PTC) too.
+      if (row.name === "write" || row.name === "edit") {
+        if (!row.target) continue;
+        const held = seen.get(row.target) ?? { path: row.target, added: 0, deleted: 0 };
+        held.added += row.diff?.additions ?? 0;
+        held.deleted += row.diff?.deletions ?? 0;
+        seen.set(row.target, held);
+      } else if (row.name === "code" && Array.isArray(row.diffs)) {
+        for (const diff of row.diffs) {
+          if (!diff.path) continue;
+          const held = seen.get(diff.path) ?? { path: diff.path, added: 0, deleted: 0 };
+          held.added += diff.additions ?? 0;
+          held.deleted += diff.deletions ?? 0;
+          seen.set(diff.path, held);
+        }
+      }
     }
     return [...seen.values()];
   }, [shown]);
@@ -6005,7 +6024,15 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
                 return (
                   <StepGroup key={`process-${shown[stretch.at]?.id ?? index}`} rows={stretch.rows}
                     onApprove={onApprove} showThinking={showThinking}
-                    renderRow={(row, live) => <ThreadItem item={row} live={live} onApprove={onApprove} showThinking={showThinking} />} />
+                    renderRow={(row, live) => (
+                      <ThreadItem
+                        item={row}
+                        live={live}
+                        onApprove={onApprove}
+                        showThinking={showThinking}
+                        turnMessage={turnMessage}
+                      />
+                    )} />
                 );
               }
               // A message steered into the running turn stays inside the turn it was sent into,
@@ -6039,6 +6066,7 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
                     live={live}
                     onApprove={onApprove}
                     showThinking={showThinking}
+                    turnMessage={turnMessage}
                   />
                 </div>
               );
@@ -6055,7 +6083,9 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
             ) : null}
             {/* A turn the folder had no snapshot for (an older conversation, say) still gets the
                 same change card from the files its calls changed, so a file opens in Review. */}
-            {turnOver && !hasChanges && turnFiles.length > 0 ? <ChangesCard files={turnFiles} /> : null}
+            {turnOver && !hasChanges && turnFiles.length > 0 ? (
+              <ChangesCard files={turnFiles} target={turnMessage !== undefined ? { message: turnMessage } : undefined} />
+            ) : null}
             {turnOver && (showTurnActions || showTurnStats) ? (
               <TurnBottomBar
                 stats={showTurnStats ? stats : undefined}
@@ -6772,13 +6802,15 @@ function PlanThreadItem({ item }: { item: Extract<Item, { kind: "plan" }> }) {
  * It is memoized on its own props, so a turn whose reply is still streaming does not redraw the
  * rows above it.
  */
-const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinking = false }: {
+const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinking = false, turnMessage }: {
   item: Item;
   /** Whether this is the row the running turn is producing right now. */
   live: boolean;
   onApprove: (id: string, allow: boolean | "scope" | "session" | "always") => Promise<void>;
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking?: boolean;
+  /** The owning turn's user message number, used to anchor older change cards without snapshot ids. */
+  turnMessage?: number;
 }) {
   const { t } = useI18n();
   if (item.kind === "reasoning") return <ThoughtRow item={item} current={live} show={showThinking} />;
@@ -6799,7 +6831,14 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
     return <ApprovalRow item={item} onApprove={(id, allow) => { void onApprove(id, allow); }} />;
   }
   if (item.kind === "changes") {
-    return <ChangesCard files={item.files} />;
+    const target: ReviewTarget | undefined = (item.from || item.to || item.message || turnMessage)
+      ? {
+          ...(item.from ? { from: item.from } : {}),
+          ...(item.to ? { to: item.to } : {}),
+          ...((item.message ?? turnMessage) !== undefined ? { message: item.message ?? turnMessage } : {}),
+        }
+      : undefined;
+    return <ChangesCard files={item.files} target={target} />;
   }
   if (item.kind === "note") {
     return <ThreadNote item={item} />;

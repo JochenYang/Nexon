@@ -111,7 +111,15 @@ export type Item =
       completed?: number }
   // `source` says where the list came from: a snapshot when the folder has no Git, and then each
   // file's diff is this conversation's to give.
-  | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
+  | {
+      id: string;
+      kind: "changes";
+      files: { path: string; added: number; deleted: number }[];
+      source?: "snapshot";
+      from?: string;
+      to?: string;
+      message?: number;
+    }
   // What one turn's model calls used and how long they took, for the line under its reply. It is
   // the turn's own total: every call since the person's last message belongs to it. `modelMs` is
   // what the calls took altogether; `streamMs` is the part of that in which the model was writing
@@ -709,6 +717,9 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         id: nextId("c"), kind: "changes",
         files: (ev.files as { path: string; added: number; deleted: number }[]) ?? [],
         ...(ev.label === "snapshot" ? { source: "snapshot" as const } : {}),
+        ...(typeof ev.from === "string" && ev.from ? { from: ev.from } : {}),
+        ...(typeof ev.to === "string" && ev.to ? { to: ev.to } : {}),
+        ...(typeof ev.n === "number" && Number.isInteger(ev.n) && ev.n > 0 ? { message: ev.n } : {}),
       }];
     case "context_edit": {
       // An automatic step fold and the model trimming its own context share one event; the page

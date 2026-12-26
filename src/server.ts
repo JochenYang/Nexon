@@ -3486,11 +3486,32 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     }
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "changes" && parts.length === 4) {
-    return json(res, 200, session(parts[2]).changes());
+    const scope = q.get("scope") === "session" ? "session" : "turn";
+    const from = q.get("from")?.trim() || null;
+    const to = q.get("to")?.trim() || null;
+    const rawMsg = q.get("message");
+    const message = rawMsg && /^\d+$/.test(rawMsg) ? Number(rawMsg) : null;
+    const validSnapId = (v: string) => /^[A-Za-z0-9._-]{1,64}$/.test(v)
+      && v !== "." && v !== ".." && !v.startsWith(".") && !v.endsWith(".") && !v.includes("..") && !v.toLowerCase().endsWith(".lock");
+    if ((from && !validSnapId(from)) || (to && !validSnapId(to))) {
+      return json(res, 400, { error: "Invalid snapshot id." });
+    }
+    const includePatches = q.get("patches") !== "0";
+    return json(res, 200, await session(parts[2]).changesFor({ scope, from, to, message, includePatches }));
   }
-  // One file's diff for a folder without Git, where the "before" is this session's first snapshot.
+  // One file's diff against a turn's snapshot range or the session's baseline snapshot.
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "changes" && parts.length === 5 && parts[4] === "diff") {
-    return json(res, 200, { patch: session(parts[2]).diffSinceBaseline(q.get("path") ?? "") });
+    const scope = q.get("scope") === "session" ? "session" : "turn";
+    const from = q.get("from")?.trim() || null;
+    const to = q.get("to")?.trim() || null;
+    const rawMsg = q.get("message");
+    const message = rawMsg && /^\d+$/.test(rawMsg) ? Number(rawMsg) : null;
+    const validSnapId = (v: string) => /^[A-Za-z0-9._-]{1,64}$/.test(v)
+      && v !== "." && v !== ".." && !v.startsWith(".") && !v.endsWith(".") && !v.includes("..") && !v.toLowerCase().endsWith(".lock");
+    if ((from && !validSnapId(from)) || (to && !validSnapId(to))) {
+      return json(res, 400, { error: "Invalid snapshot id." });
+    }
+    return json(res, 200, { patch: await session(parts[2]).diffFor(q.get("path") ?? "", { scope, from, to, message }) });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "context" && parts.length === 4) {
     return json(res, 200, session(parts[2]).context());

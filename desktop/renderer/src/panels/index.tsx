@@ -34,7 +34,7 @@ import {
   UsersRound,
   type LucideIcon,
 } from "lucide-react";
-import type { Overview, ProviderRow, ReviewSource, SavedTeamView, SessionState, TeamView } from "../api";
+import type { Overview, ProviderRow, ReviewSource, ReviewTarget, SavedTeamView, SessionState, TeamView } from "../api";
 import type { ImagePanelItem, ImagePanelSource } from "./image-panel";
 import { PanelShell, PanelEmpty } from "./shared";
 import { usePanelStrings, type PanelTranslate } from "./use-panel-strings";
@@ -128,6 +128,9 @@ export interface SidePanelProps {
   /** Which list of changes the review panel shows; the thread's entry picks it. */
   reviewSource: ReviewSource;
   onReviewSourceChange: (next: ReviewSource) => void;
+  /** Optional snapshot anchor when Review is opened from a specific historical turn card. */
+  reviewTarget?: ReviewTarget | null;
+  onReviewTargetChange?: (next: ReviewTarget | null) => void;
   /** Optional file in the review list to expand and scroll into view when opened from the thread. */
   reviewFocus?: { path: string; nonce: number } | null;
   /** Opens another panel from inside one, as the review panel's commit entry opens Git. */
@@ -178,6 +181,8 @@ export function SidePanel({
   refreshKey = 0,
   reviewSource,
   onReviewSourceChange,
+  reviewTarget = null,
+  onReviewTargetChange,
   reviewFocus = null,
   onOpenPanel,
   imageSource = null,
@@ -212,6 +217,8 @@ export function SidePanel({
             sessionId={sessionId}
             source={reviewSource}
             onSourceChange={onReviewSourceChange}
+            target={reviewTarget}
+            onTargetChange={onReviewTargetChange}
             focusFile={reviewFocus}
             onOpenGit={() => onOpenPanel("git")}
             refreshKey={refreshKey}

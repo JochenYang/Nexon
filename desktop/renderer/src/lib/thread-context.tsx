@@ -8,7 +8,7 @@
  */
 
 import { createContext } from "react";
-import type { ReviewSource } from "../api";
+import type { ReviewSource, ReviewTarget } from "../api";
 
 /** Where a picture opens: a tool's working screenshot beside the conversation, or a message picture over it. */
 export type ImagePreviewMode = "panel" | "lightbox";
@@ -25,6 +25,6 @@ export const ConversationIdContext = createContext<string>("");
  * callback passed down: the change card is drawn several rows deep inside memoized turns, and the
  * one thing it needs from the page is this.
  */
-export const OpenReviewContext = createContext<(source: ReviewSource, focusPath?: string) => void>(() => {});
+export const OpenReviewContext = createContext<(source: ReviewSource, focusPath?: string, target?: ReviewTarget) => void>(() => {});
 export const OpenFileContext = createContext<(filePath: string) => void>(() => {});
 export const WidgetSendContext = createContext<(text: string) => void>(() => {});

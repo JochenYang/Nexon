@@ -809,8 +809,25 @@ export interface GitStatus {
   behind: number;
 }
 
-/** Which list of changes the review panel is showing; `turn` is the conversation's own, not Git's. */
-export type ReviewSource = "unstaged" | "staged" | "turn" | "branch";
+/** Which list of changes the review panel is showing; `turn` and `session` are conversation snapshots, not Git's. */
+export type ReviewSource = "unstaged" | "staged" | "turn" | "session" | "branch";
+/** Optional snapshot anchor pinning the Review panel's `turn` source to a specific historical turn. */
+export interface ReviewTarget {
+  from?: string | null;
+  to?: string | null;
+  message?: number | null;
+}
+/** A change listing returned by `/api/sessions/:id/changes`. */
+export interface SessionChangesResult {
+  files: { path: string; added: number; deleted: number }[];
+  patch: string;
+  patches?: Record<string, string>;
+  label?: string;
+  scope?: "turn" | "session";
+  from?: string | null;
+  to?: string | null;
+  missing?: boolean;
+}
 /** The Git-side sources the service answers for. */
 export type GitReviewSource = "unstaged" | "staged" | "branch";
 
@@ -1655,10 +1672,18 @@ export const api = {
     request<{ ok: true; state: SessionState }>(
       `/api/sessions/${encodeURIComponent(id)}/reset`, {},
     ),
-  changes: (id: string) =>
-    request<{ files: { path: string; added: number; deleted: number }[]; patch: string }>(
-      `/api/sessions/${id}/changes`,
-    ),
+  changes: (id: string, opts?: { scope?: "turn" | "session"; from?: string | null; to?: string | null; message?: number | null; includePatches?: boolean }) => {
+    const params = new URLSearchParams();
+    if (opts?.scope === "session") params.set("scope", "session");
+    if (opts?.from) params.set("from", opts.from);
+    if (opts?.to) params.set("to", opts.to);
+    if (typeof opts?.message === "number" && Number.isInteger(opts.message) && opts.message > 0) {
+      params.set("message", String(opts.message));
+    }
+    if (opts?.includePatches === false) params.set("patches", "0");
+    const qs = params.toString();
+    return request<SessionChangesResult>(`/api/sessions/${id}/changes${qs ? `?${qs}` : ""}`);
+  },
   terminalStart: (id: string, cwd: string, shell?: string) =>
     request<{ id: string; output: string; cursor: number; cwd: string; shell?: string | null }>("/api/workbench/terminal", {
       action: "start", session: id, cwd, ...(shell ? { shell } : {}),
@@ -1913,9 +1938,17 @@ export const api = {
   gitCommits: (cwd: string, max = 50, skip = 0) =>
     request<{ ok: boolean; commits: Array<{ hash: string; parents: string[]; refs: string[]; subject: string; author: string; time: number }>; truncated: boolean; error: string }>(
       `/api/workbench/git-commits?cwd=${encodeURIComponent(cwd)}&max=${max}&skip=${skip}`),
-  /** A file's diff for a folder without Git, read against the conversation's first snapshot. */
-  sessionDiff: (id: string, path: string) =>
-    request<{ patch: string }>(`/api/sessions/${id}/changes/diff?path=${encodeURIComponent(path)}`),
+  /** A file's diff against a turn's snapshot range or the session's baseline snapshot. */
+  sessionDiff: (id: string, path: string, opts?: { scope?: "turn" | "session"; from?: string | null; to?: string | null; message?: number | null }) => {
+    const params = new URLSearchParams({ path });
+    if (opts?.scope === "session") params.set("scope", "session");
+    if (opts?.from) params.set("from", opts.from);
+    if (opts?.to) params.set("to", opts.to);
+    if (typeof opts?.message === "number" && Number.isInteger(opts.message) && opts.message > 0) {
+      params.set("message", String(opts.message));
+    }
+    return request<{ patch: string }>(`/api/sessions/${id}/changes/diff?${params.toString()}`);
+  },
   downloadUrl: (cwd: string, path: string) =>
     `/api/workbench/download?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
   /** The same file with its own type, for an element that draws it: a PDF, a video, a recording. */

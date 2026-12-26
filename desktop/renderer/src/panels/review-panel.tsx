@@ -66,20 +66,44 @@ import {
   type PatchHunk,
   type PatchLine,
 } from "@/lib/review-patch";
-import { api, type ReviewSource } from "../api";
+import { api, type ReviewSource, type ReviewTarget } from "../api";
 import { ConfirmIconButton, IconButton, PanelEmpty, PanelLoading, errorText, useAsync } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
 /** How long a note stays under the toolbar before it goes away. */
 const NOTE_MS = 3000;
 const REVIEW_CACHE_LIMIT = 32;
+const TURN_PATCH_CACHE_LIMIT = 240;
 const COLD_SPINNER_DELAY_MS = 150;
 
 const reviewListingCache = new Map<string, Listing>();
 const reviewExpandedCache = new Map<string, Record<string, boolean>>();
+const turnPatchCache = new Map<string, FilePatch>();
 
-function reviewCacheKey(cwd: string, sessionId: string | null, which: ReviewSource): string {
+function reviewTargetKey(target: ReviewTarget | null | undefined): string {
+  if (!target) return "latest";
+  if (target.from || target.to) return `r:${target.from ?? ""}:${target.to ?? ""}`;
+  if (typeof target.message === "number" && target.message > 0) return `m:${target.message}`;
+  return "latest";
+}
+
+function reviewCacheKey(cwd: string, sessionId: string | null, which: ReviewSource, target?: ReviewTarget | null): string {
+  if (which === "turn") return `${cwd}::${sessionId ?? ""}::turn::${reviewTargetKey(target)}`;
   return `${cwd}::${sessionId ?? ""}::${which}`;
+}
+
+function turnPatchKey(sessionId: string | null, scope: "turn" | "session", target: ReviewTarget | null | undefined, filePath: string): string {
+  return `${sessionId ?? ""}::${scope}::${scope === "turn" ? reviewTargetKey(target) : "all"}::${filePath}`;
+}
+
+function storeTurnPatch(key: string, patch: FilePatch): void {
+  turnPatchCache.delete(key);
+  turnPatchCache.set(key, patch);
+  while (turnPatchCache.size > TURN_PATCH_CACHE_LIMIT) {
+    const oldest = turnPatchCache.keys().next().value;
+    if (oldest === undefined) break;
+    turnPatchCache.delete(oldest);
+  }
 }
 
 function storeListingCache(key: string, listing: Listing): void {
@@ -92,17 +116,19 @@ function storeListingCache(key: string, listing: Listing): void {
   }
 }
 
-const SOURCES: ReviewSource[] = ["unstaged", "staged", "turn", "branch"];
+const SOURCES: ReviewSource[] = ["unstaged", "staged", "turn", "session", "branch"];
 const SOURCE_LABEL: Record<ReviewSource, string> = {
   unstaged: "reviewSourceUnstaged",
   staged: "reviewSourceStaged",
   turn: "reviewSourceTurn",
+  session: "reviewSourceSession",
   branch: "reviewSourceBranch",
 };
 const SOURCE_EMPTY: Record<ReviewSource, [string, string]> = {
   unstaged: ["reviewEmptyUnstaged", "reviewEmptyUnstagedDesc"],
   staged: ["reviewEmptyStaged", "reviewEmptyStagedDesc"],
   turn: ["reviewEmptyTurn", "reviewEmptyTurnDesc"],
+  session: ["reviewEmptySession", "reviewEmptySessionDesc"],
   branch: ["reviewEmptyBranch", "reviewEmptyBranchDesc"],
 };
 
@@ -125,6 +151,8 @@ type Listing = {
   base: string | null;
   /** The folder holds more changed files than the listing carries. */
   truncated: boolean;
+  /** Snapshot-backed historical turn whose snapshot refs were already pruned. */
+  missing?: boolean;
 };
 
 function viewOf(filePath: string, patch: FilePatch, counts?: { added: number; removed: number }, untracked = false): FileView {
@@ -142,11 +170,14 @@ function viewOf(filePath: string, patch: FilePatch, counts?: { added: number; re
   };
 }
 
-export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile = null, onOpenGit, refreshKey = 0 }: {
+export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = null, onTargetChange, focusFile = null, onOpenGit, refreshKey = 0 }: {
   cwd: string;
   sessionId: string | null;
   source: ReviewSource;
   onSourceChange: (next: ReviewSource) => void;
+  /** Optional snapshot anchor pinning `turn` to a specific historical turn. */
+  target?: ReviewTarget | null;
+  onTargetChange?: (next: ReviewTarget | null) => void;
   /** A file path clicked from the conversation change card: expand and scroll it into view. */
   focusFile?: { path: string; nonce: number } | null;
   /** The Git panel, where a commit is written; the review panel only points at it. */
@@ -155,7 +186,9 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
   refreshKey?: number;
 }) {
   const { t } = usePanelStrings();
-  const expandedScope = `${cwd}::${sessionId ?? ""}`;
+  const pinnedTurn = source === "turn" && Boolean(target?.from || target?.to || (typeof target?.message === "number" && target.message > 0));
+  const turnKey = reviewTargetKey(target);
+  const expandedScope = `${cwd}::${sessionId ?? ""}::${source === "turn" ? turnKey : source}`;
   const [mode, setMode] = useState<"unified" | "split">("unified");
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => reviewExpandedCache.get(expandedScope) ?? {});
   const [scopeKey, setScopeKey] = useState(expandedScope);
@@ -180,23 +213,29 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
   sourceRef.current = source;
 
   const load = useCallback(async (which: ReviewSource): Promise<Listing> => {
-    // Let the active source run alone first so background dropdown counts (especially `turn`'s
-    // snapshot diff) never contend with it on the single-threaded backend.
-    if (which !== sourceRef.current) {
-      await new Promise((resolve) => setTimeout(resolve, 80));
-    }
     let result: Listing;
-    if (which === "turn") {
+    if (which === "turn" || which === "session") {
       if (!sessionId) {
         result = { files: [], root: "", base: null, truncated: false };
       } else {
-        const data = await api.changes(sessionId);
-        // Load file rows and +/- counts in one request; each file's patch loads lazily when expanded
-        // so turns with dozens of changed files never saturate the connection pool or event loop.
-        const files = data.files.map((file) =>
-          viewOf(file.path, parseFilePatch(""), { added: file.added, removed: file.deleted }),
-        );
-        result = { files, root: "", base: null, truncated: false };
+        const rangeTarget = which === "turn" ? target : null;
+        const data = await api.changes(sessionId, {
+          scope: which,
+          from: rangeTarget?.from ?? null,
+          to: rangeTarget?.to ?? null,
+          message: rangeTarget?.message ?? null,
+          includePatches: true,
+        });
+        const inlinePatches = data.patches ?? {};
+        const files = data.files.map((file) => {
+          const rawPatch = inlinePatches[file.path];
+          const parsed = rawPatch ? parseFilePatch(rawPatch) : parseFilePatch("");
+          if (rawPatch) {
+            storeTurnPatch(turnPatchKey(sessionId, which, rangeTarget, file.path), parsed);
+          }
+          return viewOf(file.path, parsed, { added: file.added, removed: file.deleted });
+        });
+        result = { files, root: "", base: null, truncated: false, ...(data.missing ? { missing: true } : {}) };
       }
     } else {
       const listing = await api.gitReview(cwd, which);
@@ -209,47 +248,59 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
         files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked)),
       };
     }
-    storeListingCache(reviewCacheKey(cwd, sessionId, which), result);
+    storeListingCache(reviewCacheKey(cwd, sessionId, which, which === "turn" ? target : null), result);
     return result;
-  }, [cwd, sessionId]);
+  }, [cwd, sessionId, target]);
 
-  const [turnPatches, setTurnPatches] = useState<Record<string, { patch?: FilePatch; loading?: boolean; error?: string }>>({});
-  const turnPatchesRef = useRef(turnPatches);
-  turnPatchesRef.current = turnPatches;
-  useEffect(() => { setTurnPatches({}); }, [sessionId, refreshKey]);
-  const loadTurnDiff = useCallback(async (filePath: string) => {
+  const [turnPatchState, setTurnPatchState] = useState<Record<string, { patch?: FilePatch; loading?: boolean; error?: string }>>({});
+  const turnPatchStateRef = useRef(turnPatchState);
+  turnPatchStateRef.current = turnPatchState;
+  const loadSnapshotDiff = useCallback(async (scope: "turn" | "session", filePath: string) => {
     if (!sessionId) return;
-    const existing = turnPatchesRef.current[filePath];
+    const rangeTarget = scope === "turn" ? target : null;
+    const key = turnPatchKey(sessionId, scope, rangeTarget, filePath);
+    if (turnPatchCache.has(key)) return;
+    const existing = turnPatchStateRef.current[key];
     if (existing?.loading || existing?.patch !== undefined) return;
-    setTurnPatches((prev) => ({ ...prev, [filePath]: { loading: true } }));
+    setTurnPatchState((prev) => ({ ...prev, [key]: { loading: true } }));
     try {
-      const { patch } = await api.sessionDiff(sessionId, filePath);
-      setTurnPatches((prev) => ({ ...prev, [filePath]: { patch: parseFilePatch(patch), loading: false } }));
+      const { patch } = await api.sessionDiff(sessionId, filePath, {
+        scope,
+        from: rangeTarget?.from ?? null,
+        to: rangeTarget?.to ?? null,
+        message: rangeTarget?.message ?? null,
+      });
+      const parsed = parseFilePatch(patch);
+      storeTurnPatch(key, parsed);
+      setTurnPatchState((prev) => ({ ...prev, [key]: { patch: parsed, loading: false } }));
     } catch (error) {
-      setTurnPatches((prev) => ({ ...prev, [filePath]: { error: errorText(error), loading: false } }));
+      setTurnPatchState((prev) => ({ ...prev, [key]: { error: errorText(error), loading: false } }));
     }
-  }, [sessionId]);
+  }, [sessionId, target]);
 
   // Fast sources read up front so menu counts are ready; `branch` (`git diff base...HEAD`) runs
   // on demand when selected so large repos do not slow down opening the panel.
   const unstaged = useAsync(() => load("unstaged"), [cwd, sessionId]);
   const staged = useAsync(() => load("staged"), [cwd, sessionId]);
-  const turn = useAsync(() => load("turn"), [cwd, sessionId]);
+  const turn = useAsync(() => load("turn"), [cwd, sessionId, turnKey]);
+  const session = useAsync(() => load("session"), [cwd, sessionId]);
   const branch = useAsync(
     () => (source === "branch" ? load("branch") : Promise.resolve<Listing | null>(null)),
     [cwd, sessionId, source === "branch"],
   );
-  const listings = { unstaged, staged, turn, branch };
+  const listings = { unstaged, staged, turn, session, branch };
   const { reload: reloadUnstaged } = unstaged;
   const { reload: reloadStaged } = staged;
   const { reload: reloadTurn } = turn;
+  const { reload: reloadSession } = session;
   const { reload: reloadBranch } = branch;
   const reloadAll = useCallback(() => {
     reloadUnstaged();
     reloadStaged();
     reloadTurn();
+    reloadSession();
     reloadBranch();
-  }, [reloadUnstaged, reloadStaged, reloadTurn, reloadBranch]);
+  }, [reloadUnstaged, reloadStaged, reloadTurn, reloadSession, reloadBranch]);
 
   // The folder changes under the panel when a turn writes to it or a shell does; the app bumps the
   // key then. A re-read keeps what is on screen, so the list does not collapse while it loads.
@@ -257,17 +308,39 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
   useEffect(() => {
     if (seenRefresh.current === refreshKey) return;
     seenRefresh.current = refreshKey;
-    reloadAll();
-  }, [refreshKey, reloadAll]);
+    // Live session diffs may have changed; pinned historical turns are immutable snapshots.
+    if (sessionId) {
+      const livePrefix = `${sessionId}::session::`;
+      const latestTurnPrefix = `${sessionId}::turn::latest::`;
+      for (const key of [...turnPatchCache.keys()]) {
+        if (key.startsWith(livePrefix) || key.startsWith(latestTurnPrefix)) {
+          turnPatchCache.delete(key);
+        }
+      }
+      setTurnPatchState((prev) => {
+        const next: typeof prev = {};
+        for (const [key, value] of Object.entries(prev)) {
+          if (!key.startsWith(livePrefix) && !key.startsWith(latestTurnPrefix)) next[key] = value;
+        }
+        return next;
+      });
+    }
+    reloadUnstaged();
+    reloadStaged();
+    reloadSession();
+    if (!pinnedTurn) reloadTurn();
+    if (source === "branch") reloadBranch();
+  }, [refreshKey, sessionId, pinnedTurn, source, reloadUnstaged, reloadStaged, reloadSession, reloadTurn, reloadBranch]);
 
   // A model or a terminal can stage or commit without a conversation event, so the panel
   // re-reads the source on screen while it is visible; the reads keep the current list on screen.
   const reloadActive = useCallback(() => {
     if (source === "unstaged") reloadUnstaged();
     else if (source === "staged") reloadStaged();
-    else if (source === "turn") reloadTurn();
+    else if (source === "turn") { if (!pinnedTurn) reloadTurn(); }
+    else if (source === "session") reloadSession();
     else reloadBranch();
-  }, [source, reloadUnstaged, reloadStaged, reloadTurn, reloadBranch]);
+  }, [source, pinnedTurn, reloadUnstaged, reloadStaged, reloadTurn, reloadSession, reloadBranch]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -284,10 +357,11 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
   }, [note]);
 
   const active = listings[source];
-  const activeData = active.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, source)) ?? null;
+  const activeData = active.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, source, source === "turn" ? target : null)) ?? null;
   const unstagedData = unstaged.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "unstaged")) ?? null;
   const stagedData = staged.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "staged")) ?? null;
-  const turnData = turn.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "turn")) ?? null;
+  const turnData = turn.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "turn", target)) ?? null;
+  const sessionData = session.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "session")) ?? null;
   const files = activeData?.files ?? [];
   const totals = useMemo(
     () => files.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }),
@@ -304,7 +378,8 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
     return () => window.clearTimeout(timer);
   }, [active.loading, activeData]);
 
-  const readOnly = source === "turn" || source === "branch";
+  const readOnly = source === "turn" || source === "session" || source === "branch";
+  const snapshotSource = source === "turn" || source === "session";
   /**
    * Restoring throws work away, so it is offered only where what is thrown away is what the person
    * sees: the working folder. In the index the change is already staged for a commit, and the Git
@@ -313,9 +388,10 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
    */
   const restorable = source === "unstaged";
   const truncated = activeData?.truncated === true;
-  const noRepo = source !== "turn" && activeData !== null && activeData.root === "";
+  const noRepo = !snapshotSource && activeData !== null && activeData.root === "";
   const noBase = source === "branch" && activeData !== null && activeData.base === null;
-  const noSession = source === "turn" && !sessionId;
+  const noSession = snapshotSource && !sessionId;
+  const missingTurnSnapshot = source === "turn" && activeData?.missing === true;
   const stagedSource = source === "staged";
 
   const stagedCount = stagedData?.files.length ?? 0;
@@ -383,8 +459,8 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
       });
       return () => cancelAnimationFrame(frame);
     }
-    const candidateData = { turn: turnData, unstaged: unstagedData, staged: stagedData };
-    const fallback = (["turn", "unstaged", "staged"] as const).find(
+    const candidateData = { turn: turnData, session: sessionData, unstaged: unstagedData, staged: stagedData };
+    const fallback = (["turn", "session", "unstaged", "staged"] as const).find(
       (candidate) => candidate !== source && candidateData[candidate]?.files.some((file) => file.path === focusFile.path),
     );
     if (fallback) {
@@ -392,7 +468,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
       return;
     }
     seenFocus.current = focusFile.nonce;
-  }, [focusFile, activeData, files, source, turnData, unstagedData, stagedData, onSourceChange]);
+  }, [focusFile, activeData, files, source, turnData, sessionData, unstagedData, stagedData, onSourceChange]);
   const toggle = (file: FileView) => setExpanded((current) => ({ ...current, [keyOf(file)]: !current[keyOf(file)] }));
   const setAll = (open: boolean) => {
     setExpanded((current) => {
@@ -403,6 +479,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
   };
 
   const state = noSession ? { title: t("reviewEmptyNoSession"), desc: "" }
+    : missingTurnSnapshot ? { title: t("reviewMissingTurn"), desc: t("reviewMissingTurnDesc") }
     : noRepo ? { title: t("reviewNoRepo"), desc: "" }
     : noBase ? { title: t("reviewNoBase"), desc: "" }
     : files.length === 0 && !active.loading ? { title: t(SOURCE_EMPTY[source][0]), desc: t(SOURCE_EMPTY[source][1]) }
@@ -438,7 +515,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
                 <span className="min-w-0 flex-1 truncate">{t(SOURCE_LABEL[row])}</span>
                 <span className="inline-grid h-[18px] min-w-[18px] place-items-center rounded-full bg-muted px-1 text-caption tabular-nums text-muted-foreground">
                   {(() => {
-                    const cached = listings[row].data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, row));
+                    const cached = listings[row].data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, row, row === "turn" ? target : null));
                     return cached ? cached.files.length : "…";
                   })()}
                 </span>
@@ -636,7 +713,19 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
       {readOnly ? (
         <p className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/50 px-3 py-2 text-caption text-muted-foreground">
           <Lock className="size-3 shrink-0" aria-hidden="true" />
-          <span>{t(source === "turn" ? "reviewReadOnlyTurn" : "reviewReadOnlyBranch")}</span>
+          <span className="min-w-0 flex-1">
+            {t(source === "turn" ? "reviewReadOnlyTurn" : source === "session" ? "reviewReadOnlySession" : "reviewReadOnlyBranch")}
+          </span>
+          {pinnedTurn && onTargetChange ? (
+            <button
+              type="button"
+              onClick={() => onTargetChange(null)}
+              data-testid="review-back-latest-turn"
+              className="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 text-caption font-medium text-foreground transition-colors hover:bg-hover"
+            >
+              {t("reviewBackToLatestTurn")}
+            </button>
+          ) : null}
         </p>
       ) : null}
 
@@ -740,9 +829,14 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
 
           <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto" data-testid="review-list">
             {files.map((file) => {
-              const turnState = source === "turn" ? turnPatches[file.path] : undefined;
-              const resolvedFile = turnState?.patch
-                ? { ...file, patch: turnState.patch, binary: turnState.patch.binary }
+              const rangeScope = source === "session" ? "session" : "turn";
+              const rangeTarget = source === "turn" ? target : null;
+              const cacheKey = snapshotSource ? turnPatchKey(sessionId, rangeScope, rangeTarget, file.path) : "";
+              const cachedPatch = snapshotSource ? turnPatchCache.get(cacheKey) : undefined;
+              const turnState = snapshotSource ? turnPatchState[cacheKey] : undefined;
+              const effectivePatch = cachedPatch ?? turnState?.patch;
+              const resolvedFile = effectivePatch
+                ? { ...file, patch: effectivePatch, binary: effectivePatch.binary }
                 : file;
               return (
                 <FileBlock
@@ -755,9 +849,9 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
                   restorable={restorable}
                   busy={busy}
                   stagedSource={stagedSource}
-                  diffLoading={turnState?.loading === true}
+                  diffLoading={!effectivePatch && turnState?.loading === true}
                   diffError={turnState?.error}
-                  onNeedDiff={source === "turn" ? loadTurnDiff : undefined}
+                  onNeedDiff={snapshotSource ? (filePath) => { void loadSnapshotDiff(rangeScope, filePath); } : undefined}
                   onOpenFile={cwd ? () => {
                     void openFileWithOpener(cwd, file.path).catch((error) => {
                       setNote(errorText(error));

@@ -130,3 +130,104 @@ test("a folder without git also compares against this turn's checkpoint", async 
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("historical turn diffs survive later turns and git commits, session scope aggregates all turns, and inline patches load upfront", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-turn-range-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-turn-range-cwd-"));
+  try {
+    execFileSync("git", ["init", "--quiet"], { cwd, stdio: "ignore" });
+    fs.writeFileSync(path.join(cwd, "base.txt"), "base\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd, stdio: "ignore" });
+    execFileSync("git", ["-c", "user.email=a@b.c", "-c", "user.name=a", "commit", "-m", "init"], {
+      cwd, stdio: "ignore",
+    });
+    trustFolder(cwd, home);
+
+    let step = 0;
+    const provider: Provider = {
+      async chat(messages: ChatMessage[]): Promise<ModelReply> {
+        if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
+        step += 1;
+        if (step % 2 === 0) return { content: "ok", toolCalls: [], usage };
+        const users = messages.filter((message) => message.role === "user" && !isInjectedContext(message));
+        const text = users.length ? String(users[users.length - 1].content) : "";
+        if (text.includes("first")) {
+          return {
+            content: null,
+            toolCalls: [{ id: "w1", name: "write", arguments: { path: "alpha.txt", content: "alpha-1\n" } }],
+            usage,
+          };
+        }
+        if (text.includes("second")) {
+          return {
+            content: null,
+            toolCalls: [{ id: "w2", name: "write", arguments: { path: "beta.txt", content: "beta-2\n" } }],
+            usage,
+          };
+        }
+        return {
+          content: null,
+          toolCalls: [{ id: "f1", name: "find", arguments: { pattern: "**/*" } }],
+          usage,
+        };
+      },
+    };
+
+    const hub = new WebHub({ store: new SessionStore(home), provider });
+    const controller = hub.controller(hub.store.create(cwd).id);
+    assert.ok(controller, "the hub opened the session");
+    controller.configure("mode", "autonomous");
+    try {
+      // Turn 1 writes alpha.txt.
+      controller.send("first write");
+      await waitIdle(controller);
+      // Turn 2 writes beta.txt.
+      controller.send("second write");
+      await waitIdle(controller);
+      // Commit everything in git and run a read-only Turn 3 (mimicking user commit + follow-up).
+      execFileSync("git", ["add", "."], { cwd, stdio: "ignore" });
+      execFileSync("git", ["-c", "user.email=a@b.c", "-c", "user.name=a", "commit", "-m", "save"], {
+        cwd, stdio: "ignore",
+      });
+      controller.send("read only follow up");
+      await waitIdle(controller);
+
+      // Latest turn (Turn 3) changed nothing.
+      const latest = await controller.changesFor({ includePatches: true });
+      assert.deepEqual(latest.files, []);
+
+      // Find persisted `changes` events with `from`/`to` snapshot anchors.
+      const changeEvents = controller.history().filter((ev) => ev.type === "changes");
+      assert.equal(changeEvents.length, 2, "two writing turns emitted anchored changes events");
+      const firstEv = changeEvents[0] as { from?: string; to?: string; n?: number };
+      assert.ok(firstEv.from && firstEv.to, "changes event records both from and to snapshot ids");
+
+      // Turn 1's exact files and inline patches remain readable even after Turn 2, git commit, and Turn 3.
+      const turn1 = await controller.changesFor({ from: firstEv.from, to: firstEv.to, includePatches: true });
+      assert.deepEqual(turn1.files.map((file) => file.path), ["alpha.txt"]);
+      assert.match(turn1.patches?.["alpha.txt"] ?? "", /\+alpha-1/);
+      assert.match(await controller.diffFor("alpha.txt", { from: firstEv.from, to: firstEv.to }), /\+alpha-1/);
+
+      // Legacy fallback by message number (without from/to) also recovers Turn 1 accurately.
+      const byMessage = await controller.changesFor({ message: firstEv.n ?? 1, includePatches: true });
+      assert.deepEqual(byMessage.files.map((file) => file.path), ["alpha.txt"]);
+      assert.match(byMessage.patches?.["alpha.txt"] ?? "", /\+alpha-1/);
+
+      // Session scope aggregates both Turn 1 and Turn 2 with inline patches included.
+      const sessionAll = await controller.changesFor({ scope: "session", includePatches: true });
+      assert.deepEqual(sessionAll.files.map((file) => file.path).sort(), ["alpha.txt", "beta.txt"]);
+      assert.match(sessionAll.patches?.["alpha.txt"] ?? "", /\+alpha-1/);
+      assert.match(sessionAll.patches?.["beta.txt"] ?? "", /\+beta-2/);
+
+      // A missing/pruned snapshot explicitly reports `missing: true` rather than an empty turn.
+      const pruned = await controller.changesFor({ from: "nonexistent-from", to: "nonexistent-to", includePatches: true });
+      assert.equal(pruned.missing, true);
+      assert.deepEqual(pruned.files, []);
+    } finally {
+      controller.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

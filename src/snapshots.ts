@@ -37,6 +37,8 @@ export interface Snapshot {
   files: number;
   /** Caller-supplied correlation id, stored verbatim. */
   messageId?: string;
+  /** Whether the snapshot was taken before a turn wrote or right after it ended. */
+  phase?: "before" | "after";
 }
 
 export interface RestoreResult {
@@ -86,6 +88,11 @@ const MAX_PREVIEW_DIFFS = 20;
 const MAX_PREVIEW_DIFF_LINES = 400;
 const MAX_PREVIEW_DIFF_BYTES = 24_000;
 
+/** Inline diff bounds returned alongside a change listing so Review opens without extra round-trips. */
+const INLINE_PATCH_MAX_FILES = 30;
+const INLINE_PATCH_FILE_BYTES = 64_000;
+const INLINE_PATCH_TOTAL_BYTES = 384_000;
+
 const ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const REF_PREFIX = "refs/nexon-snapshots/";
 const META_PREFIX = "Nexon-Snapshot: ";
@@ -96,6 +103,7 @@ interface SnapshotMeta {
   label: string;
   files: number;
   messageId?: string;
+  phase?: "before" | "after";
 }
 
 interface SnapshotStoreOptions {
@@ -248,8 +256,10 @@ function parseMeta(message: string): SnapshotMeta | null {
       if (typeof record.label !== "string") return null;
       if (typeof record.files !== "number" || !Number.isInteger(record.files)) return null;
       if (record.messageId !== undefined && typeof record.messageId !== "string") return null;
+      if (record.phase !== undefined && record.phase !== "before" && record.phase !== "after") return null;
       const meta: SnapshotMeta = { at: record.at, label: record.label, files: record.files };
       if (typeof record.messageId === "string") meta.messageId = record.messageId;
+      if (record.phase === "before" || record.phase === "after") meta.phase = record.phase;
       return meta;
     } catch {
       return null;
@@ -340,7 +350,7 @@ export class SnapshotStore {
    * file, and the second would fail with a lock error — or, worse, stage a folder nobody asked
    * about. A caller that starts one while another is under way simply waits for it.
    */
-  create(label: string, opts: { messageId?: string } = {}): Promise<Snapshot> {
+  create(label: string, opts: { messageId?: string; phase?: "before" | "after" } = {}): Promise<Snapshot> {
     const next = this.creating.then(
       () => this.createNow(label, opts),
       () => this.createNow(label, opts),
@@ -349,12 +359,13 @@ export class SnapshotStore {
     return next;
   }
 
-  private async createNow(label: string, opts: { messageId?: string } = {}): Promise<Snapshot> {
+  private async createNow(label: string, opts: { messageId?: string; phase?: "before" | "after" } = {}): Promise<Snapshot> {
     if (typeof label !== "string") throw new Error("Snapshot label must be a string.");
     const messageId = opts.messageId;
     if (messageId !== undefined && typeof messageId !== "string") {
       throw new Error("Snapshot messageId must be a string when provided.");
     }
+    const phase = opts.phase;
 
     // The guard counts through git, so it needs the shadow repository and its
     // info/exclude to exist. ensureInit() only writes scaffolding under the
@@ -386,6 +397,7 @@ export class SnapshotStore {
 
     const meta: SnapshotMeta = { at, label, files };
     if (messageId !== undefined) meta.messageId = messageId;
+    if (phase !== undefined) meta.phase = phase;
     const commit = (await this.gitAsync([
       "commit-tree",
       tree,
@@ -399,7 +411,15 @@ export class SnapshotStore {
     const ref = REF_PREFIX + id;
     await this.gitAsync(["update-ref", ref, commit]);
 
-    return { id, ref, at, label, files, ...(messageId !== undefined ? { messageId } : {}) };
+    return {
+      id,
+      ref,
+      at,
+      label,
+      files,
+      ...(messageId !== undefined ? { messageId } : {}),
+      ...(phase !== undefined ? { phase } : {}),
+    };
   }
 
   /** All snapshot refs, ascending by creation time. */
@@ -461,6 +481,195 @@ export class SnapshotStore {
       files.push({ path: file, added: added.lines, deleted: 0 });
     }
     return { files: files.slice(0, MAX_CHANGE_FILES), patch: "" };
+  }
+
+  /** Validate a relative workspace path passed from callers before handing it to git. */
+  private isSafeRelativeFile(file: string): string | null {
+    const parts = file.split(/[\\/]+/);
+    // Git is told to take the path literally, so pattern characters are just characters in a name.
+    // A colon is kept out all the same: it opens a pathspec, and on Windows it names a file stream.
+    const inside = file !== "" && !path.isAbsolute(file) && !/^[A-Za-z]:/.test(file)
+      && parts.every((part) => part !== "" && part !== ".." && part !== "." && !part.includes(":") && !/[\u0000-\u001f]/.test(part));
+    return inside ? parts.join("/") : null;
+  }
+
+  /** Parse `git diff --numstat -z --no-renames` output into file count rows. */
+  private parseNumstatZ(output: string): { path: string; added: number; deleted: number }[] {
+    const files: { path: string; added: number; deleted: number }[] = [];
+    for (const entry of parseNul(output)) {
+      const first = entry.indexOf("\t");
+      const second = first === -1 ? -1 : entry.indexOf("\t", first + 1);
+      if (first < 0 || second < 0) continue;
+      const added = entry.slice(0, first);
+      const deleted = entry.slice(first + 1, second);
+      const file = entry.slice(second + 1);
+      if (!file || !/^\d+$/.test(added) || !/^\d+$/.test(deleted) || this.withheld(file)) continue;
+      if (!this.isSafeRelativeFile(file)) continue;
+      files.push({ path: file, added: Number(added), deleted: Number(deleted) });
+    }
+    return files;
+  }
+
+  /**
+   * Split a `--no-renames` unified diff into bounded per-file patches keyed by path.
+   * Only paths in `allowed` are kept, so withheld or credential files never enter the result.
+   */
+  private splitDiffByPath(raw: string, allowed: Set<string>): Record<string, string> {
+    const patches: Record<string, string> = {};
+    if (!raw || allowed.size === 0) return patches;
+    const lines = raw.split(/\r?\n/);
+    let currentPath: string | null = null;
+    let buffer: string[] = [];
+    let totalBytes = 0;
+
+    const flush = () => {
+      if (!currentPath || buffer.length === 0) return;
+      const text = `${buffer.join("\n")}\n`;
+      const size = Buffer.byteLength(text, "utf8");
+      if (size <= INLINE_PATCH_FILE_BYTES && totalBytes + size <= INLINE_PATCH_TOTAL_BYTES) {
+        patches[currentPath] = text;
+        totalBytes += size;
+      }
+      currentPath = null;
+      buffer = [];
+    };
+
+    for (const line of lines) {
+      if (line.startsWith("diff --git a/")) {
+        flush();
+        const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+        if (match && match[1] === match[2] && allowed.has(match[1])) {
+          currentPath = match[1];
+          buffer = [line];
+        } else {
+          currentPath = null;
+          buffer = [];
+        }
+      } else if (currentPath !== null) {
+        buffer.push(line);
+      }
+    }
+    flush();
+    return patches;
+  }
+
+  /**
+   * What changed between two snapshots (`fromId` -> `toId`). Because both sides are immutable
+   * commits inside the shadow repo, historical turn cards stay reviewable after later turns or
+   * git commits.
+   */
+  changesBetween(fromId: string, toId: string): { files: { path: string; added: number; deleted: number }[]; patch: string; missing?: boolean } {
+    const from = this.get(fromId);
+    const to = this.get(toId);
+    if (!from || !to) return { files: [], patch: "", missing: true };
+    const out = this.git(["-c", "core.quotePath=false", "diff", "--numstat", "-z", "--no-renames", from.ref, to.ref, "--"]);
+    const files = this.parseNumstatZ(out);
+    return { files: files.slice(0, MAX_CHANGE_FILES), patch: "" };
+  }
+
+  /** One file's diff between two immutable snapshots (`fromId` -> `toId`). */
+  diffBetween(fromId: string, toId: string, file: string): string {
+    const from = this.get(fromId);
+    const to = this.get(toId);
+    if (!from || !to) return "";
+    const relative = this.isSafeRelativeFile(file);
+    if (!relative || this.withheld(relative)) return "";
+    return this.git(["-c", "core.quotePath=false", "diff", "--no-color", "--no-renames", from.ref, to.ref, "--", relative], this.indexPath, { literal: true });
+  }
+
+  /**
+   * Async change listing for either a closed historical range (`fromId` -> `toId`) or a live
+   * comparison against the working folder (`fromId` -> working tree). Optionally bundles bounded
+   * per-file patches so opening Review renders diffs immediately without per-file waterfalls.
+   */
+  async changesRangeAsync(
+    fromId: string,
+    toId?: string | null,
+    opts: { includePatches?: boolean } = {},
+  ): Promise<{ files: { path: string; added: number; deleted: number }[]; patch: string; patches?: Record<string, string>; missing?: boolean }> {
+    const from = this.get(fromId);
+    if (!from) return { files: [], patch: "", missing: true };
+    const to = toId ? this.get(toId) : null;
+    if (toId && !to) return { files: [], patch: "", missing: true };
+
+    if (to) {
+      const out = await this.gitAsync(["-c", "core.quotePath=false", "diff", "--numstat", "-z", "--no-renames", from.ref, to.ref, "--"]);
+      const files = this.parseNumstatZ(out).slice(0, MAX_CHANGE_FILES);
+      let patches: Record<string, string> | undefined;
+      if (opts.includePatches && files.length > 0 && files.length <= INLINE_PATCH_MAX_FILES) {
+        const raw = await this.gitAsync(["-c", "core.quotePath=false", "diff", "--no-color", "--no-renames", from.ref, to.ref, "--"]);
+        patches = this.splitDiffByPath(raw, new Set(files.map((row) => row.path)));
+      }
+      return { files, patch: "", ...(patches ? { patches } : {}) };
+    }
+
+    const trackedOut = await this.gitAsync(["-c", "core.quotePath=false", "diff", "--numstat", "-z", "--no-renames", from.ref, "--"]);
+    const tracked = this.parseNumstatZ(trackedOut).filter((row) =>
+      this.reachesOnlyFolder(path.dirname(path.join(this.cwd, ...row.path.split("/")))),
+    );
+    const files = [...tracked];
+    const untrackedPatches: Record<string, string> = {};
+    let budget = ADDED_READ_BUDGET;
+    let inlineBytes = 0;
+    const untrackedOut = await this.gitAsync(["ls-files", "--others", "--exclude-standard", "-z"], this.indexPath, { literal: true });
+    for (const file of untrackedOut.split("\0").filter((entry) => entry !== "")) {
+      if (files.length >= MAX_CHANGE_FILES) break;
+      if (this.withheld(file) || files.some((row) => row.path === file)
+        || !this.reachesOnlyFolder(path.join(this.cwd, ...file.split("/")))) continue;
+      const added = this.addedFile(file, budget);
+      budget -= added.read;
+      files.push({ path: file, added: added.lines, deleted: 0 });
+      if (opts.includePatches && added.patch) {
+        const size = Buffer.byteLength(added.patch, "utf8");
+        if (size <= INLINE_PATCH_FILE_BYTES && inlineBytes + size <= INLINE_PATCH_TOTAL_BYTES) {
+          untrackedPatches[file] = added.patch;
+          inlineBytes += size;
+        }
+      }
+    }
+    const capped = files.slice(0, MAX_CHANGE_FILES);
+    let patches: Record<string, string> | undefined;
+    if (opts.includePatches && capped.length > 0 && capped.length <= INLINE_PATCH_MAX_FILES) {
+      const trackedAllowed = new Set(tracked.map((row) => row.path));
+      const raw = trackedAllowed.size > 0
+        ? await this.gitAsync(["-c", "core.quotePath=false", "diff", "--no-color", "--no-renames", from.ref, "--"])
+        : "";
+      patches = this.splitDiffByPath(raw, trackedAllowed);
+      let totalBytes = Object.values(patches).reduce((sum, text) => sum + Buffer.byteLength(text, "utf8"), 0);
+      for (const [filePath, patchText] of Object.entries(untrackedPatches)) {
+        if (!capped.some((row) => row.path === filePath)) continue;
+        const size = Buffer.byteLength(patchText, "utf8");
+        if (totalBytes + size <= INLINE_PATCH_TOTAL_BYTES) {
+          patches[filePath] = patchText;
+          totalBytes += size;
+        }
+      }
+    }
+    return { files: capped, patch: "", ...(patches ? { patches } : {}) };
+  }
+
+  /** Async single-file diff for either a snapshot pair (`fromId` -> `toId`) or live working folder. */
+  async diffRangeAsync(fromId: string, toId: string | null | undefined, file: string): Promise<string> {
+    const from = this.get(fromId);
+    if (!from) return "";
+    const relative = this.isSafeRelativeFile(file);
+    if (!relative) return "";
+    if (toId) {
+      const to = this.get(toId);
+      if (!to || this.withheld(relative)) return "";
+      return this.gitAsync(["-c", "core.quotePath=false", "diff", "--no-color", "--no-renames", from.ref, to.ref, "--", relative], this.indexPath, { literal: true });
+    }
+    const parts = relative.split("/");
+    const target = path.join(this.cwd, ...parts);
+    const present = this.isPresent(target);
+    if (present ? !this.isFile(target) || !this.reachesOnlyFolder(target) : !this.reachesOnlyFolder(path.dirname(target))) return "";
+    const real = present ? this.canonical(target) : this.canonicalIn(path.dirname(target), path.basename(target));
+    if (real === null || this.withheld(real)) return "";
+    const diff = await this.gitAsync(["-c", "core.quotePath=false", "diff", "--no-color", "--no-renames", from.ref, "--", relative], this.indexPath, { literal: true });
+    if (diff !== "") return diff;
+    if (!present) return "";
+    const untracked = await this.gitAsync(["ls-files", "--others", "--exclude-standard", "-z", "--", relative], this.indexPath, { literal: true });
+    return untracked.split("\0").some((entry) => entry !== "") ? this.addedFile(relative, ADDED_FILE_READ_LIMIT).patch : "";
   }
 
   /**
@@ -792,19 +1001,20 @@ export class SnapshotStore {
   }
 
   /**
-   * Keep only the newest `keep` snapshots, and always the one named by `always`; returns the
+   * Keep only the newest `keep` snapshots, and always the one(s) named by `always`; returns the
    * number removed. The first snapshot of a conversation is what its change card compares a
    * folder without Git against, so it outlives the rest.
    */
-  prune(keep: number, always?: string): number {
+  prune(keep: number, always?: string | string[]): number {
     if (!Number.isInteger(keep) || keep < 0) {
       throw new Error(`keep must be a non-negative integer, got ${String(keep)}`);
     }
+    const pinned = new Set(Array.isArray(always) ? always : always ? [always] : []);
     const snapshots = this.list();
     const excess = Math.max(0, snapshots.length - keep);
     let removed = 0;
     for (const snapshot of snapshots.slice(0, excess)) {
-      if (snapshot.id === always) continue;
+      if (pinned.has(snapshot.id)) continue;
       if (this.drop(snapshot.id)) removed++;
     }
     return removed;
@@ -865,6 +1075,7 @@ export class SnapshotStore {
       label: meta.label,
       files: meta.files,
       ...(meta.messageId !== undefined ? { messageId: meta.messageId } : {}),
+      ...(meta.phase !== undefined ? { phase: meta.phase } : {}),
     };
   }
 

@@ -883,6 +883,8 @@ export class SessionController {
   private baselineSnapshot: Snapshot | null | undefined;
   /** The checkpoint the current (or last) turn compares against. */
   private turnSnapshot: Snapshot | null = null;
+  /** The snapshot captured right after the current (or last) writing turn ended, if any. */
+  private turnEndSnapshot: Snapshot | null = null;
   /** This turn's checkpoint once it has been started: by the call that asked for it, or by the write. */
   private turnCheckpoint: Promise<Snapshot | null> | null = null;
   /** The number of the message this turn started with: what its checkpoint belongs to. */
@@ -3087,9 +3089,10 @@ export class SessionController {
       at: snapshot.at, files: snapshot.files,
     });
     try {
-      // The first snapshot stays when the older ones are pruned; the newest one is the current
-      // turn's baseline and is never the one pruned away.
-      this.snapshots.prune(40, this.baseline()?.id);
+      // Keep enough snapshots for ~40 writing turns (before + after), while always preserving the
+      // session baseline and the active turn's start snapshot.
+      const pinned = [this.baseline()?.id, this.turnSnapshot?.id].filter((id): id is string => Boolean(id));
+      this.snapshots.prune(80, pinned);
     } catch {
       // Pruning is best effort too; the card still has its checkpoint.
     }
@@ -3233,23 +3236,98 @@ export class SessionController {
     };
   }
 
+  /** Current turn's start snapshot, read through a method so async writes inside `agent.run` are not narrowed away. */
+  private currentTurnSnapshot(): Snapshot | null {
+    return this.turnSnapshot;
+  }
+
+  /** Whether a snapshot represents the start of a turn (or legacy/safety checkpoint) rather than an end-of-turn capture. */
+  private isTurnBaselineSnapshot(snapshot: Snapshot): boolean {
+    return snapshot.phase !== "after" && !snapshot.label.startsWith("after message ");
+  }
+
+  /** Extract the turn message number from an `"after message N"` snapshot label. */
+  private afterSnapshotMessage(snapshot: Snapshot): number | null {
+    if (snapshot.phase !== "after" && !snapshot.label.startsWith("after message ")) return null;
+    const match = /^after message (\d+)$/.exec(snapshot.label);
+    const parsed = match ? Number(match[1]) : NaN;
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  /**
+   * Resolve which snapshot pair (`from` -> `to`, or `to: null` for live working folder) backs a
+   * change listing or diff request.
+   */
+  private resolveChangeRange(opts: {
+    scope?: string | null;
+    from?: string | null;
+    to?: string | null;
+    message?: number | null;
+  } = {}): { scope: "turn" | "session"; from: string | null; to: string | null; missing?: boolean } {
+    const scope: "turn" | "session" = opts.scope === "session" ? "session" : "turn";
+    if (!this.snapshots) return { scope, from: null, to: null };
+    if (scope === "session") {
+      const base = this.baseline();
+      return { scope, from: base?.id ?? null, to: null };
+    }
+    if (opts.from) {
+      if (opts.to) return { scope, from: opts.from, to: opts.to };
+      const all = this.snapshots.list();
+      const fromSnap = all.find((row) => row.id === opts.from);
+      if (!fromSnap) return { scope, from: opts.from, to: null, missing: true };
+      const fromMsg = fromSnap.messageId ? Number(fromSnap.messageId) : NaN;
+      const matchingAfter = Number.isInteger(fromMsg) && fromMsg > 0
+        ? all.find((row) => this.afterSnapshotMessage(row) === fromMsg)
+        : undefined;
+      return { scope, from: fromSnap.id, to: matchingAfter?.id ?? null };
+    }
+    if (typeof opts.message === "number" && Number.isInteger(opts.message) && opts.message > 0) {
+      const all = this.snapshots.list();
+      const beforeIdx = all.findIndex((row) => this.isTurnBaselineSnapshot(row) && row.messageId === String(opts.message));
+      if (beforeIdx < 0) return { scope, from: null, to: null, missing: true };
+      const fromSnap = all[beforeIdx]!;
+      // Prefer an exact end-of-turn snapshot; for older sessions without one, bound the turn by
+      // the next turn's start snapshot so historical diffs remain readable after later edits.
+      const exactAfter = all.find((row) => this.afterSnapshotMessage(row) === opts.message);
+      const nextBefore = exactAfter ? undefined : all.slice(beforeIdx + 1).find((row) => this.isTurnBaselineSnapshot(row));
+      return { scope, from: fromSnap.id, to: exactAfter?.id ?? nextBefore?.id ?? null };
+    }
+    if (this.turnSnapshotKnown) {
+      return {
+        scope,
+        from: this.turnSnapshot?.id ?? null,
+        to: this.turnEndSnapshot?.id ?? null,
+      };
+    }
+    // A page reload starts a new controller: the newest "before" snapshot restores the last turn.
+    const all = this.snapshots.list();
+    const lastBefore = [...all].reverse().find((row) => this.isTurnBaselineSnapshot(row)) ?? null;
+    if (!lastBefore) return { scope, from: null, to: null };
+    const lastMsg = lastBefore.messageId ? Number(lastBefore.messageId) : NaN;
+    const matchingAfter = Number.isInteger(lastMsg) && lastMsg > 0
+      ? all.find((row) => this.afterSnapshotMessage(row) === lastMsg)
+      : undefined;
+    return { scope, from: lastBefore.id, to: matchingAfter?.id ?? null };
+  }
+
   /** The checkpoint a change card compares against, or null when there is none. */
   private changeBaseline(): Snapshot | null {
-    if (!this.snapshots) return null;
-    if (this.turnSnapshotKnown) return this.turnSnapshot;
-    // A page reload starts a new controller: the newest snapshot is the one taken before its last
-    // message, so the card it restores is the last turn's changes.
-    return this.snapshots.list().at(-1) ?? null;
+    const range = this.resolveChangeRange();
+    if (!this.snapshots || !range.from) return null;
+    return this.snapshots.get(range.from);
   }
 
   changes(): { files: { path: string; added: number; deleted: number }[]; patch: string; label: string } {
     // The card shows what this turn changed: the checkpoint taken before the
     // current message. A reloaded page has not recorded that checkpoint in
-    // memory, so it falls back to the newest one on disk.
-    const snapshot = this.changeBaseline();
-    if (!snapshot) return { files: [], patch: "", label: "snapshot" };
+    // memory, so it falls back to the newest "before" snapshot on disk.
+    const range = this.resolveChangeRange();
+    if (!this.snapshots || !range.from) return { files: [], patch: "", label: "snapshot" };
     try {
-      return { ...this.snapshots!.changesSince(snapshot.id), label: "snapshot" };
+      if (range.to) {
+        return { ...this.snapshots.changesBetween(range.from, range.to), label: "snapshot" };
+      }
+      return { ...this.snapshots.changesSince(range.from), label: "snapshot" };
     } catch {
       // The turn is over by the time this is read; a folder the snapshots cannot
       // describe shows no card rather than an error for a turn that succeeded.
@@ -3257,12 +3335,68 @@ export class SessionController {
     }
   }
 
+  /** Async change listing for the latest turn, a pinned historical turn, or the entire session. */
+  async changesFor(opts: {
+    scope?: string | null;
+    from?: string | null;
+    to?: string | null;
+    message?: number | null;
+    includePatches?: boolean;
+  } = {}): Promise<{
+    files: { path: string; added: number; deleted: number }[];
+    patch: string;
+    patches?: Record<string, string>;
+    label: string;
+    scope: "turn" | "session";
+    from: string | null;
+    to: string | null;
+    missing?: boolean;
+  }> {
+    const range = this.resolveChangeRange(opts);
+    if (range.missing) {
+      return { files: [], patch: "", label: "snapshot", scope: range.scope, from: range.from, to: range.to, missing: true };
+    }
+    if (!this.snapshots || !range.from) {
+      return { files: [], patch: "", label: "snapshot", scope: range.scope, from: null, to: null };
+    }
+    try {
+      const result = await this.snapshots.changesRangeAsync(range.from, range.to, { includePatches: opts.includePatches === true });
+      return {
+        ...result,
+        label: "snapshot",
+        scope: range.scope,
+        from: range.from,
+        to: range.to,
+      };
+    } catch {
+      return { files: [], patch: "", label: "snapshot", scope: range.scope, from: range.from, to: range.to };
+    }
+  }
+
   /** One file's diff against the same per-turn checkpoint `changes()` uses. */
   diffSinceBaseline(file: string): string {
-    const snapshot = this.changeBaseline();
-    if (!this.snapshots || !snapshot) return "";
+    const range = this.resolveChangeRange();
+    if (!this.snapshots || !range.from) return "";
     try {
-      return this.snapshots.diffSince(snapshot.id, file);
+      return range.to
+        ? this.snapshots.diffBetween(range.from, range.to, file)
+        : this.snapshots.diffSince(range.from, file);
+    } catch {
+      return "";
+    }
+  }
+
+  /** Async single-file diff for the latest turn, a pinned historical turn, or the entire session. */
+  async diffFor(file: string, opts: {
+    scope?: string | null;
+    from?: string | null;
+    to?: string | null;
+    message?: number | null;
+  } = {}): Promise<string> {
+    const range = this.resolveChangeRange(opts);
+    if (range.missing || !this.snapshots || !range.from) return "";
+    try {
+      return await this.snapshots.diffRangeAsync(range.from, range.to, file);
     } catch {
       return "";
     }
@@ -4033,6 +4167,7 @@ export class SessionController {
 
     const overlap = this.overlapsHome();
     const snapshots = [...raw]
+      .filter((snap) => this.isTurnBaselineSnapshot(snap))
       .sort((a, b) => (b.at - a.at) || b.id.localeCompare(a.id))
       .map((snap) => {
         const parsed = snap.messageId ? Number(snap.messageId) : NaN;
@@ -4281,6 +4416,7 @@ export class SessionController {
     }
 
     this.turnSnapshot = null;
+    this.turnEndSnapshot = null;
     this.turnSnapshotKnown = true;
     if (this.agent.transcript.get().length > 1) {
       this.agent.transcript.append({
@@ -4595,11 +4731,13 @@ export class SessionController {
       }
       for (const row of store.list()) {
         const message = Number(row.messageId);
-        if (Number.isInteger(message) && message > n) {
+        const afterMessage = this.afterSnapshotMessage(row);
+        if ((Number.isInteger(message) && message > n) || (afterMessage !== null && afterMessage >= n)) {
           try { store.drop(row.id); } catch { /* a checkpoint that stays is only stale, not wrong */ }
         }
       }
     }
+    this.turnEndSnapshot = null;
     if (takeFiles) {
       this.turnSnapshot = snapshot;
       this.turnSnapshotKnown = true;
@@ -5542,6 +5680,7 @@ export class SessionController {
     this.asked = 0;
     this.turnMessage = 0;
     this.turnSnapshot = null;
+    this.turnEndSnapshot = null;
     this.turnCheckpoint = null;
     this.turnSnapshotKnown = false;
     this.liveText = "";
@@ -5812,6 +5951,7 @@ export class SessionController {
     // it as it arrives, so the person is not kept waiting either when they answer its card.
     this.turnSnapshotKnown = true;
     this.turnSnapshot = null;
+    this.turnEndSnapshot = null;
     this.turnCheckpoint = null;
     this.turnMessage = this.asked;
     this.agent.setBeforeWrite(() => this.takeTurnCheckpoint());
@@ -5862,10 +6002,39 @@ export class SessionController {
           try { this.onTurnComplete?.(this.cwd); } catch { /* automation hook must not break turn end */ }
         }
       }
-      // The label says where the list was read from, so the page knows where to ask for each
-      // file's diff: the repository, or this conversation's first snapshot.
-      const changes = this.changes();
-      if (changes.files.length) this.emit({ type: "changes", files: changes.files, label: changes.label, commit: null, to: null });
+      // The label says where the list was read from, and `from`/`to` anchor this turn's immutable
+      // snapshot range so clicking Review on an older card still opens its exact diffs after later
+      // turns or commits.
+      const turnFrom = this.currentTurnSnapshot();
+      if (turnFrom && this.snapshots) {
+        let emittedChanges: { files: { path: string; added: number; deleted: number }[]; label: string } = { files: [], label: "snapshot" };
+        try {
+          const computed = await this.snapshots.changesRangeAsync(turnFrom.id, null);
+          emittedChanges = { files: computed.files, label: "snapshot" };
+        } catch {
+          emittedChanges = { files: [], label: "snapshot" };
+        }
+        if (emittedChanges.files.length) {
+          let turnTo: Snapshot | null = null;
+          try {
+            turnTo = await this.snapshots.create(`after message ${this.turnMessage}`, { phase: "after" });
+            this.turnEndSnapshot = turnTo;
+            const pinned = [this.baseline()?.id, turnFrom.id, turnTo.id].filter((id): id is string => Boolean(id));
+            this.snapshots.prune(80, pinned);
+          } catch {
+            // End-of-turn snapshot is best effort: keep the change card with `to: null`.
+          }
+          this.emit({
+            type: "changes",
+            files: emittedChanges.files,
+            label: emittedChanges.label,
+            commit: null,
+            from: turnFrom.id,
+            to: turnTo?.id ?? null,
+            n: this.turnMessage,
+          });
+        }
+      }
     } finally {
       this.finishing = true;
       this.busy = false;
