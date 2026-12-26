@@ -164,7 +164,7 @@ export function SKILL_SEARCH_TOOL(): Record<string, unknown> {
     function: {
       name: SKILL_SEARCH_NAME,
       description:
-        "Find an available skill and read its full instructions. A query matches skill names, descriptions and bodies; a name loads that skill directly. Use it when the task matches a skill, instead of reading the skill file with shell commands.",
+        "When a request matches a skill in the list, FIRST call this tool with the skill's exact name and follow the loaded instructions instead of your default approach. A query matches skill names, descriptions and bodies; a name loads that skill directly. Use it instead of reading the skill file with shell commands.",
       parameters: {
         type: "object",
         properties: {

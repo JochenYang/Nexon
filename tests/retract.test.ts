@@ -698,3 +698,135 @@ test("retract: an unchanged folder takes no safety snapshot", async () => {
     cleanup(f);
   }
 });
+
+test("retract: a sub-agent started by the taken-back message does not get its card back", async () => {
+  const f = fixture(["first answer", "second answer"]);
+  const runId = "abcdef012345";
+  const n = askedIn(await turn(f, "one"));
+  // A sub-agent started during that message's turn: its journal lines sit after the message.
+  f.controller.recordEvent({ type: "subagent_start", id: runId, name: "explore", description: "started in one", startedAt: 1, at: 1 });
+  f.controller.recordEvent({ type: "subagent_end", id: runId, status: "done", durationMs: 5, toolCalls: 1, at: 2 });
+  const folder = path.join(f.store.dir(f.id), "log", "subagents");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, `${runId}.json`), JSON.stringify({
+    id: runId, name: "explore", description: "started in one", parent: null, pid: null, startedAt: 1,
+    status: "done", endedAt: 2, durationMs: 5_000, toolCalls: 1, modelCalls: 1,
+  }), "utf8");
+
+  const result = await f.controller.retract(n);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(
+    f.controller.history().some((ev) => ev.type === "subagent_start" && ev.id === runId), false,
+    "the card of the taken-back message is not restored by reconciliation",
+  );
+  assert.equal(fs.existsSync(path.join(folder, `${runId}.json`)), false, "the registration went with the message");
+  const reopened = new SessionController({ id: f.id, cwd: f.work, store: f.store, provider: new ScriptProvider([]) });
+  try {
+    assert.equal(
+      reopened.history().some((ev) => ev.type === "subagent_start" && ev.id === runId), false,
+      "reopening the session does not bring the card back either",
+    );
+  } finally {
+    reopened.close();
+  }
+  cleanup(f);
+});
+
+test("retract: a sub-agent still running for the taken-back message is stopped, and nothing of it comes back", async () => {
+  // The message's own turn ends while the sub-agent it started goes on in the background. Taking
+  // the message back asks that run to stop, as the person's own stop does: its registration is
+  // removed once it has stopped, its report is not delivered, and its card does not return when
+  // the session is reopened. Removed while it was still going, it wrote its registration again
+  // when it ended, delivered its report into the conversation and got its card back.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-running-"));
+  const store = new SessionStore(path.join(dir, "home"));
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const record = store.create(work);
+  const mainUsage = { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0 };
+  let childRelease!: () => void;
+  const childGate = new Promise<void>((resolve) => { childRelease = resolve; });
+  let childAsked = 0;
+  let mainCalls = 0;
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      if (isControllerCall(messages)) return { content: "", toolCalls: [], usage: mainUsage };
+      if (messages.some((message) => String(message.content ?? "").includes("look into the notes"))) {
+        childAsked += 1;
+        // The child keeps working until the test lets it go, longer than a stop's wait.
+        await childGate;
+        return { content: "the child's report", toolCalls: [], usage: mainUsage };
+      }
+      mainCalls += 1;
+      if (mainCalls === 1) {
+        return {
+          content: null,
+          toolCalls: [{ id: "call_agent", name: "agent", arguments: {
+            description: "Look into the notes", prompt: "look into the notes", subagent_type: "general-purpose",
+            run_in_background: true,
+          } }],
+          usage: mainUsage,
+        };
+      }
+      return { content: "started it in the background", toolCalls: [], usage: mainUsage };
+    },
+  };
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  controller.trust();
+  controller.configure("mode", "full");
+  const idle = new Promise<UiEvent[]>((resolve) => {
+    const events: UiEvent[] = [];
+    const off = controller.subscribe((ev) => {
+      events.push(ev);
+      if (ev.type === "idle") { off(); resolve(events); }
+    });
+  });
+  try {
+    assert.equal(controller.send("go on").result, "sent");
+    const events = await idle;
+    const n = askedIn(events);
+    const start = events.find((ev) => ev.type === "subagent_start");
+    assert.ok(start, "the message's turn started a sub-agent");
+    const runId = (start as { id: string }).id;
+    const folder = path.join(store.dir(record.id), "log", "subagents");
+    assert.equal(fs.existsSync(path.join(folder, `${runId}.json`)), true, "its registration is on disk");
+
+    // The child has not answered when the wait for a stop runs out, so the retraction does not
+    // hang on it: the message is taken back at once and the run is dropped when it ends.
+    const result = await controller.retract(n, undefined, { files: false });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(fs.existsSync(path.join(folder, `${runId}.json`)), false, "the registration went with the message");
+    assert.equal(
+      controller.history().some((ev) => ev.type === "subagent_start" && ev.id === runId), false,
+      "the card is not put back into the conversation",
+    );
+
+    // The run ends now, well after the message was taken back: what it writes is removed and its
+    // report never reaches the conversation.
+    childRelease();
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    const types = controller.history().map((ev) => ev.type);
+    assert.equal(types.includes("subagent_notice"), false, `no report turn: ${types.join(", ")}`);
+    assert.equal(
+      JSON.stringify(controller.agent.transcript.get()).includes("the child's report"), false,
+      "the report of the taken-back message's sub-agent is not in the conversation",
+    );
+    // The controller asks again a moment later; by then nothing of the run is on disk any more.
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.deepEqual(fs.readdirSync(folder), [], "what the run wrote after it ended is removed");
+    assert.equal(childAsked, 1, "the child was not asked anything more");
+
+    const reopened = new SessionController({ id: record.id, cwd: work, store, provider: new ScriptProvider([]) });
+    try {
+      assert.equal(
+        reopened.history().filter((ev) => ev.type === "subagent_start" && ev.id === runId).length, 0,
+        "reopening the session does not bring the card back",
+      );
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    controller.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

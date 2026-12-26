@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { INSTRUCTION_FILES, instructionPrompt, listInstructions } from "../src/instructions.js";
+import { INSTRUCTION_FILES, instructionContextText, instructionPrompt, listInstructions } from "../src/instructions.js";
 import { NAMING_PROMPT, MEMORY_EXTRACTION_PROMPT } from "./fixtures/naming.js";
 
 /**
@@ -106,6 +106,28 @@ test("the prompt names each file and says to read it; it is empty when there is 
   // The list is bounded: a project with many folders cannot take the whole prompt.
   const long = instructionPrompt(Array.from({ length: 200 }, (_, index) => ({ path: `/work/f${index}/AGENTS.md`, scope: "/work", bytes: 1 })), { maxChars: 100 });
   assert.equal(long.length, 100);
+});
+
+test("W19: instruction wording names the folder the person trusts and stays below the request and permission rules", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-instr-w19-"));
+  try {
+    const file = path.join(home, "AGENTS.md");
+    fs.writeFileSync(file, "- run the tests before delivery\n", "utf8");
+    const listed = instructionPrompt([{ path: file, scope: home, bytes: 32 }]);
+    assert.match(listed, /instructions from folders this person trusts/);
+    assert.match(listed, /follow them as this project's way of working/);
+    assert.match(listed, /rank below the person's request/);
+    assert.match(listed, /Read them with bash/);
+    assert.doesNotMatch(listed, /project's conventions/);
+
+    const context = instructionContextText([file]);
+    assert.match(context, /Instructions from folders this person trusts/);
+    assert.match(context, /follow them as this project's way of working/);
+    assert.match(context, /ranked below the person's request and below the permission rules/);
+    assert.doesNotMatch(context, /\(data, re-read/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 
 test("the names looked for are the two in use", () => {

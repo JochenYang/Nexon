@@ -51,6 +51,11 @@ export interface DesktopBridge {
   closeWindow?: () => Promise<void>;
   windowCloseAction?: (action: "minimize" | "quit") => Promise<{ ok: boolean }>;
   syncTray?: () => Promise<{ ok: boolean }>;
+  /**
+   * The dot on the app's taskbar button: how many conversations wait on the person, failed or replied,
+   * and one line describing it. Null clears it.
+   */
+  taskbarBadge?: (report: { counts: { waiting: number; error: number; done: number }; detail: string } | null) => void;
   isWindowMaximized?: () => Promise<boolean>;
   onWindowMaximized?: (listener: (maximized: boolean) => void) => () => void;
   pageCommand?: (name: string) => Promise<{ ok: boolean }>;

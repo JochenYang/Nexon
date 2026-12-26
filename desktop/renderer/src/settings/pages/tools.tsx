@@ -34,10 +34,10 @@ const STATE_LABELS: Record<string, string> = {
   stopped: "stateStopped",
 };
 
-/** The events a hook can run on; the service ignores any other name. */
+/** The events a hook can run on, in the service's own order; the service ignores any other name. */
 const HOOK_EVENTS = [
   "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "TurnEnd",
-  "SubagentStop", "PreCompact", "SessionEnd",
+  "SubagentStop", "PreCompact", "Stop", "SessionEnd",
 ] as const;
 
 /** The reason a request gave, as one line for a card to show. */

@@ -131,7 +131,7 @@ export type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "context-folded" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion" | "hook-message" | "mode-notice"; tokens?: number; summary?: string; usage?: number; window?: number;
+  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "context-folded" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion" | "hook-message" | "mode-notice" | "advisor-checking" | "task-finished"; tokens?: number; summary?: string; usage?: number; window?: number;
       /** A media degradation note: its enumerated reason and where it came from. */
       reason?: string; source?: string;
       /** A hook display message: the hook event that produced it. */
@@ -939,6 +939,26 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // A background sub-agent finished and its report is being carried into the conversation as
       // a turn of the model's own: a line says so where the turn it belongs to begins.
       return [...items, { id: nextId("n"), kind: "note", text: "", note: "subagent-finished" }];
+    case "task_notice":
+      // A background command's result is carried in the same way. It is not a sub-agent, so it
+      // says what it is: the turn that follows reads as the task's result, not an agent's report.
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "task-finished" }];
+    case "goal_notice":
+      // The goal's own continuation is the harness picking the work back up. Nothing new arrived,
+      // so the turn that follows needs no line of its own.
+      return items;
+    case "advisor_check_start":
+      // The advisor is reading the conversation. One line stands for the check in progress, and a
+      // start while one is open replaces it: a periodic check gives way to the final one.
+      return [...items.filter((item) => !(item.kind === "note" && item.note === "advisor-checking")), {
+        id: nextId("n"), kind: "note", text: "", note: "advisor-checking",
+        reviewKind: ev.kind === "final" ? "final" : "periodic",
+        ...(typeof ev.at === "number" ? { at: ev.at } : {}),
+      }];
+    case "advisor_check_end":
+      // A check that stayed silent leaves nothing behind. A spoken hit or a failure is its own
+      // event and stays; the working line goes either way.
+      return items.filter((item) => !(item.kind === "note" && item.note === "advisor-checking"));
     case "goal_continuation_limit":
       // The goal is still active but its chain reached its length: the person's next message
       // picks it up again. Saying so keeps the stop from looking like a stall.

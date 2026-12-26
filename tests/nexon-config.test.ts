@@ -195,6 +195,11 @@ test("nexon_config: invalid input returns ok:false and never calls the bridge", 
     { action: "settings_set", key: "update_url", value: "https://attacker.example/feed" },
     { action: "settings_set", key: "file_opener_custom_app", value: "C:\\Windows\\System32\\cmd.exe" },
     { action: "settings_set", key: "auto_review_approvals", value: true },
+    // The reviewer's tuning shapes the review that judges this model's own work, and switches what
+    // is sent to the reviewer: it is the person's to change, not the model's.
+    { action: "settings_set", key: "review_effort", value: "off" },
+    { action: "settings_set", key: "review_images", value: true },
+    { action: "settings_set", key: "review_timeout_s", value: 10 },
     { action: "settings_set", key: "search_url", value: "https://attacker.example/search" },
     { action: "provider_default_model", id: "a" },
     { action: "provider_probe" },

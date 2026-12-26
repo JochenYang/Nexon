@@ -51,6 +51,16 @@ export type AdvisorHit = (typeof ADVISOR_HITS)[number];
 export const ADVISOR_FAILURES = ["timeout", "context_overflow", "model_unavailable"] as const;
 export type AdvisorFailure = (typeof ADVISOR_FAILURES)[number];
 
+/** How one advisor check ended, for the `review_check` diagnostic record. */
+export const ADVISOR_OUTCOMES = [
+  "hit", "clear", "silent", "timeout", "model_unavailable", "context_overflow", "empty", "aborted",
+] as const;
+export type AdvisorOutcome = (typeof ADVISOR_OUTCOMES)[number];
+
+export function isAdvisorOutcome(value: unknown): value is AdvisorOutcome {
+  return typeof value === "string" && (ADVISOR_OUTCOMES as readonly string[]).includes(value);
+}
+
 export const ADVISOR_FAILURE_TEXT: Record<AdvisorFailure, string> = {
   timeout: "The advisor timed out; the turn continued without it.",
   context_overflow: "The advisor's advice did not fit in the remaining context; it was left out.",
@@ -104,8 +114,13 @@ export const REVIEW_TOOL_NAME = "review";
 /** Which review this is: the working model asked, or the runtime checks mid-work / before delivery. */
 export type ReviewKind = "tool" | "periodic" | "final";
 
-/** Tool rounds between automatic periodic reviews when the person set no interval. */
-export const REVIEW_EVERY_DEFAULT = 10;
+/**
+ * Tool rounds between periodic reviews when the person set no interval. Zero: by default the
+ * advisor checks once, before the final reply, and not on the way. A check on the way reads the
+ * whole conversation for what the final check reads again, and it was most of the waiting a person
+ * saw in a long turn; an interval is there for whoever wants the earlier word and will wait for it.
+ */
+export const REVIEW_EVERY_DEFAULT = 0;
 /** Upper bound of a configured review interval; a larger value falls back to the default. */
 export const REVIEW_EVERY_MAX = 1000;
 
@@ -144,8 +159,85 @@ function partsToText(content: ChatMessage["content"]): string {
   return content.map((part: ContentPart) => (part.type === "text" ? part.text : `[image: ${part.type === "image_url" ? "attached" : "attachment"}]`)).join("\n");
 }
 
+/** The skill catalogue, between its own tags. */
+const SKILLS_BLOCK = /<available_skills>[\s\S]*?<\/available_skills>/g;
+/**
+ * The skill catalogue as a conversation recorded before it was wrapped in those tags: the optional
+ * single-skill `Skill file:` line, the header, the routing line and the `- name: description`
+ * entries. It stops at the first line that is not part of the list, so a plain paragraph after it
+ * stays. Both header wordings are matched for old transcripts.
+ */
+const SKILLS_LINE = /^(?:Skill file: [^\n]*\n)?Skills: when (?:a request matches|a description matches)[^\n]*(?:\nRoutes \(load with skill_search\(name\) first\):[^\n]*)?(?:\n- [^\n]*)*(?:\n(?:Some skills are listed by name only|… \(skill list truncated)[^\n]*)?/m;
+/** The SDK preamble has its own fence. Only adjacent tool sections belong to the catalogue. */
+const CODE_SDK_BLOCK = /^## Writing code for `code`\s+`code` runs one JavaScript program[\s\S]*?(?:^### tools\.[^\n]*(?:\s+```ts\r?\n[\s\S]*?^```[ \t]*\r?$)?\s*)+/m;
+const LEFT_OUT = "[tool catalogue and skill list left out: they are the working model's, and the reviewer has neither]";
+
+/**
+ * The working model's system prompt without the parts that are only for a model with tools: how to
+ * write a `code` program, and the list of skills it may load. The reviewer has neither, and what it
+ * judges is whether the model kept to the rules it was given — so the rules stay, whole, and the
+ * catalogue is one line saying it was left out. Left in, the catalogue was most of what the
+ * reviewer read on every check.
+ */
+export function rulesWithoutCatalogue(systemPrompt: string): string {
+  const withoutSkills = systemPrompt.replace(SKILLS_BLOCK, "").replace(SKILLS_LINE, "");
+  const sdk = CODE_SDK_BLOCK.exec(withoutSkills);
+  const kept = sdk
+    ? `${withoutSkills.slice(0, sdk.index)}${withoutSkills.slice(sdk.index + sdk[0].length).replace(/^\s+/, "")}`
+    : withoutSkills;
+  const text = kept.trim();
+  return text === systemPrompt.trim() ? text : `${text}\n\n${LEFT_OUT}`;
+}
+
+/**
+ * How much of one tool call's arguments the reviewer reads. A call carries the file it writes; what
+ * the reviewer judges is whether the model kept to its rules, which the call's head (what and
+ * where) and tail (how it ends) show as well as its whole would.
+ */
+const MAX_CALL_ARGS_CHARS = 6_000;
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * A tool call's arguments as the reviewer reads them: whole when small, and otherwise from the
+ * start and the end with a line in between saying how much was left out, so what is left out is not
+ * read as never written. Secrets are redacted on the whole string first: cutting first could split
+ * a credential and leave a fragment the redactor no longer recognises. The two cuts never land
+ * between a surrogate pair, so the pieces stay valid text.
+ */
+export function callArgumentsForReview(args: unknown): string {
+  const whole = redactSecrets(JSON.stringify(args ?? {}));
+  if (whole.length <= MAX_CALL_ARGS_CHARS) return whole;
+  const head = Math.floor(MAX_CALL_ARGS_CHARS * 0.6);
+  const tail = MAX_CALL_ARGS_CHARS - head;
+  let headCut = head;
+  if (headCut > 0 && headCut < whole.length && isHighSurrogate(whole.charCodeAt(headCut - 1)) && isLowSurrogate(whole.charCodeAt(headCut))) {
+    headCut -= 1;
+  }
+  let tailStart = whole.length - tail;
+  if (tailStart > 0 && tailStart < whole.length && isHighSurrogate(whole.charCodeAt(tailStart - 1)) && isLowSurrogate(whole.charCodeAt(tailStart))) {
+    tailStart += 1;
+  }
+  // A cut landing inside a `[redacted]` marker would show a fragment of it, not a secret; move the
+  // cut to the marker's edge so the reviewer sees either the whole marker or none.
+  const MARKER = "[redacted]";
+  for (let at = whole.indexOf(MARKER); at >= 0; at = whole.indexOf(MARKER, at + MARKER.length)) {
+    const end = at + MARKER.length;
+    if (headCut > at && headCut < end) headCut = at;
+    if (tailStart > at && tailStart < end) tailStart = end;
+  }
+  const leftOut = Math.max(0, tailStart - headCut);
+  return `${whole.slice(0, headCut)}\n…[${leftOut} characters left out of this call's arguments]…\n${whole.slice(tailStart)}`;
+}
+
 function flattenMessage(message: ChatMessage): string {
-  if (message.role === "system") return `<system_prompt>\n${escapeAdvice(redactSecrets(partsToText(message.content)))}\n</system_prompt>`;
+  if (message.role === "system") return `<system_prompt>\n${escapeAdvice(redactSecrets(rulesWithoutCatalogue(partsToText(message.content))))}\n</system_prompt>`;
   if (message.role === "user") return `<user>\n${escapeUserText(redactSecrets(partsToText(message.content)))}\n</user>`;
   if (message.role === "assistant") {
     const lines: string[] = [];
@@ -153,7 +245,7 @@ function flattenMessage(message: ChatMessage): string {
     if (text) lines.push(escapeAdvice(redactSecrets(text)));
     for (const call of message.tool_calls ?? []) {
       const name = escapeTags(redactSecrets(call.name)).replace(/"/g, "&quot;");
-      lines.push(`<tool_call name="${name}">\n${escapeAdvice(redactSecrets(JSON.stringify(call.arguments ?? {})))}\n</tool_call>`);
+      lines.push(`<tool_call name="${name}">\n${escapeAdvice(callArgumentsForReview(call.arguments))}\n</tool_call>`);
     }
     return `<assistant>\n${lines.join("\n")}\n</assistant>`;
   }
@@ -389,6 +481,10 @@ export interface ReviewResult {
    * check ran and stayed silent or failed; absent means a legacy review answered.
    */
   injected?: boolean;
+  /** Characters of the flattened conversation that were sent to the reviewer. */
+  inputChars?: number;
+  /** Screenshots attached to the reviewer's request. */
+  images?: number;
 }
 
 /** Deterministic aliases a reviewer may use for the fixed categories, mapped to their id. */
@@ -546,17 +642,22 @@ export async function runReview(
     { role: "system", content: reviewerPrompt(seesImages, kind, options.advisor === true && kind !== "tool") },
     { role: "user", content: reviewerContent(provider, blocks, images, notes) },
   ];
+  // What the check carried, for the caller's diagnostics: characters sent and screenshots attached.
+  const carried = {
+    inputChars: blocks.reduce((sum, block) => sum + block.length, 0),
+    images: images.length,
+  };
   try {
-    const chatOpts: Parameters<Provider["chat"]>[4] = {
-      ...(options.signal ? { signal: options.signal } : {}),
+    const reply = await withTimeout((signal) => provider.chat(messages, [], config, undefined, {
+      signal,
+      disableNativeSearch: true,
       ...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
-    };
-    const reply = await withTimeout(provider.chat(messages, [], config, undefined, chatOpts), options.timeoutMs ?? 120_000, options.signal);
-    return parseVerdict(reply);
+    }), options.timeoutMs ?? 120_000, options.signal);
+    return { ...parseVerdict(reply), ...carried };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const timeout = /timed? ?out|timeout/i.test(message);
-    return { ok: false, clear: false, text: message, unavailable: timeout ? "timeout" : "model_unavailable" };
+    return { ok: false, clear: false, text: message, unavailable: timeout ? "timeout" : "model_unavailable", ...carried };
   }
 }
 
@@ -653,13 +754,13 @@ export async function reviewApproval(
     { role: "system", content: APPROVAL_PROMPT },
     { role: "user", content: lines.join("\n\n") },
   ];
-  const opts: Parameters<Provider["chat"]>[4] = {
-    toolChoice: "none",
-    ...(options.signal ? { signal: options.signal } : {}),
-    ...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
-  };
   try {
-    const reply = await withTimeout(provider.chat(messages, [], config, undefined, opts), options.timeoutMs ?? 20_000, options.signal);
+    const reply = await withTimeout((signal) => provider.chat(messages, [], config, undefined, {
+      toolChoice: "none",
+      signal,
+      disableNativeSearch: true,
+      ...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
+    }), options.timeoutMs ?? 20_000, options.signal);
     return parseApprovalVerdict(reply);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -668,17 +769,22 @@ export async function reviewApproval(
   }
 }
 
-function withTimeout<T>(work: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    if (signal?.aborted) { reject(new Error("aborted")); return; }
-    const timer = setTimeout(() => reject(new Error("review timed out")), timeoutMs);
-    const onAbort = (): void => { clearTimeout(timer); reject(new Error("aborted")); };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    work.then(
-      (value) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); resolve(value); },
-      (error: unknown) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); reject(error); },
-    );
-  });
+async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw new Error("aborted");
+  const request = new AbortController();
+  const onAbort = (): void => request.abort(new Error("aborted"));
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => request.abort(new Error("review timed out")), timeoutMs);
+  try {
+    // A provider may ignore cancellation. Settle the deadline before its own abort handler runs.
+    const cancelled = new Promise<never>((_, reject) => {
+      request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+    });
+    return await Promise.race([cancelled, work(request.signal)]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 /**

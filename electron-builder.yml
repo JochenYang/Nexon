@@ -29,6 +29,7 @@ files:
   - desktop/preload.js
   - desktop/recovery.js
   - desktop/tray.js                # system tray icon, menu and close-action helpers
+  - desktop/taskbar-badge.js       # the dot laid over the app's taskbar button
   - desktop/update-flow.js         # pure update feed/state helpers required by app-main.js
   - desktop/window-paint.js        # the colour a window paints before its page's first frame
   - desktop/NOTICE.md

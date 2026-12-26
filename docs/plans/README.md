@@ -44,6 +44,7 @@
 | [desktop-harness-followup.md](desktop-harness-followup.md) | 桌面体验与 Harness 后续优化（压缩状态、缓存、旁路提问、性能） | in-review |
 | [desktop-layout-terminal.md](desktop-layout-terminal.md) | 桌面布局：设置页铺满、终端重设计、区域可拖拽 | active |
 | [finished-turn-fold.md](finished-turn-fold.md) | 最终回复后的过程折叠 | in-review |
+| [harness-chain-gaps.md](harness-chain-gaps.md) | Harness 链路差距：顾问不阻塞、技能目录预算、压缩显示一致、子智能体协同、助手入口 | done |
 | [harness-polish.md](harness-polish.md) | 会话 UI 三处缺陷与 harness 性能优化 | done |
 | [harness-tuning.md](harness-tuning.md) | Agent loop 调优：提示词、环境上下文与目标成功标准 | done |
 | [kernel-and-states.md](kernel-and-states.md) | 组件状态机、内核加法与界面文案 | draft |
@@ -80,6 +81,7 @@
 | [subagent-dir-loader.md](subagent-dir-loader.md) | 子智能体用户级目录加载器（~/.nexon/agents，设置页直写） | done |
 | [subagent-profiles.md](subagent-profiles.md) | 具名子代理（内置两个 + 自己添加的，每个有自己的模型、工具与说明） | done |
 | [subagent-status.md](subagent-status.md) | 子智能体的状态与过程 | done |
+| [taskbar-badge.md](taskbar-badge.md) | 任务栏图标的状态点（等你处理 / 出错 / 已回复） | done |
 | [terminal-and-agent-ui.md](terminal-and-agent-ui.md) | 系统终端 + beUI agents 组件接线 | done |
 | [sprite-coordinator.md](sprite-coordinator.md) | Nex精灵协调者与来源语义 | done |
 | [unattended-guard.md](unattended-guard.md) | 无人值守运行的授权门（CLI 一次性任务 + `.nexon` 指纹） | done |

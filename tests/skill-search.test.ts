@@ -228,6 +228,31 @@ test("controller: a project skill never switches on user MCP servers by itself",
   }
 });
 
+test("W16: skill_search names the loaded skill's file path because catalogue lines no longer carry it", async () => {
+  const home = tmp("nexon-skill-path-home-");
+  const work = path.join(home, "work");
+  fs.mkdirSync(work, { recursive: true });
+  writeSkill(path.join(home, "skills"), "path-check", "description", "Body.");
+  const store = new SessionStore(home);
+  const record = store.create(work);
+  trustFolder(work, home);
+  const controller = new SessionController({
+    id: record.id,
+    cwd: record.cwd,
+    store,
+    provider: new ScriptProvider([{ content: "ok", toolCalls: [], usage }]),
+  });
+  try {
+    const inner = controller as unknown as { searchSkills: (input: { name?: string }) => Promise<{ ok: boolean; text: string }> };
+    const found = await inner.searchSkills({ name: "path-check" });
+    assert.ok(found.text.includes(`Path: ${path.join(home, "skills", "path-check", "SKILL.md")}`),
+      "the loaded skill names its file so auxiliary files stay reachable");
+  } finally {
+    controller.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("controller: skill_search returns body, enables configured-but-off MCP servers, and reports missing ones", async () => {
   const home = tmp("nexon-skill-mcp-home-");
   const work = path.join(home, "work");

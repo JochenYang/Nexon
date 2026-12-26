@@ -23,6 +23,7 @@ export interface SkillCatalogEntry {
   whenToUse?: string;
   error?: string;
   searchKeywords?: string[];
+  routes?: string[];
   mcpServers?: string[];
 }
 
@@ -40,6 +41,8 @@ export interface FrozenSkillCatalogEntry {
   path: string;
   source: string;
   tier: "always" | "default_false";
+  /** Short routing triggers the skill declared; part of the digest so a route edit is a change. */
+  routes: string[];
   digest: string;
 }
 
@@ -115,7 +118,12 @@ function visibleSkills(skills: readonly SkillCatalogEntry[], enabled: readonly s
   return skills.filter((skill) => !skill.error && (skill.tier !== "default_false" || on.has(skill.name)));
 }
 
+function normalizedRoutes(skill: SkillCatalogEntry): string[] {
+  return (skill.routes ?? []).filter((route) => typeof route === "string" && route.trim() !== "");
+}
+
 function entryDigest(skill: SkillCatalogEntry): string {
+  const routes = normalizedRoutes(skill);
   return hash(JSON.stringify({
     name: skill.name,
     description: skill.description ?? "",
@@ -123,6 +131,7 @@ function entryDigest(skill: SkillCatalogEntry): string {
     path: skill.path ?? "",
     source: skill.source ?? "",
     tier: skill.tier ?? "always",
+    ...(routes.length > 0 ? { routes } : {}),
     body: hash(skill.body ?? ""),
   }));
 }
@@ -136,6 +145,7 @@ function freezeEntries(skills: readonly SkillCatalogEntry[]): FrozenSkillCatalog
       path: skill.path ?? "",
       source: skill.source ?? "",
       tier: skill.tier === "default_false" ? "default_false" as const : "always" as const,
+      routes: normalizedRoutes(skill),
       digest: entryDigest(skill),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -197,6 +207,7 @@ function describeModification(before: FrozenSkillCatalogEntry, after: FrozenSkil
   if (before.description !== after.description) fields.push("description");
   if (before.whenToUse !== after.whenToUse) fields.push("when-to-use");
   if (before.path !== after.path) fields.push("path");
+  if (JSON.stringify(before.routes) !== JSON.stringify(after.routes)) fields.push("routes");
   if (before.digest !== after.digest && fields.length === 0) fields.push("contents");
   return fields.join(", ") || "changed";
 }
@@ -339,6 +350,9 @@ export class SkillCatalogWindow {
         path: row.path,
         source: typeof row.source === "string" ? row.source : "",
         tier: row.tier === "default_false" ? "default_false" : "always",
+        routes: Array.isArray(row.routes)
+          ? row.routes.filter((route): route is string => typeof route === "string")
+          : [],
         digest: row.digest,
       });
     }
@@ -500,6 +514,9 @@ export class SkillCatalogWindow {
       fingerprint: this.state.fingerprint,
       catalogBytes: this.state.catalog.length,
       skills: this.state.entries.map((entry) => entry.name),
+      routes: this.state.entries
+        .filter((entry) => entry.routes.length > 0)
+        .map((entry) => ({ name: entry.name, routes: [...entry.routes] })),
       deviations: clone(this.state.deviations),
       reminder: clone(this.state.reminder),
     };

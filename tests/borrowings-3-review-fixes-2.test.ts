@@ -219,7 +219,8 @@ test("skills: a skill that says nothing about when to use it is not listed with 
     skill("alpha"),
     skill("beta", { whenToUse: "when the task is about beta" }),
   ]);
-  assert.match(result.text, /- alpha: Does alpha things\. \(\/p\/alpha\/SKILL\.md\)/);
+  assert.match(result.text, /- alpha: Does alpha things\./);
+  assert.doesNotMatch(result.text, /\/p\/alpha\/SKILL\.md/, "a catalogue line carries no path");
   assert.equal(result.text.includes("alpha: Does alpha things. [when to use:"), false);
   assert.match(result.text, /- beta: Does alpha things\. \[when to use: when the task is about beta\]/);
 });

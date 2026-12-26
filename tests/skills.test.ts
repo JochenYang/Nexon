@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-import { listSkills, readSkill, skillPrompt, skillRoots, expandSkill } from "../src/skills.js";
+import { listSkills, readSkill, skillListPayload, skillPrompt, skillPromptResult, skillRoots, expandSkill, type Skill } from "../src/skills.js";
 import { listHooks, runHooks } from "../src/hooks.js";
 import { expandCommand, listCommands } from "../src/commands.js";
+import { builtinSkills } from "../src/builtin-skills.js";
+import { SKILL_SEARCH_TOOL } from "../src/prompt.js";
 
 const tempDirs: string[] = [];
 
@@ -210,22 +212,30 @@ test("skills: a symlink escaping its root is rejected", (t) => {
   assert.equal(readSkill("sneaky", { home, cwd }), null);
 });
 
-test("skillPrompt: names, descriptions and paths only, never the body", () => {
+test("skillPrompt: names and descriptions only, never the body or a path on every line", () => {
   const home = tmpDir("skills-prompt-home");
   const cwd = tmpDir("skills-prompt-cwd");
   writeSkill(path.join(home, "skills"), "reviewer", "UNIQUE_BODY_TOKEN_9F3", {
     description: "Check a diff before shipping",
   });
-  const skills = listSkills({ home, cwd });
-  const prompt = skillPrompt(skills);
+  const found = withUserHome(home, () => listSkills({ home, cwd }));
+  const reviewer = found.find((skill) => skill.name === "reviewer");
+  assert.ok(reviewer, "the skill is discovered");
+  const prompt = skillPrompt(found);
 
   assert.match(prompt, /reviewer/);
   assert.match(prompt, /Check a diff before shipping/);
-  assert.ok(prompt.includes(path.join(home, "skills", "reviewer", "SKILL.md")));
+  assert.doesNotMatch(prompt, /- reviewer: Check a diff before shipping \(/, "a catalogue line ends after its description");
+  // This library holds one skill, and a block that lists a single skill names its file once, above
+  // the list, so the model can still reach the skill's other files.
+  assert.ok(prompt.includes(`Skill file: ${path.join(home, "skills", "reviewer", "SKILL.md")}`));
   assert.match(prompt, /skill_search/);
   assert.ok(!prompt.includes("UNIQUE_BODY_TOKEN_9F3"), "the body must not be inlined");
+  // With more than one skill beside it, the path is nowhere in the block: a skill is loaded by name.
+  const listed = skillPrompt([...found, { ...reviewer, name: "second", path: "/p/second/SKILL.md" }]);
+  assert.equal(listed.includes("SKILL.md"), false);
 
-  const clamped = skillPrompt(skills, { maxChars: 80 });
+  const clamped = skillPrompt(found, { maxChars: 80 });
   assert.ok(clamped.length <= 80, `prompt length ${clamped.length} must respect maxChars`);
   assert.equal(skillPrompt([]), "");
 });
@@ -236,40 +246,48 @@ test("skillPrompt: the budget follows a share of the context window", () => {
   const root = path.join(home, "skills");
   for (let index = 0; index < 40; index++) {
     writeSkill(root, `skill-${index}`, `BODY_${index}`, {
-      description: `a long description for skill number ${index}, long enough to fill the list`,
+      description: `a long description for skill number ${index} that ${"goes on about what the skill does and when to use it, ".repeat(4)}`,
     });
   }
   const skills = withUserHome(home, () => listSkills({ home, cwd }));
 
-  // No window keeps the fixed 4,000-character cap; the list degrades instead of being cut mid-line.
-  const legacy = skillPrompt(skills);
-  assert.ok(legacy.length <= 4000, `legacy length=${legacy.length} must respect the 4,000-character cap`);
-  assert.ok(legacy.includes("skill list truncated"), "an oversized list marks itself");
-  assert.ok(legacy.includes("name only"), "skills that do not fit are kept by name only");
-  // A 200k-token window takes 2% of itself: the same library keeps its descriptions there.
-  const wide = skillPrompt(skills, { contextWindowTokens: 200_000 });
-  assert.ok(wide.length <= 16000, `wide length=${wide.length} must respect the 16,000-character share`);
-  assert.ok(wide.length > legacy.length, "a large window keeps more than the fixed cap");
+  // No window keeps the fixed 8,000-character cap; the list gives up its descriptions before any
+  // skill is cut.
+  const legacy = skillPromptResult(skills);
+  assert.ok(legacy.text.length <= 8000, `legacy length=${legacy.text.length} must respect the 8,000-character cap`);
+  assert.ok(legacy.text.includes("name only"), "skills that do not fit are kept by name only");
+  assert.deepEqual(legacy.omitted, [], "nothing is left out while the names still fit");
+  // A 200k-token window takes 3% of itself: the same library keeps its descriptions there.
+  const wide = skillPromptResult(skills, { contextWindowTokens: 200_000 });
+  assert.ok(wide.text.length <= 24000, `wide length=${wide.text.length} must respect the 24,000-character share`);
+  assert.equal(wide.degraded, false, "every skill keeps its description on a large window");
+  assert.ok(wide.text.length > legacy.text.length, "a large window keeps more than the fixed cap");
 
-  // An 8k-token window's share would be 640 characters; the floor keeps the built-ins and the
-  // when-to-use lines usable.
-  const small = skillPrompt(skills, { contextWindowTokens: 8_000 });
-  assert.ok(small.length <= 3000, `floor length=${small.length}`);
-  assert.ok(small.length < legacy.length, "the injected length changes with the window");
-  assert.ok(small.includes("skill list truncated"), "the truncation marker is unchanged");
+  // An 8k-token window's share would be 960 characters; the floor keeps the block usable.
+  const small = skillPromptResult(skills, { contextWindowTokens: 8_000 });
+  assert.ok(small.text.length <= 3000, `floor length=${small.text.length}`);
+  assert.ok(small.text.length < legacy.text.length, "the injected length changes with the window");
+  assert.equal(small.degraded, true, "a small window keeps skills by name only");
 
   // The share is bounded at both ends: a tiny window still gets the floor, a huge one the ceiling.
   assert.ok(skillPrompt(skills, { contextWindowTokens: 1_000 }).length <= 3000);
-  // The ceiling is the cap, not a guarantee the list reaches it: a huge window keeps more lines.
+  // The ceiling is the cap, not a target: the whole library fits in a 200k window, so a window
+  // beyond it changes nothing.
   const huge = skillPrompt(skills, { contextWindowTokens: 10_000_000 });
-  assert.ok(huge.length <= 20000, `huge window length=${huge.length}`);
-  assert.ok(huge.length > legacy.length, "a huge window keeps more than the legacy cap");
+  assert.ok(huge.length <= 64000, `huge window length=${huge.length}`);
+  assert.equal(huge, wide.text, "a huge window keeps the same block as a 200k one");
 
   // An explicit cap wins over a window, and the ratio is adjustable.
   assert.ok(skillPrompt(skills, { maxChars: 300, contextWindowTokens: 200_000 }).length <= 300);
   assert.ok(skillPrompt(skills, { contextWindowTokens: 100_000, ratio: 0.01 }).length <= 4000);
   // A nonsensical window falls back to the fixed cap instead of producing an empty block.
-  assert.ok(skillPrompt(skills, { contextWindowTokens: 0 }).length <= 4000);
+  assert.ok(skillPrompt(skills, { contextWindowTokens: 0 }).length <= 8000);
+  // Only when even the names do not fit are skills left out, the last ones first, named in the marker.
+  const cut = skillPromptResult(skills, { maxChars: 700 });
+  assert.ok(cut.omitted.length > 0, "skills are left out when their names do not fit");
+  assert.deepEqual(cut.omitted, skills.slice(skills.length - cut.omitted.length).map((skill) => skill.name), "the last ones, in order");
+  assert.match(cut.text, /skill list truncated; left out/);
+  assert.ok(cut.text.length <= 700);
 });
 
 test("skills: tier default_false stays out of the prompt until it is turned on", () => {
@@ -660,6 +678,91 @@ test("skills: frontmatter display name with spaces falls back to valid directory
   assert.ok(entry, "directory slug should be kept when frontmatter name is a display title");
   assert.equal(entry?.description, "Content calendar");
   assert.ok(expandSkill("social-media-scheduler-1.0.0", "weekly plan", { home, cwd })?.includes("SKILL.md"));
+});
+
+test("W16: skill directory lines omit the absolute path and the budget scales with the window", () => {
+  const home = tmpDir("skills-w16-home");
+  const cwd = tmpDir("skills-w16-cwd");
+  writeSkill(path.join(home, "skills"), "reviewer", "BODY_TOKEN", { description: "Check a diff before shipping" });
+  writeSkill(path.join(home, "skills"), "writer", "OTHER_BODY", { description: "Write release notes" });
+  const prompt = skillPrompt(listSkills({ home, cwd }));
+  assert.equal(prompt.includes(path.join(home, "skills", "reviewer")), false, "directory lines carry no absolute path");
+  assert.match(prompt, /- reviewer: Check a diff before shipping/);
+  assert.ok(!prompt.includes("BODY_TOKEN"));
+  const expanded = expandSkill("reviewer", "go", { home, cwd });
+  assert.ok(expanded?.startsWith(`Skill file: ${path.join(home, "skills", "reviewer", "SKILL.md")}\n`),
+    "a loaded skill names its file so auxiliary files stay reachable");
+  assert.ok(expanded?.includes("- reviewer: Check a diff before shipping"));
+  assert.ok(expanded?.endsWith("\ngo"));
+
+  const make = (index: number, description: string): Skill => ({
+    name: `w16-skill-${String(index).padStart(3, "0")}`,
+    description,
+    path: `/skills/w16-${index}/SKILL.md`,
+    dir: `/skills/w16-${index}`,
+    source: "nexon",
+    body: "",
+    tier: "always",
+  });
+  // Without a window the fixed cap is 8,000 characters.
+  const sixty = Array.from({ length: 60 }, (_, index) => make(index, `description ${"d".repeat(60)} ${index}`));
+  const legacy = skillPromptResult(sixty);
+  assert.ok(legacy.text.length <= 8000 && legacy.text.length > 4000, `fixed cap length=${legacy.text.length}`);
+  assert.equal(legacy.degraded, false, "the fixed cap keeps these descriptions");
+  // A 200k-token window takes 3% (24,000 characters); a huge window is capped at 64,000.
+  const many = Array.from({ length: 800 }, (_, index) => make(index, `description ${"d".repeat(240)} ${index}`));
+  const wide = skillPromptResult(many, { contextWindowTokens: 200_000 });
+  assert.ok(wide.text.length <= 24_000 && wide.text.length > 16_000, `200k length=${wide.text.length}`);
+  const huge = skillPromptResult(many, { contextWindowTokens: 10_000_000 });
+  assert.ok(huge.text.length <= 64_000, `huge length=${huge.text.length}`);
+  assert.ok(huge.text.length > wide.text.length);
+});
+
+test("W17: frontmatter routes declare short triggers for the catalogue routing line", () => {
+  const home = tmpDir("skills-routes-home");
+  const cwd = tmpDir("skills-routes-cwd");
+  const root = path.join(home, "skills");
+  writeSkill(root, "review-flow", "BODY", {
+    frontmatter: "---\nname: review-flow\ndescription: Review changes\nroutes:\n  - 检查代码审阅\n  - review before ship\n---\n",
+  });
+  writeSkill(root, "deploy-flow", "BODY", {
+    frontmatter: "---\nname: deploy-flow\ndescription: Deploy\nroutes: 上线发布, release, s3, s4, s5, s6, s7, s8, s9\n---\n",
+  });
+  writeSkill(root, "long-flow", "BODY", {
+    frontmatter: `---\nname: long-flow\ndescription: Long\nroutes:\n  - ${"x".repeat(60)}\n  - two\n    lines\n---\n`,
+  });
+  const skills = withUserHome(home, () => listSkills({ home, cwd }));
+  assert.deepEqual(skills.find((skill) => skill.name === "review-flow")?.routes, ["检查代码审阅", "review before ship"]);
+  assert.deepEqual(skills.find((skill) => skill.name === "deploy-flow")?.routes, [
+    "上线发布", "release", "s3", "s4", "s5", "s6", "s7", "s8",
+  ], "comma-separated routes are capped at eight entries");
+  const long = skills.find((skill) => skill.name === "long-flow")?.routes ?? [];
+  assert.equal(long[0]?.length, 40, "a route is cut to forty characters");
+  assert.equal(long[1], "two lines", "a route is flattened to one line");
+
+  const prompt = skillPrompt([...skills, ...builtinSkills()]);
+  const payload = skillListPayload(skills);
+  assert.deepEqual(payload.skills.find((skill) => skill.name === "review-flow")?.routes, ["检查代码审阅", "review before ship"]);
+  const line = prompt.split("\n").find((row) => row.startsWith("Routes (load with skill_search(name) first):"));
+  assert.ok(line, "the routing line is present");
+  assert.match(line, /检查代码审阅 → review-flow/);
+  assert.match(line, /review before ship → review-flow/);
+  assert.ok(line.indexOf("plugin-creator") >= 0 && line.indexOf("plugin-creator") < line.indexOf("review-flow"),
+    "built-in routes stay ahead of declared routes");
+});
+
+test("W18: skill_search tells the model to load a matching skill by name and follow its instructions", () => {
+  const def = SKILL_SEARCH_TOOL() as {
+    function: { description: string; parameters: { properties: Record<string, unknown> } };
+  };
+  const description = def.function.description;
+  assert.ok(description.startsWith(
+    "When a request matches a skill in the list, FIRST call this tool with the skill's exact name and follow the loaded instructions instead of your default approach.",
+  ), description);
+  assert.match(description, /query matches skill names, descriptions and bodies/);
+  assert.match(description, /a name loads that skill directly/);
+  assert.match(description, /instead of reading the skill file with shell commands/);
+  assert.ok(def.function.parameters.properties.query && def.function.parameters.properties.name);
 });
 
 test("skills: a stray SKILL.md at a shared skills root does not hide child skills", () => {

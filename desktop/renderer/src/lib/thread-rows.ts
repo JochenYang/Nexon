@@ -79,11 +79,23 @@ export function turnProcessFold<T extends { kind: string }>(rows: T[], turnOver:
 }
 
 /**
- * Leading process folds for a finished turn, split around any steered `user` messages so mid-turn
- * user instructions remain visible on the main timeline instead of disappearing inside a fold.
- * When no `user` rows precede the final reply, this matches `turnProcessFold` as a single stretch.
+ * The rows a finished turn's fold steps around so they stay on the main timeline: a message the
+ * person steered in, a sub-agent's card, and the line naming the report or task result that started
+ * the turn.
  */
-export function turnProcessFolds<T extends { kind: string }>(rows: T[], turnOver: boolean): Array<{
+function staysOnTimeline(row: { kind: string; note?: string }): boolean {
+  return row.kind === "user" || row.kind === "subagent"
+    || (row.kind === "note" && (row.note === "subagent-finished" || row.note === "task-finished"));
+}
+
+/**
+ * Leading process folds for a finished turn, split around any steered `user` messages so mid-turn
+ * user instructions remain visible on the main timeline instead of disappearing inside a fold. A
+ * sub-agent's card and the line that says whose report started the turn stay out for the same
+ * reason: what ran and how it ended is still to be read once the turn is over.
+ * When no such row precedes the final reply, this matches `turnProcessFold` as a single stretch.
+ */
+export function turnProcessFolds<T extends { kind: string; note?: string }>(rows: T[], turnOver: boolean): Array<{
   at: number;
   end: number;
   rows: { item: T; index: number }[];
@@ -97,7 +109,7 @@ export function turnProcessFolds<T extends { kind: string }>(rows: T[], turnOver
   const folds: Array<{ at: number; end: number; rows: { item: T; index: number }[] }> = [];
   let start = 0;
   for (let index = 0; index <= replyAt; index += 1) {
-    if (index < replyAt && rows[index].kind !== "user") continue;
+    if (index < replyAt && !staysOnTimeline(rows[index])) continue;
     const held = rows.slice(start, index)
       .map((item, offset) => ({ item, index: start + offset }))
       .filter(({ item }) => item.kind !== "stats");

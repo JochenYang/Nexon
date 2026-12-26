@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { startServer, type RunningServer } from "../src/server.js";
+import { startServer, VERSION, type RunningServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import {
   credentialsPath,
@@ -18,7 +18,7 @@ import {
   setKey,
 } from "../src/providers/store.js";
 import { isBlockedAddress, isForbiddenTarget, probeProvider } from "../src/providers/probe.js";
-import { discoverProviderModels } from "../src/providers/discovery.js";
+import { discoverProviderModels, oauthModelsUrl } from "../src/providers/discovery.js";
 
 /** Long enough that `masked` is first4…last4, and unique to this file. */
 const SECRET = "sk-live-abcdefghijklmnopqrstuvwxyz-0123456789";
@@ -989,4 +989,115 @@ test("the connection test asks a model when the profile has one, and says which 
     await h.close();
     await stub.close();
   }
+});
+
+test("model catalogues share a bounded allowance for per-model instructions", async (t) => {
+  let bytes = 900_305;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ models: [{ slug: "test-model", base_instructions: "a".repeat(bytes) }] }));
+  const discover = (origin: string) => discoverProviderModels({
+    apiBase: `${origin}/backend-api/codex`, protocol: "openai-responses", apiKey: null,
+    modelsUrl: `${origin}/backend-api/codex/models?client_version=${VERSION}`,
+  }, { resolver: async () => [{ address: "192.0.2.1", family: 4 }] });
+  for (const origin of ["https://example.org", "https://chatgpt.com"]) {
+    bytes = 900_305;
+    assert.equal((await discover(origin))[0]?.id, "test-model");
+    bytes = 4 * 1024 * 1024;
+    await assert.rejects(discover(origin), /larger than 4194304/);
+  }
+});
+
+test("codex model discovery reads slug, input modalities, context and reasoning levels", async () => {
+  const stub = await startStub((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      models: [
+        {
+          slug: "gpt-5.4",
+          display_name: "GPT-5.4",
+          input_modalities: ["text", "image"],
+          context_window: 272000,
+          supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }],
+        },
+        { slug: "gpt-5.4-mini", input_modalities: ["text"] },
+      ],
+    }));
+  });
+  try {
+    const models = await discoverProviderModels({
+      apiBase: "https://chatgpt.com/backend-api/codex",
+      protocol: "openai-responses",
+      apiKey: SECRET,
+      bearer: true,
+      modelsUrl: `${stub.url}/backend-api/codex/models?client_version=${VERSION}`,
+    });
+    assert.deepEqual(models, [
+      {
+        id: "gpt-5.4",
+        efforts: ["low", "medium", "high"],
+        contextWindow: 272000,
+        inputs: ["text", "image"],
+      },
+      { id: "gpt-5.4-mini", inputs: ["text"] },
+    ]);
+    assert.equal(stub.hits[0].url, `/backend-api/codex/models?client_version=${VERSION}`);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("the reachability probe uses an explicit model-list URL and its query", async () => {
+  const stub = await startStub((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  try {
+    const result = await probeProvider(
+      {
+        apiBase: `${stub.url}/backend-api/codex`,
+        protocol: "openai-responses",
+        apiKey: SECRET,
+        bearer: true,
+        headers: { originator: "codex_cli_rs" },
+        modelsUrl: `${stub.url}/backend-api/codex/models?client_version=${VERSION}`,
+      },
+      { allowPrivate: true, timeoutMs: 2000 },
+    );
+    assert.equal(result.ok, true, result.error);
+    assert.equal(stub.hits[0].url, `/backend-api/codex/models?client_version=${VERSION}`);
+    assert.equal(stub.hits[0].headers.authorization, `Bearer ${SECRET}`);
+    assert.equal(stub.hits[0].headers.originator, "codex_cli_rs");
+  } finally {
+    await stub.close();
+  }
+});
+
+test("the codex model-list URL always uses the official endpoint and the request-time version", () => {
+  const codex = {
+    flow: "device-code" as const,
+    tokenUrl: "https://auth.openai.com/oauth/token",
+    clientId: "codex-client",
+    contract: "openai-codex" as const,
+  };
+  const expected = `https://chatgpt.com/backend-api/codex/models?client_version=${VERSION}`;
+  assert.equal(oauthModelsUrl(codex, VERSION), expected);
+  assert.equal(
+    oauthModelsUrl({ ...codex, modelsDiscoveryUrl: "https://chatgpt.com/backend-api/codex/models?client_version=0.1.0" }, VERSION),
+    expected,
+    "a stored old profile URL must not keep an old version",
+  );
+  assert.equal(
+    oauthModelsUrl({ ...codex, modelsDiscoveryUrl: "https://auth.openai.com/models" }, VERSION),
+    expected,
+    "the official endpoint wins over a stored host",
+  );
+  assert.equal(
+    oauthModelsUrl({ ...codex, contract: "generic", modelsDiscoveryUrl: "https://example.test/models" }, VERSION),
+    "https://example.test/models",
+    "other contracts keep their stored URL",
+  );
+  assert.equal(
+    oauthModelsUrl({ ...codex, contract: "generic" }, VERSION),
+    undefined,
+    "other contracts without a stored URL keep falling back to apiBase",
+  );
 });

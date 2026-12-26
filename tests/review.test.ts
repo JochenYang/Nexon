@@ -14,7 +14,11 @@ import type { Config, ChatMessage, ModelReply } from "../src/types.js";
 import { saveSettings, SessionStore } from "../src/session.js";
 import { saveProvider } from "../src/providers/store.js";
 import { startServer } from "../src/server.js";
-import { flattenTranscript, flattenTranscriptBlocks, isReviewEnabled, parseVerdict, reviewerAdvice, runReview, REVIEW_TOOL_NAME } from "../src/review.js";
+import { flattenTranscript, flattenTranscriptBlocks, isReviewEnabled, parseVerdict, reviewerAdvice, runReview, REVIEW_TOOL_NAME, REVIEW_NOTE, callArgumentsForReview, rulesWithoutCatalogue } from "../src/review.js";
+import { toolsSdkText } from "../src/code-sdk.js";
+import { skillPrompt } from "../src/skills.js";
+import { instructionPrompt } from "../src/instructions.js";
+import { teamPromptText } from "../src/prompt.js";
 import { isControllerCall } from "./fixtures/naming.js";
 
 const testCfg: Config = {
@@ -213,6 +217,22 @@ test("flattenTranscript redacts credentials before sending the conversation to a
   assert.match(flat, /\[redacted\]/);
 });
 
+test("review deadlines cancel only the provider call, even when it ignores cancellation", async () => {
+  const turn = new AbortController();
+  const calls: AbortSignal[] = [];
+  const provider: Provider = { chat: async (_, __, ___, ____, options) => {
+    if (options?.signal) calls.push(options.signal);
+    return new Promise<never>(() => {});
+  } };
+  const result = await runReview(provider, testCfg, [], { timeoutMs: 10, signal: turn.signal });
+  assert.equal(result.unavailable, "timeout");
+  assert.equal(turn.signal.aborted, false);
+  assert.equal(calls[0]?.aborted, true);
+  turn.abort();
+  await runReview(provider, testCfg, [], { signal: turn.signal });
+  assert.equal(calls.length, 1);
+});
+
 test("runReview sends the whole conversation as data with no tools, and reports failure without clearing", async () => {
   const stub = await reviewerStub([{ content: "CONCERNS: check the file." }]);
   let offered: unknown = "unset";
@@ -299,6 +319,228 @@ test("runReview sends the whole conversation as data with no tools, and reports 
   } finally {
     await stub.close();
   }
+});
+
+test("the reviewer reads the rules the working model was given, not the catalogue of tools and skills it cannot use", () => {
+  // The working model's system prompt is mostly its tool catalogue: how to write a `code` program
+  // and the list of skills. The reviewer has no tools, and for what it judges — did the model keep
+  // to the rules it was given — that catalogue is so much text to read before the rules. In a real
+  // conversation it was four fifths of what the reviewer read, and the reading ran past its limit.
+  const system = [
+    "You are an engineering agent. Work across projects with the tools offered here.",
+    "Steps: call update_steps for multi-step work.",
+    "Never claim a check passed unless you ran it.",
+    "## Writing code for `code`",
+    "`code` runs one JavaScript program against the tools below.",
+    "### tools.bash — Run a bash command",
+    "```ts\ntools.bash: (args: { command: string }) => Promise<string>\n```",
+    "### tools.read — Read a file",
+    "<available_skills>",
+    "- alpha: Does alpha things.",
+    "- beta: Does beta things.",
+    "</available_skills>",
+    "<nexon:global_instructions>",
+    "The person's own global instructions.",
+    "</nexon:global_instructions>",
+  ].join("\n\n");
+  const [block] = flattenTranscriptBlocks([{ role: "system", content: system }]);
+  const prompt = String(block);
+  assert.match(prompt, /You are an engineering agent/, "the identity stays");
+  assert.match(prompt, /call update_steps for multi-step work/, "the steps rule stays");
+  assert.match(prompt, /Never claim a check passed unless you ran it/, "the evidence rule stays");
+  assert.match(prompt, /The person's own global instructions/, "and what the person asked for themselves");
+  assert.doesNotMatch(prompt, /tools\.bash/, "the tool catalogue does not: the reviewer calls nothing");
+  assert.doesNotMatch(prompt, /Does alpha things/, "nor the skill list");
+  assert.doesNotMatch(prompt, /<available_skills>/, "and no empty block is left where it was");
+  assert.match(prompt, /\[tool catalogue and skill list left out/, "it says what it did not read, so a rule is not assumed absent");
+  // What is left out is exactly the two catalogues, and nothing else: every line before the `code`
+  // heading and every line after the skill list is still there.
+  const keptLines = prompt.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  for (const rule of [
+    "You are an engineering agent. Work across projects with the tools offered here.",
+    "Steps: call update_steps for multi-step work.",
+    "Never claim a check passed unless you ran it.",
+    "<nexon:global_instructions>",
+    "The person's own global instructions.",
+    "</nexon:global_instructions>",
+  ]) assert.ok(keptLines.includes(rule), `kept: ${rule}`);
+  assert.equal(keptLines.filter((line) => /tools\.|Does (alpha|beta) things|Writing code for|JavaScript program/.test(line)).length, 0, "no line of either catalogue");
+  // A system prompt with neither of the two is read as it is.
+  const [plain] = flattenTranscriptBlocks([{ role: "system", content: "Only rules here." }]);
+  assert.equal(plain, "<system_prompt>\nOnly rules here.\n</system_prompt>");
+  // A conversation recorded before the skill list was wrapped in its tags has the list bare, from
+  // its opening line to the paragraph after it: it is left out the same way, and what follows it
+  // stays.
+  const older = [
+    "You are an engineering agent.",
+    "Steps: call update_steps for multi-step work.",
+    "Skills: when a request matches a skill's when-to-use, FIRST call skill_search.",
+    "Routes (load with skill_search(name) first): diagrams → svg-diagram.",
+    "- alpha: Does alpha things. [when to use: when about alpha] (C:\\skills\\alpha\\SKILL.md)",
+    "- beta: Does beta things. (C:\\skills\\beta\\SKILL.md)",
+    "Project instructions: files kept in this folder that describe how work is done here.",
+    "- C:\\project\\AGENTS.md (5285 bytes)",
+  ].join("\n");
+  const [olderBlock] = flattenTranscriptBlocks([{ role: "system", content: older }]);
+  const olderPrompt = String(olderBlock);
+  assert.match(olderPrompt, /You are an engineering agent\./);
+  assert.match(olderPrompt, /call update_steps for multi-step work/);
+  assert.match(olderPrompt, /Project instructions: files kept in this folder/);
+  assert.match(olderPrompt, /AGENTS\.md \(5285 bytes\)/, "what came after the list is kept");
+  assert.doesNotMatch(olderPrompt, /Does alpha things/, "the bare skill list is left out");
+  assert.match(olderPrompt, /tool catalogue and skill list left out/);
+});
+
+test("a tool call's arguments are read by their head and tail, not whole, when they carry a whole file", () => {
+  // A write or a `code` call carries the file it writes. The reviewer judges whether the model kept
+  // to its rules, which the shape of the call shows: what was written, where, how it opens and how
+  // it ends. Reading every character of every file it wrote was most of what the reviewer read,
+  // and ran it past its limit.
+  const body = Array.from({ length: 900 }, (_, index) => `line ${index} of the file`).join("\n");
+  const file = `${"a".repeat(400)}\n${body}\n${"z".repeat(400)}`;
+  const call = { id: "c1", name: "write", arguments: { path: "big.html", content: file } };
+  const [block] = flattenTranscriptBlocks([{ role: "assistant", content: null as unknown as string, tool_calls: [call] as never }]);
+  const text = String(block);
+  assert.match(text, /<tool_call name="write">/, "the call is there, and its name");
+  assert.match(text, /big\.html/, "and what it wrote");
+  assert.match(text, /line 0 of the file/, "from its first lines");
+  assert.match(text, /line 899 of the file/, "to its last");
+  assert.ok(text.length < 8_000, `the call is read in part: ${text.length} for a ${file.length}-character file`);
+  assert.match(text, /characters left out/, "and it says how much it did not read");
+  // A small call is read whole: there is nothing to leave out of it.
+  const small = { id: "c2", name: "read", arguments: { path: "notes.txt" } };
+  const [whole] = flattenTranscriptBlocks([{ role: "assistant", content: null as unknown as string, tool_calls: [small] as never }]);
+  assert.match(String(whole), /notes\.txt/);
+  assert.doesNotMatch(String(whole), /characters left out/);
+});
+
+test("real assembled prompt: pruning the SDK and legacy bare skill list leaves the review note, project instructions and team rules", async () => {
+  const home = tempHome();
+  const work = path.join(home, "work");
+  fs.mkdirSync(work, { recursive: true });
+  saveSettings({ review_mode: "on_demand", review_model: "review-model" }, home);
+  const skills = [
+    {
+      name: "alpha", description: "Does alpha things.", path: path.join(home, "skills", "alpha", "SKILL.md"),
+      dir: path.join(home, "skills", "alpha"), source: "agents" as const, body: "", tier: "always" as const,
+      whenToUse: "when alpha is asked",
+    },
+    {
+      name: "beta", description: "Does beta things.", path: path.join(home, "skills", "beta", "SKILL.md"),
+      dir: path.join(home, "skills", "beta"), source: "agents" as const, body: "", tier: "always" as const,
+      routes: ["beta requests"],
+    },
+  ];
+  const instruction = instructionPrompt([{ path: path.join(work, "AGENTS.md"), scope: work, bytes: 123 }]);
+  const team = teamPromptText({ team_id: "team-1", role: "lead" }, { members: [] });
+  const provider = new ScriptProvider([reply("Done.")]);
+  try {
+    const agent = new Agent({
+      sessionDir: path.join(home, "session"),
+      task: "do work",
+      provider,
+      home,
+      promptSuffix: [skillPrompt(skills), instruction].filter(Boolean).join("\n\n"),
+      team: { definitions: [], call: async () => ({ ok: true, text: "" }), prompt: team },
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", maxTurns: 5, stallThreshold: 0 },
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    const system = String(agent.transcript.get()[0]?.content ?? "");
+    assert.match(system, /## Writing code for `code`/, "the real Agent prompt carries its real SDK");
+    assert.match(system, /### tools\.bash/);
+    assert.ok(system.includes(REVIEW_NOTE), "the real prompt carries the review note");
+    assert.match(system, /Project instructions: instructions from folders/);
+    assert.match(system, /Agent Teams — Lead: team team-1/);
+    assert.match(system, /Does alpha things\./);
+
+    const [block] = flattenTranscriptBlocks([{ role: "system", content: system }]);
+    const prompt = String(block);
+    assert.match(prompt, /A stronger reviewer model is available as a mid-turn advisor/);
+    assert.match(prompt, /Project instructions: instructions from folders/);
+    assert.match(prompt, /Agent Teams — Lead: team team-1/);
+    assert.match(prompt, /\[tool catalogue and skill list left out/);
+    assert.doesNotMatch(prompt, /## Writing code for `code`/);
+    assert.doesNotMatch(prompt, /tools\.bash/);
+    assert.doesNotMatch(prompt, /Does alpha things/);
+    assert.doesNotMatch(prompt, /when alpha is asked/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("SDK and legacy skill pruning stop at their real boundaries and keep following rules and paragraphs", () => {
+  const sdk = toolsSdkText([
+    { type: "function", function: { name: "bash", description: "Run a command", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
+    { type: "function", function: { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  ]);
+  // A SDK block followed by an untagged review note and a tagged block: both stay.
+  const withNote = [sdk, REVIEW_NOTE, "<nexon:global_instructions>\nkeep this person rule\n</nexon:global_instructions>"].join("\n\n");
+  const pruned = rulesWithoutCatalogue(withNote);
+  assert.match(pruned, /A stronger reviewer model is available/);
+  assert.match(pruned, /keep this person rule/);
+  assert.doesNotMatch(pruned, /tools\.bash/);
+  assert.doesNotMatch(pruned, /tools\.read/);
+
+  // A legacy bare skill list ends at its own lines: an ordinary paragraph after it is not swallowed.
+  const skills = [
+    { name: "alpha", description: "Does alpha things.", path: "C:\\skills\\alpha\\SKILL.md", dir: "C:\\skills\\alpha", source: "agents" as const, body: "", tier: "always" as const, whenToUse: "when alpha is asked" },
+    { name: "beta", description: "Does beta things.", path: "C:\\skills\\beta\\SKILL.md", dir: "C:\\skills\\beta", source: "agents" as const, body: "", tier: "always" as const },
+  ];
+  const whole = ["Intro rule.", skillPrompt(skills), "A plain paragraph after the list.", "Project instructions: keep me too."].join("\n\n");
+  const [wholeBlock] = flattenTranscriptBlocks([{ role: "system", content: whole }]);
+  assert.match(String(wholeBlock), /Intro rule\./);
+  assert.match(String(wholeBlock), /A plain paragraph after the list\./);
+  assert.match(String(wholeBlock), /Project instructions: keep me too\./);
+  assert.doesNotMatch(String(wholeBlock), /Does alpha things/);
+  assert.doesNotMatch(String(wholeBlock), /when alpha is asked/);
+  assert.match(String(wholeBlock), /\[tool catalogue and skill list left out/);
+
+  // A single-skill block opens with its `Skill file:` line; that line goes with the list.
+  const single = ["Intro rule.", skillPrompt([skills[0]!]), "A plain paragraph after the single list."].join("\n\n");
+  const [singleBlock] = flattenTranscriptBlocks([{ role: "system", content: single }]);
+  assert.doesNotMatch(String(singleBlock), /Skill file:/);
+  assert.doesNotMatch(String(singleBlock), /Does alpha things/);
+  assert.match(String(singleBlock), /A plain paragraph after the single list\./);
+
+  // Conversations recorded before the current header used the older `when a description matches` wording.
+  const oldest = [
+    "Intro rule.",
+    [
+      "Skills: when a description matches the task, call skill_search with its name when that tool is offered, or read that file, before following it. Do not assume its contents.",
+      "- alpha: Does alpha things. (C:\\skills\\alpha\\SKILL.md)",
+      "- beta: Does beta things. (C:\\skills\\beta\\SKILL.md)",
+    ].join("\n"),
+    "Another rule paragraph after the old list.",
+  ].join("\n\n");
+  const [oldestBlock] = flattenTranscriptBlocks([{ role: "system", content: oldest }]);
+  assert.doesNotMatch(String(oldestBlock), /Does alpha things/);
+  assert.match(String(oldestBlock), /Another rule paragraph after the old list\./);
+});
+
+test("callArgumentsForReview redacts the whole call before truncating and never splits a surrogate pair", () => {
+  const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+  // One secret early in the head and another placed across the head cut: redacting the truncated
+  // strings would leave fragments of the second one.
+  const content = `${secret} ${"a".repeat(3500)} ${secret} ${"b".repeat(5000)}`;
+  const text = callArgumentsForReview({ path: "big.txt", content });
+  assert.match(text, /\[redacted\]/, "the secrets are hidden before cutting");
+  assert.doesNotMatch(text, /sk-proj-/, "no fragment of the secret survives the cut");
+  assert.doesNotMatch(text, /abcdefghij/, "no fragment of the secret body survives the cut");
+  assert.match(text, /characters left out/);
+
+  const prefix = JSON.stringify({ content: "X" }).indexOf("X");
+  const emoji = "😀";
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  // A pair straddling the head boundary and another straddling the tail boundary.
+  const headArgs = { content: `${"a".repeat(3600 - prefix - 1)}${emoji}${"b".repeat(6000)}` };
+  const headText = callArgumentsForReview(headArgs);
+  assert.doesNotMatch(headText, lone, "the head cut does not leave a lone surrogate");
+  assert.match(headText, /characters left out/);
+  const tailArgs = { content: `${"a".repeat(4000)}${emoji}${"b".repeat(2397)}` };
+  const tailText = callArgumentsForReview(tailArgs);
+  assert.doesNotMatch(tailText, lone, "the tail cut does not start on a lone surrogate");
+  assert.match(tailText, /b{100}/, "the tail is still kept after the adjustment");
 });
 
 test("prefix reuse: system prompt and earlier transcript blocks stay identical, and the explicit-cache provider gets a breakpoint", async () => {
@@ -417,12 +659,14 @@ test("Anthropic requests carry the transcript cache breakpoint on the last stabl
   }
 });
 
-test("on-demand: the review tool is offered only with the setting on, returns the verdict, and its tokens stay separate", async () => {
+test("on-demand: the review tool is offered only with the setting on, returns the verdict, and its tokens stay separate", async (t) => {
   const home = tempHome();
   const work = path.join(home, "work");
   fs.mkdirSync(work, { recursive: true });
   const stub = await reviewerStub([{ content: "NO_CONCERNS — nothing to flag." }]);
   const reviewerProviderId = configureReviewer(home, stub.url, "on_demand");
+  saveSettings({ review_timeout_s: 37 }, home);
+  const timers = t.mock.method(globalThis, "setTimeout");
   try {
     const main = new ScriptProvider([
       reply(null, [{ id: "r1", name: REVIEW_TOOL_NAME, arguments: {} }]),
@@ -443,6 +687,7 @@ test("on-demand: the review tool is offered only with the setting on, returns th
     assert.ok(main.offered[0]?.includes(REVIEW_TOOL_NAME), "the review tool is offered when reviews are on demand");
     assert.equal(stub.hits.length, 1, "the reviewer model was called once");
     assert.equal(stub.hits[0]?.model, "review-model", "the reviewer runs on its own model");
+    assert.ok(timers.mock.calls.some(({ arguments: args }) => args[1] === 37_000), "the tool uses the review deadline");
     assert.deepEqual(stub.hits[0]?.tools ?? [], [], "the reviewer is given no tools");
     const toolResult = main.seen[1]?.find((message) => message.role === "tool");
     assert.match(String(toolResult?.content), /^\[review\] NO_CONCERNS/);
@@ -541,10 +786,15 @@ test("settings API reads, validates and clears the review keys", async () => {
     assert.equal((await call("POST", "/api/settings", { key: "review_mode", value: "always" })).status, 400);
     assert.equal((await call("POST", "/api/settings", { key: "review_model", value: "   " })).status, 400);
     assert.equal((await call("POST", "/api/settings", { key: "review_model", value: "x".repeat(201) })).status, 400);
-    for (const bad of [0, 1001, 1.5, "5", true]) {
+    // Zero is a choice of its own since the default became the final check alone: it is saved as
+    // "no periodic checks", not refused and not read as nothing set.
+    for (const bad of [-1, 1001, 1.5, "5", true]) {
       assert.equal((await call("POST", "/api/settings", { key: "review_every_steps", value: bad })).status, 400,
         `review_every_steps=${JSON.stringify(bad)} must be refused`);
     }
+    const off = await call("POST", "/api/settings", { key: "review_every_steps", value: 0 });
+    assert.equal(off.status, 200);
+    assert.equal(off.body.values.review_every_steps, 0, "zero is kept as zero");
     const interval = await call("POST", "/api/settings", { key: "review_every_steps", value: 4 });
     assert.equal(interval.status, 200);
     assert.equal(interval.body.values.review_every_steps, 4);

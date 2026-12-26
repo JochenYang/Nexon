@@ -38,6 +38,8 @@ export interface ProbeTarget {
   bearer?: boolean;
   /** Extra request headers (a signed-in provider's client identity). */
   headers?: Record<string, string>;
+  /** An explicit model-list URL from the profile's sign-in descriptor, when it has one. */
+  modelsUrl?: string;
 }
 
 export interface ProbeOptions {
@@ -384,6 +386,23 @@ function safeError(err: unknown, apiKey: string | null): string {
 }
 
 /**
+ * The model-list URL for one provider target. An explicit URL (a sign-in descriptor's discovery
+ * endpoint) wins; otherwise Anthropic lists models under `/v1`, like Messages, and OpenAI-shaped
+ * bases keep their own version. Probe and discovery share this rule.
+ */
+export function resolveModelsUrl(target: {
+  apiBase: string;
+  protocol: ProviderProtocol;
+  modelsUrl?: string;
+}): URL {
+  if (target.modelsUrl) return new URL(target.modelsUrl);
+  const base = target.apiBase.replace(/\/+$/, "");
+  // Anthropic lists models under /v1, like Messages; OpenAI-shaped bases keep their own version.
+  const root = target.protocol === "anthropic" ? anthropicBaseUrl(base) : base;
+  return new URL(`${root}/models`);
+}
+
+/**
  * Probe `{apiBase}/models` with a GET. The status is the answer; nothing else
  * from the response is read. Never throws: every failure is a result object.
  */
@@ -397,9 +416,7 @@ export async function probeProvider(
   let url: URL;
   let resolved: ResolvedAddress;
   try {
-    const base = target.apiBase.replace(/\/+$/, "");
-    // Anthropic lists models under /v1, like Messages; OpenAI-shaped bases keep their own version.
-    url = new URL(`${target.protocol === "anthropic" ? anthropicBaseUrl(base) : base}/models`);
+    url = resolveModelsUrl(target);
     resolved = await resolveProbeTarget(url, { allowPrivate: opts.allowPrivate });
   } catch (err) {
     return { ok: false, status: 0, ms: Date.now() - started, error: safeError(err, target.apiKey) };

@@ -20,14 +20,14 @@
 
 import { sanitizeText, sanitizeUrl } from "../trace.js";
 import { declaredReasoningLevels, type ReasoningEffort } from "../types.js";
-import { authHeaders, resolveProbeTarget } from "./probe.js";
+import { authHeaders, resolveModelsUrl, resolveProbeTarget } from "./probe.js";
+import type { OAuthDescriptor } from "./oauth-types.js";
 import {
   MODEL_INPUTS,
   MAX_OUTPUT_TOKENS,
   type ModelInput,
   type ProviderProtocol,
 } from "./store.js";
-import { anthropicBaseUrl } from "./url.js";
 
 export interface DiscoveryTarget {
   apiBase: string;
@@ -57,7 +57,8 @@ export const MAX_MODELS = 200;
 /** Keep in sync with store.ts: ids longer than this cannot be stored. */
 const MAX_MODEL_ID_CHARS = 200;
 const DEFAULT_TIMEOUT_MS = 8_000;
-const MAX_BODY_BYTES = 512 * 1024;
+/** Some catalogues include the full instructions for every model. */
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 /**
  * The model-list URL for a stored base. OpenAI-shaped gateways expose
@@ -69,9 +70,25 @@ const MAX_BODY_BYTES = 512 * 1024;
  * turn that into a user-facing message.
  */
 export function modelsUrl(apiBase: string, protocol: ProviderProtocol): URL {
-  const base = apiBase.replace(/\/+$/, "");
-  const root = protocol === "anthropic" ? anthropicBaseUrl(base) : base;
-  return new URL(`${root}/models`);
+  return resolveModelsUrl({ apiBase, protocol });
+}
+
+/** The official Codex model list; the endpoint requires `client_version` on every request. */
+export const CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models";
+
+/**
+ * The model-list URL a signed-in profile must request. Codex's endpoint is fixed to OpenAI's
+ * backend and requires the running client version, so stored descriptors (including old ones
+ * carrying a stale query, or none at all) are overridden at request time. Other contracts keep
+ * their descriptor URL, or fall back to the apiBase route.
+ */
+export function oauthModelsUrl(oauth: OAuthDescriptor, version: string): string | undefined {
+  if (oauth.contract === "openai-codex") {
+    const url = new URL(CODEX_MODELS_URL);
+    url.searchParams.set("client_version", version);
+    return url.toString();
+  }
+  return oauth.modelsDiscoveryUrl;
 }
 
 /** Drop the configured key before an error text can travel back to the page. */
@@ -114,7 +131,7 @@ async function fetchModelPayload(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let url: URL;
   try {
-    url = target.modelsUrl ? new URL(target.modelsUrl) : modelsUrl(target.apiBase, target.protocol);
+    url = resolveModelsUrl(target);
   } catch {
     throw new Error("Model discovery requires an absolute http(s) URL.");
   }
@@ -252,10 +269,16 @@ function modelList(payload: unknown, url: string): unknown[] {
   return list;
 }
 
-/** A plain string entry carries no capabilities; an object entry is read by its `id` or `.name`. */
+/** A plain string entry carries no capabilities; an object entry is read by its `id`, `slug` or `.name`. */
 function modelEntryOf(item: unknown): { id: string; row?: Record<string, unknown> } {
   const row = asRecord(item);
-  const rawId = typeof row?.id === "string" ? row.id : typeof row?.name === "string" ? row.name : "";
+  const rawId = typeof row?.id === "string"
+    ? row.id
+    : typeof row?.slug === "string"
+      ? row.slug
+      : typeof row?.name === "string"
+        ? row.name
+        : "";
   const id = typeof item === "string" ? item.trim() : rawId.trim().replace(/^models\//, "");
   return row ? { id, row } : { id };
 }
@@ -302,6 +325,13 @@ function declaredInputs(raw: unknown): ModelInput[] | undefined {
   return kinds.length > 0 ? kinds : undefined;
 }
 
+/** Input kinds from either `modalities.input` or the Codex `input_modalities` list. */
+function inputsOf(row: Record<string, unknown>): ModelInput[] | undefined {
+  const fromModalities = asRecord(row.modalities);
+  if (fromModalities && "input" in fromModalities) return declaredInputs(fromModalities);
+  return declaredInputs({ input: row.input_modalities });
+}
+
 function parseDiscoveredModels(
   payload: unknown,
   url: string,
@@ -323,7 +353,7 @@ function parseDiscoveredModels(
       if (contextWindow !== undefined) model.contextWindow = contextWindow;
       const maxOutput = positiveInteger(row.max_output_tokens) ?? positiveInteger(row.outputTokenLimit);
       if (maxOutput !== undefined && maxOutput <= MAX_OUTPUT_TOKENS) model.maxOutput = maxOutput;
-      const inputs = declaredInputs(row.modalities);
+      const inputs = inputsOf(row);
       if (inputs !== undefined) model.inputs = inputs;
     }
     models.push(model);

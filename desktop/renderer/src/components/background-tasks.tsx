@@ -8,6 +8,7 @@
 import { useEffect, useState } from "react";
 import { ChevronRight, LoaderCircle } from "lucide-react";
 import { api, type BackgroundWorkResponse } from "../api";
+import { commandChipCounts } from "../lib/background-work";
 import { useI18n } from "../i18n";
 import { Button } from "@/components/motion/button";
 
@@ -35,11 +36,9 @@ export function BackgroundTasksStatusChip({ sessionId, onOpen }: { sessionId?: s
     };
   }, [sessionId]);
 
-  // Running work and notices still owed to the conversation. Results the person left unread
+  // Running commands and notices still owed to the conversation. Results the person left unread
   // after stopping a task are shown as unread in the panel, not as undelivered notices here.
-  const running = (work?.counts.running ?? 0) + (work?.counts.waiting ?? 0);
-  const undelivered = work?.counts.undelivered
-    ?? (work?.items ?? []).filter((item) => item.notice_owed || item.wait_reason === "notice-owed").length;
+  const { running, undelivered } = commandChipCounts(work);
   if (running === 0 && undelivered === 0) return null;
   return (
     <li>

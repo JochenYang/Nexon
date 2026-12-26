@@ -118,7 +118,7 @@ import { loadConfig, loadHomeConfig } from "./config.js";
 import { isMediaSettingKey, resolveMediaLimits, validateMediaSetting } from "./media.js";
 import { oneLine } from "./text.js";
 import { listModels } from "./providers/models.js";
-import { discoverProviderModels } from "./providers/discovery.js";
+import { discoverProviderModels, oauthModelsUrl } from "./providers/discovery.js";
 import { fetchFavicon } from "./providers/favicon.js";
 import { lookupModel } from "./providers/model-catalog.js";
 import { probeModel } from "./providers/model-probe.js";
@@ -613,11 +613,12 @@ async function oauthProbeTarget(
   const token = await getOAuthAccessToken(home, profile.id, profile.oauth);
   const accountId = oauthAccountId(home, profile.id);
   const overrides = oauthTransportOverrides(profile.oauth, token, profile.apiBase, accountId);
+  const modelsUrl = oauthModelsUrl(profile.oauth, VERSION);
   return {
     apiKey: token,
     apiBase: overrides.apiBase,
     ...(overrides.headers ? { headers: overrides.headers } : {}),
-    ...(profile.oauth.modelsDiscoveryUrl ? { modelsUrl: profile.oauth.modelsDiscoveryUrl } : {}),
+    ...(modelsUrl ? { modelsUrl } : {}),
   };
 }
 
@@ -1889,6 +1890,13 @@ export class WebHub {
           : null,
         proactive_advisor: s.proactive_advisor === true,
         auto_review_approvals: s.auto_review_approvals === true,
+        // The reviewer's own tuning, apart from the working model's effort; unset reads as the
+        // defaults, and an empty level stays the choice it is.
+        review_effort: typeof s.review_effort === "string" ? s.review_effort : "low",
+        review_images: s.review_images === true,
+        review_timeout_s: typeof s.review_timeout_s === "number" && Number.isInteger(s.review_timeout_s)
+          ? s.review_timeout_s
+          : 45,
         // The working-state ledger is off unless the person turns it on.
         working_ledger: s.working_ledger === true,
         token_budget: typeof s.token_budget === "number" && Number.isInteger(s.token_budget) && s.token_budget > 0
@@ -4176,6 +4184,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
+      "review_effort", "review_images", "review_timeout_s",
       "working_ledger",
       "token_budget", "tool_policies", "close_action", "side_questions", "trash_auto_clean", "trash_retention_days",
       "mcp_npm_registry",
@@ -4485,8 +4494,10 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, hub.settings());
       }
       if (key === "review_every_steps") {
-        if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 1000) {
-          return json(res, 400, { error: "review_every_steps must be an integer from 1 to 1000." });
+        // Zero is a choice of its own — the advisor checks only before the final reply — and is
+        // saved as that, not as "nothing set".
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 1000) {
+          return json(res, 400, { error: "review_every_steps must be an integer from 0 to 1000 (0: no periodic checks)." });
         }
         saveSettings({ review_every_steps: value }, hub.store.home);
         return json(res, 200, hub.settings());
@@ -5007,8 +5018,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (result.ok) return json(res, 200, { ok: true });
     const reason = result.code === "ended" ? "This sub-agent has already ended."
       : result.code === "not-stopped" ? "The sub-agent was asked to stop and has not said it has; it may still be running."
-        : "No such sub-agent.";
-    return json(res, result.code === "not-found" ? 404 : 409, { error: reason, code: result.code });
+        : result.code === "retracted" ? "The message that started this sub-agent was taken back; the run is gone with it."
+          : "No such sub-agent.";
+    return json(res, result.code === "not-found" || result.code === "retracted" ? 404 : 409, { error: reason, code: result.code });
   }
 
   // Extra writable directories for one session: absolute folders outside the workdir the file tools
@@ -6882,6 +6894,7 @@ async function providersPost(
           apiKey: target.apiKey,
           bearer: true,
           ...(target.headers ? { headers: target.headers } : {}),
+          ...(profile.oauth?.contract === "openai-codex" ? { modelsUrl: target.modelsUrl } : {}),
         });
         return json(res, 200, { ...reach, checked: "models" });
       } catch (err) {

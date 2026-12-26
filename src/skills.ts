@@ -8,8 +8,10 @@ import { resolveNexonHome } from "./profile.js";
 
 /**
  * Skills are prompt-time instructions discovered on disk. They are deliberately
- * cheap to list: the system prompt only sees name/description/path, and the
- * model reads the file with bash when a skill actually applies.
+ * cheap to list: the system prompt only sees name/description/when-to-use/routes,
+ * and the model loads a skill by name through skill_search when one applies. The
+ * file path is named only when a single skill is rendered, so the model can find
+ * a skill's auxiliary files after loading it.
  *
  * A project's own skills are its configuration, like its hooks: their names and descriptions reach
  * the model's context, so an untrusted folder's skills are not read at all.
@@ -40,6 +42,8 @@ export interface Skill {
   whenToUse?: string;
   /** Explicit search keywords (`keywords` / `searchKeywords`); built-ins carry Chinese terms. */
   searchKeywords?: string[];
+  /** Short trigger phrases (`routes`): each is one line of at most 40 characters in the routing line. */
+  routes?: string[];
   /** `frontmatter.requires_mcp` (or `mcp`): MCP server names this skill relies on. Empty when none. */
   mcpServers?: string[];
   /** Human-readable reason the entry could not be used. The entry is still listed. */
@@ -56,6 +60,26 @@ function listedKeywords(value: unknown): string[] {
     if (keyword && !keywords.includes(keyword)) keywords.push(keyword);
   }
   return keywords.slice(0, 32);
+}
+
+/** Maximum entries in `frontmatter.routes`, each flattened to one line of at most 40 characters. */
+const MAX_SKILL_ROUTES = 8;
+const MAX_ROUTE_CHARS = 40;
+
+/**
+ * Trigger phrases a skill declares for the catalogue routing line: a YAML list or a comma-separated
+ * string. Each phrase is flattened to one line and capped, so a declared route stays a short trigger
+ * rather than a paragraph beside the catalogue.
+ */
+function listedRoutes(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(/[,\uFF0C\u3001\n]/) : [];
+  const routes: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const route = entry.replace(/\s+/g, " ").trim().slice(0, MAX_ROUTE_CHARS).trim();
+    if (route && !routes.includes(route)) routes.push(route);
+  }
+  return routes.slice(0, MAX_SKILL_ROUTES);
 }
 
 /** MCP server names a skill declares it needs: a YAML list or a comma-separated string. */
@@ -172,6 +196,7 @@ function readSkillFile(input: ReadSkillInput): Skill {
   const searchKeywords = listedKeywords(
     frontmatter.data.keywords ?? frontmatter.data.search_keywords ?? frontmatter.data.searchKeywords,
   );
+  const routes = listedRoutes(frontmatter.data.routes);
   return {
     ...base,
     // Keep frontmatter `name` when it is a usable skill token (or when the directory itself is not);
@@ -182,6 +207,7 @@ function readSkillFile(input: ReadSkillInput): Skill {
     tier,
     ...(whenToUse ? { whenToUse } : {}),
     ...(searchKeywords.length > 0 ? { searchKeywords } : {}),
+    ...(routes.length > 0 ? { routes } : {}),
     ...(mcpServers.length > 0 ? { mcpServers } : {}),
     ...(frontmatter.error ? { error: frontmatter.error } : {}),
   };
@@ -351,10 +377,11 @@ const SKILL_PROMPT_HEADER =
   "Skills: when a request matches a skill's when-to-use, even partially, FIRST call skill_search with the skill's exact name (when offered) to load the full instructions, then do the work. Do not answer from the description alone. Descriptions are summaries only; load the full body with skill_search before following it; skill files outside the working folder need bash.";
 
 /**
- * Fixed routing hints for Nexon's built-in skills. Like a plugin's session-start reminder, they
- * sit beside the frozen catalogue so a common request reaches the right built-in skill without
- * waiting for the model to infer it from a name alone. Only built-ins present in this session are
- * named; the line is part of the frozen block, so it does not rewrite the prompt prefix per turn.
+ * Routing hints for the catalogue. Fixed hints for Nexon's built-in skills come first, then the
+ * short triggers any skill declares in `frontmatter.routes`. Like a plugin's session-start
+ * reminder, they sit beside the frozen catalogue so a common request reaches the right skill
+ * without waiting for the model to infer it from a name alone; the line is part of the frozen
+ * block, so it does not rewrite the prompt prefix per turn. Only skills in this session are named.
  */
 const BUILTIN_SKILL_ROUTES: ReadonlyArray<{ name: string; when: string }> = [
   { name: "ui-design", when: "界面/网页/组件设计 UI/web design" },
@@ -365,11 +392,23 @@ const BUILTIN_SKILL_ROUTES: ReadonlyArray<{ name: string; when: string }> = [
   { name: "plugin-creator", when: "创建/修改插件 plugin creation" },
 ];
 
-function builtinSkillRoutingLine(skills: readonly Skill[]): string {
-  const present = new Set(skills.filter((skill) => skill.source === "builtin" && !skill.error).map((skill) => skill.name));
-  const routes = BUILTIN_SKILL_ROUTES.filter((route) => present.has(route.name));
+function skillRoutingLine(skills: readonly Skill[]): string {
+  const builtinPresent = new Set(
+    skills.filter((skill) => skill.source === "builtin" && !skill.error).map((skill) => skill.name),
+  );
+  const routes: string[] = [];
+  for (const route of BUILTIN_SKILL_ROUTES) {
+    if (builtinPresent.has(route.name)) routes.push(`${route.when} → ${route.name}`);
+  }
+  const declaredNames = new Set<string>();
+  for (const skill of skills) {
+    if (skill.error || skill.source === "builtin" || !skill.routes?.length) continue;
+    if (declaredNames.has(skill.name)) continue;
+    declaredNames.add(skill.name);
+    for (const route of skill.routes) routes.push(`${oneLine(route, MAX_ROUTE_CHARS)} → ${skill.name}`);
+  }
   if (routes.length === 0) return "";
-  return `Routes (load with skill_search(name) first): ${routes.map((route) => `${route.when} → ${route.name}`).join("; ")}.`;
+  return `Routes (load with skill_search(name) first): ${routes.join("; ")}.`;
 }
 const SKILL_DEGRADED_NOTE =
   "Some skills are listed by name only over budget; call skill_search with their name for the full text; other files: bash.";
@@ -396,6 +435,7 @@ export interface SkillPromptResult {
 export interface SkillView extends Skill {
   whenToUse: string;
   searchKeywords: string[];
+  routes: string[];
   presentation: SkillPresentation;
 }
 
@@ -405,8 +445,11 @@ export interface SkillListPayload {
 }
 
 /**
- * The system-prompt block: names, descriptions, when-to-use lines and paths only. Full bodies are
- * intentionally excluded so the transcript stays small and the model reads a skill on demand.
+ * The system-prompt block: names, descriptions and when-to-use lines only; a skill's line never
+ * repeats its absolute path, because the catalogue is loaded by name and the path is repeated on
+ * every line otherwise. A single-skill block (an `$name` expansion) starts with the skill's file
+ * path so the model can reach the skill's auxiliary files. Full bodies are intentionally excluded
+ * so the transcript stays small and the model loads a skill on demand.
  *
  * Built-in skills are protected first: they keep their description under budget pressure. Other
  * skills degrade to a name-only line before anything is dropped, preserving their relative order;
@@ -434,13 +477,17 @@ export interface SkillPromptOptions {
 /** A rough characters-per-token estimate, used only to turn a token window into a character cap. */
 const CHARS_PER_TOKEN = 4;
 /**
- * 2% of the window. The listing is what tells the model a skill exists and when it applies; a
+ * 3% of the window. The listing is what tells the model a skill exists and when it applies; a
  * share that degrades a normal library to name-only lines hides skills the model would have used,
- * for a saving of a few thousand tokens on a large window.
+ * for a saving of a few thousand tokens on a large window. The ceiling grows with it so a large
+ * window can keep a real library's descriptions instead of degrading them.
  */
-const DEFAULT_SKILL_RATIO = 0.02;
-/** A caller that does not know the window sees a fixed cap, kept modest because the window is unknown. */
-const DEFAULT_SKILL_MAX_CHARS = 4000;
+const DEFAULT_SKILL_RATIO = 0.03;
+/**
+ * A caller that does not know the window sees a fixed cap. Kept modest because the window is
+ * unknown, but large enough that a typical installed library stays described instead of degraded.
+ */
+const DEFAULT_SKILL_MAX_CHARS = 8000;
 /**
  * The window-based budget never drops below this, so a small window still holds the built-in
  * skills with their descriptions, when-to-use lines, the read-body instruction and the degraded
@@ -449,12 +496,12 @@ const DEFAULT_SKILL_MAX_CHARS = 4000;
  * were added; those additions alone need more room than 2,000 left after the built-ins.
  */
 const SKILL_BUDGET_FLOOR = 3000;
-const SKILL_BUDGET_CEILING = 20000;
+const SKILL_BUDGET_CEILING = 64000;
 
 /**
  * The character cap for one prompt block, from an explicit cap or a share of the window.
- * Window form: `min(20000, max(3000, floor(tokens × 4 chars/token × ratio)))`.
- * At 200k tokens that is 16,000 characters; at 8k it is the floor.
+ * Window form: `min(64000, max(3000, floor(tokens × 4 chars/token × ratio)))`.
+ * At 200k tokens that is 24,000 characters; at 8k it is the floor.
  */
 function skillBudget(opts?: SkillPromptOptions): number {
   if (opts?.maxChars !== undefined) return Math.max(0, opts.maxChars);
@@ -481,9 +528,7 @@ function renderSkill(skill: Skill, order: number): RenderedSkill {
   return {
     order,
     skill,
-    full: when
-      ? `- ${name}: ${description} [when to use: ${when}] (${skill.path})`
-      : `- ${name}: ${description} (${skill.path})`,
+    full: when ? `- ${name}: ${description} [when to use: ${when}]` : `- ${name}: ${description}`,
     nameOnly: `- ${name}`,
   };
 }
@@ -498,6 +543,10 @@ export function skillPromptResult(skills: Skill[], opts?: SkillPromptOptions): S
   }
   const maxChars = skillBudget(opts);
   const items = usable.map((skill, order) => renderSkill(skill, order));
+  // A catalogue block drops the repeated absolute path, but a single-skill block (the `$name`
+  // expansion) opens with the skill's file so the model can read its auxiliary files with bash.
+  const single = usable.length === 1 && usable[0] ? usable[0] : null;
+  const skillFileHeader = single && !single.path.startsWith("builtin://") ? `Skill file: ${single.path}` : "";
   const included = items.slice();
   // Built-ins are protected first: every non-built-in description is given up before any
   // non-built-in line is left out, and no built-in is left out while another can be kept.
@@ -519,8 +568,9 @@ export function skillPromptResult(skills: Skill[], opts?: SkillPromptOptions): S
         ? SKILL_TRUNCATED
         : "";
     return [
+      skillFileHeader,
       SKILL_PROMPT_HEADER,
-      builtinSkillRoutingLine(included.map((item) => item.skill)),
+      skillRoutingLine(included.map((item) => item.skill)),
       ...(degraded ? [SKILL_DEGRADED_NOTE] : []),
       ...lines,
       ...(marker ? [marker] : []),
@@ -596,6 +646,7 @@ export function skillListPayload(skills: Skill[], opts?: SkillPromptOptions): Sk
       ...skill,
       whenToUse: skill.whenToUse ?? "",
       searchKeywords: skill.searchKeywords ?? [],
+      routes: skill.routes ?? [],
       presentation: omitted.has(skill.name) ? "name-only" : presentations.get(skill.name) ?? "name-only",
     })),
     prompt: {

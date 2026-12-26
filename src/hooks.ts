@@ -22,7 +22,7 @@ import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js
  */
 export type HookEvent =
   | "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "TurnEnd"
-  | "SubagentStop" | "PreCompact" | "SessionEnd";
+  | "SubagentStop" | "PreCompact" | "Stop" | "SessionEnd";
 
 /** Where a hook came from; project hooks are gated on folder trust. */
 export type HookScope = "user" | "project";
@@ -64,6 +64,11 @@ export interface HookProtocolResult {
   additionalContext?: string;
   replaceResult?: string;
   systemMessage?: string;
+  /**
+   * Stop only: the turn is sent on once more, with what this hook said in `additionalContext`. A
+   * turn is sent on at most three times in all, and never after the person stopped it.
+   */
+  continue?: boolean;
   /** Non-fatal protocol observations (unknown fields, fields ignored for this event). */
   diagnostics?: string[];
 }
@@ -117,12 +122,22 @@ export interface RunHooksOptions {
 
 const HOOK_EVENTS: readonly HookEvent[] = [
   "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "TurnEnd",
-  "SubagentStop", "PreCompact", "SessionEnd",
+  "SubagentStop", "PreCompact", "Stop", "SessionEnd",
 ];
+/**
+ * Why a session is starting: on first use, or after a compaction replaced its history. A
+ * `SessionStart` hook's `matcher` selects between them; absent means both.
+ */
 const DEFAULT_TIMEOUT_MS = 10_000;
 /** The longest a hook may hold a turn; a larger value in a config is refused, not clamped. */
 const MAX_TIMEOUT_MS = 10 * 60_000;
-const MAX_OUTPUT_CHARS = 4000;
+/**
+ * What a hook may print, taken in whole before its JSON is read. It has to hold one JSON object
+ * carrying a full additionalContext after escaping: every character of it could be one that JSON
+ * writes as two (a quote, a backslash, a line break) or as six (a lone surrogate), and a cut object
+ * is not JSON at all — the whole answer would be lost, not the end of it.
+ */
+const MAX_OUTPUT_CHARS = 100_000;
 /** A hook that writes more than this is killed: it is not a guard, it is a flood. */
 const HARD_OUTPUT_CHARS = 1_000_000;
 /** A config file bigger than this is a mistake or an attack, never a hook list. */
@@ -131,12 +146,16 @@ const MAX_CONFIG_BYTES = 1 * 1024 * 1024;
 /** Bounds on the text fields of the JSON middleware protocol. */
 const MAX_REASON_CHARS = 1_000;
 const MAX_SYSTEM_MESSAGE_CHARS = 1_000;
-const MAX_ADDITIONAL_CONTEXT_CHARS = 2_000;
+/**
+ * A session-start hook that restores a plan, or a Stop hook that names what was left undone, says
+ * more than a line; this is what one hook may add to a request.
+ */
+export const MAX_ADDITIONAL_CONTEXT_CHARS = 16_000;
 const MAX_REPLACE_RESULT_CHARS = 4_000;
 const MAX_UPDATED_INPUT_DEPTH = 6;
 const MAX_UPDATED_INPUT_CHARS = 3_500;
 const PROTOCOL_FIELDS = new Set([
-  "decision", "reason", "updatedInput", "additionalContext", "replaceResult", "systemMessage",
+  "decision", "reason", "updatedInput", "additionalContext", "replaceResult", "systemMessage", "continue",
 ]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 // C0/C1 controls, DEL and bidi formatting characters; line breaks and tabs are kept for display.
@@ -443,8 +462,14 @@ function shellCandidates(command: string): Shell[] {
   return candidates;
 }
 
+/**
+ * How much of a hook's output is kept on its result, for the log and the page. Reading takes the
+ * whole object in so its JSON can be read; keeping all of it on every result is another matter.
+ */
+const MAX_KEPT_OUTPUT_CHARS = 4_000;
+
 function clampOutput(text: string): string {
-  return text.length <= MAX_OUTPUT_CHARS ? text : `${text.slice(0, MAX_OUTPUT_CHARS - 1)}…`;
+  return text.length <= MAX_KEPT_OUTPUT_CHARS ? text : `${text.slice(0, MAX_KEPT_OUTPUT_CHARS - 1)}…`;
 }
 
 function firstLine(text: string): string {
@@ -583,6 +608,20 @@ function runShell(shell: Shell, options: RunShellOptions): Promise<ShellAttempt>
 function matchesTool(matcher: string | undefined, toolName: string | undefined): boolean {
   if (!matcher || matcher === "*") return true;
   return toolName === matcher;
+}
+
+/**
+ * Whether a `SessionStart` hook listens for this start. Its matcher is a regular expression over
+ * the start's source (`startup` on a session's first turn, `compact` after a fold), so one hook can
+ * hear of a compaction and not of every launch. Absent means every start.
+ */
+function matchesSessionStart(spec: HookSpec, source: string): { selected: boolean; invalid?: string } {
+  if (!spec.matcher || spec.matcher === "*") return { selected: true };
+  try {
+    return { selected: new RegExp(spec.matcher).test(source) };
+  } catch (error) {
+    return { selected: false, invalid: `SessionStart matcher must be a regular expression: ${errorMessage(error)}` };
+  }
 }
 
 function payloadTool(payload: Record<string, unknown>): string | undefined {
@@ -726,6 +765,16 @@ function parseHookOutput(raw: string, event: HookEvent): ParsedHookOutput {
     }
     const text = cleanHookText(value.systemMessage, MAX_SYSTEM_MESSAGE_CHARS);
     if (text) fields.systemMessage = text;
+  }
+  if (value.continue !== undefined) {
+    // Only "true" sends the turn on: anything else reads as no, and the reason says what was given.
+    if (event !== "Stop") {
+      if (value.continue !== undefined) diagnostics.push(`continue is ignored for ${event}`);
+    } else if (typeof value.continue !== "boolean") {
+      return { kind: "error", reason: "hook continue must be a boolean" };
+    } else {
+      fields.continue = value.continue;
+    }
   }
   if (diagnostics.length > 0) fields.diagnostics = diagnostics;
   return { kind: "ok", fields, diagnostics };
@@ -919,16 +968,22 @@ export async function runHooks(
   }
 
   const safePayload = isRecord(payload) ? payload : {};
-  const toolName = opts?.matcher ?? payloadTool(safePayload);
   const results: HookResult[] = [];
 
   for (const spec of specs) {
     let selected = false;
     try {
-      selected = spec.event === event
-        && spec.error === undefined
-        && matchesTool(spec.matcher, toolName)
-        && (spec.scope === "user" || opts?.trusted === true);
+      if (spec.event !== event || spec.error !== undefined) selected = false;
+      else if (spec.scope !== "user" && opts?.trusted !== true) selected = false;
+      else if (event === "SessionStart") {
+        // The start's source is what a matcher selects on; a start that says none is a plain start.
+        const match = matchesSessionStart(spec, typeof safePayload.source === "string" ? safePayload.source : "startup");
+        if (match.invalid) throw new Error(match.invalid);
+        selected = match.selected;
+      } else {
+        const toolName = opts?.matcher ?? payloadTool(safePayload);
+        selected = matchesTool(spec.matcher, toolName);
+      }
     } catch (err) {
       const command = commandOf(spec);
       const origin = originOf(spec);

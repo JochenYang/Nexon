@@ -102,7 +102,13 @@ format lives in [plugins.md](plugins.md).
   `SKILLS`, `MESSAGES`, `OTHER`) with `local_estimate` or `provider_usage_anchored` count source.
   Provider usage anchors the total and later context growth is appended until compaction, reset or
   another rewrite invalidates the anchor; exposed as `snapshot` on `/api/sessions/:id/context` and
-  `context_usage` on session state, and shown in the Context panel.
+  `context_usage` on session state, and shown in the Context panel. Each `model_call` is journalled
+  with its local total, and a reopened session's anchor is rebuilt from that pair, so the meter
+  shows what the next request will hold rather than a rescaled whole (a session reopened without it
+  read about three points high, 92.7% for a real 89.96%). A resumed session's system prompt keeps
+  one copy of the skill catalogue and of the project instructions line: the blocks between their
+  markers are replaced in place and a repeated one is dropped, where an earlier version appended a
+  second copy on every reopen.
 - `src/exec-protocol.ts` — the versioned machine execution protocol (`schemaVersion: 1`) for
   non-interactive CLI runs: a stable `ExecResult` envelope and JSONL events, `--output-format`,
   `--output-schema`, `--output-last-message`, and fixed exit codes (see
@@ -162,6 +168,20 @@ The shell keeps its own modules on the startup chain (`main.js` → `app-main.js
 browser bridge/guard, code cache, recovery, notices); `scripts/startup-chain.cjs` lists them and
 `scripts/release-check.cjs` fails the build if any is missing from `app.asar`. The packaging file
 list in `electron-builder.yml` is a per-file whitelist — a new desktop module must be added there.
+
+**Taskbar dot.** On Windows the app's taskbar button carries a small status dot
+(`desktop/taskbar-badge.js`: a 16-point overlay with a 3.5-point radius, drawn at 1x and 2x and
+centred where Windows 11 lays an overlay, towards the bottom right on Windows 10): orange when a
+conversation waits on the person (a pending approval or question), the error colour when one ended
+with an error unseen, green when one replied unseen. The most urgent wins the one dot and the
+overlay's description counts them. The page is the only source: `lib/taskbar-badge.ts` keeps which
+conversations ended while they were not the one on screen (from the overview's busy and
+pending-approval facts and the open conversation's events) and reports the counts over IPC only when
+they change; the shell validates the report and draws. Opening a conversation clears its unseen end,
+a wait clears when it is answered, and the dot does not follow the notification settings. While
+something runs the page keeps refreshing the overview when hidden, so the dot hears of a
+conversation ending out of sight. Scheduled and automation completions are not counted: they have
+their own notices.
 
 **Right-hand panels and Git.** `src/preview-types.ts` is the single preview description: the
 file kinds and extensions, the `PREVIEW_ASSET` allowlist, the `previewDescriptor` sent with a
@@ -413,7 +433,11 @@ token exchange. Tokens are stored in `credentials.json` under the reserved `:oau
 through the same permission, lock and atomic-write path as keys; a profile that signs in sends
 its bearer token (Anthropic accounts use the bearer scheme instead of `x-api-key`). The ChatGPT
 Codex contract uses a JSON device authorization, stores the account id from its id token and
-sends the Codex client headers with a streaming, unstored Responses request. The Gemini API
+sends the Codex client headers with a streaming, unstored Responses request. Model discovery and
+model-list probes use the official Codex endpoint with the running `client_version`, including for
+previously saved profiles. Discovery accepts `slug` and `input_modalities` and caps the decoded
+model list at 4 MiB for all providers. Access tokens are refreshed on demand within two minutes
+of expiry when a refresh token is available. The Gemini API
 adapter speaks Google's native `generateContent` / `streamGenerateContent` shape with
 `functionDeclarations`, `functionResponse`, thinking configuration and thought signatures. The
 Google AI Ultra contract uses Google OAuth with PKCE, a nonce, a DPoP-bound refresh token
@@ -431,12 +455,18 @@ the profile's first letter when none is available.
 ### Review and proactive advisor
 
 The reviewer is a separate model with no tools; it reads a flattened, tag-escaped copy of the
-conversation and answers a short verdict. Its tokens are counted apart from the working session,
+conversation and answers a short verdict. What it reads of the conversation is what judging needs
+and nothing else: the working model's system prompt without the parts that are only for a model
+with tools (the instructions for writing a `code` program and tagged or plain skill lists).
+The reviewer retains project and team rules. Long tool arguments are redacted before retaining
+about 6,000 characters from the two ends. Review and approval calls disable provider-native search.
+The reviewer's tokens are counted apart from the working session,
 and an unreachable reviewer is reported as unavailable, never treated as a clearance. Settings → Models & agents → Review picks the reviewer provider/model and exposes two mutually
 exclusive active modes alongside `off` (default): `on_demand` (the working model may call the
 `review` tool for a structured `Requirements` / `Risks` / `Earlier advice` check starting with
-`NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`, periodic checks
-every `review_every_steps` tool rounds plus one before the final reply). Legacy `review_mode: "auto"`
+`NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`, one check before
+the final reply, and periodic checks every `review_every_steps` tool rounds only when the person set
+an interval — it is `0`, no periodic checks, by default). Legacy `review_mode: "auto"`
 remains accepted by the schema/API for backward compatibility, and is shown as proactive advisor in
 the settings UI. Plan-change safety (`reviewPlanChange`) runs unconditionally whenever a reviewer
 model is configured, independent of `review_mode`.
@@ -456,6 +486,31 @@ fixed cause and wording (`timeout`, `context_overflow`, `model_unavailable`, ded
 and the turn carries on; a stop while the review is pending or before injection leaves no advice,
 suggestion or review row. An advisor switched on without a reviewer model reports the same fixed
 `model_unavailable` wording instead of staying silent.
+
+A periodic advisor check does not hold the turn. It is started at the interval point and the turn waits
+for it at most a short grace (`ADVISOR_GRACE_MS`, 750 ms): a check that answers within it is applied
+right there, one that does not is applied at the next tool boundary or pre-call checkpoint where it has
+come back, and the turn goes on meanwhile. When the final reply arrives a periodic check still in
+flight is aborted before the final check runs, and a turn that ends or is stopped aborts what is in
+flight and injects nothing from it afterwards; there is never more than one check in flight. After a
+failed check (`timeout`, `model_unavailable`, `context_overflow`, `empty`) the next periodic interval in
+that turn doubles, up to eight times; a hit or a clear answer restores it, and a new turn starts at
+one. Every check leaves a `review_check` event in the journal (`kind`, `outcome` of `hit` / `clear` /
+`silent` / `timeout` / `model_unavailable` / `context_overflow` / `empty` / `aborted`, `durationMs`,
+`usage`, `inputChars`, `images`, `model`, and `effortSkipped` when the model's declared levels do not
+include the chosen one), and a failing `review_suggestion` also carries `durationMs`, `usage` and a
+bounded, redacted `detail` with the real cause. The page hears `advisor_check_start` /
+`advisor_check_end` (not journalled) and reads `advisor_check` in the session state: the final check,
+which holds the reply, is a waiting line in the conversation, a periodic check is only named by the
+status line.
+
+The reviewer has its own tuning, apart from the working model's effort: `review_effort` (its ladder is
+`""` for the model's own default, `off`, `low`, `medium`, `high`, `xhigh`, `max`; unset or invalid reads
+as `low`), `review_images` (off unless turned on; then up to four recent screenshots when the reviewer's
+model reads images) and `review_timeout_s` (10–300 seconds, default 45). Final, periodic and
+on-demand checks use this deadline. Expiry cancels the individual request and discards any late
+answer, even when a provider ignores cancellation. Approval auto-review keeps its own 20-second limit. The settings card shows the three rows only when the service's
+answer names the keys, so a control that could only fail to save is never offered.
 
 ### Permission modes
 
@@ -594,16 +649,20 @@ against accidents, not a security boundary; run untrusted work in a container.
 
 - **Skills** are read from `~/.nexon/skills`, then `~/.agents/skills`, then `<project>/.nexon/skills`
   and `<project>/.agents/skills`; the first one wins when names collide. The system prompt lists
-  each skill's name, description, path and — for a skill that declares one — its when-to-use line;
-  descriptions are when-to-use summaries (Chinese + English trigger wording for the built-ins), and
-  the model first calls `skill_search` with the exact name to load the full body before following
-  it; skill folders sit outside the working folder, so a skill's other files are read with bash
-  (the read tool refuses paths outside the working folder). A fixed route line beside the catalogue points common cases to the present
-  built-in skills (`ui-design`, `svg-diagram`, `gui-drawing`, `verify-work`, `simplify`,
-  `plugin-creator`) so a matching Chinese or English request does not depend on inferring a skill
-  from its name alone.
-  The block's budget is 2% of the model's context window in characters, floored at 3,000 and
-  capped at 20,000 (4,000 when the window is unknown). Under that budget the list first degrades non-built-in skills to name-only (never
+  each skill's name, description and — for a skill that declares one — its when-to-use line; a
+  catalogue line carries no file path, because a skill is loaded by name. The path is named where the
+  model needs it: at the top of a block that renders a single skill (an `$name` expansion) and in
+  every `skill_search` answer, so a skill's other files are read with bash (the read tool refuses
+  paths outside the working folder). Descriptions are when-to-use summaries (Chinese + English
+  trigger wording for the built-ins), and the model first calls `skill_search` with the exact name to
+  load the full body before following it. A route line beside the catalogue points common cases to
+  skills: fixed routes for the present built-in skills (`ui-design`, `svg-diagram`, `gui-drawing`,
+  `verify-work`, `simplify`, `plugin-creator`), then the short triggers other skills declare in their
+  frontmatter `routes` (a YAML list or a comma-separated string, at most 8, each one line of at most
+  40 characters), so a matching Chinese or English request does not depend on inferring a skill from
+  its name alone.
+  The block's budget is 3% of the model's context window in characters, floored at 3,000 and
+  capped at 64,000 (8,000 when the window is unknown). Under that budget the list first degrades non-built-in skills to name-only (never
   reordering or dropping them), keeping built-in skills' descriptions; only if even name-only lines
   do not fit are trailing non-built-in skills left out and named in the truncation marker. The
   block is deterministic within a window, and skills added mid-session are appended through the
@@ -623,17 +682,30 @@ against accidents, not a security boundary; run untrusted work in a container.
   `loaded_tools` persists on the session record
   (and `<session>/loaded-tools.json`) and is inherited by forks; compaction keeps the loaded set
   and resets the tool window. A tool that is not loaded is refused with the loader name.
-- **Hooks** (`~/.nexon/hooks.json`, `<project>/.nexon/hooks.json`) run on `SessionStart` (once,
-  before the session's first turn), `PreToolUse`, `PostToolUse` and `TurnEnd` (after every turn);
-  the payload arrives as JSON on stdin. A `PreToolUse` hook that exits non-zero, times out, fails
-  to start or floods its output blocks the command. A hook may print one JSON object on stdout:
-  `decision` (`allow`/`deny`/`ask`/`block` on `PreToolUse`), `reason`, `updatedInput` (bounded
-  shallow merge; bash options validated, MCP arguments re-validated), `additionalContext` (bounded,
-  appended to the next request's trailing context only), `replaceResult` (`PostToolUse`, bounded)
-  and `systemMessage` (terminal controls stripped, bounded). A `systemMessage` goes only to the
+- **Hooks** (`~/.nexon/hooks.json`, `<project>/.nexon/hooks.json`) run on `SessionStart` (before
+  the session's first turn, and again after every compaction), `UserPromptSubmit`, `PreToolUse`,
+  `PostToolUse`, `TurnEnd` (after every turn), `PreCompact`, `SubagentStop`, `Stop` (when a turn is
+  about to end with a reply) and `SessionEnd`; the payload arrives as JSON on stdin. A `PreToolUse`
+  hook that exits non-zero, times out, fails to start or floods its output blocks the command. A
+  hook may print one JSON object on stdout: `decision` (`allow`/`deny`/`ask`/`block` on
+  `PreToolUse`), `reason`, `updatedInput` (bounded shallow merge; bash options validated, MCP
+  arguments re-validated), `additionalContext` (up to 16,000 characters from one hook, 32,000 from
+  all of a request's hooks together, appended to the next request's trailing context only),
+  `replaceResult` (`PostToolUse`, bounded), `continue` (`Stop` only) and `systemMessage` (terminal
+  controls stripped, bounded). A `systemMessage` goes only to the
   display channel as a `hook_message` event in the journal and is excluded from model context,
   compaction and exports; malformed JSON from a `PreToolUse` guard fails closed and unknown or
   out-of-scope fields are diagnosed and ignored. Project hooks only run in a trusted folder.
+  A `SessionStart` hook's `matcher` is a regular expression over why the session is starting
+  (`startup`, on the session's first turn; `compact`, after a fold; absent means every start), so
+  one hook can restore a plan after each fold without running on every launch; its payload carries
+  the same word as `source`. The restart after a fold is not waited for inside the turn: what the
+  hook says is queued when it comes back and rides the first request made after that — on a fold
+  between two model calls, that may be the person's next message. A `Stop` hook that answers
+  `{"continue": true, "additionalContext": "…"}` sends the turn on once more with that said to the
+  model, so a hook can send it back to work it left undone; it asks at most three times in a turn
+  (after the third it is not asked again), nothing is asked without something new said, and a turn
+  the person stopped is final whatever a hook then says.
 - **Commands** (`~/.nexon/commands/<name>.md`, `<project>/.nexon/commands/<name>.md`) join Nexon's
   own in the composer's `/` panel; `$ARGUMENTS` and `$1..$9` expand into the prompt, with
   shell-like quoted arguments, `${N:-default}`, `${@:-default}`, `${@:N}` and `${@:N:L}`
@@ -755,8 +827,18 @@ surface so a card cannot disagree with the ceiling.
 
 A call returns at once with an `agentId`; the report arrives when the run is over, as a tool
 result in a turn of its own — model output, framed, never a message of the person's. Pass
-`run_in_background: false` when the next step needs the answer inside the same turn.
-`send_message` says something more to an agent that finished, keeping its context.
+`run_in_background: false` when the next step needs the answer inside the same turn. The frame
+opens with the run's status and, when it did not succeed, why (`failed`, `max_turns`, `stalled`,
+`empty_replies`, `stopped`, `interrupted`), so a run that ran out of turns is not read as a
+finished report. `send_message` says something more to an agent that finished, keeping its
+context; that run's card reopens where it was, and its duration and call count are this run's
+alone.
+
+The turn a report opens in — and the one a finished background command or the goal's own
+continuation opens — tells the page it has started with an event of its own: `subagent_notice` for
+a sub-agent's report, `task_notice` for a command's result, `goal_notice` for the continuation,
+each carrying the session state with `busy` true, so the page offers to stop it from its first
+moment and says what it is (only a sub-agent's report is announced as one).
 
 The same runs can also be started from the command line — `nexon --task-file SUBTASK.md --session
 SUBDIR --workdir "$PWD" --quiet` — and by hand from the shell, which is how a script delegates.
@@ -868,7 +950,12 @@ the two cases happened.
 **Context compaction.** On a context-overflow API error, the harness compacts the transcript
 and retries the model call (up to `compactionMaxAttempts`, default 2). Automatic compaction also
 runs when a successful call reaches the configured share of the window: `auto_compact_threshold`
-defaults to 90% and settings offer 80% / 85% / 90% / 95% as alternatives. Compaction keeps the
+defaults to 90% and settings offer 80% / 85% / 90% / 95% as alternatives; only a whole number of
+percent is a threshold, and anything else reads as the default. The check is also made before a
+call once the session already holds a history long enough to fold (a first message on its own is
+never folded before its first call). The isolated summary request, made when the summary cannot
+share the main request's prefix, ends when the person stops the turn instead of running to its
+timeout. Compaction keeps the
 system message and the last `compactionKeepRecent` (default 12) items intact, serializes older
 messages into one summary user message, and never splits an assistant tool-call from its tool
 result. A `summarizer` hook may write a model summary (the controller supplies one); the
@@ -1208,6 +1295,11 @@ printed therefore never becomes the person's own statement.
   stays on disk and searchable) and activating a fresh one, `src/assistant-backup.ts` snapshots
   `spaces/`, `tasks.json`, `tasks-events.jsonl` and `memory/global/` under
   `<NEXON_HOME>/assistant-backups/<id>/` (retaining up to 20 backups, skipping symlinks).
+  The assistant's conversation is named by the page in the page's language wherever it is said —
+  the sidebar entry, the title bar, a completion notice — whatever its record was written with,
+  so a notice never calls it by an older or another language's name. It is not offered side
+  questions: the service refuses them for the assistant's conversation, and the composer never
+  shows the entry there.
   `GET /api/assistant/backups`, `POST /api/assistant/backups` and
   `POST /api/assistant/backups/restore` expose listing, manual backup and reversible restore
   (which snapshots current state as `pre-restore` first and refuses while the assistant or tasks

@@ -40,6 +40,10 @@ export const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = {
 };
 /** The levels that exist on some models only; choosing one says so under the list. */
 const NOT_EVERYWHERE = new Set<string>(["xhigh", "max"]);
+/** The reviewer's levels: the same ladder without `minimal`, and an empty value for the model's own default. */
+const REVIEW_EFFORTS = ["", "off", "low", "medium", "high", "xhigh", "max"] as const;
+/** The reviewer's wait limit in seconds when none is saved, and the choices offered around it. */
+const REVIEW_TIMEOUT_DEFAULT = 45;
 
 type ModelsTab = "default" | "providers" | "review";
 
@@ -552,10 +556,28 @@ function ReviewCard({ settings, change, session }: {
     ? [...offered, { id: providerId, name: providerId }]
     : offered;
   const savedSteps = settings.review_every_steps;
-  const steps = typeof savedSteps === "number" && Number.isInteger(savedSteps) && savedSteps >= 1 && savedSteps <= 1000
-    ? savedSteps
-    : 10;
-  const stepOptions = [...new Set([5, 10, 15, 20, 30, steps])].sort((a, b) => a - b);
+  // Zero is the choice "no periodic checks", and what nothing saved reads as: the advisor checks
+  // once, before the final reply.
+  const steps = savedSteps === 0 ? 0
+    : typeof savedSteps === "number" && Number.isInteger(savedSteps) && savedSteps >= 1 && savedSteps <= 1000
+      ? savedSteps
+      : 0;
+  const stepOptions = [...new Set([0, 5, 10, 15, 20, 30, steps])].sort((a, b) => a - b);
+  // The reviewer's effort: nothing saved is the default level, a saved empty value the model's own
+  // default, and anything else is the level itself.
+  const savedEffort = settings.review_effort;
+  const effort = typeof savedEffort === "string" && (REVIEW_EFFORTS as readonly string[]).includes(savedEffort)
+    ? savedEffort
+    : "low";
+  const savedTimeout = settings.review_timeout_s;
+  const timeout = typeof savedTimeout === "number" && Number.isInteger(savedTimeout) && savedTimeout >= 10 && savedTimeout <= 300
+    ? savedTimeout
+    : REVIEW_TIMEOUT_DEFAULT;
+  const timeoutOptions = [...new Set([15, 30, 45, 60, 90, 120, timeout])].sort((a, b) => a - b);
+  // The reviewer's own tuning is the service's to keep, apart from the working model's effort. The
+  // rows show only when the service names these settings in what it sends: one that does not know
+  // them refuses to save them, and a control that can only fail is worse than none.
+  const tunable = ["review_effort", "review_images", "review_timeout_s"].every((key) => key in settings);
   const activeSessionProvider = session?.provider_id || fallbackProvider;
   const activeSessionModel = session?.model || String(settings.model ?? "");
   const normalizeBase = (url: string): string => url.trim().replace(/\/+$/, "").toLowerCase();
@@ -656,15 +678,50 @@ function ReviewCard({ settings, change, session }: {
             </Row>
             {strategy === "advisor" ? (
               <Row label={t("reviewEvery")} hint={t("reviewEveryHint")}>
-                <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", value === "10" ? null : Number(value))}>
+                <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", Number(value))}>
                   <SelectTrigger compact className="w-44" aria-label={t("reviewEvery")} data-testid="review-every"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {stepOptions.map((count) => (
-                      <SelectItem key={count} value={String(count)}>{count}</SelectItem>
+                      <SelectItem key={count} value={String(count)}>
+                        {count === 0 ? t("reviewEveryOff") : count}
+                      </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
               </Row>
+            ) : null}
+            {tunable ? (
+              <>
+                <Row label={t("reviewEffort")} hint={t("reviewEffortHint")}>
+                  <Select value={effort} onValueChange={(value) => void change("review_effort", value === "low" ? null : value)}>
+                    <SelectTrigger compact className="w-44" aria-label={t("reviewEffort")} data-testid="review-effort"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {REVIEW_EFFORTS.map((level) => (
+                        <SelectItem key={level || "default"} value={level}>
+                          {level === "" ? t("reviewEffortDefault") : t(EFFORT_LABELS[level])}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Row>
+                <Row label={t("reviewImages")} hint={t("reviewImagesHint")}>
+                  <Switch
+                    checked={settings.review_images === true}
+                    ariaLabel={t("reviewImages")}
+                    onCheckedChange={(next) => void change("review_images", next)}
+                  />
+                </Row>
+                <Row label={t("reviewTimeout")} hint={t("reviewTimeoutHint")}>
+                  <Select value={String(timeout)} onValueChange={(value) => void change("review_timeout_s", Number(value) === REVIEW_TIMEOUT_DEFAULT ? null : Number(value))}>
+                    <SelectTrigger compact className="w-44" aria-label={t("reviewTimeout")} data-testid="review-timeout"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {timeoutOptions.map((seconds) => (
+                        <SelectItem key={seconds} value={String(seconds)}>{t("reviewTimeoutSeconds", { count: seconds })}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Row>
+              </>
             ) : null}
             <Row label={t("reviewAutoApprove")} hint={t("reviewAutoApproveHint")}>
               <Switch

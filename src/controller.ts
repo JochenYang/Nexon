@@ -11,7 +11,7 @@ import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadS
 import { storedRuleVerdict } from "./permission-rules.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { stopReasonFor } from "./stop-reason.js";
-import { advisorFailureText, isAdvisorFailure, isAdvisorHit, isReviewEnabled } from "./review.js";
+import { advisorFailureText, isAdvisorFailure, isAdvisorHit, isAdvisorOutcome, isReviewEnabled } from "./review.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
 import { BackgroundTaskManager, formatTaskNotice, noticeOwed, type BackgroundTaskRecord } from "./tasks.js";
@@ -180,6 +180,13 @@ const DETACHED_WATCH_MS = 10 * 60_000;
  * for one that is not there to answer.
  */
 const STOP_WAIT_MS = 5_000;
+/**
+ * A run that was asked to stop when its message was taken back, and did not answer in time, writes
+ * its registration once more when it ends. Its folder is cleared again this often, for this long;
+ * past that the completion callback is what removes what it wrote.
+ */
+const RETRACTED_SWEEP_EVERY_MS = 2_000;
+const RETRACTED_SWEEP_MS = 60_000;
 
 /** Background-task notices: at most this many deliveries per session in one window. */
 const TASK_DELIVERY_WINDOW_MS = 60_000;
@@ -280,12 +287,14 @@ const HISTORY_TYPES = new Set([
   "loop_detected", "tool_window_changed", "skill_catalog_changed", "media_degraded",
   // A proactive advisor's spoken hit or quiet failure belongs beside the messages it checked.
   "review_suggestion",
+  // One diagnostic line per advisor check; kept for the record and never drawn by the page.
+  "review_check",
   // A hook's display-only systemMessage is kept for the page and reloads, never for the model.
   "hook_message",
   // A sub-agent's card and its result belong to the conversation: a reopened page draws both.
   "subagent_start", "subagent_end",
   // The line that says a background run finished and its report is arriving.
-  "subagent_notice",
+  "subagent_notice", "task_notice", "goal_notice",
   // Why an active goal is not continuing itself: the chain's length, or a mode that cannot run.
   "goal_continuation_limit", "goal_continuation_held",
   // Background work the person stopped stays unread until they acknowledge it.
@@ -834,6 +843,8 @@ export class SessionController {
   private pendingAgentReports: string[] = [];
   /** Set once the conversation is closed or deleted: no report may start a turn for it after that. */
   private closed = false;
+  /** The proactive advisor check in progress, for the page's status line; null when none runs. */
+  private advisorCheck: { kind: "periodic" | "final" } | null = null;
   private pending: Record<string, unknown> = {};
   /** Skills a mid-session trust brought in, waiting for the turn that owns the transcript to end. */
   private pendingSkillBlock = "";
@@ -904,6 +915,16 @@ export class SessionController {
   private readonly subagents = new Map<string, TrackedSubagent>();
   /** Registrations that were already on disk when this session opened: an earlier service's runs. */
   private readonly knownSubagents = new Set<string>();
+  /**
+   * Runs started by a message the person took back. They are gone with that message: one still
+   * running was asked to stop, and whatever it writes or reports from then on is dropped here —
+   * its registration is not read again, its card is not put back, its report is not delivered.
+   */
+  private readonly retractedSubagentIds = new Set<string>();
+  /** A timer that removes again what a retracted run wrote after it was removed the first time. */
+  private retractedCleanupTimer: NodeJS.Timeout | null = null;
+  /** The retracted runs whose folder is still being cleared again. */
+  private readonly retractedCleanupPending = new Set<string>();
   /**
    * Journal entries held back while a bash call runs. A bash call writes its `tool` line only when
    * it ends, so writing a start seen during it immediately would put the card above the command
@@ -1115,7 +1136,13 @@ export class SessionController {
       // it on its next call, the way a steered message is read.
       onBackgroundAgentDone: (text: string, meta?: { agentId: string; status: SubagentStatus }) => {
         this.refreshSubagents();
-        if (meta && (meta.status === "stopped" || this.subagents.get(meta.agentId)?.stopping)) return;
+        if (!meta) return;
+        // A run whose message was taken back has no conversation to report to.
+        if (this.retractedSubagentIds.has(meta.agentId)) {
+          this.removeSubagentFiles(meta.agentId);
+          return;
+        }
+        if (meta.status === "stopped" || this.subagents.get(meta.agentId)?.stopping) return;
         this.deliverSubagentReport(text);
       },
       tasks: this.backgroundTasks,
@@ -1196,6 +1223,23 @@ export class SessionController {
             { cwd: this.cwd, home, trusted: this.trusted(), onLog: this.hookLog });
           this.recordHookOutcome("SubagentStop", results);
         },
+        stop: async (info) => {
+          const results = await runHooks("Stop", { session: this.id, status: info.status },
+            { cwd: this.cwd, home, trusted: this.trusted(), onLog: this.hookLog });
+          // What the hooks printed for display is shown and journalled; what they said is not
+          // queued here. The turn's own code queues it, once, on the request it sends the turn on
+          // with: queued here as well it would ride twice, and when the turn is not sent on it
+          // would wait for the person's next message, which it is not about.
+          this.emitHookMessages("Stop", results);
+          const asking = results.some((row) => row.ok && row.continue === true);
+          const said = this.hookContextOf(results);
+          // One hook that asks to continue sends the turn on with everything the hooks said. A hook
+          // that asks and says nothing does not, on its own: the model would be asked again with
+          // nothing new. What was said without an ask is kept for the turn to decide about.
+          return asking && said
+            ? { continue: true, additionalContext: said }
+            : said ? { additionalContext: said } : {};
+        },
       },
       summarizer: (older, previous) => this.writeSummary(older, previous),
       imageInput: () => this.modelTakesImages(),
@@ -1232,7 +1276,7 @@ export class SessionController {
       inputTokens: number;
       cachedTokens: number;
       outputTokens: number;
-      last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null;
+      last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number; localTotal?: number } | null;
     };
     subagents: { starts: Set<string>; ends: Set<string> };
     unreadWork: Set<string>;
@@ -1249,7 +1293,7 @@ export class SessionController {
     let inputTokens = 0;
     let cachedTokens = 0;
     let outputTokens = 0;
-    let last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null = null;
+    let last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number; localTotal?: number } | null = null;
     // Read the boundary from store directly: `this.sideHistoryStart` is assigned after this scan runs.
     const preRecord = this.store.get(this.id);
     const startLineNo = preRecord?.kind === "side" && Number.isInteger(preRecord.fork_boundary?.journal_lines)
@@ -1264,6 +1308,7 @@ export class SessionController {
           seq?: number;
           usage?: { promptTokens?: number; completionTokens?: number; cachedPromptTokens?: number };
           estimateTokens?: number;
+          localTotal?: number;
           ids?: unknown;
         };
         try {
@@ -1299,7 +1344,11 @@ export class SessionController {
             inputTokens += promptTokens;
             cachedTokens += cached;
             outputTokens += completion;
-            last = { promptTokens, cachedPromptTokens: cached, estimateTokens: Number(event.estimateTokens ?? 0) };
+            const localTotal = Number(event.localTotal ?? 0);
+            last = {
+              promptTokens, cachedPromptTokens: cached, estimateTokens: Number(event.estimateTokens ?? 0),
+              ...(Number.isFinite(localTotal) && localTotal > 0 ? { localTotal } : {}),
+            };
           }
         }
       });
@@ -1330,12 +1379,12 @@ export class SessionController {
     inputTokens: number;
     cachedTokens: number;
     outputTokens: number;
-    last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null;
+    last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number; localTotal?: number } | null;
   } {
     let inputTokens = 0;
     let cachedTokens = 0;
     let outputTokens = 0;
-    let last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null = null;
+    let last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number; localTotal?: number } | null = null;
     try {
       forEachFileLine(this.journal, (raw) => {
         const line = raw.trim();
@@ -1343,6 +1392,7 @@ export class SessionController {
           type?: string;
           usage?: { promptTokens?: number; completionTokens?: number; cachedPromptTokens?: number };
           estimateTokens?: number;
+          localTotal?: number;
         };
         try {
           entry = JSON.parse(line) as typeof entry;
@@ -1359,7 +1409,11 @@ export class SessionController {
         inputTokens += promptTokens;
         cachedTokens += cached;
         outputTokens += completion;
-        last = { promptTokens, cachedPromptTokens: cached, estimateTokens: Number(entry.estimateTokens ?? 0) };
+        const localTotal = Number(entry.localTotal ?? 0);
+        last = {
+          promptTokens, cachedPromptTokens: cached, estimateTokens: Number(entry.estimateTokens ?? 0),
+          ...(Number.isFinite(localTotal) && localTotal > 0 ? { localTotal } : {}),
+        };
       });
     } catch {
       // No journal, or one that cannot be read: the session simply has no usage to adopt.
@@ -1374,7 +1428,9 @@ export class SessionController {
   private adoptJournalUsage(preloaded?: ReturnType<SessionController["journalUsage"]>): void {
     const usage = preloaded ?? this.journalUsage();
     if (usage.last) {
-      this.agent.adoptMeasurement(usage.last.promptTokens, usage.last.estimateTokens, usage.last.cachedPromptTokens);
+      this.agent.adoptMeasurement(
+        usage.last.promptTokens, usage.last.estimateTokens, usage.last.cachedPromptTokens, usage.last.localTotal ?? 0,
+      );
     }
     this.agent.meta.inputTokens = usage.inputTokens;
     this.agent.meta.cachedTokens = usage.cachedTokens;
@@ -2153,6 +2209,11 @@ export class SessionController {
           session_input_tokens: this.agent.meta.inputTokens,
           session_cached_tokens: this.agent.meta.cachedTokens,
           estimateTokens: typeof d.estimateTokens === "number" && Number.isFinite(d.estimateTokens) ? d.estimateTokens : 0,
+          // The local six-component total of the same request: a reopened session anchors on the
+          // real figure and keeps later growth a local delta instead of rescaling the snapshot.
+          ...(typeof d.localTotal === "number" && Number.isFinite(d.localTotal) && d.localTotal > 0
+            ? { localTotal: d.localTotal }
+            : {}),
           context_tokens: this.agent.contextTokens(),
           context_window: this.agent.cfg.contextWindow,
           goal: readGoal(this.agent.sessionDir),
@@ -2518,7 +2579,10 @@ export class SessionController {
           ...(d.summaryUsage && typeof d.summaryUsage === "object" ? { summaryUsage: d.summaryUsage } : {}),
           at: Date.now() / 1000,
         };
-        this.resetSkillCatalogWindowAfterCompaction();
+        // The history was replaced: the skill catalogue opens a new window, and a SessionStart hook
+        // that listens for compactions runs again, so what it restores (a plan, what is still open)
+        // is said to the model on the first request after the fold.
+        this.afterCompaction();
         if (d.automatic === true) {
           event.automatic = true;
           if (typeof d.usage === "number") event.usage = d.usage;
@@ -2562,6 +2626,63 @@ export class SessionController {
         // Update the page's goal bar immediately while a turn is still running.
         this.emit({ type: "goal", goal: readGoal(this.agent.sessionDir) });
         break;
+      case "advisor_check_start": {
+        // The advisor is reading the conversation beside the turn; the page draws a status line
+        // while it runs. Not kept in the history: a reload shows no pending line that never ends.
+        const kind = d.kind === "final" ? "final" : "periodic";
+        this.advisorCheck = { kind };
+        this.emit({
+          type: "advisor_check_start", kind,
+          at: typeof d.at === "number" && Number.isFinite(d.at) ? d.at : Date.now() / 1000,
+        });
+        break;
+      }
+      case "advisor_check_end": {
+        const kind = d.kind === "final" ? "final" : "periodic";
+        this.advisorCheck = null;
+        this.emit({
+          type: "advisor_check_end", kind,
+          ...(isAdvisorOutcome(d.outcome) ? { outcome: d.outcome } : {}),
+          at: typeof d.at === "number" && Number.isFinite(d.at) ? d.at : Date.now() / 1000,
+        });
+        break;
+      }
+      case "review_check": {
+        // One diagnostic record per advisor check: what it looked at, how long it took, what it
+        // cost and how it ended. Kept in the journal; the page does not draw it.
+        if (!isAdvisorOutcome(d.outcome)) break;
+        const kind = d.kind === "final" ? "final" : "periodic";
+        const durationMs = typeof d.durationMs === "number" && Number.isFinite(d.durationMs) && d.durationMs >= 0
+          ? Math.round(d.durationMs)
+          : 0;
+        const rawUsage = d.usage && typeof d.usage === "object" && !Array.isArray(d.usage)
+          ? d.usage as Record<string, unknown>
+          : null;
+        let usage: { promptTokens: number; completionTokens: number; cachedPromptTokens?: number } | undefined;
+        if (rawUsage) {
+          const promptTokens = Number(rawUsage.promptTokens ?? 0);
+          const completionTokens = Number(rawUsage.completionTokens ?? 0);
+          const cachedPromptTokens = Number(rawUsage.cachedPromptTokens ?? 0);
+          usage = {
+            promptTokens: Number.isFinite(promptTokens) && promptTokens >= 0 ? Math.round(promptTokens) : 0,
+            completionTokens: Number.isFinite(completionTokens) && completionTokens >= 0 ? Math.round(completionTokens) : 0,
+            ...(Number.isFinite(cachedPromptTokens) && cachedPromptTokens > 0 ? { cachedPromptTokens: Math.round(cachedPromptTokens) } : {}),
+          };
+        }
+        const count = (value: unknown): number => {
+          const n = Number(value);
+          return Number.isFinite(n) && n >= 0 ? Math.min(1_000_000_000, Math.round(n)) : 0;
+        };
+        this.emit({
+          type: "review_check", kind, outcome: d.outcome, durationMs,
+          ...(usage ? { usage } : {}),
+          inputChars: count(d.inputChars), images: count(d.images),
+          model: sanitizeText(String(d.model ?? ""), 200),
+          ...(d.effortSkipped === true ? { effortSkipped: true } : {}),
+          at: typeof d.at === "number" && Number.isFinite(d.at) ? d.at : Date.now() / 1000,
+        });
+        break;
+      }
       case "review_suggestion": {
         // A proactive advisor either names one of the six fixed hits with its advice, or stays
         // quiet and says only why (the page words each fixed failure cause in its own language).
@@ -2571,12 +2692,35 @@ export class SessionController {
         if (!hit && !failure) break;
         const adviceSource = hit && typeof d.advice === "string" ? d.advice : hit && typeof d.text === "string" ? d.text : "";
         const advice = hit ? redactSecrets(adviceSource).slice(0, 4_000) : "";
+        const durationMs = typeof d.durationMs === "number" && Number.isFinite(d.durationMs) && d.durationMs >= 0
+          ? Math.round(d.durationMs)
+          : undefined;
+        const rawUsage = d.usage && typeof d.usage === "object" && !Array.isArray(d.usage)
+          ? d.usage as Record<string, unknown>
+          : null;
+        let usage: { promptTokens: number; completionTokens: number; cachedPromptTokens?: number } | undefined;
+        if (rawUsage) {
+          const promptTokens = Number(rawUsage.promptTokens ?? 0);
+          const completionTokens = Number(rawUsage.completionTokens ?? 0);
+          const cachedPromptTokens = Number(rawUsage.cachedPromptTokens ?? 0);
+          usage = {
+            promptTokens: Number.isFinite(promptTokens) && promptTokens >= 0 ? Math.round(promptTokens) : 0,
+            completionTokens: Number.isFinite(completionTokens) && completionTokens >= 0 ? Math.round(completionTokens) : 0,
+            ...(Number.isFinite(cachedPromptTokens) && cachedPromptTokens > 0 ? { cachedPromptTokens: Math.round(cachedPromptTokens) } : {}),
+          };
+        }
+        const detail = typeof d.detail === "string" && d.detail.trim()
+          ? sanitizeText(d.detail, 500)
+          : undefined;
         this.emit({
           type: "review_suggestion",
           kind,
           ...(hit ? { hit } : {}),
           ...(hit && advice ? { advice, text: advice } : {}),
           ...(failure ? { failure, text: advisorFailureText(failure) } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(usage ? { usage } : {}),
+          ...(detail ? { detail } : {}),
           at: Date.now() / 1000,
         });
         break;
@@ -2617,6 +2761,8 @@ export class SessionController {
       title: info?.title ?? "",
       cwd: this.cwd,
       busy: this.busy,
+      /** The proactive advisor check in progress, for the status line; null when none runs. */
+      advisor_check: this.advisorCheck ? { kind: this.advisorCheck.kind } : null,
       project: info?.project ?? null,
       stopping: this.stopping,
       retry: null,
@@ -3887,6 +4033,29 @@ export class SessionController {
     this.applySkillPromptSuffix();
   }
 
+  /**
+   * What follows a fold that replaced the history, from whichever way it came: a new skill catalog
+   * window, and SessionStart again with the source `compact`. Only a hook whose matcher hears of
+   * compactions runs; its additionalContext is queued for the next model request and rides that one
+   * request, and what it prints for display is shown and journalled like any hook message. A hook
+   * failure is recorded, never raised into the turn.
+   */
+  private afterCompaction(): void {
+    this.resetSkillCatalogWindowAfterCompaction();
+    // Not waited for: this also runs inside a turn's own event flow, between two model calls, and
+    // a slow hook must not hold the model. What it says is queued when it comes back, for the
+    // first request made after that.
+    if (!this.started) return;
+    void runHooks("SessionStart", { session: this.id, cwd: this.cwd, source: "compact" },
+      { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog })
+      .then((results) => {
+        if (this.closed) return;
+        this.recordHookOutcome("SessionStart", results);
+        this.emitRuntimeEvent("SessionStart", { session: this.id, cwd: this.cwd, source: "compact" });
+      })
+      .catch(() => undefined);
+  }
+
   /** Public view of the frozen skill catalog window for state and tests. */
   skillCatalogWindowInfo(): Record<string, unknown> | null {
     return this.skillWindow?.summary() ?? null;
@@ -4591,6 +4760,21 @@ export class SessionController {
     const found = this.locateRetract(n);
     if (!found.ok) return refuse(found.code, found.error);
     const { lines, at, cut, items } = found;
+    // Runs whose start exists only in the part being taken back: their cards must not be restored
+    // by reconciliation, and their registrations go with the messages that started them.
+    const keptStarts = new Set<string>();
+    const removedStarts = new Set<string>();
+    lines.forEach((line, index) => {
+      if (!line.trim()) return;
+      try {
+        const ev = JSON.parse(line) as { type?: string; id?: string };
+        if (ev.type !== "subagent_start" || typeof ev.id !== "string" || !SUBAGENT_ID.test(ev.id)) return;
+        (index < at ? keptStarts : removedStarts).add(ev.id);
+      } catch {
+        // A half-written line names no run.
+      }
+    });
+    const retractedSubagents = new Set([...removedStarts].filter((id) => !keptStarts.has(id)));
 
     // `files: false` takes the conversation back and leaves the folder exactly as it is. Nothing
     // below may look at, name or write a file in that case.
@@ -4756,9 +4940,34 @@ export class SessionController {
           ? "No checkpoint is kept for that message, so the files it changed were not put back."
           : "This session keeps no file checkpoints, so the files it changed were not put back.";
     const files = takeFiles && snapshot ? "restored" : "none";
+    // A run the taken-back message started is gone with it. One that is still running is asked to
+    // stop first, the way the person's own stop asks it: the run then ends itself, does not deliver
+    // its report into the conversation, and writes its registration one last time — which is why
+    // the registration is removed after it has stopped and not before. A run that has not said it
+    // has stopped within the wait is still running; its registration is removed anyway and its
+    // report is dropped on arrival, so nothing of it comes back into the conversation.
+    const stillRunning: string[] = [];
+    for (const id of retractedSubagents) {
+      const tracked = this.subagents.get(id);
+      if (tracked && tracked.startEmitted && !tracked.endEmitted && tracked.status === "running") {
+        const stopped = await this.stopSubagent(id);
+        if (!stopped.ok) stillRunning.push(id);
+      }
+    }
+    for (const id of retractedSubagents) {
+      this.knownSubagents.add(id);
+      this.subagents.delete(id);
+      this.detachedSubagents.delete(id);
+      this.retractedSubagentIds.add(id);
+      this.removeSubagentFiles(id);
+    }
+    // A run asked to stop that did not answer writes its registration again when it finally ends.
+    // The folder is looked at a few more times until nothing of it is left, so that late file goes
+    // too; a run that outlives the watch is caught by the completion callback instead.
+    if (stillRunning.length > 0) this.scheduleRetractedCleanup(stillRunning);
     // The cut may have taken away a sub-agent's ending and left its card saying running: as the
     // record now stands, every card says what its run came to.
-    this.mendSubagentCards();
+    this.mendSubagentCards(undefined, retractedSubagents);
     // The calls of the messages taken back are gone from the record: the session-wide totals the
     // meter shows are read from the record again.
     this.adoptJournalUsage();
@@ -5583,6 +5792,8 @@ export class SessionController {
       context_tokens: tokens,
       context_window: this.agent.cfg.contextWindow,
     });
+    // A fold by hand is a fold: the skill catalogue and the SessionStart hooks hear of it too.
+    this.afterCompaction();
     return {
       removed: result.removed,
       summaryChars: result.summaryChars,
@@ -5661,6 +5872,9 @@ export class SessionController {
     this.agent.resetTranscript();
     try { fs.rmSync(diffCachePath(this.journal), { force: true }); } catch { /* stale cache only */ }
     try { fs.rmSync(this.mediaDir, { recursive: true, force: true }); } catch { /* cleared */ }
+    // A cleared conversation has no sub-agents either: their registrations are removed so a
+    // reopened controller cannot reconcile old cards back into the empty conversation.
+    try { fs.rmSync(this.subagentFolder, { recursive: true, force: true }); } catch { /* cleared */ }
     // Keep cleared ids in knownSubagents so old registration files on disk are not re-emitted.
     for (const id of this.subagents.keys()) this.knownSubagents.add(id);
     for (const id of this.detachedSubagents.keys()) this.knownSubagents.add(id);
@@ -5695,6 +5909,7 @@ export class SessionController {
     this.queue = [];
     this.goalContinuations = 0;
     this.pendingAgentReports = [];
+    this.advisorCheck = null;
     this.skillWindow = null;
     this.pendingSkillBlock = "";
     this.store.patch(this.id, { asked: 0, turns: 0, skill_catalog_window: undefined });
@@ -5809,7 +6024,7 @@ export class SessionController {
         const text = formatTaskNotice(task, out.text === "(no output yet)" ? "" : out.text);
         let delivered = false;
         try {
-          await this.runTurn(text, undefined, [], undefined, true);
+          await this.runTurn(text, undefined, [], undefined, true, { noticeSource: "task", taskId: task.id });
           delivered = true;
         } catch {
           delivered = false;
@@ -5848,7 +6063,7 @@ export class SessionController {
       if (this.pendingAgentReports.length > 20) this.pendingAgentReports.shift();
       return;
     }
-    void this.runTurn(text, undefined, [], undefined, true);
+    void this.runTurn(text, undefined, [], undefined, true, { noticeSource: "subagent" });
   }
 
   private async runTurn(
@@ -5857,6 +6072,10 @@ export class SessionController {
     extra: {
       continuation?: boolean;
       external?: { source: TeamMessageSource; sender?: TeamMessageSender };
+      /** Which kind of notice starts this turn: a sub-agent report, a background task or a goal. */
+      noticeSource?: "subagent" | "task" | "goal";
+      /** The background task a `task` notice is about. */
+      taskId?: string;
     } = {},
   ): Promise<void> {
     // Before `busy`, before the checkpoint and before SessionStart: a queued turn can reach this
@@ -5906,7 +6125,20 @@ export class SessionController {
     // team message are not messages that name anything.
     if (counted && info && !info.title && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
     if (notice) {
-      this.emit({ type: "subagent_notice", at: this.since, state: this.state() });
+      // Each kind of notice keeps its own event: only a sub-agent's report reads as a sub-agent
+      // finishing; a background task and a goal continuation say what they are.
+      const source = extra.noticeSource ?? (extra.continuation ? "goal" : "subagent");
+      if (source === "task") {
+        this.emit({
+          type: "task_notice",
+          ...(extra.taskId ? { taskId: extra.taskId } : {}),
+          at: this.since, state: this.state(),
+        });
+      } else if (source === "goal") {
+        this.emit({ type: "goal_notice", at: this.since, state: this.state() });
+      } else {
+        this.emit({ type: "subagent_notice", at: this.since, state: this.state() });
+      }
     } else {
     this.emit({
       type: "user", text,
@@ -5940,10 +6172,10 @@ export class SessionController {
       // screen: a hook that takes its time must not hold back the turn's first sign of life.
       // Hooks never throw, and project hooks only run in a trusted folder.
       this.started = true;
-      const startHookResults = await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
+      const startHookResults = await runHooks("SessionStart", { session: this.id, cwd: this.cwd, source: "startup" },
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
       this.recordHookOutcome("SessionStart", startHookResults);
-      this.emitRuntimeEvent("SessionStart", { session: this.id, cwd: this.cwd });
+      this.emitRuntimeEvent("SessionStart", { session: this.id, cwd: this.cwd, source: "startup" });
     }
     this.emitRuntimeEvent("TurnStart", { session: this.id, cwd: this.cwd });
     // A checkpoint before the model may write anything, so this message can be undone. It is
@@ -6091,7 +6323,7 @@ export class SessionController {
       const report = this.pendingAgentReports.shift();
       if (report !== undefined) {
         this.finishing = false;
-        void this.runTurn(report, undefined, [], undefined, true);
+        void this.runTurn(report, undefined, [], undefined, true, { noticeSource: "subagent" });
         return;
       }
       const next = this.queue.shift();
@@ -6140,7 +6372,7 @@ export class SessionController {
       return;
     }
     this.goalContinuations += 1;
-    void this.runTurn("", undefined, [], undefined, true, { continuation: true });
+    void this.runTurn("", undefined, [], undefined, true, { continuation: true, noticeSource: "goal" });
   }
 
   /** The model, the effort or the permission mode, chosen while the model works: set when the turn is over. */
@@ -6239,9 +6471,13 @@ export class SessionController {
    * ending. Called when the session opens, and after a message is taken back: that cuts the record
    * from the message on, which can take an ending away and leave its card saying running.
    */
-  private mendSubagentCards(preloaded?: { starts: Set<string>; ends: Set<string> }): void {
+  private mendSubagentCards(
+    preloaded?: { starts: Set<string>; ends: Set<string> },
+    skip?: ReadonlySet<string>,
+  ): void {
     const { starts, ends } = preloaded ?? this.recordedSubagents();
     for (const run of readRuns(this.subagentFolder)) {
+      if (skip?.has(run.id)) continue;
       if (!starts.has(run.id)) {
         this.emit({
           type: "subagent_start", id: run.id, name: run.name, description: run.description,
@@ -6286,7 +6522,7 @@ export class SessionController {
       }
     }
     for (const run of runs) {
-      if (this.knownSubagents.has(run.id)) continue;
+      if (this.knownSubagents.has(run.id) || this.retractedSubagentIds.has(run.id)) continue;
       this.knownSubagents.add(run.id);
       const tracked: TrackedSubagent = {
         id: run.id, name: run.name,
@@ -6333,6 +6569,7 @@ export class SessionController {
         tracked.endEmitted = false;
         tracked.endedAt = null;
         tracked.pid = run.pid;
+        tracked.startedAt = run.startedAt;
         this.emitSubagentStart({
           type: "subagent_start", id: tracked.id, name: tracked.name, description: tracked.description,
           ...(tracked.tools && tracked.tools.length ? { tools: tracked.tools } : {}),
@@ -6400,8 +6637,9 @@ export class SessionController {
   private emitSubagentStart(event: UiEvent): void {
     this.seq += 1;
     event.seq = this.seq;
-    if (this.liveTool?.name === "bash" || this.liveTool?.name === "agent") this.deferredSubagentJournal.push(event);
-    else this.write(event);
+    if (this.liveTool?.name === "bash" || this.liveTool?.name === "agent" || this.liveTool?.name === "send_message") {
+      this.deferredSubagentJournal.push(event);
+    } else this.write(event);
     this.notify(event);
   }
 
@@ -6612,8 +6850,41 @@ export class SessionController {
    * said so within a few seconds is reported as not stopped, and its card keeps saying running. A
    * run that already ended is not a stop, and one this service never saw is not ours to ask.
    */
-  async stopSubagent(runId: string): Promise<{ ok: true } | { ok: false; code: "not-found" | "ended" | "not-stopped" }> {
+  /** The registration, trace and stop request of one run, as kept in this session's folder. */
+  private removeSubagentFiles(runId: string): void {
+    if (!SUBAGENT_ID.test(runId)) return;
+    for (const suffix of [".json", ".jsonl", ".stop"]) {
+      try { fs.rmSync(path.join(this.subagentFolder, `${runId}${suffix}`), { force: true }); } catch { /* best effort */ }
+    }
+  }
+
+  /**
+   * A retracted run that has not said it has stopped writes its registration once more when it
+   * ends. The folder is cleared again every so often for a minute and whatever it wrote is removed;
+   * past that the completion callback is what removes it. One timer serves every retraction.
+   */
+  private scheduleRetractedCleanup(ids: readonly string[]): void {
+    for (const id of ids) this.retractedCleanupPending.add(id);
+    if (this.retractedCleanupTimer !== null) return;
+    const startedAt = Date.now();
+    const sweep = (): void => {
+      this.retractedCleanupTimer = null;
+      for (const id of this.retractedCleanupPending) this.removeSubagentFiles(id);
+      if (Date.now() - startedAt < RETRACTED_SWEEP_MS && this.retractedCleanupPending.size > 0) {
+        this.retractedCleanupTimer = setTimeout(sweep, RETRACTED_SWEEP_EVERY_MS);
+        this.retractedCleanupTimer.unref?.();
+      } else {
+        this.retractedCleanupPending.clear();
+      }
+    };
+    this.retractedCleanupTimer = setTimeout(sweep, RETRACTED_SWEEP_EVERY_MS);
+    this.retractedCleanupTimer.unref?.();
+  }
+
+  async stopSubagent(runId: string): Promise<{ ok: true } | { ok: false; code: "not-found" | "ended" | "not-stopped" | "retracted" }> {
     if (!SUBAGENT_ID.test(runId)) return { ok: false, code: "not-found" };
+    // A run whose message was taken back is gone from this conversation; there is nothing to stop.
+    if (this.retractedSubagentIds.has(runId)) return { ok: false, code: "retracted" };
     const tracked = this.subagents.get(runId);
     if (!tracked || !tracked.startEmitted) return { ok: false, code: "not-found" };
     if (tracked.endEmitted || tracked.status !== "running" || tracked.stopping) {
@@ -6663,6 +6934,11 @@ export class SessionController {
       this.subagentTimer = null;
       this.subagentTimerMs = null;
     }
+    if (this.retractedCleanupTimer !== null) {
+      clearTimeout(this.retractedCleanupTimer);
+      this.retractedCleanupTimer = null;
+    }
+    this.retractedCleanupPending.clear();
     this.flushDeferredSubagentJournal();
     for (const [id, pending] of this.approvals) {
       this.approvals.delete(id);

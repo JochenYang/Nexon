@@ -18,6 +18,7 @@ const crypto = require("node:crypto");
 const diagnostics = require("./diagnostics");
 const { createExtensionBridge } = require("./browser-extension");
 const { decideCloseAction, normalizeCloseAction, createTrayController } = require("./tray");
+const { createTaskbarBadge } = require("./taskbar-badge");
 const { preStartBackground } = require("./window-paint");
 const {
   browserAddress, isAddressLiteral, privateAddress, pageNavigationRefused,
@@ -1758,6 +1759,14 @@ function createWindow(url) {
   win.on("hide", () => trayCtrl.update());
   win.on("minimize", () => trayCtrl.update());
   win.on("restore", () => trayCtrl.update());
+  // A page that is loaded again reports the conversations afresh. A reload does not fire
+  // did-start-loading, and switching conversations inside the page does (it moves the page's own
+  // anchor), so the dot is cleared on a navigation that replaces the document, and only then.
+  win.webContents.on("did-start-navigation", (details) => {
+    // The same-document flag is the position arguments' `isInPlace`; the event's own fields are the
+    // ones Electron keeps.
+    if (details.isMainFrame && !details.isSameDocument) taskbarBadge.set(null);
+  });
   // A hidden notice window is still a window: if it survived the main window, window-all-closed
   // would never fire and the app would keep running with nothing visible left to close.
   win.on("closed", () => { try { notices.dispose(); } catch { /* quitting */ } });
@@ -2350,6 +2359,13 @@ ipcMain.on("attention", (event) => {
   unseenTurns += 1;
   win.flashFrame(true);
 });
+// What the page knows about the conversations, for the dot on the taskbar button: how many wait on the
+// person, how many failed and how many replied, and one line describing it. Only the main page may say.
+const taskbarBadge = createTaskbarBadge({ nativeImage, window: () => win, platform: process.platform });
+ipcMain.on("taskbar-badge", (event, report) => {
+  if (!trusted(event)) return;
+  taskbarBadge.set(report);
+});
 
 if (SMOKE) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-smoke-"));
@@ -2500,7 +2516,10 @@ function trustedOrigin(event) {
   try { return new URL(source).origin === allowedOrigin; } catch { return false; }
 }
 function trusted(event) {
-  return trustedOrigin(event) && event.sender === win?.webContents;
+  // Only the main window's own page, in its main frame: a frame nested in that page shares its
+  // address, and an address alone would let it speak for the page.
+  return trustedOrigin(event) && event.sender === win?.webContents
+    && (event.senderFrame == null || event.senderFrame === win.webContents.mainFrame);
 }
 // Any window this shell loaded from the service may ask for the quick launcher or its target; a
 // message from anywhere else is not answered. The file windows are not in this set and can never

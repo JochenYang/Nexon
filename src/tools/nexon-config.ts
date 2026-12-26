@@ -65,6 +65,9 @@ const SETTINGS_WRITE_KEYS: ReadonlySet<string> = new Set([
   "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project", "keybindings",
   "close_action", "side_questions", "show_thinking", "send_while_running", "working_ledger", "token_budget",
   "worker_model", "worker_provider", "worker_effort", "websearch_enabled", "native_search",
+  // The reviewer's own tuning (review_effort, review_images, review_timeout_s) is not here: it
+  // shapes the review that judges this model's work and approval requests, and switches what is
+  // sent to the reviewer, so it is the person's to change on the Settings page. It can be read.
 ]);
 
 export const NEXON_CONFIG_TOOL = {

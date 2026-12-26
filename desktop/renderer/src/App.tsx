@@ -70,6 +70,7 @@ import { escapeClaimed } from "@/lib/layers";
 import { collectTurnSources, sourceDomain } from "@/lib/turn-sources";
 import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
+import { attentionCounts, createOverviewGate, emptyLedger, forget, markFinished, overviewRows, settleLedger } from "@/lib/taskbar-badge";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
 import {
@@ -289,18 +290,19 @@ function answerCitations(text: string): CitationItem[] {
 }
 
 /** What a running turn is doing, read from what it has produced so far — never assumed. */
-type TurnPhase = "thinking" | "executing" | "approval" | "writing" | "compacting";
+type TurnPhase = "thinking" | "executing" | "approval" | "writing" | "compacting" | "advising";
 
 /**
  * The turn's phase from its rows, for the line that says what the agent is doing: a command waiting
  * for the person comes first, then a fold in progress, then a command running, then a reply being
- * written; with none of these the model is thinking.
+ * written, then the advisor reading the conversation; with none of these the model is thinking.
  */
 function turnPhase(rows: Item[]): TurnPhase {
   if (rows.some((row) => (row.kind === "approval" || row.kind === "ask") && row.status === "pending")) return "approval";
   if (rows.some((row) => row.kind === "note" && row.note === "compacting")) return "compacting";
   if (rows.some((row) => row.kind === "tool" && row.status === "running")) return "executing";
   if (rows.some((row) => row.kind === "assistant" && row.live === true)) return "writing";
+  if (rows.some((row) => row.kind === "note" && row.note === "advisor-checking")) return "advising";
   return "thinking";
 }
 
@@ -319,6 +321,9 @@ function phaseStart(rows: Item[], phase: TurnPhase): number | undefined {
   };
   if (phase === "compacting") {
     return last((row) => (row.kind === "note" && row.note === "compacting" ? row.at : undefined));
+  }
+  if (phase === "advising") {
+    return last((row) => (row.kind === "note" && row.note === "advisor-checking" ? row.at : undefined));
   }
   if (phase === "executing") {
     return last((row) => (row.kind === "tool" && row.status === "running" ? row.startedAt : undefined));
@@ -340,6 +345,7 @@ const PHASE_LABEL = {
   approval: "phaseApproval",
   writing: "phaseWriting",
   compacting: "phaseCompacting",
+  advising: "phaseAdvising",
 } as const;
 
 /**
@@ -540,6 +546,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
   /** The session the composer shows right now; an answer for another one is dropped. */
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
+  const overviewRef = useRef(overview);
+  overviewRef.current = overview;
   const applyResetStateRef = useRef<(state: SessionState | null) => void>(() => {});
   const [session, setSession] = useState<SessionState | null>(null);
   /** Removes one setting from the folder's `.nexon/settings.json`, restoring the inherited value. */
@@ -817,6 +825,15 @@ function Workbench({ settings, changeSetting, setSettings }: {
     setLauncher(true);
     columnKeyRef.current = columnKey;
   }, [columnKey, openPanels, activePanel]);
+  // The side-question tab cannot work in the assistant's conversation, so its column never holds
+  // one: a tab that was open when the assistant opened is taken out as soon as it is known.
+  useEffect(() => {
+    if (!assistantOpen || !openPanels.includes("side")) return;
+    const rest = openPanels.filter((row) => row !== "side");
+    setOpenPanels(rest);
+    if (activePanel === "side") setActivePanel(rest[rest.length - 1] ?? null);
+    if (rest.length === 0) setLauncher(true);
+  }, [assistantOpen, openPanels, activePanel]);
   /** The terminal dock: open or closed, and mounted from its first opening so its shells survive. */
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
@@ -978,8 +995,17 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const notifyRef = useRef<unknown>(settings.notify);
   const notifyTasksRef = useRef<unknown>(settings.notify_tasks);
   const notifySoundRef = useRef<unknown>(settings.notify_sound);
+  /**
+   * The open conversation's name as it is said on screen, in the page's language. The assistant's
+   * conversation is named by the page, not by its record: the record keeps whatever the service
+   * wrote when it was made, and a notice that reads that name would say it in that language alone.
+   */
   const sessionTitleRef = useRef("");
-  useEffect(() => { sessionTitleRef.current = session?.title ?? ""; }, [session?.title]);
+  const sessionTitleTRef = useRef(t);
+  sessionTitleTRef.current = t;
+  useEffect(() => {
+    sessionTitleRef.current = assistantOpen ? sessionTitleTRef.current("assistantTitle") : session?.title ?? "";
+  }, [assistantOpen, session?.title, locale, t]);
   // The plan the model keeps; `null` until a session state or a `todo` event carries one.
   const [todos, setTodos] = useState<TodoRow[] | null>(null);
   // What the transcript is made of, for the context meter's segments.
@@ -1032,9 +1058,51 @@ function Workbench({ settings, changeSetting, setSettings }: {
     requestPrediction(sessionId, `${sessionId}:${placement}:${predictionTurn}`);
   }, [clearPrediction, draft, items.length, placement, predictionTurn, requestPrediction, session?.busy, sessionId, settings.prompt_prediction]);
 
+  /**
+   * The dot on the app's taskbar button. A conversation counts as looked at only while the window is
+   * on screen: one that ends while the window is hidden has something to read, and a question card
+   * in the open conversation is the one wait the overview does not know about.
+   *
+   * Every change is reported, and the shell is the one that remembers what it last drew: it can also
+   * be told to clear by no one else, and a page that kept its own copy of "what was sent" would never
+   * say it again after the shell's copy was cleared underneath it.
+   */
+  const attentionLedgerRef = useRef(emptyLedger());
+  const attentionTRef = useRef(t);
+  attentionTRef.current = t;
+  /** Whether the open conversation shows a question card the person has not answered. */
+  const questionPendingRef = useRef(false);
+  const pushAttention = useCallback(() => {
+    const viewed = sessionIdRef.current;
+    const counts = attentionCounts(attentionLedgerRef.current, overviewRows(overviewRef.current),
+      viewed && questionPendingRef.current ? [viewed] : []);
+    const translate = attentionTRef.current;
+    const parts = [
+      counts.waiting > 0 ? translate(counts.waiting === 1 ? "attentionWaitingOne" : "attentionWaitingOther", { count: counts.waiting }) : "",
+      counts.error > 0 ? translate(counts.error === 1 ? "attentionErrorOne" : "attentionErrorOther", { count: counts.error }) : "",
+      counts.done > 0 ? translate(counts.done === 1 ? "attentionDoneOne" : "attentionDoneOther", { count: counts.done }) : "",
+    ].filter(Boolean);
+    bridge()?.taskbarBadge?.(parts.length > 0 ? { counts, detail: parts.join(" · ") } : null);
+  }, []);
+  const pushAttentionRef = useRef(pushAttention);
+  pushAttentionRef.current = pushAttention;
+
+  /** Which look at the overview is the newest: an older answer that arrives late is left alone. */
+  const overviewGateRef = useRef(createOverviewGate());
   const loadOverview = useCallback(async () => {
+    const look = overviewGateRef.current.begin();
     try {
-      setOverview(await api.overview());
+      const next = await api.overview();
+      // Looks are started from many places and answer in no order. An older answer describes a
+      // moment that has passed: taken now, a conversation that was between two turns would read as
+      // finished, and one that just started as not running.
+      if (!overviewGateRef.current.isCurrent(look)) return;
+      // A conversation that was running and is not any more, out of sight of the person, is
+      // something to read from here on.
+      attentionLedgerRef.current = settleLedger(attentionLedgerRef.current, overviewRows(next), document.hidden ? null : sessionIdRef.current);
+      overviewRef.current = next;
+      setOverview(next);
+      pushAttentionRef.current();
     } catch {
       // The sidebar keeps its last list.
     }
@@ -1107,21 +1175,48 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const hasActiveBackground = useMemo(() => {
     if (!overview) return false;
     const active = (row: SessionRow) => row.busy || row.status === "approval" || (row.pending_approvals ?? 0) > 0;
+    // Dispatched tasks count too: one running while nothing else is, the page still has a reason
+    // to keep looking while it is hidden, or the dot would miss its ending until the window is seen.
     return overview.no_project.sessions.some(active)
-      || overview.projects.some((project) => project.sessions.some(active));
+      || overview.projects.some((project) => project.sessions.some(active))
+      || (overview.dispatched ?? []).some(active);
   }, [overview]);
 
   useEffect(() => {
     if (!session?.busy && !hasActiveBackground) return;
-    const poll = () => { if (!document.hidden) void loadOverview(); };
-    const timer = setInterval(poll, 8_000);
-    const onVisible = () => { if (!document.hidden) void loadOverview(); };
+    // While something runs the page keeps looking, hidden too: the taskbar button's dot is told from
+    // here when a conversation ends out of sight. A hidden page's timers are slowed by the browser.
+    const timer = setInterval(() => { void loadOverview(); }, 8_000);
+    const onVisible = () => { void loadOverview(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [session?.busy, hasActiveBackground, loadOverview]);
+
+  // Opening a conversation, or the window coming back on screen with one open, is what makes its end
+  // seen; a question card up in the open conversation waits on the person until it is answered.
+  const questionPending = useMemo(() => items.some((item) => item.kind === "ask" && item.status === "pending"), [items]);
+  questionPendingRef.current = questionPending;
+  useEffect(() => {
+    const seen = () => {
+      if (document.hidden || !sessionIdRef.current) return;
+      attentionLedgerRef.current = forget(attentionLedgerRef.current, sessionIdRef.current);
+      pushAttentionRef.current();
+    };
+    seen();
+    document.addEventListener("visibilitychange", seen);
+    window.addEventListener("focus", seen);
+    return () => {
+      document.removeEventListener("visibilitychange", seen);
+      window.removeEventListener("focus", seen);
+    };
+  }, [sessionId, questionPending]);
+
+  // The dot's description is in the page's language: one chosen while a dot is up is not left
+  // saying it in the language it was drawn in.
+  useEffect(() => { pushAttentionRef.current(); }, [locale]);
 
   useEffect(() => {
     const onFocus = () => void loadOverview();
@@ -1356,8 +1451,12 @@ function Workbench({ settings, changeSetting, setSettings }: {
           setTodos(readTodos(event.state));
         }
         // A message that starts a turn carries the state as the turn begins, so the page shows the
-        // turn as running from its first moment, whichever window or schedule started it.
-        if (event.type === "user" && event.state) {
+        // turn as running from its first moment, whichever window or schedule started it. A notice
+        // turn does the same: while a sub-agent's report, a background task's result or the goal's
+        // own continuation is being worked, the conversation is busy and can be stopped.
+        const startsTurn = event.type === "user" || event.type === "subagent_notice"
+          || event.type === "task_notice" || event.type === "goal_notice";
+        if (startsTurn && event.state) {
           setSession(event.state as SessionState);
           setTodos(readTodos(event.state));
         }
@@ -1486,7 +1585,14 @@ function Workbench({ settings, changeSetting, setSettings }: {
               .catch(() => setSuggestions([]));
           }
           const taskNotice = event.notice === true;
-          if (document.hidden && notifyRef.current !== "off" && (!taskNotice || notifyTasksRef.current !== false)) {
+          // Out of sight of the person, the end is something to read: the taskbar button's dot says
+          // so until the conversation is opened. It does not follow the notice setting: a dot is
+          // not a notice.
+          if (document.hidden) {
+            attentionLedgerRef.current = markFinished(attentionLedgerRef.current, sessionId,
+              event.status === "error" ? "error" : "done");
+            pushAttentionRef.current();
+          }          if (document.hidden && notifyRef.current !== "off" && (!taskNotice || notifyTasksRef.current !== false)) {
             bridge()?.notify?.(
               // The completed conversation's own name is the card's title; the generic placeholder is
               // only a fallback for a conversation that has not been named yet.
@@ -4423,7 +4529,9 @@ function Workbench({ settings, changeSetting, setSettings }: {
                         onOpenPanel={() => openPanel("team")}
                         onTeamChanged={refreshTeams}
                       />
-                      {sessionId && settings.side_questions === true ? (
+                      {/* Only an ordinary conversation can be asked beside: the service refuses the
+                          assistant's, so its composer never offers the entry. */}
+                      {sessionId && !assistantOpen && settings.side_questions === true ? (
                         <TooltipButton
                           label={t("sideAskEntry")}
                           variant="ghost" size="icon" data-testid="side-question-open"
@@ -5375,6 +5483,10 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
       </div>
     );
   }
+  // A periodic advisor check runs beside the turn: the status line says it is on, while a line in
+  // the thread would blink in and out as the turn works. Only the final check, which holds the
+  // reply, is a waiting line here.
+  if (item.note === "advisor-checking" && item.reviewKind !== "final") return null;
   const line = item.note === "stall-warning" ? t("stallWarning")
     : item.note === "stall-stop" ? t("stallStop")
       : item.note === "compacting" ? t("compactingNote")
@@ -5412,15 +5524,17 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                                   })
                               : item.note === "hook-message"
                                 ? t("hookMessageLine", { message: item.text, event: item.hookEvent ?? "" })
+                              : item.note === "advisor-checking" ? t("advisorChecking")
+                              : item.note === "task-finished" ? t("taskNotice")
                               : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
   const failed = item.note === "compact-failed" || item.note === "retract-failed" || item.note === "retract-no-files";
   const dataNote = item.note ?? undefined;
   const folded = item.note === "compacted" || item.note === "auto-compacted";
-  // A fold that is running is the only line here that is still working: it says so with the loader
-  // every other waiting state in the app uses.
-  const pending = item.note === "compacting";
+  // A fold that is running, or the advisor's final check that holds the reply, is the only line
+  // here that is still working: it says so with the loader every other waiting state in the app uses.
+  const pending = item.note === "compacting" || item.note === "advisor-checking";
   return (
     <div data-testid="thread-note" data-note={dataNote} className={cn("flex flex-col gap-1 text-caption", (pending || folded) && "items-center text-center", failed ? "text-pen-pink" : "text-tertiary")}>
       {pending ? (

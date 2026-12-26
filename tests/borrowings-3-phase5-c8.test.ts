@@ -474,8 +474,9 @@ test("settings API stores proactive_advisor as a strict default-off boolean and 
     const cleared = await call("POST", "/api/settings", { key: "proactive_advisor", value: null });
     assert.equal(cleared.status, 200);
     assert.equal(cleared.body.values.proactive_advisor, false);
-    // The shared interval remains validated through the review keys.
-    for (const bad of [0, 1001, 1.5, "5", true]) {
+    // The shared interval remains validated through the review keys. Zero is the choice "no
+    // periodic checks", so it is not among the refused.
+    for (const bad of [-1, 1001, 1.5, "5", true]) {
       assert.equal((await call("POST", "/api/settings", { key: "review_every_steps", value: bad })).status, 400);
     }
     const interval = await call("POST", "/api/settings", { key: "review_every_steps", value: 7 });

@@ -1618,6 +1618,15 @@ export interface Settings {
   proactive_advisor?: boolean | null;
   /** Whether approval questions are first judged by the reviewer model; absent means off. */
   auto_review_approvals?: boolean | null;
+  /**
+   * The reviewer's own reasoning level, apart from the working model's `reasoning_effort`. Absent
+   * means low; "" leaves the level to the reviewer's model.
+   */
+  review_effort?: string | null;
+  /** Whether a review attaches recent screenshots, when the reviewer's model reads images; off unless turned on. */
+  review_images?: boolean | null;
+  /** Seconds one review may take before the turn goes on without it; absent means 45. */
+  review_timeout_s?: number | null;
   /** Whether post-turn memory writes go to the append-only working-state ledger; off by default. */
   working_ledger?: boolean | null;
   /** Whether a question may be asked beside a running conversation (a side branch); off by default. */

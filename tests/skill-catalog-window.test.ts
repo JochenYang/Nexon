@@ -108,6 +108,26 @@ test("skill catalog window freezes <available_skills>, reports deviations and tr
   assert.deepEqual(restored.reminderState(), win.reminderState());
 });
 
+test("W17: declared routes are frozen, digested and summarised so a route edit is a modification", () => {
+  const base: SkillCatalogEntry[] = [skill("alpha", "Alpha", { routes: ["alpha work"] })];
+  const win = SkillCatalogWindow.open({ skills: base, contextWindowTokens: 200_000, now: 1 }, "first_turn");
+  assert.match(win.catalogText(), /alpha work → alpha/);
+  const exported = JSON.parse(JSON.stringify(win.exportState()));
+  const restored = SkillCatalogWindow.fromState(exported);
+  assert.ok(restored);
+  assert.deepEqual(restored.stateSnapshot().entries[0]?.routes, ["alpha work"]);
+
+  const summary = win.summary() as { routes?: Array<{ name: string; routes: string[] }> };
+  assert.deepEqual(summary.routes, [{ name: "alpha", routes: ["alpha work"] }], "the summary carries frozen routes");
+
+  const changed: SkillCatalogEntry[] = [skill("alpha", "Alpha", { routes: ["alpha other"] })];
+  const preview = win.reconcile({ skills: changed, contextWindowTokens: 200_000 });
+  assert.equal(preview.changed, true);
+  assert.equal(preview.newDeviations[0]?.kind, "modified");
+  assert.match(preview.newDeviations[0]?.detail ?? "", /routes/);
+  assert.equal(win.catalogText(), restored.catalogText(), "the frozen catalogue keeps the old route");
+});
+
 test("skill catalog window resets for window change, upstream risk, compaction and missing state", () => {
   const base = [skill("alpha", "Alpha")];
   const win = SkillCatalogWindow.open({ skills: base, contextWindowTokens: 100_000, upstreamRisk: "risk-a" }, "first_turn");

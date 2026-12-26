@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   lastFolder: () => ipcRenderer.invoke("last-folder"),
   rememberFolder: (folder) => ipcRenderer.send("folder", folder === null ? null : String(folder)),
   attention: () => ipcRenderer.send("attention"),
+  // the dot on the taskbar button: how many conversations wait on the person, failed or replied, and its description
+  taskbarBadge: (report) => ipcRenderer.send("taskbar-badge", report),
   focus: () => ipcRenderer.send("focus"),
   notify: (title, body, id, look) => ipcRenderer.send("notify", String(title || ""), String(body || ""),
     String(id || ""), { ok: Boolean(look?.ok), dark: Boolean(look?.dark), lang: String(look?.lang || ""),

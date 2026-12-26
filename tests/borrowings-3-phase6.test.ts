@@ -84,9 +84,11 @@ function assertBuiltinsDescribed(prompt: string): void {
 test("D1: the six built-ins stay with descriptions under a tight budget; cut skills are named; user order holds", () => {
   const builtins = builtinSkills();
   const users = Array.from({ length: 10 }, (_, index) => userSkill(index));
-  const result = skillPromptResult([...users, ...builtins], { maxChars: 2400 });
+  // A catalogue line no longer repeats its absolute path, so the budget that once cut these ten at
+  // 2,400 characters now keeps them by name; 2,200 is tight enough to leave every one of them out.
+  const result = skillPromptResult([...users, ...builtins], { maxChars: 2200 });
 
-  assert.ok(result.text.length <= 2400, `tight block length=${result.text.length}`);
+  assert.ok(result.text.length <= 2200, `tight block length=${result.text.length}`);
   assert.equal(result.truncated, true);
   assertBuiltinsDescribed(result.text);
   for (const name of BUILTIN_NAMES) assert.ok(result.text.includes(name));

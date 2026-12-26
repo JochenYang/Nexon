@@ -6,12 +6,13 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { Agent } from "../src/agent.js";
-import { SessionController } from "../src/controller.js";
+import { SessionController, type UiEvent } from "../src/controller.js";
 import { SessionStore, trustFolder } from "../src/session.js";
-import { stopPath, writeRun, type SubagentRun } from "../src/subagent-runs.js";
+import { readRuns, stopPath, writeRun, type SubagentRun } from "../src/subagent-runs.js";
 import { reduceEvent, type Item } from "../desktop/renderer/src/lib/thread-items.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
+import { isControllerCall } from "./fixtures/naming.js";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -343,4 +344,214 @@ test("ui: Checkbox matches upstream rounded square (6px) with align-top and Suba
   assert.equal(items.length, 1, "a resumed sub-agent does not append a second card");
   assert.equal(items[0].kind, "subagent");
   assert.equal(items[0].kind === "subagent" ? items[0].description : "", "resumed");
+});
+
+test("W12: a failed sub-agent's report frame states the run status and failure reason", async () => {
+  const fx = makeFixture("nexon-sa-w12-");
+  const work = path.join(fx.dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      const text = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+      if (text.includes("fail the task")) throw new Error("child blew up");
+      if (messages.some((m) => m.role === "tool" && String(m.content).includes("[Subagent hand-back]"))) {
+        return { content: "done", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
+      }
+      return {
+        content: null,
+        toolCalls: [{
+          id: "a1", name: "agent",
+          arguments: { description: "fail it", prompt: "fail the task", subagent_type: "general-purpose", run_in_background: false },
+        }],
+        usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(fx.dir, "session"),
+    task: "root",
+    home: fx.home,
+    provider,
+    configOverride: { workdir: work, stallThreshold: 0 },
+  });
+  try {
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    const handback = agent.transcript.get().find((m) => m.role === "tool" && String(m.content).includes("[Subagent hand-back]"));
+    assert.ok(handback, "the report came back as a tool result");
+    const content = String(handback.content);
+    assert.match(content, /^status: failed$/m, "the frame says the run failed");
+    assert.match(content, /^run_status: error$/m, "the frame carries the child's own end status");
+    assert.match(content, /^failure: .*child blew up/m, "the frame carries the failure reason");
+    assert.match(content, /did NOT finish successfully/, "the model is told not to treat it as a successful result");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("W13: notice turns carry their own event and a busy state", async () => {
+  const fx = makeFixture("nexon-sa-w13-");
+  const rec = fx.store.create(fx.cwd);
+  const controller = new SessionController({ id: rec.id, cwd: rec.cwd, store: fx.store, provider: new IdleProvider() });
+  const events: UiEvent[] = [];
+  const off = controller.subscribe((event) => events.push(event));
+  try {
+    const internal = controller as unknown as {
+      runTurn: (text: string, parts?: undefined, names?: string[], replaces?: number, notice?: boolean, extra?: Record<string, unknown>) => Promise<void>;
+    };
+    await internal.runTurn("task notice", undefined, [], undefined, true, { noticeSource: "task", taskId: "task-1" });
+    await internal.runTurn("", undefined, [], undefined, true, { continuation: true, noticeSource: "goal" });
+    await internal.runTurn("sub-agent report", undefined, [], undefined, true, { noticeSource: "subagent" });
+    const notice = (type: string) => events.find((event) => event.type === type);
+    const task = notice("task_notice");
+    assert.ok(task, "a background task notice uses task_notice");
+    assert.equal(task.taskId, "task-1");
+    assert.equal(typeof task.at, "number");
+    assert.equal((task.state as Record<string, unknown>).busy, true, "task notice carries state with busy=true");
+    const goal = notice("goal_notice");
+    assert.ok(goal, "a goal continuation uses goal_notice");
+    assert.equal(typeof goal.at, "number");
+    assert.equal((goal.state as Record<string, unknown>).busy, true, "goal notice carries state with busy=true");
+    const subagent = notice("subagent_notice");
+    assert.ok(subagent, "a sub-agent report still uses subagent_notice");
+    assert.equal((subagent.state as Record<string, unknown>).busy, true, "sub-agent notice carries state with busy=true");
+    const history = controller.history();
+    assert.ok(history.some((event) => event.type === "task_notice"));
+    assert.ok(history.some((event) => event.type === "goal_notice"));
+    assert.ok(history.some((event) => event.type === "subagent_notice"));
+  } finally {
+    off();
+    controller.close();
+    fx.cleanup();
+  }
+});
+
+test("W15b: clearing a conversation removes sub-agent registrations so reopening does not resurrect cards", () => {
+  const fx = makeFixture("nexon-sa-w15b-");
+  const rec = fx.store.create(fx.cwd);
+  const controller = new SessionController({ id: rec.id, cwd: rec.cwd, store: fx.store, provider: new IdleProvider() });
+  try {
+    const folder = path.join(fx.store.dir(rec.id), "log", "subagents");
+    const runId = "abcdef012345";
+    writeRun(folder, {
+      id: runId, name: "explore", description: "old task", parent: null, pid: null,
+      startedAt: 100, status: "done", endedAt: 110, durationMs: 10_000, toolCalls: 1, modelCalls: 1,
+    });
+    controller.recordEvent({ type: "subagent_start", id: runId, name: "explore", description: "old task", startedAt: 100, at: 100 });
+    controller.recordEvent({ type: "subagent_end", id: runId, status: "done", durationMs: 10_000, toolCalls: 1, at: 110 });
+    assert.ok(controller.history().some((event) => event.type === "subagent_start" && event.id === runId));
+    const cleared = controller.resetConversation();
+    assert.equal(cleared.ok, true);
+    assert.equal(fs.existsSync(folder), false, "clearing removes the session's sub-agent registrations");
+    controller.close();
+    const reopened = new SessionController({ id: rec.id, cwd: rec.cwd, store: fx.store, provider: new IdleProvider() });
+    try {
+      const history = reopened.history();
+      assert.equal(history.some((event) => event.type === "subagent_start"), false, "no old card is reconciled back after a reopen");
+      assert.equal(history.some((event) => event.type === "subagent_end"), false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("W15c: send_message resumes after the tool line, with duration and call counts for this run only", async () => {
+  const fx = makeFixture("nexon-sa-w15c-");
+  const work = path.join(fx.dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  fs.writeFileSync(path.join(work, "note.txt"), "hello\n", "utf8");
+  trustFolder(work, fx.home);
+  const usage = { promptTokens: 5, completionTokens: 2, cachedPromptTokens: 0 };
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
+      const textOf = (message: ChatMessage): string => typeof message.content === "string"
+        ? message.content
+        : Array.isArray(message.content) ? message.content.map((part) => (part.type === "text" ? part.text : "")).join("") : "";
+      const joined = messages.map(textOf).join("\n");
+      const childTask = joined.includes("child task two") ? "child task two" : joined.includes("child task one") ? "child task one" : "";
+      if (childTask) {
+        const at = messages.findIndex((m) => textOf(m).includes(childTask));
+        const after = messages.slice(at + 1);
+        const toolCalls = after.filter((m) => m.role === "assistant" && m.tool_calls?.length).length;
+        const want = childTask === "child task one" ? 1 : 2;
+        if (toolCalls < want) {
+          return { content: null, toolCalls: [{ id: `${childTask}-${toolCalls + 1}`, name: "read", arguments: { path: "note.txt" } }], usage };
+        }
+        return { content: childTask === "child task one" ? "child one done" : "child two done", toolCalls: [], usage };
+      }
+      const lastUser = messages.map((m, index) => (m.role === "user" && typeof m.content === "string"
+        && !m.content.includes("<nexon:") && !m.content.startsWith("[nexon]") ? index : -1)).filter((index) => index >= 0).pop() ?? -1;
+      const answered = messages.slice(lastUser + 1).some((m) => m.role === "tool");
+      if (joined.includes("continue the agent")) {
+        if (answered) return { content: "done", toolCalls: [], usage };
+        const idMatch = /agentId:\s*([0-9a-f]{12})/.exec(joined);
+        return {
+          content: null,
+          toolCalls: [{ id: "sm1", name: "send_message", arguments: { agentId: idMatch?.[1] ?? "", message: "child task two" } }],
+          usage,
+        };
+      }
+      if (answered) return { content: "done", toolCalls: [], usage };
+      return {
+        content: null,
+        toolCalls: [{
+          id: "ag1", name: "agent",
+          arguments: { description: "child work", prompt: "child task one", subagent_type: "general-purpose", run_in_background: false },
+        }],
+        usage,
+      };
+    },
+  };
+  const rec = fx.store.create(work);
+  const controller = new SessionController({ id: rec.id, cwd: work, store: fx.store, provider });
+  controller.configure("mode", "full");
+  const turn = async (text: string): Promise<UiEvent[]> => {
+    const events: UiEvent[] = [];
+    const idle = new Promise<void>((resolve) => {
+      const off = controller.subscribe((event) => { events.push(event); if (event.type === "idle") { off(); resolve(); } });
+    });
+    assert.equal(controller.send(text).result, "sent");
+    await idle;
+    return events;
+  };
+  try {
+    const folder = path.join(fx.store.dir(rec.id), "log", "subagents");
+    await turn("start the agent");
+    const first = readRuns(folder)[0];
+    assert.ok(first, "the first run registered");
+    assert.equal(first.status, "done");
+    assert.equal(first.toolCalls, 1);
+    assert.equal(first.modelCalls, 2);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const events = await turn("continue the agent");
+    const second = readRuns(folder)[0];
+    assert.ok(second);
+    assert.equal(second.status, "done");
+    assert.equal(second.toolCalls, 2, "tool calls count this run only, not the earlier run");
+    assert.equal(second.modelCalls, 3, "model calls count this run only (two tool calls and the final reply)");
+    assert.ok(second.startedAt > first.startedAt, "the registration's start time is this run's");
+    assert.ok((second.durationMs ?? 0) <= Math.ceil(((second.endedAt ?? 0) - second.startedAt) * 1000) + 100,
+      "durationMs describes this run's own window");
+    assert.ok((second.durationMs ?? 0) < Math.round(((second.endedAt ?? 0) - first.startedAt) * 1000) - 50,
+      "durationMs does not include the time before this run started");
+
+    const history = controller.history();
+    const toolAt = history.map((event, index) => (event.type === "tool" && event.name === "send_message" ? index : -1))
+      .filter((index) => index >= 0).pop();
+    assert.ok(toolAt !== undefined, "the send_message tool line is in the record");
+    const resumedAt = history.map((event, index) => (event.type === "subagent_start" && event.resumed === true ? index : -1))
+      .filter((index) => index >= 0);
+    assert.equal(resumedAt.length, 1, "the resumed card reopens once");
+    assert.ok(toolAt < resumedAt[0]!, "the resumed subagent_start is written after the send_message tool line");
+    const ends = history.filter((event) => event.type === "subagent_end");
+    assert.equal(ends.at(-1)?.toolCalls, 2, "the ending reports this run's tool calls");
+    assert.ok(events.some((event) => event.type === "subagent_start" && event.resumed === true));
+  } finally {
+    controller.close();
+    fx.cleanup();
+  }
 });
