@@ -31,6 +31,8 @@ const TOOL_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 const PARALLEL_TOOLS = new Set(["read", "grep", "find"]);
 const DEFAULT_MAX_CONCURRENT_SUBCALLS = 4;
 const MAX_CONCURRENT_SUBCALLS = 16;
+/** Default sub-calls permitted per minute of a program's timeout (e.g. 2048 for a 120s timeout). */
+export const DEFAULT_MAX_SUBCALLS_PER_MINUTE = 1024;
 const DEFAULT_BRIDGE_BYTES = 8_000_000;
 const MAX_BRIDGE_BYTES = 64_000_000;
 const MAX_CODE_CHARS = 60_000;
@@ -106,18 +108,27 @@ const setup = new vm.Script(\`
     } catch { /* fall through to String */ }
     return String(value);
   };
-  const makeError = (message, factsJson) => {
-    const err = new Error(String(message));
+  class ToolCallError extends Error {
+    constructor(toolName, message, facts) {
+      super(String(message));
+      this.name = "ToolCallError";
+      this.toolName = typeof toolName === "string" ? toolName : "";
+      if (facts && typeof facts === "object") {
+        if (typeof facts.errorCode === "string") this.code = facts.errorCode;
+        this.facts = facts;
+      }
+    }
+  }
+  globalThis.ToolCallError = ToolCallError;
+  const makeError = (message, factsJson, toolName) => {
+    let facts = undefined;
     if (factsJson) {
       try {
-        const facts = JSON.parse(String(factsJson));
-        if (facts && typeof facts === "object") {
-          if (typeof facts.errorCode === "string") err.code = facts.errorCode;
-          err.facts = facts;
-        }
+        const parsed = JSON.parse(String(factsJson));
+        if (parsed && typeof parsed === "object") facts = parsed;
       } catch { /* diagnostics only */ }
     }
-    return err;
+    return new ToolCallError(toolName, message, facts);
   };
   const console = {};
   for (const level of ["log", "info", "warn", "error"]) {
@@ -292,7 +303,7 @@ const setup = new vm.Script(\`
       );
     };
     const call = (args) => new Promise((resolve, reject) => {
-      callRaw(args, (output) => resolve(output), (message, factsJson) => reject(makeError(message, factsJson)));
+      callRaw(args, (output) => resolve(output), (message, factsJson) => reject(makeError(message, factsJson, name)));
     });
     // safe(args) resolves to { ok, text, facts } instead of throwing, so a loop over many
     // calls can keep going after one fails without wrapping every call in try/catch.
@@ -318,7 +329,7 @@ const setup = new vm.Script(\`
             resolve({ ok: true, text: String(output), facts: {} });
           }
         },
-        (message, factsJson) => reject(makeError(message, factsJson)),
+        (message, factsJson) => reject(makeError(message, factsJson, name)),
       );
     });
     return call;
@@ -367,7 +378,7 @@ const setup = new vm.Script(\`
       reject(err);
       return;
     }
-    hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson)));
+    hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson, name)));
   });
   // Session-scoped values: JSON only, written to the host when the program finishes.
   const store = (key, value, desc) => call("${STORE_WRITE}", {
@@ -681,6 +692,8 @@ export interface CodeRunOptions {
   allowedTools?: readonly string[];
   /** Most independent read-only sub-calls running at once (default 4, capped at 16). */
   maxConcurrent?: number;
+  /** Sub-call quota scaled by timeoutMs (default 1024 per minute; e.g. 2048 at 120s). */
+  maxSubCallsPerMinute?: number;
   /** Total bytes allowed across the parent/child bridge in both directions. */
   bridgeByteBudget?: number;
   /** JSON value visible to the program as `args` (used by saved scripts). */
@@ -715,6 +728,8 @@ export interface CodeRunResult {
   inspected?: boolean;
   /** Ids of the inner images the program selected with `inspect(...)`. */
   inspectedImages?: string[];
+  /** True when captured output, logs, inspections or diagnostics were truncated. */
+  outputTruncated?: boolean;
   /** Stable error classification when the run itself stopped (for example a bridge budget overrun). */
   errorCode?: string;
 }
@@ -1222,6 +1237,8 @@ export class CodeWorker {
   }
   const allowedTools = resolvedAllowedTools(options.allowedTools);
   const maxConcurrent = boundedInt(options.maxConcurrent, DEFAULT_MAX_CONCURRENT_SUBCALLS, 1, MAX_CONCURRENT_SUBCALLS);
+  const maxSubCallsPerMinute = boundedInt(options.maxSubCallsPerMinute, DEFAULT_MAX_SUBCALLS_PER_MINUTE, 1, 100_000);
+  const maxSubCalls = Math.max(1, Math.floor((timeoutMs / 60_000) * maxSubCallsPerMinute));
   const bridgeBudget = boundedInt(options.bridgeByteBudget, DEFAULT_BRIDGE_BYTES, 1024, MAX_BRIDGE_BYTES);
   const spawned = await this.ensureChild(options);
   if ("error" in spawned) return { ok: false, text: spawned.error };
@@ -1242,6 +1259,7 @@ export class CodeWorker {
     let agentCalls = 0;
     let llmCalls = 0;
     let llmAttempts = 0;
+    let totalSubCalls = 0;
     let helperStopped = "";
     let inspected = false;
     let inspectedImages: string[] = [];
@@ -1368,8 +1386,10 @@ export class CodeWorker {
       const build = (shown: string): string => [...head, ...(shown ? [`[result]\n${shown}`] : []), ...tail].join("\n");
       let text = build(value);
       let full: string | undefined;
+      let outputTruncated = logs.length >= MAX_LOG_LINES || inspections.length >= MAX_LOG_LINES;
       if (text.length > MAX_OUTPUT_CHARS) {
         full = text;
+        outputTruncated = true;
         const room = Math.max(1000, MAX_OUTPUT_CHARS - (text.length - value.length) - 80);
         text = build(value ? shortenStructured(value, room) : "");
         if (text.length > MAX_OUTPUT_CHARS) text = keepEnds(text, MAX_OUTPUT_CHARS);
@@ -1378,6 +1398,7 @@ export class CodeWorker {
         ok: Boolean(result?.ok),
         text,
         ...(full ? { full } : {}),
+        ...(outputTruncated ? { outputTruncated: true } : {}),
         ...(facts.length > 0 ? { facts } : {}),
         ...(inspected ? { inspected: true, inspectedImages: inspectedImages.slice() } : {}),
       };
@@ -1527,6 +1548,15 @@ export class CodeWorker {
         }
         if (!allowedTools.has(name)) {
           reply({ id, ok: false, error: `tool ${name} is not available inside code` });
+          return;
+        }
+        totalSubCalls += 1;
+        if (totalSubCalls > maxSubCalls) {
+          finish({
+            ok: false,
+            errorCode: "subcall-limit",
+            text: `[code] exceeded its limit of ${maxSubCalls} tool calls (${maxSubCallsPerMinute} per minute of its ${Math.round(timeoutMs / 1000)}s timeout); call ${totalSubCalls} was not dispatched. The program may contain a runaway loop; check termination or split the work into smaller code calls.`,
+          }, true);
           return;
         }
         const mode = PARALLEL_TOOLS.has(name) ? "parallel" : "sequential";

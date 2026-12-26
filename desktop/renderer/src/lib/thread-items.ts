@@ -20,6 +20,7 @@ export type ToolStatus = "running" | "success" | "concerns" | "error" | "denied"
 
 /** Compact summary of one inner call made inside a `code` program. */
 export interface CodeSubcallSummary {
+  id?: string;
   name: string;
   target?: string;
   ok: boolean;
@@ -1098,6 +1099,7 @@ export function subcallListOf(value: unknown): CodeSubcallSummary[] {
       ? row.readBeforeWrite
       : undefined;
     out.push({
+      ...(typeof row.id === "string" && row.id ? { id: row.id } : {}),
       name: row.name,
       ...(typeof row.target === "string" && row.target ? { target: row.target } : {}),
       ok: row.ok === true,

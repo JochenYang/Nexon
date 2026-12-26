@@ -2306,6 +2306,7 @@ export class SessionController {
                 ? row.readBeforeWrite
                 : undefined;
               return [{
+                ...(typeof row.id === "string" && row.id ? { id: sanitizeText(row.id, 120) } : {}),
                 name: sanitizeText(row.name, 80),
                 ...(typeof row.target === "string" && row.target ? { target: sanitizeText(row.target, 160) } : {}),
                 ok: row.ok === true,
@@ -2374,6 +2375,7 @@ export class SessionController {
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
+          ...(d.outputTruncated === true ? { outputTruncated: true } : {}),
           ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
           // A computer batch's screenshot or frames returned via code, for the tool row to show.
@@ -2395,6 +2397,7 @@ export class SessionController {
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
+          ...(d.outputTruncated === true ? { outputTruncated: true } : {}),
           ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
           ...(toolImage && !toolImage.startsWith("data:") ? { image: toolImage } : {}),
@@ -5118,6 +5121,18 @@ export class SessionController {
     if (ruled.action === "ask" && ruled.source === "policy" && ruled.reason === "confirm"
       && decided === undefined && toolPolicy !== "always_ask"
       && toolName === "computer" && mode === "confirm" && context?.sessionGranted === true) {
+      return "allow";
+    }
+    // Routine confirm-mode asks for ordinary inner tool calls inside an already-approved `code`
+    // program reuse that single approval instead of popping a card per loop iteration. Explicit
+    // deny rules, stored ask rules, `always_ask` policies, risky/outside/network/opaque checks,
+    // plugin tools, and coordinator/schedule mutations still go through normal prompting.
+    if (ruled.action === "ask" && ruled.source === "policy" && ruled.reason === "confirm"
+      && decided === undefined && toolPolicy !== "always_ask"
+      && mode === "confirm" && context?.codeApproved === true
+      && toolName !== "plugin" && !toolName.startsWith("plugin__")
+      && toolName !== "schedule" && toolName !== "nexon_config"
+      && !toolName.startsWith("task_") && !toolName.startsWith("space_")) {
       return "allow";
     }
     if (verdict.terminal === true) {

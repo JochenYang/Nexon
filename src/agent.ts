@@ -484,6 +484,13 @@ export interface GateContext {
    * the mode's ordinary confirmation question is answered by the grant.
    */
   sessionGranted?: boolean;
+  /**
+   * True when the enclosing `code` call was already approved by the session gate. Inside `confirm`
+   * mode, routine confirmation asks for non-privileged inner calls may reuse that approval; hard
+   * denies, `always_ask` policies, stored ask rules, risky/outside/network/opaque checks, and plugin
+   * runtime tools still ask or deny normally.
+   */
+  codeApproved?: boolean;
 }
 
 /** Asks the session whether a command may run; the page's approval card answers it. */
@@ -495,6 +502,7 @@ export type ToolGate = (
 
 /** Compact summary of one inner tool call made inside a `code` program. */
 export interface CodeSubcallSummary {
+  id?: string;
   name: string;
   target?: string;
   ok: boolean;
@@ -536,7 +544,9 @@ function subcallTargetOf(name: string, args: unknown): string | undefined {
 
 /** State carried across awaits of one `code` sub-call: events stay quiet and facts accumulate. */
 interface SubcallScope {
+  id?: string;
   suppressEvents: boolean;
+  codeApproved?: boolean;
   pause?: () => () => void;
   facts: CodeToolFacts;
   ok?: boolean;
@@ -2637,6 +2647,7 @@ export class Agent {
           }
           if (collector.subcalls.length < CODE_MAX_SUBCALL_SUMMARIES) {
             collector.subcalls.push({
+              ...(subcall.id ? { id: subcall.id } : {}),
               name: subName,
               ...(target ? { target } : {}),
               ok: row?.ok === true,
@@ -3955,9 +3966,11 @@ export class Agent {
       ? `code ${parsed.path}`
       : describeToolCall(tc.name, codeArgs);
     this.beforeCall?.();
+    let codeApproved = false;
     if (this.gate) {
       const verdict = await this.gate(label, { name: tc.name, args: codeArgs });
       if (verdict !== "allow") return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
+      codeApproved = true;
     }
     this.observe("tool_start", { name: tc.name, args: card });
     await this.beforeWrite?.();
@@ -4019,9 +4032,12 @@ export class Agent {
         },
       } : {}),
       runTool: async (name, args, runSignal, control) => {
+        const callId = `${tc.id}:code:${++this.nextSubcallSeq}`;
         const facts: CodeToolFacts = { approval: "not-required", truncated: false };
         const subcall: SubcallScope = {
+          id: callId,
           suppressEvents: true,
+          ...(codeApproved ? { codeApproved: true } : {}),
           wideLimit: Math.max(512_000, Math.min(3_500_000, (this.codeBridgeBytes ?? 8_000_000) - 512_000)),
           ...(control ? { pause: control.pause } : {}),
           facts,
@@ -4044,7 +4060,6 @@ export class Agent {
             facts.errorCode = "tool-denied";
             return { ok: false, text: `[nexon] ${name} not run: code cannot call itself`, facts };
           }
-          const callId = `${tc.id}:sub:${++this.nextSubcallSeq}`;
           let message: ChatMessage;
           try {
             message = await this.executeTool({ id: callId, name, arguments: args as ToolCall["arguments"] }, runSignal);
@@ -4089,7 +4104,11 @@ export class Agent {
     // so a shortened reply keeps its receipt and the whole value stays readable in pieces.
     const stored = outcome.full ?? outcomeText;
     const cut = this.cutToolOutput(stored, tc.id, "code");
-    const outputText = cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText;
+    const outputTruncated = outcome.outputTruncated === true || Boolean(cut.artifact);
+    const truncatedNote = outputTruncated && !cut.artifact
+      ? "\n[code] outputTruncated: captured output or logs were truncated; inspect current state before repeating completed actions."
+      : "";
+    const outputText = (cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText) + truncatedNote;
     const limits = this.mediaLimits();
     const chosenImages = outcome.inspected === true
       ? innerImages.filter((row) => (outcome.inspectedImages ?? []).includes(row.id))
@@ -4115,6 +4134,7 @@ export class Agent {
       name: tc.name, args: card, output: outputText, ok: outcome.ok, status: outcome.ok ? "ok" : "error",
       ...(outcome.errorCode ? { code: outcome.errorCode } : {}),
       ...(cut.artifact ? { artifact: cut.artifact } : {}),
+      ...(outputTruncated ? { outputTruncated: true } : {}),
       ...(outcome.completed?.length ? { completed: outcome.completed.length } : {}),
       ...(outcome.facts?.length ? { subcalls: outcome.facts.length } : {}),
       ...(collector.diffs.length > 0 ? { diffs: collector.diffs } : {}),
@@ -4471,7 +4491,10 @@ export class Agent {
   /** The session gate with sub-call pausing and approval facts recorded for `code`. */
   private async gateForSubcall(command: string, tool?: { name: string; args: unknown }, context?: GateContext): Promise<GateVerdict> {
     const subcall = this.subcallScope.getStore();
-    const verdict = await this.waitForSubcall(() => this.gate!(command, tool, context));
+    const nextContext: GateContext | undefined = subcall?.codeApproved
+      ? { ...context, codeApproved: true }
+      : context;
+    const verdict = await this.waitForSubcall(() => this.gate!(command, tool, nextContext));
     if (subcall) {
       if (verdict === "allow") {
         if (subcall.facts.approval !== "denied") subcall.facts.approval = "allowed";

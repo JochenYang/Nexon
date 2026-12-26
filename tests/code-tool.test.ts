@@ -7,9 +7,11 @@ import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
 import { parseCodeArguments, runCodeProgram, SCRIPT_ALLOWLIST_FILE } from "../src/code-runner.js";
+import { SessionController, type UiEvent } from "../src/controller.js";
 import { decideBuiltinTool } from "../src/policy.js";
+import { RUNTIME_PROMPT } from "../src/prompt.js";
 import type { Provider } from "../src/provider.js";
-import { saveSettings, trustFolder } from "../src/session.js";
+import { saveSettings, SessionStore, trustFolder } from "../src/session.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 
 function tmp(prefix: string): string {
@@ -820,8 +822,9 @@ test("code tool: captures inner diffs, subcall summaries, readBeforeWrite, and b
     assert.equal(diffs[0]?.additions, 1);
     assert.equal(diffs[0]?.deletions, 1);
     assert.equal(diffs[1]?.path, "b.txt");
-    const subcallList = ev.subcallList as Array<{ name: string; ok: boolean; status?: string; diffPath?: string }>;
+    const subcallList = ev.subcallList as Array<{ id?: string; name: string; ok: boolean; status?: string; diffPath?: string }>;
     assert.deepEqual(subcallList.map((row) => row.name), ["read", "edit", "write", "bash"]);
+    assert.ok(subcallList.every((row) => /^c1:code:\d+$/.test(row.id ?? "")), "subcall ids follow <parent>:code:<n>");
     assert.equal(subcallList[1]?.diffPath, "a.txt");
     assert.equal(subcallList[3]?.ok, false);
     assert.equal(subcallList[3]?.status, "exit 3");
@@ -829,5 +832,127 @@ test("code tool: captures inner diffs, subcall summaries, readBeforeWrite, and b
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code: throws ToolCallError with toolName, enforces subcall quota, and flags outputTruncated", async () => {
+  const cwd = tmp("nexon-code-hardening-");
+  try {
+    // 1. ToolCallError shape and instanceof inside sandbox.
+    const errRun = await runCodeProgram(
+      `try { await tools.read({ path: "missing.txt" }); } catch (err) { return { isTce: err instanceof ToolCallError, name: err.name, toolName: err.toolName, code: err.code }; }`,
+      {
+        workdir: cwd,
+        runTool: async () => ({ ok: false, text: "nope", facts: { errorCode: "tool-failed" } }),
+      },
+    );
+    assert.equal(errRun.ok, true, errRun.text);
+    assert.match(errRun.text, /"isTce":true/);
+    assert.match(errRun.text, /"toolName":"read"/);
+    assert.match(errRun.text, /"code":"tool-failed"/);
+
+    // 2. Timeout-scaled sub-call quota stops runaway loops even inside try/catch.
+    let calls = 0;
+    const quotaRun = await runCodeProgram(
+      `for (let i = 0; i < 10; i++) { try { await tools.read({ path: "a" }); } catch {} } return "unreachable";`,
+      {
+        workdir: cwd,
+        timeoutMs: 60_000,
+        maxSubCallsPerMinute: 2,
+        runTool: async () => {
+          calls += 1;
+          return { ok: true, text: "ok" };
+        },
+      },
+    );
+    assert.equal(quotaRun.ok, false);
+    assert.equal(quotaRun.errorCode, "subcall-limit");
+    assert.equal(calls, 2, "call 3 was never dispatched");
+    assert.match(quotaRun.text, /exceeded its limit of 2 tool calls/);
+
+    // 3. Truncated logs set outputTruncated: true.
+    const truncRun = await runCodeProgram(
+      `for (let i = 0; i < 250; i++) console.log("line-" + i); return "ok";`,
+      { workdir: cwd, runTool: async () => ({ ok: true, text: "ok" }) },
+    );
+    assert.equal(truncRun.ok, true);
+    assert.equal(truncRun.outputTruncated, true);
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code: confirm-mode approval covers routine inner writes but keeps hard guards prompting", async () => {
+  const dir = tmp("nexon-code-approval-");
+  const home = path.join(dir, "home");
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const store = new SessionStore(home);
+  const record = store.create(work);
+  trustFolder(work, home);
+  store.patch(record.id, { mode: "confirm" });
+  const provider = new ScriptProvider([
+    reply(null, [{
+      id: "c-app",
+      name: "code",
+      arguments: {
+        rationale: "write two files",
+        code: [
+          `await tools.write({ path: "one.txt", content: "1\\n" });`,
+          `await tools.write({ path: "two.txt", content: "2\\n" });`,
+          `return "ok";`,
+        ].join("\n"),
+      },
+    }]),
+    reply("done"),
+  ]);
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  const events: UiEvent[] = [];
+  const approvals: UiEvent[] = [];
+  const unsubscribe = controller.subscribe((event) => {
+    events.push(event);
+    if (event.type === "approval_request") {
+      approvals.push(event);
+      controller.approve(String(event.id), true);
+    }
+  });
+  try {
+    controller.send("go");
+    const deadline = Date.now() + 10_000;
+    while (!events.some((event) => event.type === "idle") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(events.some((event) => event.type === "idle"), "turn completed");
+    assert.equal(approvals.length, 1, "only outer code prompts once; routine inner writes reuse approval");
+    assert.equal(fs.readFileSync(path.join(work, "one.txt"), "utf8"), "1\n");
+    assert.equal(fs.readFileSync(path.join(work, "two.txt"), "utf8"), "2\n");
+  } finally {
+    unsubscribe();
+    controller.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("prompt: code-only surface places rules and example ahead of the tool list", () => {
+  const home = tmp("nexon-code-prompt-");
+  try {
+    const prompt = RUNTIME_PROMPT(
+      path.join(home, "transcript.json"),
+      { home, cwd: home },
+      undefined,
+      {},
+      true,
+      true,
+      ["code", "ask"],
+      ["read", "bash"],
+      false,
+      true,
+    );
+    const ruleAt = prompt.indexOf("Code-only surface:");
+    const toolsAt = prompt.indexOf("Tools:");
+    assert.ok(ruleAt >= 0 && toolsAt > ruleAt, "code-only rules appear before the Tools list");
+    assert.match(prompt, /Example:\s*`code\(\{/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
