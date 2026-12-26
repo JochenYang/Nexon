@@ -7,6 +7,18 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Changed
+- 新建会话空白页品牌字标改用 beUI `ParticleMorph` 绘制 `NEXON` 点阵（`gap={2.8}`、`dotSize={2.1}`），随主题切换纸墨颜色、静止零循环，悬停或点击可交互拨散回弹。
+- 启动开屏动画放大 `И.` 与 `Nexon` 主锁组比例，副标「思考交给它，方向归于你。」移至居中对齐，并在画布底部增设「無限進步」繁体落款。
+
+### English
+
+#### Changed
+- Render the blank new-conversation `NEXON` wordmark using beUI `ParticleMorph` (`gap={2.8}`, `dotSize={2.1}`), matching paper/ink theme colours with zero idle animation loop and interactive pointer scatter/burst.
+- Scale up the startup splash `И.` mark and `Nexon` wordmark proportions, centre the tagline underneath the lockup, and add a subtle Traditional Chinese `無限進步` footer motto.
+
 ## [2.4.2] - 2026-12-26
 
 ### 中文

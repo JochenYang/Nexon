@@ -116,6 +116,7 @@ import { MorphPopover, MorphPopoverContent, MorphPopoverTrigger } from "@/compon
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Input } from "@/components/motion/input";
 import { Loader } from "@/components/motion/loader";
+import { ParticleMorph } from "@/components/motion/particle-morph";
 import { CommandPalette, type CommandItem } from "@/components/motion/command-palette";
 import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
 import {
@@ -4068,7 +4069,14 @@ function Workbench({ settings, changeSetting, setSettings }: {
               <div data-testid="empty-state" className="mb-10 flex w-full flex-col items-center gap-5 text-center sm:mb-8">
                 <div data-testid="empty-brand" className="flex items-center gap-3 text-ink dark:text-paper">
                   <BrandMark className="size-20 -mx-4" />
-                  <span className="font-sans text-5xl font-[650] leading-none tracking-[-0.05em]">Nexon</span>
+                  <ParticleMorph
+                    shape="NEXON"
+                    gap={2.8}
+                    dotSize={2.1}
+                    scatterRadius={48}
+                    className="-ml-7 -mr-8 h-[88px] w-[336px] font-sans font-[650] text-ink dark:text-paper"
+                  />
+                  <span className="sr-only">NEXON</span>
                 </div>
                 <p data-testid="empty-greeting" className="mx-auto max-w-2xl text-balance text-center text-[length:clamp(22px,2.6vw,30px)] font-medium leading-[1.2] text-foreground">
                   {t(greeting.key as never)}
