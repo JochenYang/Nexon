@@ -181,6 +181,13 @@ test("parseVerdict reads NO_CONCERNS only at the start and treats an empty reply
   assert.equal(buried.clear, false, "only an answer that starts with the verdict clears the work");
   const wrapped = parseVerdict({ content: "**NO_CONCERNS** — checked.", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } });
   assert.equal(wrapped.clear, true, "markdown emphasis around the leading verdict still clears the work");
+  const structuredClear = parseVerdict({
+    content: "NO_CONCERNS\n1. Requirements: met.\n2. Risks: none.\nOn track.",
+    toolCalls: [],
+    usage: { promptTokens: 1, completionTokens: 1 },
+  });
+  assert.equal(structuredClear.clear, true, "leading NO_CONCERNS with structured checklist still clears the work");
+  assert.match(structuredClear.text, /1\. Requirements/);
   const backtick = parseVerdict({ content: "`NO_CONCERNS`", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } });
   assert.equal(backtick.clear, true, "backticks around the leading verdict still clear the work");
   const empty = parseVerdict({ content: "   ", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } });
@@ -205,7 +212,11 @@ test("runReview sends the whole conversation as data with no tools, and reports 
     async chat(messages, tools) {
       offered = tools;
       assert.equal(messages[0]?.role, "system");
-      assert.match(String(messages[0]?.content), /Reply with exactly NO_CONCERNS and nothing else if nothing is wrong/);
+      assert.match(String(messages[0]?.content), /Start your first line with NO_CONCERNS if the work is on track, or CONCERNS/);
+      assert.match(String(messages[0]?.content), /1\. Requirements\./);
+      assert.match(String(messages[0]?.content), /2\. Risks\./);
+      assert.match(String(messages[0]?.content), /3\. Earlier advice\./);
+      assert.match(String(messages[0]?.content), /under 300 words/);
       assert.equal(messages[1]?.role, "user");
       assert.match(String(messages[1]?.content), /<conversation>/);
       const res = await fetch(`${stub.url}/v1/chat/completions`, {

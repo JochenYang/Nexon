@@ -7,6 +7,26 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Changed
+- 复核模式简化为「关闭 / 按需复核 / 顾问主动」三档并严格互斥：移除设置页「自动复核」选项与「同时向模型提供复核工具」开关；开启「顾问主动」时内核不再提供且拒绝执行 `review` 工具（旧 `review_mode: "auto"` 仍保留给计划模式安全校验与历史兼容，并在设置页诚实提示并支持一键切换为静默顾问）；切换策略时先写新值且首步失败即停止，避免半更新状态。
+- 「按需复核」提示词升级为三段式清单：首行保持 `NO_CONCERNS` / `CONCERNS`，正文按 `Requirements` / `Risks` / `Earlier advice` 结构给出证据与具体核验步骤（≤300 词），并区分是否支持看图的提示规则。
+
+#### Fixed
+- 修复「顾问主动」模式下自动审批复核失效的问题：抽出单一判定 `isReviewEnabled()` 并由 `src/agent.ts` 与 `src/controller.ts` 共用，`proactive_advisor: true` 时即使 `review_mode` 为 `off` 也能正常触发审批复核。
+- 切换会话或恢复草稿时保留技能胶囊图标（`ed0c11d`）：切换会话/信任状态时不再先清空 `skills` 列表，而是主动重新拉取技能与空页命令目录，并在全部 4 处草稿填充/回滚/撤回路径保留前导调用标记的尾部空格。
+
+### English
+
+#### Changed
+- Simplified review modes to three strictly mutually exclusive choices (`off`, `on_demand`, `proactive advisor`): removed the Automatic option and the "Also offer review tool" toggle from Settings; while proactive advisor is enabled the kernel never offers and refuses the `review` tool (legacy `review_mode: "auto"` stays accepted for plan-change safety and backward compatibility, with an honest banner and one-click switch to silent advisor in Settings). Strategy changes write the new active value first and abort on the first failure to avoid half-saved states.
+- Upgraded the on-demand `review` tool prompt to a structured three-part checklist: leading `NO_CONCERNS` / `CONCERNS` line followed by `Requirements`, `Risks`, and `Earlier advice` (under 300 words), with distinct image vs no-image guidance.
+
+#### Fixed
+- Fixed approval auto-review being skipped when proactive advisor mode is enabled with `review_mode: "off"`: added a shared `isReviewEnabled()` helper used by both `src/agent.ts` and `src/controller.ts`.
+- Preserved skill chips across session switches and draft restores (`ed0c11d`): preload skills and blank-page commands on session/trust changes without clearing `skills` first, and keep trailing spaces on bare leading invocation tokens across all four draft-fill, rollback, widget, and retract paths.
+
 ## [2.3.0] - 2026-12-25
 
 ### 中文

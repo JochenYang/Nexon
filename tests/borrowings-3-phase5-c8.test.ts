@@ -608,3 +608,40 @@ test("proactive advisor deduplicates repeated model_unavailable failures within 
     cleanup(home);
   }
 });
+
+test("proactive advisor strictly hides and refuses the review tool even when review_mode is on_demand", async () => {
+  const home = tempHome();
+  const work = path.join(home, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const stub = await reviewerStub([{ content: "CLEAR" }]);
+  configureReviewer(home, stub.url, { proactive: true, mode: "on_demand" });
+  try {
+    const offered: string[][] = [];
+    const systemPrompts: string[] = [];
+    const main: Provider = {
+      async chat(messages, tools) {
+        offered.push(tools.map((tool) => String(((tool as { function?: { name?: string } }).function?.name) ?? "")));
+        systemPrompts.push(String(messages[0]?.content ?? ""));
+        if (offered.length === 1) {
+          // Even if a model calls `review` anyway, the kernel refuses it under proactive advisor.
+          return reply(null, [{ id: "r1", name: "review", arguments: {} }]);
+        }
+        return reply("done");
+      },
+    };
+    const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const agent = advisorAgent(home, work, "session-strict-mutex", main, events);
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    assert.equal(offered[0]?.includes("review"), false, "review tool is not offered while proactive advisor is on");
+    assert.equal(systemPrompts[0]?.includes("`review` tool"), false, "system prompt omits review tool instructions");
+    const toolEnd = events.find((event) => event.kind === "tool_end" && event.data.name === "review");
+    assert.ok(toolEnd, "refused call records an error tool_end");
+    assert.equal(toolEnd?.data.status, "error");
+    assert.match(String(toolEnd?.data.output ?? ""), /proactive advisor mode is active/);
+  } finally {
+    await stub.close();
+    cleanup(home);
+    cleanup(work);
+  }
+});

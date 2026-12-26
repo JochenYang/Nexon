@@ -362,6 +362,28 @@ test("auto review on with master review_mode off: asks the person instead of cal
   }
 });
 
+test("auto review on with proactive_advisor enabled and review_mode off: calls the reviewer", async () => {
+  const { home, dir, controller, events, unsubscribe } = setup("mkdir -p target-dir");
+  const stub = await reviewerStub([
+    { content: "APPROVE because mkdir is harmless." },
+    { content: "CLEAR" },
+  ]);
+  configureReviewer(home, stub.url);
+  saveSettings({ review_mode: "off", proactive_advisor: true, auto_review_approvals: true }, home);
+  try {
+    controller.send("go");
+    await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
+    assert.equal(events.filter((event) => event.type === "approval_request").length, 0);
+    assert.ok(stub.hits.length >= 1, "approval review runs when proactive_advisor is enabled");
+    assert.match(String(stub.hits[0]?.messages[1]?.content ?? ""), /<approval_request\b/, "first reviewer hit judges the approval request");
+  } finally {
+    unsubscribe();
+    controller.close();
+    await stub.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("settings API reads, validates and clears auto_review_approvals", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-approval-review-settings-"));
   const running = await startServer({ store: new SessionStore(home), mcp: false });

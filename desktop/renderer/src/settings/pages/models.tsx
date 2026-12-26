@@ -506,29 +506,27 @@ function ReviewCard({ settings, change, session }: {
   }, [providersReload]);
   const mode = String(settings.review_mode ?? "off");
   const proactiveOn = settings.proactive_advisor === true;
-  type ReviewStrategy = "off" | "on_demand" | "auto" | "advisor";
-  const strategy: ReviewStrategy = proactiveOn
+  const legacyAuto = !proactiveOn && mode === "auto";
+  type ReviewStrategy = "off" | "on_demand" | "advisor";
+  // Legacy `review_mode: "auto"` maps to advisor mode in the simplified UI so users pick between
+  // two mutually exclusive options: model-requested review or silent proactive advisor checks.
+  const strategy: ReviewStrategy = proactiveOn || legacyAuto
     ? "advisor"
-    : mode === "auto"
-      ? "auto"
-      : mode === "on_demand"
-        ? "on_demand"
-        : "off";
+    : mode === "on_demand"
+      ? "on_demand"
+      : "off";
   const on = strategy !== "off";
   const applyStrategy = (next: ReviewStrategy) => {
     void (async () => {
       if (next === "off") {
-        await change("proactive_advisor", false);
+        if (await change("proactive_advisor", false)) return;
         await change("review_mode", "off");
       } else if (next === "on_demand") {
+        if (await change("review_mode", "on_demand")) return;
         await change("proactive_advisor", false);
-        await change("review_mode", "on_demand");
-      } else if (next === "auto") {
-        await change("proactive_advisor", false);
-        await change("review_mode", "auto");
       } else {
-        await change("proactive_advisor", true);
-        if (mode === "auto") await change("review_mode", "off");
+        if (await change("proactive_advisor", true)) return;
+        await change("review_mode", "off");
       }
     })();
   };
@@ -585,29 +583,28 @@ function ReviewCard({ settings, change, session }: {
             <SelectContent>
               <SelectItem value="off">{t("reviewStrategyOff")}</SelectItem>
               <SelectItem value="on_demand">{t("reviewStrategyOnDemand")}</SelectItem>
-              <SelectItem value="auto">{t("reviewStrategyAuto")}</SelectItem>
               <SelectItem value="advisor">{t("reviewStrategyAdvisor")}</SelectItem>
             </SelectContent>
           </Select>
         </Row>
         {on ? (
-          <p className="border-t border-border/60 bg-sidebar/40 px-4 py-2 text-caption text-muted-foreground" data-testid="review-status-banner">
-            {strategy === "advisor"
-              ? t("reviewStatusActiveAdvisor")
-              : strategy === "auto"
-                ? t("reviewStatusActiveAuto")
+          legacyAuto ? (
+            <div
+              className="flex items-center justify-between gap-3 border-t border-border/60 bg-sidebar/40 px-4 py-2 text-caption text-muted-foreground"
+              data-testid="review-status-banner"
+            >
+              <span>{t("reviewLegacyAutoBanner")}</span>
+              <Button size="sm" variant="outline" onClick={() => applyStrategy("advisor")} data-testid="review-upgrade-advisor">
+                {t("reviewLegacyAutoUpgrade")}
+              </Button>
+            </div>
+          ) : (
+            <p className="border-t border-border/60 bg-sidebar/40 px-4 py-2 text-caption text-muted-foreground" data-testid="review-status-banner">
+              {strategy === "advisor"
+                ? t("reviewStatusActiveAdvisor")
                 : t("reviewStatusActiveOnDemand")}
-          </p>
-        ) : null}
-        {strategy === "advisor" ? (
-          <Row label={t("reviewAlsoOnDemand")} hint={t("reviewAlsoOnDemandHint")}>
-            <Switch
-              checked={mode === "on_demand"}
-              ariaLabel={t("reviewAlsoOnDemand")}
-              data-testid="review-also-on-demand"
-              onCheckedChange={(next) => void change("review_mode", next ? "on_demand" : "off")}
-            />
-          </Row>
+            </p>
+          )
         ) : null}
         {on ? (
           <>
@@ -641,7 +638,7 @@ function ReviewCard({ settings, change, session }: {
                 onChange={(value) => void change("review_model", value || null)}
               />
             </Row>
-            {strategy === "auto" || strategy === "advisor" ? (
+            {strategy === "advisor" ? (
               <Row label={t("reviewEvery")} hint={t("reviewEveryHint")}>
                 <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", value === "10" ? null : Number(value))}>
                   <SelectTrigger compact className="w-44" aria-label={t("reviewEvery")} data-testid="review-every"><SelectValue /></SelectTrigger>

@@ -177,7 +177,6 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["reviewModel", ["model", "reviewer", "模型", "复核"], "cardReview", "review"],
     ["reviewEvery", ["steps", "interval", "frequency", "步数", "间隔", "频率"], "cardReview", "review"],
     ["reviewStrategy", ["review", "mode", "strategy", "proactive", "advisor", "复核", "模式", "策略", "顾问"], "cardReview", "review"],
-    ["reviewAlsoOnDemand", ["review", "on demand", "also", "复核", "按需"], "cardReview", "review"],
     ["reviewAutoApprove", ["approval", "auto", "guardian", "审批", "自动", "复核"], "cardReview", "review"],
   ]),
   ...page("models", "providers.tsx", [

@@ -11,7 +11,7 @@ import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadS
 import { storedRuleVerdict } from "./permission-rules.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { stopReasonFor } from "./stop-reason.js";
-import { advisorFailureText, isAdvisorFailure, isAdvisorHit } from "./review.js";
+import { advisorFailureText, isAdvisorFailure, isAdvisorHit, isReviewEnabled } from "./review.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
 import { BackgroundTaskManager, formatTaskNotice, noticeOwed, type BackgroundTaskRecord } from "./tasks.js";
@@ -5053,8 +5053,7 @@ export class SessionController {
     // switched it on. Plan mode's refusals never reach here; unavailable falls through to asking,
     // and so does an action whose content cannot be shown to the reviewer whole.
     const reviewSettings = loadSettings(this.store.home);
-    const reviewMode = reviewSettings.review_mode;
-    const reviewEnabled = reviewMode === "on_demand" || reviewMode === "auto";
+    const reviewEnabled = isReviewEnabled(reviewSettings);
     if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && reviewEnabled && reviewSettings.auto_review_approvals === true) {
       const detail = approvalReviewDetail(tool ? { name: toolName, args: tool.args } : undefined);
       if (detail.complete) {

@@ -39,7 +39,7 @@ import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, loadEffectiveSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, userSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
-import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
+import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, isReviewEnabled, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { planToolLoadRequest, rankTools, toolNamespace, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
@@ -1377,7 +1377,8 @@ export class Agent {
       disabled,
       wholeDenied,
       websearchSwitch: websearchEnabled(s.websearch_enabled),
-      review: this.allowedTools === null && this.depth === 0 && s.review_mode === "on_demand"
+      review: this.allowedTools === null && this.depth === 0
+        && s.review_mode === "on_demand" && s.proactive_advisor !== true
         && typeof s.review_model === "string" && s.review_model.trim().length > 0,
       browser: this.browser.bridge !== null && s.browser_enabled !== false,
       browserTarget: s.browser_backend === "chrome" || s.browser_backend === "edge" || s.browser_backend === "auto"
@@ -5081,6 +5082,7 @@ export class Agent {
       this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
+    if (settings.proactive_advisor === true) return unavailable("proactive advisor mode is active; the review tool is disabled");
     if (settings.review_mode === "off" || !settings.review_mode) return unavailable("review is switched off in settings");
     if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return unavailable("only the main conversation may ask for a review");
     if (signal?.aborted) return unavailable("the turn was stopped before the review started");
@@ -5315,8 +5317,8 @@ export class Agent {
   ): Promise<{ verdict: "approve" | "deny" | "unavailable"; reason: string }> {
     const activeSignal = signal ?? this.abort?.signal;
     if (activeSignal?.aborted) return { verdict: "unavailable", reason: "the turn was stopped before the review started" };
-    const mode = loadSettings(this.home).review_mode;
-    if (mode !== "on_demand" && mode !== "auto") {
+    const settings = loadSettings(this.home);
+    if (!isReviewEnabled(settings)) {
       return { verdict: "unavailable", reason: "review is switched off in settings" };
     }
     let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string } | null;

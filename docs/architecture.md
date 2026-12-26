@@ -432,28 +432,29 @@ the profile's first letter when none is available.
 
 The reviewer is a separate model with no tools; it reads a flattened, tag-escaped copy of the
 conversation and answers a short verdict. Its tokens are counted apart from the working session,
-and an unreachable reviewer is reported as unavailable, never treated as a clearance. Settings →
-Models & agents → Review picks the reviewer provider/model and the review mode: `off` (default),
-`on_demand` (the working model may call the `review` tool), or `auto` (periodic checks every
-`review_every_steps` assistant steps plus one before the final reply, concerns becoming another
-turn). The legacy automatic shape reads `NO_CONCERNS` / `CONCERNS`.
+and an unreachable reviewer is reported as unavailable, never treated as a clearance. Settings → Models & agents → Review picks the reviewer provider/model and exposes two mutually
+exclusive active modes alongside `off` (default): `on_demand` (the working model may call the
+`review` tool for a structured `Requirements` / `Risks` / `Earlier advice` check starting with
+`NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`, periodic checks
+every `review_every_steps` tool rounds plus one before the final reply). Legacy `review_mode: "auto"`
+remains accepted by the schema/API for plan-change safety (`reviewPlanChange`) and backward
+compatibility, and is shown as proactive advisor in the settings UI.
 
-`proactive_advisor` (same card, off by default) drives that same automatic flow in the proactive
-advisor shape rather than adding a parallel mode: it uses the same reviewer model, interval and
-`runAutomaticReviewer` path, while `off` and `on_demand` keep their meaning. The advisor prompt asks
-for `CLEAR` or `HIT: <category>`/`CLEAR` with one of six fixed categories (`ignored_constraint`,
-`going_in_circles`, `candidate_as_fact`, `ignored_advice`, `misled_by_tool_result`,
-`answer_mismatch`); parsing is deterministic, aliases map to the same ids, and an unstructured or
-unknown answer stays silent. Only a structured hit with advice speaks: it passes an admission probe
-(about three characters per token against the remaining window), is appended to the transcript as a
-hidden `[nexon]` user advice message, and is emitted as a `review_suggestion` event (`kind`, `hit`,
-`advice`) that is kept in the journal and drawn as one expandable localized line. A failure emits
-`review_suggestion` with one fixed cause and wording (`timeout`, `context_overflow`,
-`model_unavailable`) and the turn carries on; a stop while the review is pending or before
-injection leaves no advice, suggestion or review row. An advisor switched on without a reviewer
-model reports the same fixed `model_unavailable` wording instead of staying silent. A completed
-check still records its review
-step row with model, tokens and verdict, like the existing automatic reviews.
+When `proactive_advisor` is on, the `review` tool is strictly disabled (never offered and refused
+if called) even if a legacy config still carries `review_mode: "on_demand"`. Approval auto-review
+(`reviewApproval`) runs when either `proactive_advisor` is true or `review_mode` is `on_demand` /
+`auto`. The advisor prompt asks for `CLEAR` or `HIT: <category>` with one of six fixed categories
+(`ignored_constraint`, `going_in_circles`, `candidate_as_fact`, `ignored_advice`,
+`misled_by_tool_result`, `answer_mismatch`); parsing is deterministic, aliases map to the same ids,
+and `CLEAR` or unstructured answers stay completely silent with no step row. Only a structured hit
+with advice speaks: it passes an admission probe (about three characters per token against the
+remaining window), is appended to the transcript as a hidden `[nexon]` user advice message, records
+its review step row, and emits a `review_suggestion` event (`kind`, `hit`, `advice`) kept in the
+journal and drawn as one expandable localized line. A failure emits `review_suggestion` with one
+fixed cause and wording (`timeout`, `context_overflow`, `model_unavailable`, deduplicated per turn)
+and the turn carries on; a stop while the review is pending or before injection leaves no advice,
+suggestion or review row. An advisor switched on without a reviewer model reports the same fixed
+`model_unavailable` wording instead of staying silent.
 
 ### Permission modes
 
