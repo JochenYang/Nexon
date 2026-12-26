@@ -474,7 +474,7 @@ export const RUNTIME_PROMPT = (
   // in the tool guidance itself (not only in the SDK section far below) so the model does not
   // attempt a direct call to an inner tool such as websearch or fetch and get refused.
   const codeOnlyLine = codeOnly
-    ? `\n\nCode-only surface: only \`code\` and the interactive control tools are declared at top level in this session. Every other tool in the list above — including fetch, websearch, bash, read/write/edit, grep/find and MCP tools — must be called inside a \`code\` program as \`await tools.<name>(args)\`; a direct top-level call to one is refused with an error and wastes a round.`
+    ? `\n\nCode-only surface: only \`code\` and the interactive control tools are declared at top level in this session. Every other tool in the list above — including fetch, websearch, bash, read/write/edit, grep/find and MCP tools — must be called inside a \`code\` program as \`await tools.<name>(args)\`; a direct top-level call to one is refused with an error and wastes a round. Inside \`code\`, batch related independent calls with \`Promise.all\`, prefer \`tools.read\` / \`tools.grep\` / \`tools.find\` over \`tools.bash\` (\`sed\`/\`cat\`/\`grep\`/\`find\`) so reads stay tracked for \`tools.edit\`/\`tools.write\`, and use \`tools.bash.safe(...)\` when a non-zero exit is expected.`
     : "";
   const base = `You are Nexon, an engineering agent in the desktop workbench. Work across local and remote projects with the tools offered here; manage your approach and context. Reply in the person's language unless asked.
 

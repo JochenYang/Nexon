@@ -15,7 +15,6 @@ import { useI18n } from "../i18n";
 import { api } from "../api";
 import type { Item, ReasoningRow, ToolRow, ToolStatus } from "@/lib/thread-items";
 import { approvalReasonKey, diffLinesOf } from "@/lib/thread-items";
-import type { FileDiffLine } from "@/components/agents/file-diff";
 import { FileDiff } from "@/components/agents/file-diff";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
@@ -174,8 +173,29 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
   // A review step also says which model answered and what it spent, when the call reported it.
   const review = item.review;
   const diff = item.diff;
+  const allDiffs = useMemo(
+    () => (item.diffs?.length ? item.diffs : diff ? [diff] : []),
+    [item.diffs, diff],
+  );
+  const diffTotal = useMemo(() => {
+    if (allDiffs.length === 0) return null;
+    const files = new Set<string>();
+    let additions = 0;
+    let deletions = 0;
+    for (const entry of allDiffs) {
+      files.add(entry.path || item.target || "file");
+      additions += entry.additions;
+      deletions += entry.deletions;
+    }
+    return { files: files.size, additions, deletions };
+  }, [allDiffs, item.target]);
   const openReview = useContext(OpenReviewContext);
-  const diffLines = useMemo<FileDiffLine[]>(() => (diff ? diffLinesOf(diff) : []), [diff]);
+  const renderedDiffs = useMemo(
+    () => allDiffs.map((entry) => ({ diff: entry, lines: diffLinesOf(entry) })),
+    [allDiffs],
+  );
+  const subcallList = item.subcallList ?? [];
+  const hasSubcalls = subcallList.length > 0;
   const hasReviewTokens = review && ((review.inputTokens ?? 0) > 0 || (review.outputTokens ?? 0) > 0);
   const reviewMeta = hasReviewTokens
     ? t("reviewMeta", {
@@ -211,7 +231,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
   // is for (its description), and opening the row shows the exact command before its output.
   const command = stepKind(item.name ?? "bash") === "command" ? item.command : "";
   const showCommand = command !== "";
-  const canOpen = hasOutput || cut || showCommand || diffLines.length > 0;
+  const canOpen = hasOutput || cut || showCommand || renderedDiffs.length > 0 || hasSubcalls;
   const pictures = (() => {
     const list = Array.isArray(item.images) ? item.images.filter((url): url is string => typeof url === "string" && url !== "") : [];
     if (typeof item.image === "string" && item.image && !list.includes(item.image)) return [item.image, ...list];
@@ -263,11 +283,14 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
                 : t("reviewVerdictUnavailable")}
           </span>
         ) : null}
-        {diff ? (
+        {diffTotal ? (
           <span data-testid="step-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
-            <span className="text-pen-green">+{diff.additions}</span>
+            {diffTotal.files > 1 ? (
+              <span className="mr-1 text-tertiary">{t("stepCodeFiles", { count: diffTotal.files })}</span>
+            ) : null}
+            <span className="text-pen-green">+{diffTotal.additions}</span>
             {" "}
-            <span className="text-pen-pink">-{diff.deletions}</span>
+            <span className="text-pen-pink">-{diffTotal.deletions}</span>
           </span>
         ) : null}
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
@@ -282,12 +305,12 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
             : item.readBeforeWrite === "partial"
               ? t("readBeforeWritePartial")
               : t("readBeforeWriteChanged")}</span>
-          {item.target ? (
+          {(item.readBeforeWritePath ?? item.target) ? (
             <button
               type="button"
               data-testid="step-read-before-write-action"
               className="underline underline-offset-2 outline-none"
-              onClick={() => sendPrompt(t("readBeforeWriteAsk", { path: item.target ?? "" }))}
+              onClick={() => sendPrompt(t("readBeforeWriteAsk", { path: item.readBeforeWritePath ?? item.target ?? "" }))}
             >
               {t("readBeforeWriteAction")}
             </button>
@@ -340,32 +363,72 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
             {reviewMeta ? (
               <p data-testid="review-meta" className="px-2 pb-1 text-caption tabular-nums text-tertiary">{reviewMeta}</p>
             ) : null}
-            {diff ? (
-              <div data-testid="step-diff" className="pb-1">
-                <FileDiff
-                  file={diff.path ?? item.target ?? ""}
-                  lines={diffLines}
-                  status="complete"
-                  open
-                  hideHeader
-                  visibleScrollbar
-                  language={languageOf(diff.path ?? item.target ?? "")}
-                  maxHeight={200}
-                />
-                {diff.truncated ? (
-                  <p className="px-2 pb-1 text-caption text-tertiary" data-testid="step-diff-truncated">{t("toolDiffTruncated")}</p>
+            {renderedDiffs.length > 0 ? (
+              <div data-testid="step-diff" className="space-y-1.5 pb-1">
+                {renderedDiffs.map((entry, idx) => {
+                  const filePath = entry.diff.path ?? item.target ?? "";
+                  const showFileHeader = renderedDiffs.length > 1 || item.name === "code";
+                  return (
+                    <div key={`${filePath}:${idx}`} className="min-w-0">
+                      {showFileHeader ? (
+                        <div className="flex items-center justify-between gap-2 px-2 pb-0.5 text-caption">
+                          <span className="min-w-0 truncate font-mono text-foreground/90">{filePath || "file"}</span>
+                          <span className="shrink-0 tabular-nums">
+                            <span className="text-pen-green">+{entry.diff.additions}</span>
+                            {" "}
+                            <span className="text-pen-pink">-{entry.diff.deletions}</span>
+                          </span>
+                        </div>
+                      ) : null}
+                      <FileDiff
+                        file={filePath}
+                        lines={entry.lines}
+                        status="complete"
+                        open
+                        hideHeader
+                        visibleScrollbar
+                        language={languageOf(filePath)}
+                        maxHeight={200}
+                      />
+                      {entry.diff.truncated ? (
+                        <p className="px-2 pb-0.5 text-caption text-tertiary" data-testid="step-diff-truncated">{t("toolDiffTruncated")}</p>
+                      ) : null}
+                      <button
+                        type="button"
+                        data-testid="step-diff-review"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          openReview("turn", filePath || undefined);
+                        }}
+                        className="mt-0.5 px-2 text-caption text-tertiary underline-offset-2 hover:text-foreground hover:underline"
+                      >
+                        {t("toolDiffReview")}
+                      </button>
+                    </div>
+                  );
+                })}
+                {item.diffsTruncated ? (
+                  <p className="px-2 pb-0.5 text-caption text-tertiary">{t("toolDiffTruncated")}</p>
                 ) : null}
-                <button
-                  type="button"
-                  data-testid="step-diff-review"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    openReview("turn", diff.path ?? item.target);
-                  }}
-                  className="mt-0.5 px-2 text-caption text-tertiary underline-offset-2 hover:text-foreground hover:underline"
-                >
-                  {t("toolDiffReview")}
-                </button>
+              </div>
+            ) : null}
+            {hasSubcalls ? (
+              <div data-testid="step-subcalls" className="mx-1 mb-1 rounded-lg border border-border/50 bg-background/50 px-2.5 py-1.5">
+                <ul className="space-y-0.5 text-caption">
+                  {subcallList.map((sub, idx) => (
+                    <li key={`${sub.name}:${idx}`} className="flex min-w-0 items-center gap-1.5">
+                      <span className={cn("shrink-0", sub.ok ? "text-pen-green" : "text-pen-pink")}>
+                        {sub.ok ? "✓" : "✗"}
+                      </span>
+                      <span className="shrink-0 font-mono text-foreground/85">{sub.name}</span>
+                      {sub.target ? <span className="min-w-0 flex-1 truncate text-tertiary">{sub.target}</span> : null}
+                      {!sub.ok && sub.status ? <span className="shrink-0 text-pen-pink">{sub.status}</span> : null}
+                    </li>
+                  ))}
+                </ul>
+                {item.subcallListTruncated ? (
+                  <p className="pt-1 text-caption text-tertiary">{t("stepCodeSubcallsTruncated")}</p>
+                ) : null}
               </div>
             ) : null}
             {showCommand || (cut && !showCommand) || hasOutput || pictures.length > 0 ? (
@@ -449,7 +512,26 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
   renderRow?: StepRowRenderer;
 }) {
   const { t } = useI18n();
+  const openReview = useContext(OpenReviewContext);
   const tools = rows.flatMap(({ item }) => (item.kind === "tool" ? [item] : []));
+  const groupChanges = useMemo(() => {
+    const byPath = new Map<string, { path: string; additions: number; deletions: number }>();
+    let totalAdditions = 0;
+    let totalDeletions = 0;
+    for (const tool of tools) {
+      const list = tool.diffs?.length ? tool.diffs : tool.diff ? [tool.diff] : [];
+      for (const entry of list) {
+        const key = entry.path || tool.target || "file";
+        const cur = byPath.get(key) ?? { path: key, additions: 0, deletions: 0 };
+        cur.additions += entry.additions;
+        cur.deletions += entry.deletions;
+        totalAdditions += entry.additions;
+        totalDeletions += entry.deletions;
+        byPath.set(key, cur);
+      }
+    }
+    return { files: [...byPath.values()], totalAdditions, totalDeletions };
+  }, [tools]);
   const waiting = rows.some(({ item }) => item.kind === "approval" && item.status === "pending");
   const toolRunning = tools.some((tool) => tool.status === "running");
   const thinking = active && rows.some(({ item }) => item.kind === "reasoning" && item.endedAt === undefined);
@@ -546,6 +628,14 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
           {elapsed !== null ? (
             <span data-testid="group-elapsed" className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span>
           ) : null}
+          {!working && groupChanges.files.length > 0 ? (
+            <span data-testid="group-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
+              <span className="mr-1 text-tertiary">{t("stepCodeFiles", { count: groupChanges.files.length })}</span>
+              <span className="text-pen-green">+{groupChanges.totalAdditions}</span>
+              {" "}
+              <span className="text-pen-pink">-{groupChanges.totalDeletions}</span>
+            </span>
+          ) : null}
           {!working && issueCount > 0 ? (
             <span data-testid="group-issues" className="shrink-0 text-caption text-pen-orange">{t("groupIssues", { count: issueCount })}</span>
           ) : null}
@@ -553,6 +643,23 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
       </button>
       <AgentDisclosure open={open} className="pl-3">
         <div className="grid min-w-0 grid-cols-1 gap-0.5">
+          {groupChanges.files.length > 0 ? (
+            <div data-testid="group-changed-files" className="mb-1 flex flex-wrap items-center gap-1.5 rounded-lg border border-border/50 bg-muted/40 px-2.5 py-1.5 text-caption">
+              <span className="shrink-0 font-medium text-muted-foreground">{t("groupChangedFiles", { count: groupChanges.files.length })}</span>
+              {groupChanges.files.map((file) => (
+                <button
+                  key={file.path}
+                  type="button"
+                  onClick={() => openReview("turn", file.path)}
+                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-background px-1.5 py-0.5 font-mono text-caption text-foreground hover:bg-hover"
+                >
+                  <span className="max-w-56 truncate">{file.path}</span>
+                  <span className="shrink-0 tabular-nums text-pen-green">+{file.additions}</span>
+                  <span className="shrink-0 tabular-nums text-pen-pink">-{file.deletions}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
           {rows.map(({ item }, rowIndex) => (item.kind === "tool"
             ? <StepRow key={item.id} item={item} />
             : item.kind === "reasoning"

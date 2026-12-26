@@ -770,3 +770,64 @@ test("code tool: an inner read gets the whole file up to the wide budget, not th
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("code tool: captures inner diffs, subcall summaries, readBeforeWrite, and bash exit prefix", async () => {
+  const home = tmp("nexon-code-diffs-home-");
+  const cwd = tmp("nexon-code-diffs-cwd-");
+  fs.writeFileSync(path.join(cwd, "a.txt"), "hello\n", "utf8");
+  const toolEnds: Array<Record<string, unknown>> = [];
+  const innerToolEvents: string[] = [];
+  try {
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "c1",
+        name: "code",
+        arguments: {
+          rationale: "edit a.txt and check exit status",
+          code: [
+            `const r = await tools.read({ path: "a.txt" });`,
+            `await tools.edit({ path: "a.txt", edits: [{ oldText: "hello", newText: "world" }] });`,
+            `await tools.write({ path: "b.txt", content: "new file\\n" });`,
+            `const sh = await tools.bash.safe({ command: "node -e \\"console.log('out'); process.exit(3)\\"", description: "nonzero" });`,
+            `return { r: r.slice(0, 20), shOk: sh.ok, shHead: sh.text.slice(0, 30) };`,
+          ].join("\n"),
+        },
+      }]),
+      reply("done"),
+    ]);
+    const agent = new Agent({
+      sessionDir: path.join(home, "session"),
+      task: "edit and test",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        const row = (data ?? {}) as Record<string, unknown>;
+        if (kind === "tool_end") {
+          if (row.name === "code") toolEnds.push(row);
+          else innerToolEvents.push(String(row.name));
+        }
+      },
+    });
+    agent.setGate(async () => "allow");
+    assert.equal((await agent.run()).status, "done");
+    assert.deepEqual(innerToolEvents, [], "inner sub-calls still do not spam standalone top-level tool events");
+    assert.equal(toolEnds.length, 1);
+    const ev = toolEnds[0];
+    const diffs = ev.diffs as Array<{ path: string; additions: number; deletions: number }>;
+    assert.equal(diffs.length, 2, "both edit and write diffs are attached to the outer code event");
+    assert.equal(diffs[0]?.path, "a.txt");
+    assert.equal(diffs[0]?.additions, 1);
+    assert.equal(diffs[0]?.deletions, 1);
+    assert.equal(diffs[1]?.path, "b.txt");
+    const subcallList = ev.subcallList as Array<{ name: string; ok: boolean; status?: string; diffPath?: string }>;
+    assert.deepEqual(subcallList.map((row) => row.name), ["read", "edit", "write", "bash"]);
+    assert.equal(subcallList[1]?.diffPath, "a.txt");
+    assert.equal(subcallList[3]?.ok, false);
+    assert.equal(subcallList[3]?.status, "exit 3");
+    assert.match(String(ev.output ?? ""), /\[bash\]\[exit 3\]/, "non-zero bash failure starts with explicit exit tag");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

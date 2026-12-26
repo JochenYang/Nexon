@@ -97,3 +97,23 @@ test("a finished group summarises counts and commands", () => {
   assert.equal(groupSummary(many, t), "查阅 1 项，执行 63 条命令");
   assert.equal(groupSummary([], t), "已完成");
 });
+
+test("code steps show rationale and group summaries expand inner subcalls", () => {
+  const row = tool({
+    name: "code",
+    command: "code: 更新角色数值并跑测试",
+    subcallList: [
+      { name: "read", target: "a.ts", ok: true },
+      { name: "bash", target: "npm test", ok: true },
+      { name: "edit", target: "a.ts", ok: true, diffPath: "a.ts" },
+      { name: "write", target: "b.ts", ok: true, diffPath: "b.ts" },
+    ],
+  });
+  assert.equal(stepPhrase(row, t, false), "运行了 code · 更新角色数值并跑测试");
+  assert.equal(groupSummary([row], t), "查阅 1 项，执行 1 条命令，编辑 2 个文件");
+  assert.equal(
+    stepPhrase(tool({ name: "code", command: "code: 374 chars" }), t, false),
+    "运行了 code",
+    "bare char-count headers stay compact",
+  );
+});

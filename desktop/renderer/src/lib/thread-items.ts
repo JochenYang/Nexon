@@ -18,6 +18,16 @@ import { generationRate } from "./rate";
 
 export type ToolStatus = "running" | "success" | "concerns" | "error" | "denied" | "stopped";
 
+/** Compact summary of one inner call made inside a `code` program. */
+export interface CodeSubcallSummary {
+  name: string;
+  target?: string;
+  ok: boolean;
+  status?: string;
+  diffPath?: string;
+  readBeforeWrite?: "unread" | "changed" | "partial";
+}
+
 /** The fixed proactive-advisor hit categories and failure causes a suggestion row may carry. */
 export const REVIEW_HIT_KEYS = [
   "ignored_constraint",
@@ -76,6 +86,17 @@ export type Item =
         path?: string; additions: number; deletions: number; truncated: boolean;
         hunks: Array<{ oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] }>;
       };
+      /** Bounded diffs collected from inner write/edit calls inside a `code` program. */
+      diffs?: Array<{
+        path?: string; additions: number; deletions: number; truncated: boolean;
+        hunks: Array<{ oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] }>;
+      }>;
+      diffsTruncated?: boolean;
+      /** Compact summaries of inner calls made inside a `code` program. */
+      subcallList?: CodeSubcallSummary[];
+      subcallListTruncated?: boolean;
+      /** File path associated with a `readBeforeWrite` refusal (especially from inside `code`). */
+      readBeforeWritePath?: string;
       /** When the command began and ended, for how long it took. */
       startedAt?: number;
       endedAt?: number;
@@ -564,10 +585,16 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const last = row < 0 ? undefined : items[row];
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
+      const diffs = diffsMetaOf(ev.diffs);
+      const diffsTruncated = ev.diffsTruncated === true;
+      const subcallList = subcallListOf(ev.subcallList);
+      const subcallListTruncated = ev.subcallListTruncated === true;
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
       const callSources = sourcesOf(ev.sources);
       const readBeforeWrite = readBeforeWriteOf(ev);
+      const readBeforeWritePath = typeof ev.readBeforeWritePath === "string" && ev.readBeforeWritePath
+        ? ev.readBeforeWritePath : undefined;
       const artifact = artifactOf(ev.artifact);
       const completed = Number(ev.completed) > 0 ? Number(ev.completed) : undefined;
       const toolImages = eventToolImages(ev);
@@ -587,7 +614,12 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(toolImages.length ? { image: toolImages[0], ...(toolImages.length > 1 ? { images: toolImages } : {}) } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
+          ...(diffs.length ? { diffs } : {}),
+          ...(diffsTruncated ? { diffsTruncated: true } : {}),
+          ...(subcallList.length ? { subcallList } : {}),
+          ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
           ...(artifact ? { artifact } : {}),
           ...(completed ? { completed } : {}),
           endedAt: at,
@@ -601,7 +633,12 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(toolImages.length ? { image: toolImages[0], ...(toolImages.length > 1 ? { images: toolImages } : {}) } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
+          ...(diffs.length ? { diffs } : {}),
+          ...(diffsTruncated ? { diffsTruncated: true } : {}),
+          ...(subcallList.length ? { subcallList } : {}),
+          ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
           ...(artifact ? { artifact } : {}),
           ...(completed ? { completed } : {}),
         }];
@@ -616,10 +653,16 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const command = String(args.command ?? "");
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
+      const diffs = diffsMetaOf(ev.diffs);
+      const diffsTruncated = ev.diffsTruncated === true;
+      const subcallList = subcallListOf(ev.subcallList);
+      const subcallListTruncated = ev.subcallListTruncated === true;
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
       const callSources = sourcesOf(ev.sources);
       const readBeforeWrite = readBeforeWriteOf(ev);
+      const readBeforeWritePath = typeof ev.readBeforeWritePath === "string" && ev.readBeforeWritePath
+        ? ev.readBeforeWritePath : undefined;
       const toolImages = eventToolImages(ev);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
@@ -638,7 +681,12 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         ...(toolImages.length ? { image: toolImages[0], ...(toolImages.length > 1 ? { images: toolImages } : {}) } : {}),
         ...(review ? { review } : {}),
         ...(diff ? { diff } : {}),
+        ...(diffs.length ? { diffs } : {}),
+        ...(diffsTruncated ? { diffsTruncated: true } : {}),
+        ...(subcallList.length ? { subcallList } : {}),
+        ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
         ...(readBeforeWrite ? { readBeforeWrite } : {}),
+        ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
         // The journal keeps when the call began and ended, so a row read back from it can still
         // say how long it took.
         ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
@@ -1023,6 +1071,42 @@ export function diffMetaOf(value: unknown): ToolRow["diff"] | undefined {
     additions: count("additions"), deletions: count("deletions"),
     truncated: record.truncated === true, hunks,
   };
+}
+
+/** Bounded diff list from inner write/edit calls executed inside a `code` program. */
+export function diffsMetaOf(value: unknown): NonNullable<ToolRow["diff"]>[] {
+  if (!Array.isArray(value)) return [];
+  const out: NonNullable<ToolRow["diff"]>[] = [];
+  for (const entry of value) {
+    if (out.length >= 20) break;
+    const parsed = diffMetaOf(entry);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+/** Compact summary list of inner tool calls executed inside a `code` program. */
+export function subcallListOf(value: unknown): CodeSubcallSummary[] {
+  if (!Array.isArray(value)) return [];
+  const out: CodeSubcallSummary[] = [];
+  for (const entry of value) {
+    if (out.length >= 40) break;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    if (typeof row.name !== "string" || !row.name) continue;
+    const rbw = row.readBeforeWrite === "unread" || row.readBeforeWrite === "changed" || row.readBeforeWrite === "partial"
+      ? row.readBeforeWrite
+      : undefined;
+    out.push({
+      name: row.name,
+      ...(typeof row.target === "string" && row.target ? { target: row.target } : {}),
+      ok: row.ok === true,
+      ...(typeof row.status === "string" && row.status ? { status: row.status } : {}),
+      ...(typeof row.diffPath === "string" && row.diffPath ? { diffPath: row.diffPath } : {}),
+      ...(rbw ? { readBeforeWrite: rbw } : {}),
+    });
+  }
+  return out;
 }
 
 /** A bounded tool diff flattened into the lines `FileDiff` draws, with old/new line numbers. */

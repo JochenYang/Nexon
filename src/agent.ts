@@ -493,12 +493,55 @@ export type ToolGate = (
   context?: GateContext,
 ) => Promise<GateVerdict>;
 
+/** Compact summary of one inner tool call made inside a `code` program. */
+export interface CodeSubcallSummary {
+  name: string;
+  target?: string;
+  ok: boolean;
+  status?: string;
+  diffPath?: string;
+  readBeforeWrite?: "unread" | "changed" | "partial";
+}
+
+interface CodeRunCollector {
+  diffs: ToolDiff[];
+  subcalls: CodeSubcallSummary[];
+  diffsTruncated: boolean;
+  subcallsTruncated: boolean;
+  firstReadBeforeWrite?: { reason: "unread" | "changed" | "partial"; path?: string };
+}
+
+const CODE_MAX_DIFFS = 20;
+const CODE_MAX_SUBCALL_SUMMARIES = 40;
+
+/** One-line target label for a sub-call summary row inside a `code` step. */
+function subcallTargetOf(name: string, args: unknown): string | undefined {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+  const record = args as Record<string, unknown>;
+  const pick = (keys: string[]): string | undefined => {
+    for (const key of keys) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.replace(/\s+/g, " ").trim().slice(0, 160);
+      }
+    }
+    return undefined;
+  };
+  if (name === "bash") return pick(["description", "command"]);
+  if (name === "grep" || name === "find") return pick(["pattern", "query", "path"]);
+  if (name === "websearch") return pick(["query"]);
+  if (name === "fetch") return pick(["url"]);
+  return pick(["path", "command", "description"]);
+}
+
 /** State carried across awaits of one `code` sub-call: events stay quiet and facts accumulate. */
 interface SubcallScope {
   suppressEvents: boolean;
   pause?: () => () => void;
   facts: CodeToolFacts;
   ok?: boolean;
+  status?: string;
+  collector?: CodeRunCollector;
   /**
    * Inside a `code` program a tool result is working data for the program, not text for the
    * model: it may be this many characters before the usual artifact cut applies.
@@ -2548,8 +2591,17 @@ export class Agent {
     const subcall = this.subcallScope.getStore();
     if (subcall) {
       if (kind === "tool_end") {
-        const row = data as { ok?: unknown; status?: unknown; args?: unknown; artifact?: unknown } | null;
+        const row = data as {
+          name?: unknown;
+          ok?: unknown;
+          status?: unknown;
+          args?: unknown;
+          artifact?: unknown;
+          diff?: unknown;
+          readBeforeWrite?: unknown;
+        } | null;
         subcall.ok = row?.ok === true;
+        if (typeof row?.status === "string" && row.status) subcall.status = row.status;
         if (row?.artifact) subcall.facts.truncated = true;
         if (row?.status === "denied") {
           if (subcall.facts.approval !== "allowed") subcall.facts.approval = "denied";
@@ -2564,6 +2616,38 @@ export class Agent {
           ? row.args as Record<string, unknown>
           : {};
         if (typeof args.task_id === "string" && args.task_id) subcall.facts.backgroundTaskId = args.task_id;
+        // Collect bounded diffs and sub-call summaries for the parent `code` step without
+        // broadcasting individual top-level tool rows that would flood the thread.
+        const collector = subcall.collector;
+        if (collector) {
+          const diff = row?.diff && typeof row.diff === "object" && !Array.isArray(row.diff)
+            ? row.diff as ToolDiff
+            : undefined;
+          if (diff) {
+            if (collector.diffs.length < CODE_MAX_DIFFS) collector.diffs.push(diff);
+            else collector.diffsTruncated = true;
+          }
+          const rbw = row?.readBeforeWrite === "unread" || row?.readBeforeWrite === "changed" || row?.readBeforeWrite === "partial"
+            ? row.readBeforeWrite
+            : undefined;
+          const subName = typeof row?.name === "string" && row.name ? row.name : "tool";
+          const target = subcallTargetOf(subName, args);
+          if (rbw && !collector.firstReadBeforeWrite) {
+            collector.firstReadBeforeWrite = { reason: rbw, ...(target ? { path: target } : {}) };
+          }
+          if (collector.subcalls.length < CODE_MAX_SUBCALL_SUMMARIES) {
+            collector.subcalls.push({
+              name: subName,
+              ...(target ? { target } : {}),
+              ok: row?.ok === true,
+              ...(typeof row?.status === "string" && row.status ? { status: row.status } : {}),
+              ...(diff?.path ? { diffPath: diff.path } : {}),
+              ...(rbw ? { readBeforeWrite: rbw } : {}),
+            });
+          } else {
+            collector.subcallsTruncated = true;
+          }
+        }
       }
       if (subcall.suppressEvents && (kind === "tool_start" || kind === "tool_end" || kind === "tool_output")) return;
     }
@@ -3880,6 +3964,12 @@ export class Agent {
     // Images returned by inner calls travel with the outer code result: the program only sees
     // their text headers, while the model and the page get the pictures the inner reads returned.
     const innerImages: Array<{ id: string; part: Extract<ContentPart, { type: "image_url" }>; path?: string }> = [];
+    const collector: CodeRunCollector = {
+      diffs: [],
+      subcalls: [],
+      diffsTruncated: false,
+      subcallsTruncated: false,
+    };
     const outcome = await this.codeWorkerFor().run(codeText, {
       workdir: this.cfg.workdir,
       signal,
@@ -3935,6 +4025,7 @@ export class Agent {
           wideLimit: Math.max(512_000, Math.min(3_500_000, (this.codeBridgeBytes ?? 8_000_000) - 512_000)),
           ...(control ? { pause: control.pause } : {}),
           facts,
+          collector,
         };
         return this.subcallScope.run(subcall, async (): Promise<CodeToolOutcome> => {
           if (this.disabledToolNames().has(name)) {
@@ -3975,9 +4066,14 @@ export class Agent {
               subImages.push({ id, ...(argName ? { name: argName } : {}), ...(argPath ? { path: argPath } : {}) });
             }
           }
-          const text = chatContentText(message.content);
+          const rawText = chatContentText(message.content);
           const ok = subcall.ok === true;
           if (!ok && !facts.errorCode) facts.errorCode = "tool-failed";
+          // Prefix non-zero shell failures with `[bash][exit N]` so callers and users do not see
+          // raw stdout masquerading as an untyped `Error: ...` message.
+          const text = !ok && name === "bash" && !rawText.startsWith("[bash][")
+            ? `[bash][${subcall.status ?? "error"}] ${rawText}`
+            : rawText;
           const structured = this.toolResultStructured.get(message);
           return {
             ok, text, facts,
@@ -4021,6 +4117,14 @@ export class Agent {
       ...(cut.artifact ? { artifact: cut.artifact } : {}),
       ...(outcome.completed?.length ? { completed: outcome.completed.length } : {}),
       ...(outcome.facts?.length ? { subcalls: outcome.facts.length } : {}),
+      ...(collector.diffs.length > 0 ? { diffs: collector.diffs } : {}),
+      ...(collector.diffsTruncated ? { diffsTruncated: true } : {}),
+      ...(collector.subcalls.length > 0 ? { subcallList: collector.subcalls } : {}),
+      ...(collector.subcallsTruncated ? { subcallListTruncated: true } : {}),
+      ...(collector.firstReadBeforeWrite ? {
+        readBeforeWrite: collector.firstReadBeforeWrite.reason,
+        ...(collector.firstReadBeforeWrite.path ? { readBeforeWritePath: collector.firstReadBeforeWrite.path } : {}),
+      } : {}),
       ...(eventImages.length > 0 ? { images: eventImages } : {}),
     });
     return { role: "tool", tool_call_id: tc.id, content };

@@ -58,6 +58,15 @@ export function stepTarget(item: ToolRow): string {
   return String(item.command ?? "").split("\n")[0].trim() || name;
 }
 
+/** Extract the human-readable rationale from a `code` call header when present. */
+export function codeRationale(item: ToolRow): string {
+  const match = /^code:\s*(.+)$/.exec(String(item.command ?? "").split("\n")[0].trim());
+  if (!match) return "";
+  const note = match[1].trim();
+  if (!note || /^\d+\s+chars$/i.test(note)) return "";
+  return note;
+}
+
 /** What a call says in one line: the verb for what it did, in the tense of its state, and its object. */
 export function stepPhrase<K extends string>(item: ToolRow, t: StepTranslate<K>, running: boolean): string {
   const name = item.name ?? "bash";
@@ -66,7 +75,14 @@ export function stepPhrase<K extends string>(item: ToolRow, t: StepTranslate<K>,
     const [, server = "", tool = name] = name.split("__");
     return t((running ? "stepMcpRunning" : "stepMcp") as K, { server, tool });
   }
-  if (kind === "other") return t((running ? "stepOtherRunning" : "stepOther") as K, { tool: name });
+  if (kind === "other") {
+    const base = t((running ? "stepOtherRunning" : "stepOther") as K, { tool: name });
+    if (name === "code") {
+      const rationale = codeRationale(item);
+      if (rationale) return `${base} · ${rationale}`;
+    }
+    return base;
+  }
   if (kind === "review") return t((running ? "stepReviewRunning" : "stepReview") as K);
   const suffix = running ? "Running" : "";
   const key = { read: "Read", write: "Write", edit: "Edit", command: "Command", search: "Search", fetch: "Fetch", web: "Web" }[kind];
@@ -88,13 +104,25 @@ export function groupSummary<K extends string>(tools: ToolRow[], t: StepTranslat
   const edited = new Set<string>();
   let commands = 0;
   let other = 0;
-  for (const tool of tools) {
-    const kind = stepKind(tool.name ?? "bash");
-    const target = stepTarget(tool);
+  const countOne = (name: string, target: string): void => {
+    const kind = stepKind(name);
     if (kind === "read" || kind === "search" || kind === "fetch" || kind === "web") looked.add(`${kind}\u0000${target}`);
     else if (kind === "write" || kind === "edit") edited.add(target);
     else if (kind === "command") commands += 1;
     else other += 1;
+  };
+  for (const tool of tools) {
+    if (tool.subcallList?.length) {
+      for (const sub of tool.subcallList) {
+        countOne(sub.name, sub.diffPath || sub.target || sub.name);
+      }
+      continue;
+    }
+    if (tool.diffs?.length) {
+      for (const diff of tool.diffs) edited.add(diff.path || "file");
+      continue;
+    }
+    countOne(tool.name ?? "bash", stepTarget(tool));
   }
   const parts: string[] = [];
   if (looked.size > 0) parts.push(t("groupLookedCount" as K, { count: looked.size }));

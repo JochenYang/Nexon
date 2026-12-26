@@ -2287,6 +2287,35 @@ export class SessionController {
         const diff = d.diff && typeof d.diff === "object" && !Array.isArray(d.diff)
           ? d.diff as Record<string, unknown>
           : null;
+        // Multiple bounded diffs collected from inner write/edit calls inside a `code` program.
+        const diffs = Array.isArray(d.diffs)
+          ? (d.diffs as unknown[])
+            .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry))
+            .slice(0, 20)
+          : [];
+        const diffsTruncated = d.diffsTruncated === true;
+        // Compact summaries of inner calls made inside a `code` program.
+        const subcallList = Array.isArray(d.subcallList)
+          ? (d.subcallList as unknown[])
+            .slice(0, 40)
+            .flatMap((entry) => {
+              if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+              const row = entry as Record<string, unknown>;
+              if (typeof row.name !== "string" || !row.name) return [];
+              const rbw = row.readBeforeWrite === "unread" || row.readBeforeWrite === "changed" || row.readBeforeWrite === "partial"
+                ? row.readBeforeWrite
+                : undefined;
+              return [{
+                name: sanitizeText(row.name, 80),
+                ...(typeof row.target === "string" && row.target ? { target: sanitizeText(row.target, 160) } : {}),
+                ok: row.ok === true,
+                ...(typeof row.status === "string" && row.status ? { status: sanitizeText(row.status, 40) } : {}),
+                ...(typeof row.diffPath === "string" && row.diffPath ? { diffPath: sanitizeText(row.diffPath, 240) } : {}),
+                ...(rbw ? { readBeforeWrite: rbw } : {}),
+              }];
+            })
+          : [];
+        const subcallListTruncated = d.subcallListTruncated === true;
         // A render_widget step's self-contained inline HTML widget payload.
         const widget = d.widget && typeof d.widget === "object" && !Array.isArray(d.widget)
           ? d.widget as Record<string, unknown>
@@ -2322,8 +2351,11 @@ export class SessionController {
         const persistedImages = rawImages.slice(0, 24).map((url) => this.persistToolImage(url));
         const toolImage = persistedImages[0];
         const toolImages = persistedImages.length > 1 ? persistedImages : undefined;
-        const readBeforeWrite = d.readBeforeWrite === "unread" || d.readBeforeWrite === "changed"
+        const readBeforeWrite = d.readBeforeWrite === "unread" || d.readBeforeWrite === "changed" || d.readBeforeWrite === "partial"
           ? d.readBeforeWrite
+          : undefined;
+        const readBeforeWritePath = typeof d.readBeforeWritePath === "string" && d.readBeforeWritePath
+          ? sanitizeText(d.readBeforeWritePath, 240)
           : undefined;
         const artifact = d.artifact && typeof d.artifact === "object" && !Array.isArray(d.artifact)
           ? (() => {
@@ -2341,6 +2373,7 @@ export class SessionController {
           ok: d.ok !== false, status: String(d.status ?? ""),
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
           ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
           // A computer batch's screenshot or frames returned via code, for the tool row to show.
@@ -2348,6 +2381,10 @@ export class SessionController {
           ...(toolImages ? { images: toolImages } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
+          ...(diffs.length ? { diffs } : {}),
+          ...(diffsTruncated ? { diffsTruncated: true } : {}),
+          ...(subcallList.length ? { subcallList } : {}),
+          ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
           ...(widget ? { widget } : {}),
           ...(plan ? { plan } : {}),
           ...(sources.length ? { sources } : {}) });
@@ -2357,6 +2394,7 @@ export class SessionController {
           ok: d.ok !== false, status: String(d.status ?? ""), output: String(d.output ?? ""), at: Date.now() / 1000,
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
           ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
           ...(toolImage && !toolImage.startsWith("data:") ? { image: toolImage } : {}),
@@ -2366,6 +2404,10 @@ export class SessionController {
           startedAt: this.liveToolStarted || undefined,
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
+          ...(diffs.length ? { diffs } : {}),
+          ...(diffsTruncated ? { diffsTruncated: true } : {}),
+          ...(subcallList.length ? { subcallList } : {}),
+          ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
           ...(widget ? { widget } : {}),
           ...(plan ? { plan } : {}),
           ...(sources.length ? { sources } : {}),
