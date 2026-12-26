@@ -47,6 +47,7 @@ import {
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { ApprovalRow, RowTriangle, STEP_LINE, StatusLine, StepGroup, StepRow, ThoughtRow, isActiveStepRun } from "@/components/thread-steps";
 import { clearAgentCodeCache } from "@/components/agents/agent-code";
+import { dropSessionCaches, pruneSessionCaches } from "@/lib/cache-budget";
 import { Citations, type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
@@ -1188,9 +1189,23 @@ function Workbench({ settings, changeSetting, setSettings }: {
     }
   }, []);
 
+  const prevCodeSessionRef = useRef<string | null>(sessionId);
+  const prevPruneSessionRef = useRef<string | null>(sessionId);
   useEffect(() => {
-    // Drop cached syntax-highlighted token trees when switching sessions so V8 heap stays bounded.
-    clearAgentCodeCache();
+    // Only clear/prune when switching to a different real session (not on stream reconnect or blank page).
+    if (!sessionId) return;
+    if (prevCodeSessionRef.current !== sessionId) {
+      prevCodeSessionRef.current = sessionId;
+      clearAgentCodeCache();
+    }
+    // Wait until the new session's record has loaded so `keepCwd` reflects the target workspace.
+    if (session?.id === sessionId && prevPruneSessionRef.current !== sessionId) {
+      prevPruneSessionRef.current = sessionId;
+      pruneSessionCaches(sessionId, session.cwd);
+    }
+  }, [sessionId, session?.id, session?.cwd]);
+
+  useEffect(() => {
     // The plan belongs to one conversation: a blank page or another conversation must never show
     // the rows of the one that was left while its own state is on the way.
     setTodos(null);
@@ -3083,16 +3098,20 @@ function Workbench({ settings, changeSetting, setSettings }: {
     previousTurns.current = next;
     return next;
   }, [items]);
-  const THREAD_WINDOW_THRESHOLD = 30;
-  const INITIAL_VISIBLE_TURNS = 24;
-  const EARLIER_TURNS_STEP = 20;
+  const THREAD_WINDOW_THRESHOLD = 18;
+  const INITIAL_VISIBLE_TURNS = 12;
+  const EARLIER_TURNS_STEP = 16;
   const threadViewportRef = useRef<HTMLElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
   const prependAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const windowSessionRef = useRef<string | null>(sessionId);
+  if (windowSessionRef.current !== sessionId) {
+    windowSessionRef.current = sessionId;
+    prependAnchorRef.current = null;
+  }
   const [shownTurnsCount, setShownTurnsCount] = useState(INITIAL_VISIBLE_TURNS);
   useEffect(() => {
     setShownTurnsCount(INITIAL_VISIBLE_TURNS);
-    prependAnchorRef.current = null;
   }, [sessionId]);
   const hiddenTurns = turns.length > THREAD_WINDOW_THRESHOLD
     ? Math.max(0, turns.length - shownTurnsCount)
@@ -3121,30 +3140,34 @@ function Workbench({ settings, changeSetting, setSettings }: {
       viewport.scrollTop = anchor.prevScrollTop + delta;
     }
   }, [visibleTurns.length]);
+  const observerArmedRef = useRef(false);
+  useEffect(() => {
+    if (!placed) {
+      observerArmedRef.current = false;
+      return;
+    }
+    const frame = requestAnimationFrame(() => { observerArmedRef.current = true; });
+    return () => cancelAnimationFrame(frame);
+  }, [placed, sessionId]);
   useEffect(() => {
     const sentinel = topSentinelRef.current;
     const viewport = threadViewportRef.current;
     if (!sentinel || !viewport || !placed || hiddenTurns <= 0) return;
     if (typeof IntersectionObserver === "undefined") return;
-    let armed = false;
-    // Wait one frame after placement so bottom scroll settles before watching top intersection.
-    const armFrame = requestAnimationFrame(() => { armed = true; });
     const observer = new IntersectionObserver(
       (entries) => {
-        if (!armed) return;
+        if (!observerArmedRef.current) return;
         const entry = entries[0];
         if (!entry?.isIntersecting) return;
-        // Never prepend while still anchored at the bottom before user scrolls upward.
-        if (viewport.scrollHeight > viewport.clientHeight + 40 && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 20) {
-          return;
-        }
+        // Skip auto-loading when content does not yet overflow or while anchored at the bottom.
+        if (viewport.scrollHeight <= viewport.clientHeight + 40) return;
+        if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 20) return;
         loadEarlierTurns(EARLIER_TURNS_STEP);
       },
       { root: viewport, rootMargin: "320px 0px 0px 0px", threshold: 0 },
     );
     observer.observe(sentinel);
     return () => {
-      cancelAnimationFrame(armFrame);
       observer.disconnect();
     };
   }, [placed, hiddenTurns, loadEarlierTurns]);
@@ -3376,6 +3399,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     // Reset local thread state directly because calling `openSession` with the same
     // `sessionId` is a React no-op and left stale messages visible until restart.
     clearAgentCodeCache();
+    dropSessionCaches(state?.id ?? sessionIdRef.current ?? null);
     setSession(state);
     setItems([]);
     setTodos(null);
@@ -5986,13 +6010,20 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   // because it happened to contain one call. A lone call with no thought is drawn as itself.
   // Once the turn is over and a final reply exists, fold leading work stretches into summary lines
   // while keeping any steered user messages visible on the main timeline.
-  const folds = turnProcessFolds(shown, turnOver);
-  const foldAt = new Map(folds.map((stretch) => [stretch.at, stretch] as const));
-  const inFold = (index: number) => folds.some((stretch) => index >= stretch.at && index < stretch.end);
-  const runs = stepRuns(shown);
-  const runAt = new Map(runs
-    .filter((run) => run.rows.length > 1)
-    .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
+  const { foldAt, foldedIndices, runAt } = useMemo(() => {
+    const folds = turnProcessFolds(shown, turnOver);
+    const nextFoldAt = new Map(folds.map((stretch) => [stretch.at, stretch] as const));
+    const nextFolded = new Set<number>();
+    for (const stretch of folds) {
+      for (let i = stretch.at; i < stretch.end; i += 1) nextFolded.add(i);
+    }
+    const runs = stepRuns(shown);
+    const nextRunAt = new Map(runs
+      .filter((run) => run.rows.length > 1)
+      .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
+    return { foldAt: nextFoldAt, foldedIndices: nextFolded, runAt: nextRunAt };
+  }, [shown, turnOver]);
+  const inFold = (index: number) => foldedIndices.has(index);
   return (
     <div
       className="flex flex-col gap-3"
@@ -6514,10 +6545,12 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
     ))),
     [items, running],
   );
-  const runs = stepRuns(settled);
-  const runAt = new Map(runs
-    .filter((run) => run.rows.length > 1)
-    .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
+  const runAt = useMemo(() => {
+    const runs = stepRuns(settled);
+    return new Map(runs
+      .filter((run) => run.rows.length > 1)
+      .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
+  }, [settled]);
   const task = settled.find((row) => row.kind === "user");
   return (
     <div

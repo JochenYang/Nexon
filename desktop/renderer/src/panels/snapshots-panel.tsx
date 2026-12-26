@@ -11,6 +11,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import { enforceCacheBudget, registerSessionCachePruner } from "@/lib/cache-budget";
 import { AlertTriangle, CircleCheck, History, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Loader } from "@/components/motion/loader";
@@ -29,18 +30,25 @@ import {
 } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
-const SNAPSHOT_CACHE_LIMIT = 32;
+const SNAPSHOT_CACHE_LIMIT = 8;
 const COLD_SPINNER_DELAY_MS = 150;
 const snapshotsCache = new Map<string, SnapshotOverview>();
+
+registerSessionCachePruner((targetSessionId, _keepCwd, mode = "keep") => {
+  if (!targetSessionId) return;
+  if (mode === "drop") {
+    snapshotsCache.delete(targetSessionId);
+    return;
+  }
+  for (const key of [...snapshotsCache.keys()]) {
+    if (key !== targetSessionId) snapshotsCache.delete(key);
+  }
+});
 
 function storeSnapshotsCache(sessionId: string, overview: SnapshotOverview): void {
   if (snapshotsCache.has(sessionId)) snapshotsCache.delete(sessionId);
   snapshotsCache.set(sessionId, overview);
-  while (snapshotsCache.size > SNAPSHOT_CACHE_LIMIT) {
-    const oldest = snapshotsCache.keys().next().value;
-    if (oldest === undefined) break;
-    snapshotsCache.delete(oldest);
-  }
+  enforceCacheBudget(snapshotsCache, { maxEntries: SNAPSHOT_CACHE_LIMIT });
 }
 
 const ACTION_LABEL = {

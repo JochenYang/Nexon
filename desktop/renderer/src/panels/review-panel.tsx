@@ -67,18 +67,77 @@ import {
   type PatchLine,
 } from "@/lib/review-patch";
 import { api, type ReviewSource, type ReviewTarget } from "../api";
+import { enforceCacheBudget, estimateStringBytes, parseTupleKey, registerSessionCachePruner, storeWithCacheBudget } from "@/lib/cache-budget";
 import { ConfirmIconButton, IconButton, PanelEmpty, PanelLoading, errorText, useAsync } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
 /** How long a note stays under the toolbar before it goes away. */
 const NOTE_MS = 3000;
-const REVIEW_CACHE_LIMIT = 32;
-const TURN_PATCH_CACHE_LIMIT = 240;
+const REVIEW_CACHE_LIMIT = 12;
+const REVIEW_LISTING_MAX_BYTES = 4 * 1024 * 1024;
+const REVIEW_LISTING_ENTRY_BYTES = 2 * 1024 * 1024;
+const REVIEW_EXPANDED_CACHE_LIMIT = 24;
+const TURN_PATCH_CACHE_LIMIT = 80;
+const TURN_PATCH_CACHE_BYTES = 2 * 1024 * 1024;
+const TURN_PATCH_ENTRY_BYTES = 512 * 1024;
 const COLD_SPINNER_DELAY_MS = 150;
 
 const reviewListingCache = new Map<string, Listing>();
 const reviewExpandedCache = new Map<string, Record<string, boolean>>();
 const turnPatchCache = new Map<string, FilePatch>();
+
+function estimatePatchBytes(patch: FilePatch): number {
+  let bytes = 64;
+  for (const hunk of patch.hunks) {
+    bytes += 32;
+    for (const line of hunk.lines) bytes += estimateStringBytes(line.text) + 32;
+  }
+  return bytes;
+}
+
+function estimateListingBytes(listing: Listing): number {
+  let bytes = 128;
+  for (const file of listing.files) bytes += estimateStringBytes(file.path) + estimatePatchBytes(file.patch);
+  return bytes;
+}
+
+function storeExpandedCache(key: string, value: Record<string, boolean>): void {
+  storeWithCacheBudget(reviewExpandedCache, key, value, { maxEntries: REVIEW_EXPANDED_CACHE_LIMIT });
+}
+
+registerSessionCachePruner((targetSessionId, keepCwd, mode = "keep") => {
+  if (!targetSessionId) return;
+  if (mode === "drop") {
+    for (const key of [...reviewListingCache.keys()]) {
+      const tuple = parseTupleKey(key);
+      if (tuple && tuple[1] === targetSessionId) reviewListingCache.delete(key);
+    }
+    for (const key of [...reviewExpandedCache.keys()]) {
+      const tuple = parseTupleKey(key);
+      if (tuple && tuple[1] === targetSessionId) reviewExpandedCache.delete(key);
+    }
+    for (const key of [...turnPatchCache.keys()]) {
+      const tuple = parseTupleKey(key);
+      if (tuple && tuple[0] === targetSessionId) turnPatchCache.delete(key);
+    }
+    return;
+  }
+  for (const key of [...reviewListingCache.keys()]) {
+    const tuple = parseTupleKey(key);
+    if (!tuple) { reviewListingCache.delete(key); continue; }
+    const [keyCwd, keySession, keySource] = tuple;
+    const isCwdGit = (keySource === "unstaged" || keySource === "staged" || keySource === "branch") && keepCwd && keyCwd === keepCwd;
+    if (keySession !== targetSessionId && !isCwdGit) reviewListingCache.delete(key);
+  }
+  for (const key of [...reviewExpandedCache.keys()]) {
+    const tuple = parseTupleKey(key);
+    if (!tuple || tuple[1] !== targetSessionId) reviewExpandedCache.delete(key);
+  }
+  for (const key of [...turnPatchCache.keys()]) {
+    const tuple = parseTupleKey(key);
+    if (!tuple || tuple[0] !== targetSessionId) turnPatchCache.delete(key);
+  }
+});
 
 function reviewTargetKey(target: ReviewTarget | null | undefined): string {
   if (!target) return "latest";
@@ -94,37 +153,46 @@ function isImmutableTurnKey(key: string): boolean {
 }
 
 function isImmutablePatchKey(key: string): boolean {
-  const parts = key.split("::");
-  return parts[1] === "turn" && isImmutableTurnKey(parts[2] ?? "");
+  const tuple = parseTupleKey(key);
+  return Boolean(tuple && tuple[1] === "turn" && isImmutableTurnKey(tuple[2] ?? ""));
 }
 
 function reviewCacheKey(cwd: string, sessionId: string | null, which: ReviewSource, target?: ReviewTarget | null): string {
-  if (which === "turn") return `${cwd}::${sessionId ?? ""}::turn::${reviewTargetKey(target)}`;
-  return `${cwd}::${sessionId ?? ""}::${which}`;
+  return JSON.stringify([cwd, sessionId ?? "", which, which === "turn" ? reviewTargetKey(target) : ""]);
 }
 
 function turnPatchKey(sessionId: string | null, scope: "turn" | "session", target: ReviewTarget | null | undefined, filePath: string): string {
-  return `${sessionId ?? ""}::${scope}::${scope === "turn" ? reviewTargetKey(target) : "all"}::${filePath}`;
+  return JSON.stringify([sessionId ?? "", scope, scope === "turn" ? reviewTargetKey(target) : "all", filePath]);
 }
 
-function storeTurnPatch(key: string, patch: FilePatch): void {
+function expandedScopeKey(cwd: string, sessionId: string | null, source: ReviewSource, turnKey: string): string {
+  return JSON.stringify([cwd, sessionId ?? "", source === "turn" ? turnKey : source]);
+}
+
+function storeTurnPatch(key: string, patch: FilePatch, deferBudget = false): boolean {
+  if (estimatePatchBytes(patch) > TURN_PATCH_ENTRY_BYTES) {
+    turnPatchCache.delete(key);
+    return false;
+  }
   turnPatchCache.delete(key);
   turnPatchCache.set(key, patch);
-  while (turnPatchCache.size > TURN_PATCH_CACHE_LIMIT) {
-    const oldest = turnPatchCache.keys().next().value;
-    if (oldest === undefined) break;
-    turnPatchCache.delete(oldest);
+  if (!deferBudget) {
+    enforceCacheBudget(turnPatchCache, {
+      maxEntries: TURN_PATCH_CACHE_LIMIT,
+      maxBytes: TURN_PATCH_CACHE_BYTES,
+      measureBytes: estimatePatchBytes,
+    });
   }
+  return true;
 }
 
 function storeListingCache(key: string, listing: Listing): void {
-  reviewListingCache.delete(key);
-  reviewListingCache.set(key, listing);
-  while (reviewListingCache.size > REVIEW_CACHE_LIMIT) {
-    const oldest = reviewListingCache.keys().next().value;
-    if (oldest === undefined) break;
-    reviewListingCache.delete(oldest);
-  }
+  storeWithCacheBudget(reviewListingCache, key, listing, {
+    maxEntries: REVIEW_CACHE_LIMIT,
+    maxBytes: REVIEW_LISTING_MAX_BYTES,
+    maxEntryBytes: REVIEW_LISTING_ENTRY_BYTES,
+    measureBytes: estimateListingBytes,
+  });
 }
 
 const SOURCES: ReviewSource[] = ["unstaged", "staged", "turn", "session", "branch"];
@@ -202,7 +270,9 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
   const turnKey = reviewTargetKey(target);
   const pinnedTurn = source === "turn" && Boolean(target?.from || target?.to || (typeof target?.message === "number" && target.message > 0));
   const liveEpochRef = useRef(0);
-  const expandedScope = `${cwd}::${sessionId ?? ""}::${source === "turn" ? turnKey : source}`;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const expandedScope = expandedScopeKey(cwd, sessionId, source, turnKey);
   const [mode, setMode] = useState<"unified" | "split">("unified");
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => reviewExpandedCache.get(expandedScope) ?? {});
   const [scopeKey, setScopeKey] = useState(expandedScope);
@@ -211,7 +281,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
     setExpanded(reviewExpandedCache.get(expandedScope) ?? {});
   }
   useEffect(() => {
-    reviewExpandedCache.set(expandedScope, expanded);
+    storeExpandedCache(expandedScope, expanded);
   }, [expandedScope, expanded]);
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef<string | null>(null);
@@ -228,13 +298,14 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
 
   const load = useCallback(async (which: ReviewSource): Promise<Listing> => {
     const startEpoch = liveEpochRef.current;
+    const startSessionId = sessionId;
     let result: Listing;
     if (which === "turn" || which === "session") {
-      if (!sessionId) {
+      if (!startSessionId) {
         result = { files: [], root: "", base: null, truncated: false };
       } else {
         const rangeTarget = which === "turn" ? target : null;
-        const data = await api.changes(sessionId, {
+        const data = await api.changes(startSessionId, {
           scope: which,
           from: rangeTarget?.from ?? null,
           to: rangeTarget?.to ?? null,
@@ -243,15 +314,25 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
         });
         const immutable = which === "turn" && Boolean(data.from && data.to);
         const inlinePatches = data.patches ?? {};
-        const shouldCache = immutable || startEpoch === liveEpochRef.current;
+        const shouldCache = startSessionId === sessionIdRef.current && (immutable || startEpoch === liveEpochRef.current);
+        let storedAnyPatch = false;
         const files = data.files.map((file) => {
           const rawPatch = inlinePatches[file.path];
           const parsed = rawPatch ? parseFilePatch(rawPatch) : parseFilePatch("");
           if (rawPatch && shouldCache) {
-            storeTurnPatch(turnPatchKey(sessionId, which, rangeTarget, file.path), parsed);
+            if (storeTurnPatch(turnPatchKey(startSessionId, which, rangeTarget, file.path), parsed, true)) {
+              storedAnyPatch = true;
+            }
           }
           return viewOf(file.path, parsed, { added: file.added, removed: file.deleted });
         });
+        if (storedAnyPatch) {
+          enforceCacheBudget(turnPatchCache, {
+            maxEntries: TURN_PATCH_CACHE_LIMIT,
+            maxBytes: TURN_PATCH_CACHE_BYTES,
+            measureBytes: estimatePatchBytes,
+          });
+        }
         result = {
           files,
           root: "",
@@ -272,38 +353,59 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
         files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked)),
       };
     }
-    if (which === "session" || (which === "turn" && !result.immutable)) {
-      if (startEpoch === liveEpochRef.current) {
-        storeListingCache(reviewCacheKey(cwd, sessionId, which, which === "turn" ? target : null), result);
-      }
-    } else {
-      storeListingCache(reviewCacheKey(cwd, sessionId, which, which === "turn" ? target : null), result);
+    const cacheAllowed = startEpoch === liveEpochRef.current && (which === "unstaged" || which === "staged" || which === "branch" || startSessionId === sessionIdRef.current);
+    if (cacheAllowed || (which === "turn" && result.immutable && startSessionId === sessionIdRef.current)) {
+      storeListingCache(reviewCacheKey(cwd, startSessionId, which, which === "turn" ? target : null), result);
     }
     return result;
   }, [cwd, sessionId, target]);
 
-  const [turnPatchState, setTurnPatchState] = useState<Record<string, { patch?: FilePatch; loading?: boolean; error?: string }>>({});
+  // Keep only loading/error state in React for normal patches (`turnPatchCache` owns them);
+  // oversized (>512 KB) diffs that bypass global cache live transiently in `fallbackPatch`.
+  const [turnPatchState, setTurnPatchState] = useState<Record<string, { reqId: number; loading?: boolean; error?: string; fallbackPatch?: FilePatch }>>({});
   const turnPatchStateRef = useRef(turnPatchState);
   turnPatchStateRef.current = turnPatchState;
+  const diffReqSeqRef = useRef(0);
+  useEffect(() => {
+    liveEpochRef.current += 1;
+    setTurnPatchState({});
+  }, [sessionId]);
+  useEffect(() => registerSessionCachePruner((targetSessionId, _keepCwd, mode = "keep") => {
+    if (mode !== "drop" || !targetSessionId) return;
+    liveEpochRef.current += 1;
+    setTurnPatchState((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [key, value] of Object.entries(prev)) {
+        const tuple = parseTupleKey(key);
+        if (tuple && tuple[0] === targetSessionId) changed = true;
+        else next[key] = value;
+      }
+      return changed ? next : prev;
+    });
+  }), []);
   const loadSnapshotDiff = useCallback(async (scope: "turn" | "session", filePath: string) => {
     if (!sessionId) return;
     const rangeTarget = scope === "turn" ? target : null;
     const key = turnPatchKey(sessionId, scope, rangeTarget, filePath);
     if (turnPatchCache.has(key)) return;
     const existing = turnPatchStateRef.current[key];
-    if (existing?.loading || existing?.patch !== undefined) return;
+    if (existing?.loading || existing?.fallbackPatch !== undefined) return;
     const startEpoch = liveEpochRef.current;
+    const startSessionId = sessionId;
     const immutable = scope === "turn" && isImmutablePatchKey(key);
-    setTurnPatchState((prev) => ({ ...prev, [key]: { loading: true } }));
+    const reqId = (diffReqSeqRef.current += 1);
+    setTurnPatchState((prev) => ({ ...prev, [key]: { reqId, loading: true } }));
     try {
-      const { patch } = await api.sessionDiff(sessionId, filePath, {
+      const { patch } = await api.sessionDiff(startSessionId, filePath, {
         scope,
         from: rangeTarget?.from ?? null,
         to: rangeTarget?.to ?? null,
         message: rangeTarget?.message ?? null,
       });
-      if (!immutable && startEpoch !== liveEpochRef.current) {
+      if (startSessionId !== sessionIdRef.current || (!immutable && startEpoch !== liveEpochRef.current)) {
         setTurnPatchState((prev) => {
+          if (prev[key]?.reqId !== reqId) return prev;
           const next = { ...prev };
           delete next[key];
           return next;
@@ -311,11 +413,15 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
         return;
       }
       const parsed = parseFilePatch(patch);
-      storeTurnPatch(key, parsed);
-      setTurnPatchState((prev) => ({ ...prev, [key]: { patch: parsed, loading: false } }));
+      const stored = storeTurnPatch(key, parsed);
+      setTurnPatchState((prev) => (prev[key]?.reqId === reqId
+        ? { ...prev, [key]: { reqId, loading: false, ...(!stored ? { fallbackPatch: parsed } : {}) } }
+        : prev));
     } catch (error) {
-      if (!immutable && startEpoch !== liveEpochRef.current) return;
-      setTurnPatchState((prev) => ({ ...prev, [key]: { error: errorText(error), loading: false } }));
+      if (startSessionId !== sessionIdRef.current || (!immutable && startEpoch !== liveEpochRef.current)) return;
+      setTurnPatchState((prev) => (prev[key]?.reqId === reqId
+        ? { ...prev, [key]: { reqId, error: errorText(error), loading: false } }
+        : prev));
     }
   }, [sessionId, target]);
 
@@ -354,16 +460,17 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
     // Closed `from -> to` turns are immutable snapshots; live session/latest/unbounded turn caches
     // must be dropped so stale diffs cannot stick or race back into the cache.
     if (sessionId) {
-      const sessionPrefix = `${sessionId}::`;
       for (const key of [...turnPatchCache.keys()]) {
-        if (key.startsWith(sessionPrefix) && !isImmutablePatchKey(key)) {
+        const tuple = parseTupleKey(key);
+        if (tuple && tuple[0] === sessionId && !isImmutablePatchKey(key)) {
           turnPatchCache.delete(key);
         }
       }
       setTurnPatchState((prev) => {
         const next: typeof prev = {};
         for (const [key, value] of Object.entries(prev)) {
-          if (!key.startsWith(sessionPrefix) || isImmutablePatchKey(key)) next[key] = value;
+          const tuple = parseTupleKey(key);
+          if (!tuple || tuple[0] !== sessionId || isImmutablePatchKey(key)) next[key] = value;
         }
         return next;
       });
@@ -877,7 +984,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
               const cacheKey = snapshotSource ? turnPatchKey(sessionId, rangeScope, rangeTarget, file.path) : "";
               const cachedPatch = snapshotSource ? turnPatchCache.get(cacheKey) : undefined;
               const turnState = snapshotSource ? turnPatchState[cacheKey] : undefined;
-              const effectivePatch = cachedPatch ?? turnState?.patch;
+              const effectivePatch = cachedPatch ?? turnState?.fallbackPatch;
               const resolvedFile = effectivePatch
                 ? { ...file, patch: effectivePatch, binary: effectivePatch.binary }
                 : file;

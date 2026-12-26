@@ -33,6 +33,7 @@ import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { patchToLines } from "@/lib/patch";
+import { storeWithCacheBudget } from "@/lib/cache-budget";
 import { cn } from "@/lib/utils";
 import { api, type GitStatus } from "../api";
 import { GitCommitGraph } from "./git-commit-graph";
@@ -65,13 +66,14 @@ type Confirm =
 /** How many diff lines the panel draws; a huge patch scrolls instead of mounting. */
 const MAX_DIFF_LINES = 2000;
 const FILE_ROW_HEIGHT = 32;
+const GIT_STATUS_CACHE_LIMIT = 16;
 
 /** The last status read for a folder, so reopening the Git panel shows it at once. */
 const gitStatusCache = new Map<string, GitView>();
 
 /** Prime the panel's cache from the app's session prefetch; the panel then opens without a wait. */
 export function primeGitStatus(cwd: string, status: GitStatus): void {
-  gitStatusCache.set(cwd, status as GitView);
+  storeWithCacheBudget(gitStatusCache, cwd, status as GitView, { maxEntries: GIT_STATUS_CACHE_LIMIT });
 }
 
 /** What each status letter is painted in: a list of one colour says nothing about what changed. */
@@ -133,7 +135,7 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
   const load = useAsync<GitView>(() => api.git(cwd) as Promise<GitView>, [cwd]);
   useEffect(() => {
     if (load.data) {
-      gitStatusCache.set(cwd, load.data);
+      storeWithCacheBudget(gitStatusCache, cwd, load.data, { maxEntries: GIT_STATUS_CACHE_LIMIT });
       setStatus(load.data);
     }
   }, [cwd, load.data]);

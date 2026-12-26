@@ -38,6 +38,7 @@ interface ItemLike {
 }
 
 const MARKDOWN_IMAGE = /!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g;
+const ITEM_IMAGES_CACHE = new WeakMap<object, SessionImage[]>();
 
 function usableImageSrc(src: string): boolean {
   return src.startsWith("data:image/")
@@ -53,7 +54,7 @@ function basename(path: string): string {
 }
 
 function dataUrlBytes(src: string): number | undefined {
-  const match = /^data:image\/[^;]+;base64,(.*)$/i.exec(src);
+  const match = /^data:image\/[^;]+;base64,([\s\S]*)$/i.exec(src);
   if (!match) return undefined;
   const payload = match[1].replace(/\s+/g, "");
   const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
@@ -103,47 +104,63 @@ export function collectSessionImages(
       continue;
     }
     if (item.kind === "tool") {
-      const sources: string[] = [];
-      if (Array.isArray(item.images)) {
-        for (const row of item.images) {
-          if (typeof row === "string" && row && !sources.includes(row)) sources.push(row);
+      let cached = ITEM_IMAGES_CACHE.get(raw);
+      if (!cached) {
+        cached = [];
+        const sources: string[] = [];
+        if (Array.isArray(item.images)) {
+          for (const row of item.images) {
+            if (typeof row === "string" && row && !sources.includes(row)) sources.push(row);
+          }
         }
-      }
-      if (typeof item.image === "string" && item.image && !sources.includes(item.image)) sources.push(item.image);
-      const alt = item.description || item.command || basename(item.target ?? "") || "image";
-      sources.forEach((src, index) => {
-        if (!usableImageSrc(src)) return;
-        const path = index === 0 && item.target ? item.target : undefined;
-        const bytes = dataUrlBytes(src);
-        add({
-          id: `tool:${item.id ?? result.length}:${index}`,
-          src,
-          ...(path ? { path } : {}),
-          ...(item.target ? { name: basename(item.target) } : {}),
-          alt,
-          source: "tool",
-          ...(bytes ? { bytes } : {}),
+        if (typeof item.image === "string" && item.image && !sources.includes(item.image)) sources.push(item.image);
+        const alt = item.description || item.command || basename(item.target ?? "") || "image";
+        sources.forEach((src, index) => {
+          if (!usableImageSrc(src)) return;
+          const path = index === 0 && item.target ? item.target : undefined;
+          const bytes = dataUrlBytes(src);
+          cached!.push({
+            id: item.id ? `tool:${item.id}:${index}` : "",
+            src,
+            ...(path ? { path } : {}),
+            ...(item.target ? { name: basename(item.target) } : {}),
+            alt,
+            source: "tool",
+            ...(bytes ? { bytes } : {}),
+          });
         });
+        ITEM_IMAGES_CACHE.set(raw, cached);
+      }
+      cached.forEach((entry, index) => {
+        add(entry.id ? { ...entry } : { ...entry, id: `tool:${result.length}:${index}` });
       });
       continue;
     }
     if (item.kind === "assistant" && typeof item.text === "string" && item.text.includes("![")) {
-      MARKDOWN_IMAGE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      let index = 0;
-      while ((match = MARKDOWN_IMAGE.exec(item.text)) !== null) {
-        const src = match[2];
-        if (!usableImageSrc(src)) continue;
-        const alt = match[1] || "image";
-        const bytes = dataUrlBytes(src);
-        add({
-          id: `assistant:${item.id ?? result.length}:${index++}`,
-          src,
-          alt,
-          source: "assistant",
-          ...(bytes ? { bytes } : {}),
-        });
+      let cached = ITEM_IMAGES_CACHE.get(raw);
+      if (!cached) {
+        cached = [];
+        MARKDOWN_IMAGE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        let index = 0;
+        while ((match = MARKDOWN_IMAGE.exec(item.text)) !== null) {
+          const src = match[2];
+          if (!usableImageSrc(src)) continue;
+          const alt = match[1] || "image";
+          const bytes = dataUrlBytes(src);
+          cached.push({
+            id: item.id ? `assistant:${item.id}:${index++}` : "",
+            src,
+            alt,
+            source: "assistant",
+            ...(bytes ? { bytes } : {}),
+          });
+        }
+        ITEM_IMAGES_CACHE.set(raw, cached);
       }
+      cached.forEach((entry, index) => {
+        add(entry.id ? { ...entry } : { ...entry, id: `assistant:${result.length}:${index}` });
+      });
     }
   }
   return result;

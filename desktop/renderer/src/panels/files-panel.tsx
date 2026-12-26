@@ -15,6 +15,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { estimateStringBytes, parseTupleKey, registerSessionCachePruner, storeWithCacheBudget } from "@/lib/cache-budget";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ArrowLeft, Check, ChevronDown, Code2, Copy, Download, ExternalLink, Eye, Folder, FolderOpen, FolderUp, Maximize2, MessageCircleQuestion, Minimize2, RefreshCw } from "lucide-react";
@@ -74,7 +75,10 @@ function openerLabel(id: string, t: PanelTranslate): string {
   }
 }
 const ROW_HEIGHT = 32;
-const FILES_CACHE_LIMIT = 48;
+const FILES_CACHE_LIMIT = 20;
+const FILES_PREVIEW_CACHE_LIMIT = 12;
+const FILES_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
+const FILES_PREVIEW_SINGLE_LIMIT = 2 * 1024 * 1024;
 const COLD_SPINNER_DELAY_MS = 150;
 
 type FilesListing = Awaited<ReturnType<typeof api.files>>;
@@ -98,6 +102,28 @@ const filesListingCache = new Map<string, FilesListing>();
 const filesNavCache = new Map<string, { stack: string[]; previewPath: string | null; history: PreviewHistory }>();
 const filesPreviewCache = new Map<string, Preview>();
 
+function previewBytes(preview: Preview): number {
+  return estimateStringBytes(preview.text) + estimateStringBytes(preview.dataUrl) + 128;
+}
+
+registerSessionCachePruner((keepSessionId, keepCwd, mode = "keep") => {
+  if (mode === "drop" || !keepSessionId) return;
+  for (const key of [...filesPreviewCache.keys()]) {
+    const tuple = parseTupleKey(key);
+    if (tuple && keepCwd && tuple[0] === keepCwd) continue;
+    filesPreviewCache.delete(key);
+  }
+});
+
+function storePreviewCache(key: string, value: Preview): void {
+  storeWithCacheBudget(filesPreviewCache, key, value, {
+    maxEntries: FILES_PREVIEW_CACHE_LIMIT,
+    maxBytes: FILES_PREVIEW_MAX_BYTES,
+    maxEntryBytes: FILES_PREVIEW_SINGLE_LIMIT,
+    measureBytes: previewBytes,
+  });
+}
+
 function cacheSet<K, V>(map: Map<K, V>, key: K, value: V): void {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
@@ -109,7 +135,7 @@ function cacheSet<K, V>(map: Map<K, V>, key: K, value: V): void {
 }
 
 function filesCacheKey(cwd: string, folder: string): string {
-  return `${cwd}::${folder}`;
+  return JSON.stringify([cwd, folder]);
 }
 
 type DelimitedRow = { id: string; cells: string[] };
@@ -412,7 +438,7 @@ function FilePreview({ cwd, path, onBack, history, onHistoryStep }: {
   const previewKey = filesCacheKey(cwd, path);
   const state = useAsync<Preview>(() => api.file(cwd, path), [cwd, path]);
   useEffect(() => {
-    if (state.data) cacheSet(filesPreviewCache, previewKey, state.data);
+    if (state.data) storePreviewCache(previewKey, state.data);
   }, [previewKey, state.data]);
   const file = state.data ?? filesPreviewCache.get(previewKey) ?? null;
   const [showLoading, setShowLoading] = useState(false);
