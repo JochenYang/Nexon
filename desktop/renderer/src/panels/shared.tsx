@@ -79,7 +79,14 @@ export function useAsync<T>(run: () => Promise<T>, deps: DependencyList): AsyncS
   }, [depKey, nonce]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
-  return { ...state, reload };
+  // Never expose the previous key's data for a render frame before the effect resets it.
+  const stale = lastKey.current !== depKey;
+  return {
+    data: stale ? null : state.data,
+    error: stale ? null : state.error,
+    loading: stale ? true : state.loading,
+    reload,
+  };
 }
 
 /** What a failed request says, without the stack. */

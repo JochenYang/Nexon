@@ -537,9 +537,13 @@ export class SnapshotStore {
     for (const line of lines) {
       if (line.startsWith("diff --git a/")) {
         flush();
-        const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
-        if (match && match[1] === match[2] && allowed.has(match[1])) {
-          currentPath = match[1];
+        const body = line.slice("diff --git a/".length);
+        const mid = (body.length - 3) / 2;
+        const candidate = Number.isInteger(mid) && mid > 0 && body.slice(mid, mid + 3) === " b/" && body.slice(0, mid) === body.slice(mid + 3)
+          ? body.slice(0, mid)
+          : null;
+        if (candidate && allowed.has(candidate)) {
+          currentPath = candidate;
           buffer = [line];
         } else {
           currentPath = null;

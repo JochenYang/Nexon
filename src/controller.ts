@@ -4430,7 +4430,8 @@ export class SessionController {
       }
     }
     try {
-      this.snapshots.prune(40, this.baseline()?.id);
+      const pinned = [this.baseline()?.id].filter((id): id is string => Boolean(id));
+      this.snapshots.prune(80, pinned);
     } catch {
       // Best effort pruning
     }

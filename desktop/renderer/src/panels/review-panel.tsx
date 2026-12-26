@@ -87,6 +87,17 @@ function reviewTargetKey(target: ReviewTarget | null | undefined): string {
   return "latest";
 }
 
+/** Return true only for a closed historical snapshot pair (`from` -> `to`). */
+function isImmutableTurnKey(key: string): boolean {
+  const match = /^r:([^:]+):([^:]+)$/.exec(key);
+  return Boolean(match && match[1] && match[2]);
+}
+
+function isImmutablePatchKey(key: string): boolean {
+  const parts = key.split("::");
+  return parts[1] === "turn" && isImmutableTurnKey(parts[2] ?? "");
+}
+
 function reviewCacheKey(cwd: string, sessionId: string | null, which: ReviewSource, target?: ReviewTarget | null): string {
   if (which === "turn") return `${cwd}::${sessionId ?? ""}::turn::${reviewTargetKey(target)}`;
   return `${cwd}::${sessionId ?? ""}::${which}`;
@@ -153,6 +164,8 @@ type Listing = {
   truncated: boolean;
   /** Snapshot-backed historical turn whose snapshot refs were already pruned. */
   missing?: boolean;
+  /** True only when backed by a closed `from -> to` snapshot pair that never drifts. */
+  immutable?: boolean;
 };
 
 function viewOf(filePath: string, patch: FilePatch, counts?: { added: number; removed: number }, untracked = false): FileView {
@@ -186,8 +199,9 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
   refreshKey?: number;
 }) {
   const { t } = usePanelStrings();
-  const pinnedTurn = source === "turn" && Boolean(target?.from || target?.to || (typeof target?.message === "number" && target.message > 0));
   const turnKey = reviewTargetKey(target);
+  const pinnedTurn = source === "turn" && Boolean(target?.from || target?.to || (typeof target?.message === "number" && target.message > 0));
+  const liveEpochRef = useRef(0);
   const expandedScope = `${cwd}::${sessionId ?? ""}::${source === "turn" ? turnKey : source}`;
   const [mode, setMode] = useState<"unified" | "split">("unified");
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => reviewExpandedCache.get(expandedScope) ?? {});
@@ -213,6 +227,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
   sourceRef.current = source;
 
   const load = useCallback(async (which: ReviewSource): Promise<Listing> => {
+    const startEpoch = liveEpochRef.current;
     let result: Listing;
     if (which === "turn" || which === "session") {
       if (!sessionId) {
@@ -226,16 +241,25 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
           message: rangeTarget?.message ?? null,
           includePatches: true,
         });
+        const immutable = which === "turn" && Boolean(data.from && data.to);
         const inlinePatches = data.patches ?? {};
+        const shouldCache = immutable || startEpoch === liveEpochRef.current;
         const files = data.files.map((file) => {
           const rawPatch = inlinePatches[file.path];
           const parsed = rawPatch ? parseFilePatch(rawPatch) : parseFilePatch("");
-          if (rawPatch) {
+          if (rawPatch && shouldCache) {
             storeTurnPatch(turnPatchKey(sessionId, which, rangeTarget, file.path), parsed);
           }
           return viewOf(file.path, parsed, { added: file.added, removed: file.deleted });
         });
-        result = { files, root: "", base: null, truncated: false, ...(data.missing ? { missing: true } : {}) };
+        result = {
+          files,
+          root: "",
+          base: null,
+          truncated: false,
+          ...(data.missing ? { missing: true } : {}),
+          ...(immutable ? { immutable: true } : {}),
+        };
       }
     } else {
       const listing = await api.gitReview(cwd, which);
@@ -248,7 +272,13 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
         files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked)),
       };
     }
-    storeListingCache(reviewCacheKey(cwd, sessionId, which, which === "turn" ? target : null), result);
+    if (which === "session" || (which === "turn" && !result.immutable)) {
+      if (startEpoch === liveEpochRef.current) {
+        storeListingCache(reviewCacheKey(cwd, sessionId, which, which === "turn" ? target : null), result);
+      }
+    } else {
+      storeListingCache(reviewCacheKey(cwd, sessionId, which, which === "turn" ? target : null), result);
+    }
     return result;
   }, [cwd, sessionId, target]);
 
@@ -262,6 +292,8 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
     if (turnPatchCache.has(key)) return;
     const existing = turnPatchStateRef.current[key];
     if (existing?.loading || existing?.patch !== undefined) return;
+    const startEpoch = liveEpochRef.current;
+    const immutable = scope === "turn" && isImmutablePatchKey(key);
     setTurnPatchState((prev) => ({ ...prev, [key]: { loading: true } }));
     try {
       const { patch } = await api.sessionDiff(sessionId, filePath, {
@@ -270,10 +302,19 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
         to: rangeTarget?.to ?? null,
         message: rangeTarget?.message ?? null,
       });
+      if (!immutable && startEpoch !== liveEpochRef.current) {
+        setTurnPatchState((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        return;
+      }
       const parsed = parseFilePatch(patch);
       storeTurnPatch(key, parsed);
       setTurnPatchState((prev) => ({ ...prev, [key]: { patch: parsed, loading: false } }));
     } catch (error) {
+      if (!immutable && startEpoch !== liveEpochRef.current) return;
       setTurnPatchState((prev) => ({ ...prev, [key]: { error: errorText(error), loading: false } }));
     }
   }, [sessionId, target]);
@@ -305,22 +346,24 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
   // The folder changes under the panel when a turn writes to it or a shell does; the app bumps the
   // key then. A re-read keeps what is on screen, so the list does not collapse while it loads.
   const seenRefresh = useRef(refreshKey);
+  const turnImmutable = turn.data?.immutable === true || isImmutableTurnKey(turnKey);
   useEffect(() => {
     if (seenRefresh.current === refreshKey) return;
     seenRefresh.current = refreshKey;
-    // Live session diffs may have changed; pinned historical turns are immutable snapshots.
+    liveEpochRef.current += 1;
+    // Closed `from -> to` turns are immutable snapshots; live session/latest/unbounded turn caches
+    // must be dropped so stale diffs cannot stick or race back into the cache.
     if (sessionId) {
-      const livePrefix = `${sessionId}::session::`;
-      const latestTurnPrefix = `${sessionId}::turn::latest::`;
+      const sessionPrefix = `${sessionId}::`;
       for (const key of [...turnPatchCache.keys()]) {
-        if (key.startsWith(livePrefix) || key.startsWith(latestTurnPrefix)) {
+        if (key.startsWith(sessionPrefix) && !isImmutablePatchKey(key)) {
           turnPatchCache.delete(key);
         }
       }
       setTurnPatchState((prev) => {
         const next: typeof prev = {};
         for (const [key, value] of Object.entries(prev)) {
-          if (!key.startsWith(livePrefix) && !key.startsWith(latestTurnPrefix)) next[key] = value;
+          if (!key.startsWith(sessionPrefix) || isImmutablePatchKey(key)) next[key] = value;
         }
         return next;
       });
@@ -328,19 +371,19 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
     reloadUnstaged();
     reloadStaged();
     reloadSession();
-    if (!pinnedTurn) reloadTurn();
+    if (!turnImmutable) reloadTurn();
     if (source === "branch") reloadBranch();
-  }, [refreshKey, sessionId, pinnedTurn, source, reloadUnstaged, reloadStaged, reloadSession, reloadTurn, reloadBranch]);
+  }, [refreshKey, sessionId, turnImmutable, source, reloadUnstaged, reloadStaged, reloadSession, reloadTurn, reloadBranch]);
 
   // A model or a terminal can stage or commit without a conversation event, so the panel
   // re-reads the source on screen while it is visible; the reads keep the current list on screen.
   const reloadActive = useCallback(() => {
     if (source === "unstaged") reloadUnstaged();
     else if (source === "staged") reloadStaged();
-    else if (source === "turn") { if (!pinnedTurn) reloadTurn(); }
+    else if (source === "turn") { if (!turnImmutable) reloadTurn(); }
     else if (source === "session") reloadSession();
     else reloadBranch();
-  }, [source, pinnedTurn, reloadUnstaged, reloadStaged, reloadTurn, reloadSession, reloadBranch]);
+  }, [source, turnImmutable, reloadUnstaged, reloadStaged, reloadTurn, reloadSession, reloadBranch]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
