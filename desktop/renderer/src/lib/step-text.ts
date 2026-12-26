@@ -58,13 +58,21 @@ export function stepTarget(item: ToolRow): string {
   return String(item.command ?? "").split("\n")[0].trim() || name;
 }
 
-/** Extract the human-readable rationale from a `code` call header when present. */
+/**
+ * The human-readable label of a `code` step: the model's rationale when it gave one, and
+ * otherwise what the first inner action worked on, so a model that leaves the optional field
+ * out (as the assistant conversation's history has) still shows a step instead of only the name.
+ */
 export function codeRationale(item: ToolRow): string {
   const match = /^code:\s*(.+)$/.exec(String(item.command ?? "").split("\n")[0].trim());
-  if (!match) return "";
-  const note = match[1].trim();
-  if (!note || /^\d+\s+chars$/i.test(note)) return "";
-  return note;
+  if (match) {
+    const note = match[1].trim();
+    if (note && !/^\d+\s+chars$/i.test(note)) return note;
+  }
+  const first = item.subcallList?.find((sub) => (sub.target ?? "").trim() || (sub.diffPath ?? "").trim());
+  const label = ((first?.target ?? "").trim() || (first?.diffPath ?? "").trim()).replace(/\s+/g, " ");
+  if (!label) return "";
+  return label.length > 80 ? `${label.slice(0, 79)}…` : label;
 }
 
 /** What a call says in one line: the verb for what it did, in the tense of its state, and its object. */

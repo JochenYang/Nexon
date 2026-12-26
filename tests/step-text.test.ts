@@ -119,6 +119,36 @@ test("code steps show rationale and group summaries expand inner subcalls", () =
   );
 });
 
+test("a code step with no rationale names what its first inner action worked on", () => {
+  const row = tool({
+    name: "code",
+    command: "code: 153 chars",
+    subcallList: [
+      { name: "bash", target: "Collect final changelog deliverables and remove intermediate files", ok: true },
+      { name: "write", target: "a.md", ok: true, diffPath: "a.md" },
+    ],
+  });
+  assert.equal(
+    stepPhrase(row, t, false),
+    "运行了 code · Collect final changelog deliverables and remove intermediate files",
+  );
+  const byPath = tool({
+    name: "code",
+    command: "code: 80 chars",
+    subcallList: [{ name: "edit", target: "", ok: true, diffPath: "src/app.ts" }],
+  });
+  assert.equal(stepPhrase(byPath, t, false), "运行了 code · src/app.ts");
+  const long = tool({
+    name: "code",
+    command: "code: 90 chars",
+    subcallList: [{ name: "read", target: "x".repeat(120), ok: true }],
+  });
+  const phrase = stepPhrase(long, t, false);
+  assert.ok(phrase.startsWith("运行了 code · "));
+  assert.ok(phrase.length < 100, "the fallback stays one short line");
+  assert.ok(phrase.endsWith("…"));
+});
+
 test("reduceEvent preserves outputTruncated and subcall ids while promptPath strips control chars", () => {
   const started = reduceEvent([], {
     type: "tool_start",

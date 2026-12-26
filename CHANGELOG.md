@@ -7,6 +7,16 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- `code` 步骤在 Nex精灵会话与普通模式下也显示步骤文本：`code` 工具的 `rationale` 参数改为必填，所有工具面的系统提示都要求每次调用给出它并用作步骤标签；模型没给时，步骤行改用本次程序内部第一个子调用的目标或文件兜底。此前 Nex精灵的长会话里 155 次 `code` 调用全部省略 `rationale`，步骤行只剩「运行了 code」。
+
+### English
+
+#### Fixed
+- `code` steps now carry a label in the Nex Sprite conversation and on the standard surface too: `rationale` is required on the `code` tool and every surface's system prompt asks for it on each call as the step label; when a model leaves it out, the row falls back to the first inner sub-call's target or file. The assistant conversation had omitted `rationale` on all 155 `code` calls, leaving the row with only "Ran code".
+
 ## [2.4.0] - 2026-12-26
 
 ### 中文

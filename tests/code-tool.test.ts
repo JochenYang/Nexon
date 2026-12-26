@@ -9,7 +9,7 @@ import { Agent } from "../src/agent.js";
 import { CodeWorker, parseCodeArguments, runCodeProgram, SCRIPT_ALLOWLIST_FILE } from "../src/code-runner.js";
 import { SessionController, type UiEvent } from "../src/controller.js";
 import { decideBuiltinTool } from "../src/policy.js";
-import { RUNTIME_PROMPT } from "../src/prompt.js";
+import { CODE_TOOL, RUNTIME_PROMPT } from "../src/prompt.js";
 import type { Provider } from "../src/provider.js";
 import { saveSettings, SessionStore, trustFolder } from "../src/session.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
@@ -930,6 +930,35 @@ test("code: confirm-mode approval covers routine inner writes but keeps hard gua
     unsubscribe();
     controller.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("code tool schema requires a rationale and every prompt surface asks for one", () => {
+  const fn = CODE_TOOL({ extended: true, scripts: true, codeOnly: true }).function as {
+    parameters: { required?: string[]; properties: Record<string, { description?: string }> };
+  };
+  assert.deepEqual(fn.parameters.required, ["rationale"], "every code call carries a step label");
+  assert.match(fn.parameters.properties.rationale?.description ?? "", /step label/i);
+
+  const home = tmp("nexon-code-rationale-prompt-");
+  try {
+    for (const codeOnly of [false, true]) {
+      const prompt = RUNTIME_PROMPT(
+        path.join(home, "transcript.json"),
+        { home, cwd: home },
+        undefined,
+        {},
+        true,
+        true,
+        ["code", "ask"],
+        ["read", "bash"],
+        false,
+        codeOnly,
+      );
+      assert.match(prompt, /Always pass `rationale`\./, `the ${codeOnly ? "code-only" : "standard"} prompt asks for it`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

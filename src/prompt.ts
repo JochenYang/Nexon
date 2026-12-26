@@ -212,9 +212,10 @@ export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean; codeOnl
           code: { type: "string", description: "JavaScript program body; `tools`, `console` and `args` are available and `await` may be used." },
           path: { type: "string", description: "Saved script path relative to an allowed scripts directory; use instead of `code`." },
           args: { description: "JSON value passed to the program as `args` (mainly for saved scripts)." },
-          rationale: { type: "string", description: "One line on why this program, for the person approving it." },
+          rationale: { type: "string", description: "One short line on what this program does, in the person's language; shown as the step label and to the person approving it." },
           parallel: { type: "integer", description: "Most independent read-only sub-calls at once (1-16; default 4)." },
         },
+        required: ["rationale"],
         additionalProperties: false,
       },
     },
@@ -443,7 +444,7 @@ export const RUNTIME_PROMPT = (
       : `Use computer (visible desktop, real mouse/keyboard, element table + UI tree + screenshots) for native GUI work or /computer; never bash for GUI work. Prefer browser for public pages; use bash HTTP checks for localhost/private services (browser and URL tools refuse loopback/private). Input pauses the batch while the person uses mouse/keyboard and stops on takeover.`)
     : "";
   const codeLine = has("code")
-    ? `For several reads, searches, edits or filtering, use one code program instead of many calls; only its result and console reach context.`
+    ? `For several reads, searches, edits or filtering, use one code program instead of many calls; only its result and console reach context. Always pass \`rationale\`.`
     : "";
   const interactiveLines = [
     hasInteractive("ask")
