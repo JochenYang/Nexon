@@ -5,19 +5,21 @@
  * job deserves a fresh context, and reads its report when it is done, so there is nothing to switch
  * on here — only what such a run sends to.
  *
- * Two lists, as on the pages that manage MCP servers and skills. The built-in ones are always
- * there: the general one a delegation gets when it names none, and the read-only one for searches.
- * A built-in row changes only where it sends to and how hard it thinks, in place. The installed
- * ones are the person's own: New sits beside the heading, and a row opens where it stands.
+ * The default built-in routes sit at the top so the inherited fallback is clear immediately.
+ * Below them, installed sub-agents render in a clean, searchable list with uniform one-line
+ * summaries and quiet exception-only badges; clicking a row (or Add) opens a slide-over drawer
+ * instead of replacing the whole page.
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { ArrowLeft } from "lucide-react";
+import { ChevronRight, Search, X } from "lucide-react";
 import { Alert, AlertAction, AlertContent, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Button } from "@/components/motion/button";
 import { Checkbox } from "@/components/motion/checkbox";
+import { Drawer } from "@/components/motion/drawer";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
+import { cn } from "@/lib/utils";
 import { api, type ProviderRow } from "../../api";
 import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
@@ -47,11 +49,15 @@ interface Builtin {
 
 /** What the person changed about a built-in sub-agent: only where it sends to. */
 type Overrides = Record<string, { model?: string; provider?: string; effort?: string }>;
+type FilterTab = "all" | "readonly" | "custom";
+type ToolsMode = "all" | "readonly" | "custom";
 
 /** What the model may call a sub-agent: a word it can type in a command line. */
 const NAME_PATTERN = /^[a-zA-Z0-9-]{3,50}$/;
 /** The tools a conversation can be offered; a sub-agent may be limited to a few of them. */
 const BUILTIN_TOOLS = ["read", "grep", "find", "fetch", "websearch", "memory", "session_search", "edit", "write", "bash"] as const;
+/** Standard read-only preset when restricting a sub-agent away from writes and shell commands. */
+const READONLY_TOOLS = ["read", "grep", "find", "session_search"] as const;
 /** The tools that change a folder or run a command: marked, because leaving one out is a decision. */
 const RISKY_TOOLS = new Set<string>(["edit", "write", "bash"]);
 /** The tools that reach outside the machine: marked the same way, since a search sub-agent has them. */
@@ -138,6 +144,22 @@ function readOverrides(value: unknown): Overrides {
   return out;
 }
 
+function isReadonlyProfile(profile: Profile): boolean {
+  return Boolean(profile.tools?.length && !profile.tools.some((entry) => RISKY_TOOLS.has(entry)));
+}
+
+function isCustomizedProfile(profile: Profile): boolean {
+  return Boolean(profile.provider || profile.model || profile.effort || isReadonlyProfile(profile));
+}
+
+function toolsModeOf(tools: string[] | undefined): ToolsMode {
+  if (!tools) return "all";
+  if (tools.length === READONLY_TOOLS.length && READONLY_TOOLS.every((name) => tools.includes(name))) {
+    return "readonly";
+  }
+  return "custom";
+}
+
 export function SubagentsPage({ settings, change, reloadSettings }: {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
@@ -165,19 +187,15 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
   const problems = useMemo(() => readProblems(settings.subagent_problems), [settings.subagent_problems]);
   const builtins = useMemo(() => readBuiltins(settings.subagent_builtins), [settings.subagent_builtins]);
   const overrides = useMemo(() => readOverrides(settings.subagent_overrides), [settings.subagent_overrides]);
-  /** The sub-agent being written; null while the list is only being read. */
+  /** The sub-agent being written inside the drawer; null while only browsing. */
   const [draft, setDraft] = useState<Profile | null>(null);
-  /** The name the draft replaces; null when it is a new sub-agent. */
+  /** The name the draft replaces; null when creating a new sub-agent. */
   const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState("");
   /** The form's removal is armed. */
   const [armed, setArmed] = useState(false);
-  // Editing is its own page: opening it starts at the top of the settings scroller, and so
-  // does the list back on return.
-  const editingOpen = draft !== null;
-  useEffect(() => {
-    document.querySelector("[data-settings-scroll]")?.scrollTo({ top: 0 });
-  }, [editingOpen]);
+  const [query, setQuery] = useState("");
+  const [filterTab, setFilterTab] = useState<FilterTab>("all");
 
   const offered = providers.filter((row) => row.enabled !== false);
   /**
@@ -195,6 +213,18 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
     return (profile?.models ?? []).filter((row) => row.enabled !== false).map((row) => row.id);
   };
   const providerName = (id: string) => offered.find((row) => row.id === id)?.name ?? id;
+  const defaultModelLabel = useMemo(() => {
+    const wp = String(settings.worker_provider ?? "");
+    const wm = String(settings.worker_model ?? "");
+    const we = String(settings.worker_effort ?? "");
+    const effortKey = we ? (EFFORT_LABELS as Record<string, string | undefined>)[we] : undefined;
+    const parts = [
+      wp ? providerName(wp) : null,
+      wm || null,
+      effortKey ? t(effortKey) : we || null,
+    ].filter(Boolean);
+    return parts.length ? parts.join(" · ") : t("subagentModelInheritMain");
+  }, [settings.worker_provider, settings.worker_model, settings.worker_effort, offered, t]);
   /** A choice whose provider was switched off or deleted stays visible, so nothing on disk is hidden. */
   const withStored = (id: string) => (id !== "" && !offered.some((row) => row.id === id)
     ? [...offered, { id, name: id }]
@@ -224,7 +254,7 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
     setError("");
     const name = draft.name.trim();
     // The same rules the service applies, checked here so a typo is answered while the form is
-    // still open instead of after the list has closed.
+    // still open instead of after the drawer has closed.
     if (!NAME_PATTERN.test(name)) { setError(t("subagentNameInvalid")); return false; }
     if (builtins.some((row) => row.name === name) || profiles.some((row) => row.name === name && row.name !== editing)) {
       setError(t("subagentNameDuplicate"));
@@ -277,23 +307,6 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
     change("subagent_overrides", Object.keys(next).length ? next : null);
   };
 
-  const editor = (key: string) => (
-    <ProfileForm
-      key={key}
-      draft={draft as Profile}
-      setDraft={setDraft}
-      providers={offered}
-      modelsOf={modelsOf}
-      error={error}
-      armed={armed}
-      setArmed={setArmed}
-      onSave={save}
-      onCancel={close}
-      onDelete={editing === null ? undefined : () => remove(editing)}
-      t={t}
-    />
-  );
-
   /** The built-in's name and line in the page's language; the service's own words when it is new. */
   const builtinLabel = (builtin: Builtin) => (builtin.name === "general-purpose" ? t("subagentBuiltinGeneral")
     : builtin.name === "explore" ? t("subagentBuiltinExplore")
@@ -301,6 +314,19 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
   const builtinHint = (builtin: Builtin) => (builtin.name === "general-purpose" ? t("subagentBuiltinGeneralHint")
     : builtin.name === "explore" ? t("subagentBuiltinExploreHint")
       : builtin.description);
+
+  const visibleProfiles = useMemo(() => {
+    const clean = query.trim().toLowerCase();
+    return profiles.filter((profile) => {
+      if (filterTab === "readonly" && !isReadonlyProfile(profile)) return false;
+      if (filterTab === "custom" && !isCustomizedProfile(profile)) return false;
+      if (!clean) return true;
+      return profile.name.toLowerCase().includes(clean) || profile.description.toLowerCase().includes(clean);
+    });
+  }, [profiles, filterTab, query]);
+
+  const drawerTitle = editing ?? t("subagentAdd");
+  const drawerSub = editing ? t("subagentFilePathHint", { name: editing }) : t("subagentDirHint");
 
   return (
     <>
@@ -317,19 +343,58 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
           </AlertAction>
         </Alert>
       ) : null}
-      {draft !== null ? (
-        <div className="flex flex-col gap-4" data-testid="subagent-editor-page">
-          <div className="flex items-center gap-3">
-            <Button variant="ghost" size="sm" data-testid="subagent-back" onClick={close}>
-              <ArrowLeft className="size-icon-s" aria-hidden="true" />
-              {t("subagentBack")}
-            </Button>
-            <span className="font-mono text-body text-foreground">{editing ?? t("subagentAdd")}</span>
-          </div>
-          <Card>{editor(editing ?? "new")}</Card>
-        </div>
-      ) : (
-      <>
+
+      {/* Top card: built-in defaults first so inherited routing is obvious at a glance. */}
+      <Card title={t("cardSubagentDefaults")}>
+        {builtins.map((builtin) => {
+          const isDefault = builtin.name === DEFAULT_BUILTIN;
+          const providerId = isDefault ? String(settings.worker_provider ?? "") : (overrides[builtin.name]?.provider ?? "");
+          const model = isDefault ? String(settings.worker_model ?? "") : (overrides[builtin.name]?.model ?? "");
+          const effort = isDefault ? String(settings.worker_effort ?? "") : (overrides[builtin.name]?.effort ?? "");
+          const suffix = isDefault ? "" : `-${builtin.name}`;
+          return (
+            <Row key={builtin.name} label={<span className="font-mono">{builtinLabel(builtin)}</span>} hint={builtinHint(builtin)}>
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                <Select value={providerId} onValueChange={(value) => setOverride(builtin.name, {
+                  provider: value,
+                  // A model the new provider does not list would be sent to it and fail: the choice
+                  // goes back to the default rather than staying behind.
+                  ...(model !== "" && !modelsOf(value).includes(model) ? { model: "" } : {}),
+                })}>
+                  <SelectTrigger compact className="w-32" aria-label={t("subagentProvider")} data-testid={`subagent-provider${suffix}`}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="">{isDefault ? t("subagentInherit") : t("subagentDefault")}</SelectItem>
+                    {withStored(providerId).map((row) => (
+                      <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Select value={model} onValueChange={(value) => setOverride(builtin.name, { model: value })}>
+                  <SelectTrigger compact className="w-44" aria-label={t("subagentModel")} data-testid={`subagent-model${suffix}`}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="">{isDefault ? t("subagentInherit") : t("subagentDefault")}</SelectItem>
+                    {withStoredModel(model, modelsOf(providerId)).map((id) => (
+                      <SelectItem key={id} value={id}>{id}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Select value={effort} onValueChange={(value) => setOverride(builtin.name, { effort: value })}>
+                  <SelectTrigger compact className="w-28" aria-label={t("effortLabel")} data-testid={`subagent-effort${suffix}`}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="">{t("effortNone")}</SelectItem>
+                    {EFFORTS.filter((value) => value !== "").map((value) => (
+                      <SelectItem key={value} value={value}>{t(EFFORT_LABELS[value])}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </Row>
+          );
+        })}
+        <p className="px-4 py-2.5 text-caption text-tertiary" data-testid="subagent-note">{t("subagentNote")}</p>
+      </Card>
+
+      {/* Main list card: searchable, filterable, scannable single-line summary rows. */}
       <Card
         title={t("cardSubagentInstalled")}
         actions={(
@@ -351,27 +416,105 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
           </div>
         )}
       >
-        {profiles.length === 0 ? <Empty>{t("subagentNamedEmpty")}</Empty> : null}
-        {profiles.map((profile) => (
-            <Row
-              key={profile.name}
-              label={<span className="font-mono">{profile.name}</span>}
-              hint={profile.description}
-            >
-              <div className="flex items-center gap-2">
-                <Chip testId={`subagent-model-${profile.name}`}>
-                  {profile.provider ? providerName(profile.provider) : t("subagentDefault")}
-                  {" · "}
-                  {profile.model || t("subagentDefault")}
-                </Chip>
-                {profile.effort ? <Chip>{profile.effort}</Chip> : null}
-                <Chip testId={`subagent-tools-${profile.name}`}>
-                  {profile.tools?.length ? t("toolsCount", { count: profile.tools.length }) : t("subagentToolsAll")}
-                </Chip>
-                <Button variant="ghost" size="sm" data-testid={`subagent-edit-${profile.name}`} onClick={() => openEdit(profile)}>{t("subagentEdit")}</Button>
-              </div>
-            </Row>
-        ))}
+        {profiles.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
+            <div className="min-w-44 flex-1 max-w-xs">
+              <Input
+                value={query}
+                onChange={setQuery}
+                placeholder={t("subagentSearchPlaceholder")}
+                aria-label={t("subagentSearchPlaceholder")}
+                leftIcon={<Search className="size-icon-xs" aria-hidden="true" />}
+                rightIcon={query ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label={t("subagentClose")}
+                    onClick={() => setQuery("")}
+                  >
+                    <X className="size-icon-xs" aria-hidden="true" />
+                  </Button>
+                ) : undefined}
+                data-testid="subagent-search"
+              />
+            </div>
+            <div className="flex items-center gap-1 rounded-lg border border-border bg-sidebar/50 p-0.5" role="tablist" aria-label={t("cardSubagentInstalled")}>
+              {([
+                ["all", t("subagentTabAll")],
+                ["readonly", t("subagentTabReadonly")],
+                ["custom", t("subagentTabCustom")],
+              ] as const).map(([key, label]) => (
+                <Button
+                  key={key}
+                  type="button"
+                  size="sm"
+                  role="tab"
+                  aria-selected={filterTab === key}
+                  variant={filterTab === key ? "secondary" : "ghost"}
+                  data-testid={`subagent-filter-${key}`}
+                  onClick={() => setFilterTab(key)}
+                  className="h-7 px-2.5 text-caption"
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {profiles.length === 0 ? (
+          <Empty>{t("subagentNamedEmpty")}</Empty>
+        ) : visibleProfiles.length === 0 ? (
+          <Empty>{t("subagentFilterEmpty")}</Empty>
+        ) : (
+          visibleProfiles.map((profile) => {
+            const readonly = isReadonlyProfile(profile);
+            const hasModelOverride = Boolean(profile.provider || profile.model || profile.effort);
+            const hasCustomTools = Boolean(profile.tools?.length);
+            const effortLabelKey = profile.effort
+              ? (EFFORT_LABELS as Record<string, string | undefined>)[profile.effort]
+              : undefined;
+            const modelParts = [
+              profile.provider ? providerName(profile.provider) : null,
+              profile.model || null,
+              effortLabelKey ? t(effortLabelKey) : profile.effort || null,
+            ].filter(Boolean);
+            return (
+              <button
+                key={profile.name}
+                type="button"
+                data-testid={`subagent-edit-${profile.name}`}
+                onClick={() => openEdit(profile)}
+                className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left outline-none transition-colors hover:bg-hover/70"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate font-mono text-body font-medium text-foreground">{profile.name}</span>
+                    {readonly ? (
+                      <span className="shrink-0 text-caption font-medium text-pen-green">{t("subagentTagReadonly")}</span>
+                    ) : null}
+                  </div>
+                  <p className="mt-0.5 truncate text-caption text-tertiary">{profile.description}</p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {hasModelOverride ? (
+                    <Chip testId={`subagent-model-${profile.name}`}>
+                      {modelParts.join(" · ")}
+                    </Chip>
+                  ) : null}
+                  {hasCustomTools ? (
+                    <Chip testId={`subagent-tools-${profile.name}`}>
+                      {t("toolsCount", { count: profile.tools!.length })}
+                    </Chip>
+                  ) : null}
+                  <ChevronRight className="size-icon-s text-tertiary" aria-hidden="true" />
+                </div>
+              </button>
+            );
+          })
+        )}
+        <p className="px-4 py-2.5 text-caption text-tertiary">{t("subagentDirHint")}</p>
       </Card>
 
       {problems.length ? (
@@ -383,56 +526,51 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
         </Card>
       ) : null}
 
-      <Card title={t("cardSubagentBuiltIn")}>
-        {builtins.map((builtin) => {
-          const isDefault = builtin.name === DEFAULT_BUILTIN;
-          const providerId = isDefault ? String(settings.worker_provider ?? "") : (overrides[builtin.name]?.provider ?? "");
-          const model = isDefault ? String(settings.worker_model ?? "") : (overrides[builtin.name]?.model ?? "");
-          const effort = isDefault ? String(settings.worker_effort ?? "") : (overrides[builtin.name]?.effort ?? "");
-          const suffix = isDefault ? "" : `-${builtin.name}`;
-          return (
-            <Row key={builtin.name} label={<span className="font-mono">{builtinLabel(builtin)}</span>} hint={builtinHint(builtin)}>
-              <div className="flex items-center gap-2">
-                <Select value={providerId} onValueChange={(value) => setOverride(builtin.name, {
-                  provider: value,
-                  // A model the new provider does not list would be sent to it and fail: the choice
-                  // goes back to the default rather than staying behind.
-                  ...(model !== "" && !modelsOf(value).includes(model) ? { model: "" } : {}),
-                })}>
-                  <SelectTrigger compact className="w-36" aria-label={t("subagentProvider")} data-testid={`subagent-provider${suffix}`}><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">{isDefault ? t("subagentInherit") : t("subagentDefault")}</SelectItem>
-                    {withStored(providerId).map((row) => (
-                      <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Select value={model} onValueChange={(value) => setOverride(builtin.name, { model: value })}>
-                  <SelectTrigger compact className="w-52" aria-label={t("subagentModel")} data-testid={`subagent-model${suffix}`}><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">{isDefault ? t("subagentInherit") : t("subagentDefault")}</SelectItem>
-                    {withStoredModel(model, modelsOf(providerId)).map((id) => (
-                      <SelectItem key={id} value={id}>{id}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Select value={effort} onValueChange={(value) => setOverride(builtin.name, { effort: value })}>
-                  <SelectTrigger compact className="w-36" aria-label={t("effortLabel")} data-testid={`subagent-effort${suffix}`}><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">{t("effortNone")}</SelectItem>
-                    {EFFORTS.filter((value) => value !== "").map((value) => (
-                      <SelectItem key={value} value={value}>{t(EFFORT_LABELS[value])}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+      <Drawer
+        open={draft !== null}
+        onOpenChange={(open) => { if (!open) close(); }}
+        side="right"
+        ariaLabel={drawerTitle}
+        labels={{ close: t("subagentClose") }}
+        backdropClassName="z-modal"
+        className="z-modal w-[640px] max-w-[90vw]"
+      >
+        {draft !== null ? (
+          <div className="flex h-full min-h-0 flex-col" data-testid="subagent-editor-page">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+              <div className="min-w-0">
+                <h3 className="truncate font-mono text-subtitle font-semibold text-foreground">{drawerTitle}</h3>
+                <p className="mt-0.5 truncate font-mono text-caption text-tertiary">{drawerSub}</p>
               </div>
-            </Row>
-          );
-        })}
-        <p className="px-4 py-3 text-caption text-tertiary" data-testid="subagent-note">{t("subagentNote")}</p>
-      </Card>
-      </>
-      )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("subagentClose")}
+                data-testid="subagent-back"
+                onClick={close}
+              >
+                <X className="size-icon-s" aria-hidden="true" />
+              </Button>
+            </div>
+            <ProfileForm
+              key={editing ?? "new"}
+              draft={draft}
+              setDraft={setDraft}
+              providers={offered}
+              modelsOf={modelsOf}
+              defaultModelLabel={defaultModelLabel}
+              error={error}
+              armed={armed}
+              setArmed={setArmed}
+              onSave={save}
+              onCancel={close}
+              onDelete={editing === null ? undefined : () => remove(editing)}
+              t={t}
+            />
+          </div>
+        ) : null}
+      </Drawer>
     </>
   );
 }
@@ -441,7 +579,7 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
 function Chip({ children, testId }: { children: React.ReactNode; testId?: string }) {
   return (
     <span
-      className="max-w-56 truncate rounded-md bg-muted px-1.5 py-0.5 text-caption text-tertiary ring-1 ring-border"
+      className="max-w-52 truncate rounded-md bg-muted px-1.5 py-0.5 text-caption text-tertiary ring-1 ring-border"
       data-testid={testId}
     >
       {children}
@@ -450,16 +588,16 @@ function Chip({ children, testId }: { children: React.ReactNode; testId?: string
 }
 
 /**
- * One installed sub-agent, written on its own page (the list gives way to the form, with a back
- * control at its head): a long form in a row would stretch the list page and lose the reading
- * place. Every control writes into the draft; nothing is saved until Save, and the service
+ * Slide-over sub-agent editor rendered inside `Drawer` so the caller never loses their place in
+ * the list. Every control writes into the draft; nothing is saved until Save, and the service
  * checks the list again.
  */
-function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setArmed, onSave, onCancel, onDelete, t }: {
+function ProfileForm({ draft, setDraft, providers, modelsOf, defaultModelLabel, error, armed, setArmed, onSave, onCancel, onDelete, t }: {
   draft: Profile;
   setDraft: (next: Profile) => void;
   providers: ProviderRow[];
   modelsOf: (providerId: string) => string[];
+  defaultModelLabel: string;
   error: string;
   armed: boolean;
   setArmed: (next: boolean) => void;
@@ -476,8 +614,9 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
   const providerRows = providerId !== "" && !providers.some((row) => row.id === providerId)
     ? [...providers, { id: providerId, name: providerId }]
     : providers;
-  /** No `tools` means every tool; a list means only these. */
-  const custom = draft.tools !== undefined;
+  /** Whether the drawer reveals explicit provider/model/effort selectors instead of inheriting defaults. */
+  const [customModelOpen, setCustomModelOpen] = useState(() => Boolean(draft.provider || draft.model || draft.effort));
+  const toolsMode = toolsModeOf(draft.tools);
   const tools = draft.tools ?? [];
   /** Names that are not one of the built-in tools: what an MCP server offers. */
   const others = tools.filter((name) => !(BUILTIN_TOOLS as readonly string[]).includes(name));
@@ -486,11 +625,25 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
    * drops the comma on the keystroke that typed it, so a second name could never be typed.
    */
   const [othersText, setOthersText] = useState(() => others.join(", "));
-  const setTools = (next: string[]) => setDraft({ ...draft, tools: next });
+  const setTools = (next: string[] | undefined) => setDraft({ ...draft, tools: next });
+
+  const switchToolsMode = (nextMode: ToolsMode) => {
+    if (nextMode === "all") {
+      setOthersText("");
+      setTools(undefined);
+      return;
+    }
+    if (nextMode === "readonly") {
+      setOthersText("");
+      setTools([...READONLY_TOOLS]);
+      return;
+    }
+    setTools(tools.length ? tools : [...BUILTIN_TOOLS]);
+  };
 
   return (
-    <div className="space-y-3 px-4 py-3" data-testid="subagent-editor">
-      <div className="grid gap-3 sm:grid-cols-2">
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="subagent-editor">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 pb-10">
         <Field label={t("subagentName")} hint={t("subagentNameHint")}>
           <Input
             value={draft.name}
@@ -500,141 +653,186 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
           />
         </Field>
         <Field label={t("subagentDescription")} hint={t("subagentDescriptionHint")}>
-          <Input
+          <Textarea
             value={draft.description}
             onChange={(value) => setDraft({ ...draft, description: value })}
+            rows={4}
             data-testid="subagent-description"
             aria-label={t("subagentDescription")}
+            className="min-h-24 text-body"
           />
         </Field>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Field label={t("subagentProvider")} hint={t("subagentProviderNamedHint")}>
-          <Select value={providerId} onValueChange={(value) => {
-            // A model the new provider does not list would be sent to it and fail: the choice goes
-            // back to the default rather than staying behind.
-            const keep = model !== "" && modelsOf(value).includes(model);
-            setDraft({ ...draft, provider: value || undefined, ...(keep ? {} : { model: undefined }) });
-          }}>
-            <SelectTrigger compact aria-label={t("subagentProvider")} data-testid="subagent-named-provider"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="">{t("subagentDefault")}</SelectItem>
-              {providerRows.map((row) => (
-                <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </Field>
-        <Field label={t("subagentModel")} hint={t("subagentModelNamedHint")}>
-          <Select value={model} onValueChange={(value) => setDraft({ ...draft, model: value || undefined })}>
-            <SelectTrigger compact aria-label={t("subagentModel")} data-testid="subagent-named-model"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="">{t("subagentDefault")}</SelectItem>
-              {models.map((id) => (
-                <SelectItem key={id} value={id}>{id}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </Field>
-        <Field label={t("effortLabel")} hint={t("subagentEffortHint")}>
-          <Select value={draft.effort ?? ""} onValueChange={(value) => setDraft({ ...draft, effort: value || undefined })}>
-            <SelectTrigger compact aria-label={t("effortLabel")} data-testid="subagent-effort"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="">{t("effortNone")}</SelectItem>
-              {EFFORTS.filter((value) => value !== "").map((value) => (
-                <SelectItem key={value} value={value}>{t(EFFORT_LABELS[value])}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </Field>
-      </div>
-      <Field label={t("subagentTools")} hint={t("subagentToolsHint")}>
-        <div className="space-y-2">
-          {/* The width sits on the root: the panel spans the root, not the trigger. */}
-          <Select
-            className="w-48"
-            value={custom ? "custom" : "all"}
-            onValueChange={(value) => {
-              // Choosing the tools starts from every one of them, so a limit is a matter of taking
-              // away rather than of ticking eleven boxes.
-              if (value === "all") setDraft({ ...draft, tools: undefined });
-              else setTools(tools.length ? tools : [...BUILTIN_TOOLS]);
-            }}
-          >
-            <SelectTrigger compact aria-label={t("subagentTools")} data-testid="subagent-tools-mode"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">{t("subagentToolsAll")}</SelectItem>
-              <SelectItem value="custom">{t("subagentToolsCustom")}</SelectItem>
-            </SelectContent>
-          </Select>
-          {custom ? (
-            <div className="grid gap-x-4 gap-y-2 rounded-lg border border-border p-3 sm:grid-cols-3" data-testid="subagent-tools">
-              {BUILTIN_TOOLS.map((name) => (
-                <span key={name} className="flex items-center gap-1.5">
-                  <Checkbox
-                    checked={tools.includes(name)}
-                    onCheckedChange={(on) => setTools(on ? [...tools, name] : tools.filter((entry) => entry !== name))}
-                    label={name}
-                  />
-                  {RISKY_TOOLS.has(name) ? <span className="size-1.5 shrink-0 rounded-full bg-pen-pink" aria-hidden="true" /> : null}
-                  {NETWORK_TOOLS.has(name) ? <span className="size-1.5 shrink-0 rounded-full bg-pen-blue" aria-hidden="true" /> : null}
-                </span>
-              ))}
+
+        <div className="space-y-3 border-t border-border pt-4">
+          <div className="space-y-1.5">
+            <span className="block text-caption text-muted-foreground">{t("subagentModel")}</span>
+            <Checkbox
+              checked={customModelOpen}
+              onCheckedChange={(checked) => {
+                setCustomModelOpen(checked);
+                if (!checked) {
+                  setDraft({ ...draft, provider: undefined, model: undefined, effort: undefined });
+                }
+              }}
+              label={t("subagentCustomModel")}
+            />
+            <p className="text-caption text-tertiary" data-testid="subagent-model-hint">
+              {t("subagentCustomModelHint", { current: defaultModelLabel })}
+            </p>
+          </div>
+          {customModelOpen ? (
+            <div className="grid gap-3 rounded-lg border border-border bg-sidebar/30 p-3 sm:grid-cols-3">
+              <Field label={t("subagentProvider")} hint={t("subagentProviderNamedHint")}>
+                <Select value={providerId} onValueChange={(value) => {
+                  // A model the new provider does not list would be sent to it and fail: the choice
+                  // goes back to the default rather than staying behind.
+                  const keep = model !== "" && modelsOf(value).includes(model);
+                  setDraft({ ...draft, provider: value || undefined, ...(keep ? {} : { model: undefined }) });
+                }}>
+                  <SelectTrigger compact aria-label={t("subagentProvider")} data-testid="subagent-named-provider"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="">{t("subagentDefault")}</SelectItem>
+                    {providerRows.map((row) => (
+                      <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label={t("subagentModel")} hint={t("subagentModelNamedHint")}>
+                <Select value={model} onValueChange={(value) => setDraft({ ...draft, model: value || undefined })}>
+                  <SelectTrigger compact aria-label={t("subagentModel")} data-testid="subagent-named-model"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="">{t("subagentDefault")}</SelectItem>
+                    {models.map((id) => (
+                      <SelectItem key={id} value={id}>{id}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label={t("effortLabel")} hint={t("subagentEffortHint")}>
+                <Select value={draft.effort ?? ""} onValueChange={(value) => setDraft({ ...draft, effort: value || undefined })}>
+                  <SelectTrigger compact aria-label={t("effortLabel")} data-testid="subagent-effort"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="">{t("effortNone")}</SelectItem>
+                    {EFFORTS.filter((value) => value !== "").map((value) => (
+                      <SelectItem key={value} value={value}>{t(EFFORT_LABELS[value])}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
             </div>
           ) : null}
-          {custom ? <p className="text-caption text-tertiary" data-testid="subagent-tools-note">{t("subagentToolsNote")}</p> : null}
         </div>
-      </Field>
-      <Field label={t("subagentToolsOther")} hint={t("subagentToolsOtherHint")}>
-        <Input
-          value={othersText}
-          onChange={(value) => {
-            setOthersText(value);
-            setTools([
-              ...tools.filter((name) => (BUILTIN_TOOLS as readonly string[]).includes(name)),
-              ...value.split(",").map((entry) => entry.trim()).filter(Boolean),
-            ]);
-          }}
-          data-testid="subagent-tools-other"
-          aria-label={t("subagentToolsOther")}
-        />
-      </Field>
-      <Field label={t("subagentInstructions")} hint={t("subagentInstructionsHint")}>
-        <Textarea
-          value={draft.instructions ?? ""}
-          onChange={(value) => setDraft({ ...draft, instructions: value })}
-          data-testid="subagent-instructions"
-          aria-label={t("subagentInstructions")}
-          className="text-body"
-        />
-      </Field>
-      <div className="space-y-1">
-        <Checkbox
-          checked={draft.inheritInstructions !== false}
-          onCheckedChange={(on) => setDraft({ ...draft, inheritInstructions: on })}
-          label={t("subagentInheritInstructions")}
-        />
-        <p className="text-caption text-tertiary" data-testid="subagent-inherit-instructions-hint">{t("subagentInheritInstructionsHint")}</p>
-      </div>
-      {error ? <p className="text-caption text-pen-pink" data-testid="subagent-error">{error}</p> : null}
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          {onDelete ? (
-            <ConfirmButton
-              armed={armed}
-              label={t("subagentRemove")}
-              confirmLabel={t("subagentRemoveConfirm")}
-              onArm={() => setArmed(true)}
-              onConfirm={onDelete}
-              onDisarm={() => setArmed(false)}
-              testId="subagent-remove"
-              confirmTestId="subagent-remove-confirm"
-            />
+
+        <div className="space-y-3 border-t border-border pt-4">
+          <Field label={t("subagentTools")} hint={t("subagentToolsHint")}>
+            <div className="space-y-2.5">
+              <div
+                className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-sidebar/50 p-0.5"
+                role="radiogroup"
+                aria-label={t("subagentTools")}
+                data-testid="subagent-tools-mode"
+              >
+                {([
+                  ["all", t("subagentToolsAll")],
+                  ["readonly", t("subagentToolsReadonly")],
+                  ["custom", t("subagentToolsCustom")],
+                ] as const).map(([mode, label]) => (
+                  <Button
+                    key={mode}
+                    type="button"
+                    size="sm"
+                    role="radio"
+                    aria-checked={toolsMode === mode}
+                    variant={toolsMode === mode ? "secondary" : "ghost"}
+                    data-testid={`subagent-tools-mode-${mode}`}
+                    onClick={() => switchToolsMode(mode)}
+                    className={cn("h-7 px-2 text-caption", toolsMode === mode && "font-medium")}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+              {toolsMode === "custom" ? (
+                <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg border border-border p-3 sm:grid-cols-3" data-testid="subagent-tools">
+                  {BUILTIN_TOOLS.map((name) => (
+                    <span key={name} className="flex items-center gap-1.5">
+                      <Checkbox
+                        checked={tools.includes(name)}
+                        onCheckedChange={(on) => setTools(on ? [...tools, name] : tools.filter((entry) => entry !== name))}
+                        label={name}
+                      />
+                      {RISKY_TOOLS.has(name) ? <span className="size-1.5 shrink-0 rounded-full bg-pen-pink" aria-hidden="true" /> : null}
+                      {NETWORK_TOOLS.has(name) ? <span className="size-1.5 shrink-0 rounded-full bg-pen-blue" aria-hidden="true" /> : null}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              {toolsMode !== "all" ? <p className="text-caption text-tertiary" data-testid="subagent-tools-note">{t("subagentToolsNote")}</p> : null}
+            </div>
+          </Field>
+
+          {toolsMode === "custom" ? (
+            <Field label={t("subagentToolsOther")} hint={t("subagentToolsOtherHint")}>
+              <Input
+                value={othersText}
+                onChange={(value) => {
+                  setOthersText(value);
+                  setTools([
+                    ...tools.filter((name) => (BUILTIN_TOOLS as readonly string[]).includes(name)),
+                    ...value.split(",").map((entry) => entry.trim()).filter(Boolean),
+                  ]);
+                }}
+                data-testid="subagent-tools-other"
+                aria-label={t("subagentToolsOther")}
+              />
+            </Field>
           ) : null}
         </div>
-        <div className="flex gap-2">
-          <Button variant="ghost" size="sm" data-testid="subagent-cancel" onClick={onCancel}>{t("subagentCancel")}</Button>
-          <ActionButton size="sm" data-testid="subagent-save" onAction={onSave}>{t("subagentSave")}</ActionButton>
+
+        <div className="space-y-3 border-t border-border pt-4">
+          <Field label={t("subagentInstructions")} hint={t("subagentInstructionsHint")}>
+            <Textarea
+              value={draft.instructions ?? ""}
+              onChange={(value) => setDraft({ ...draft, instructions: value })}
+              rows={4}
+              data-testid="subagent-instructions"
+              aria-label={t("subagentInstructions")}
+              className="min-h-24 text-body"
+            />
+          </Field>
+          <div className="space-y-1">
+            <Checkbox
+              checked={draft.inheritInstructions !== false}
+              onCheckedChange={(on) => setDraft({ ...draft, inheritInstructions: on })}
+              label={t("subagentInheritInstructions")}
+            />
+            <p className="text-caption text-tertiary" data-testid="subagent-inherit-instructions-hint">{t("subagentInheritInstructionsHint")}</p>
+          </div>
+        </div>
+      </div>
+
+      <div className="shrink-0 space-y-2 border-t border-border bg-background px-5 py-3">
+        {error ? <p className="text-caption text-pen-pink" data-testid="subagent-error">{error}</p> : null}
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            {onDelete ? (
+              <ConfirmButton
+                armed={armed}
+                label={t("subagentRemove")}
+                confirmLabel={t("subagentRemoveConfirm")}
+                onArm={() => setArmed(true)}
+                onConfirm={onDelete}
+                onDisarm={() => setArmed(false)}
+                testId="subagent-remove"
+                confirmTestId="subagent-remove-confirm"
+              />
+            ) : null}
+          </div>
+          <div className="flex gap-2">
+            <Button variant="ghost" size="sm" data-testid="subagent-cancel" onClick={onCancel}>{t("subagentCancel")}</Button>
+            <ActionButton size="sm" data-testid="subagent-save" onAction={onSave}>{t("subagentSave")}</ActionButton>
+          </div>
         </div>
       </div>
     </div>

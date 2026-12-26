@@ -465,7 +465,7 @@ export function SettingsWindow({
             // The page's own scroller: an editor that opens or closes puts its position back here.
             data-settings-scroll
           >
-            <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" ? "max-w-4xl" : "max-w-3xl")}>
+            <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" || page === "subagents" ? "max-w-4xl" : "max-w-3xl")}>
               {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
               {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
               {page === "notifications" ? <NotificationsPage settings={settings} change={change} /> : null}

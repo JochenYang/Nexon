@@ -8,7 +8,7 @@ import {
   useDragControls,
   useReducedMotion,
 } from "motion/react";
-import { type PointerEvent, type ReactNode, useRef } from "react";
+import { type PointerEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { EASE_DRAWER, EASE_OUT } from "@/lib/ease";
 import { useFocusTrap } from "@/lib/hooks/use-focus-trap";
 import { useMessages } from "@/lib/i18n";
@@ -73,6 +73,25 @@ export function Drawer({
   const reduce = useReducedMotion();
   const panelRef = useRef<HTMLDivElement>(null);
   const dragControls = useDragControls();
+  // Hold the first paint frame at offscreen while the panel, form DOM, focus trap and backdrop
+  // blur layer warm up, so cold-start rasterization does not burn through the slide-in duration.
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    if (!open) {
+      setSettled(false);
+      return;
+    }
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        setSettled(true);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [open]);
 
   // Focus moves into the panel on open, Tab stays inside it, and focus returns
   // to the opener on close.
@@ -108,7 +127,7 @@ export function Drawer({
   // `PresenceGate`, so interaction releases in the same commit that starts the
   // exit rather than when it ends.
   return (
-    <AnimatePresence>
+    <AnimatePresence initial={false}>
       {open ? (
         <PresenceGate key="backdrop">
           {({ gate }) => (
@@ -119,14 +138,14 @@ export function Drawer({
               // a pointer target only.
               tabIndex={-1}
               onClick={() => dismissable && onOpenChange(false)}
-              initial={false}
-              animate={{ opacity: 1 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: settled ? 1 : 0 }}
               // The scrim clears faster than it settles, like the panel.
               exit={{ opacity: 0, transition: { duration: 0.2, ease: EASE_OUT } }}
               transition={{ duration: 0.25, ease: EASE_OUT }}
               {...gate}
               className={cn(
-                "fixed inset-0 z-50 h-full w-full cursor-default bg-scrim backdrop-blur-xs",
+                "fixed inset-0 z-50 h-full w-full cursor-default bg-scrim backdrop-blur-xs will-change-[opacity]",
                 backdropClassName,
               )}
             />
@@ -142,8 +161,8 @@ export function Drawer({
               role="dialog"
               aria-modal="true"
               aria-label={ariaLabel}
-              initial={false}
-              animate={reduce ? { opacity: 1 } : { x: 0 }}
+              initial={reduce ? { opacity: 0 } : { x: offscreen }}
+              animate={reduce ? { opacity: settled ? 1 : 0 } : { x: settled ? 0 : offscreen }}
               exit={
                 reduce
                   ? { opacity: 0, transition: { duration: 0.15, ease: EASE_OUT } }
@@ -163,7 +182,7 @@ export function Drawer({
               {...gate}
               className={cn(
                 // Vertical scrolling stays native; only a sideways swipe drags.
-                "fixed inset-y-0 z-50 flex w-80 max-w-[85vw] touch-pan-y flex-col bg-background shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)] outline-none",
+                "fixed inset-y-0 z-50 flex w-80 max-w-[85vw] touch-pan-y flex-col bg-background shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)] outline-none will-change-transform",
                 // Only the corners facing the page are rounded; the edge
                 // against the viewport stays square.
                 side === "right"
