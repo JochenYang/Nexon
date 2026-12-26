@@ -19,8 +19,12 @@ import {
 } from "./background-work.js";
 import {
   WorklineError, addSpaceArtifact, addSpaceSession, createSpace, getSpaceContext, listSpaceArtifacts,
-  listSpaces, removeSpaceArtifact, removeSpaceSession, spaceBundle, updateSpace, writeSpaceContext,
+  listSpaces, removeSpaceArtifact, removeSpaceSession, spaceBundle, spacesNeedingTidy, tidySpaceContext,
+  updateSpace, writeSpaceContext,
 } from "./workline.js";
+import {
+  AssistantBackupError, createAssistantBackup, listAssistantBackups, restoreAssistantBackup,
+} from "./assistant-backup.js";
 import { Transcript } from "./transcript.js";
 import { CoordinatorTaskService, TaskError } from "./coordinator-tasks.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
@@ -925,7 +929,7 @@ export class WebHub {
    * history stays on disk and searchable) and a fresh assistant session becomes the active one.
    * Global memory, spaces and coordinator tasks live outside the session and carry over.
    */
-  newAssistantSegment(): { ok: true; id: string; previous: string | null } | { ok: false; code: string; error: string } {
+  newAssistantSegment(): { ok: true; id: string; previous: string | null; backup_id?: string } | { ok: false; code: string; error: string } {
     const lock = path.join(this.store.home, "assistant.json");
     return withFileLock(lock, () => {
       const existing = this.store.list().find((record) => record.kind === "assistant");
@@ -936,6 +940,16 @@ export class WebHub {
           return { ok: false, code: "assistant-busy", error: "The assistant is running; stop it before starting a new segment." };
         }
         previous = existing.id;
+      }
+      // Snapshot persistent coordinator state before switching segments so users can recover it later.
+      let backupId: string | undefined;
+      try {
+        backupId = createAssistantBackup(this.store.home, "new-segment").id;
+      } catch (err) {
+        console.warn(`[nexon] assistant backup before new-segment failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (existing) {
+        const controller = this.controllers.get(existing.id);
         if (controller) {
           try { controller.close(); } catch { /* already closed */ }
           this.controllers.delete(existing.id);
@@ -947,7 +961,35 @@ export class WebHub {
       fs.mkdirSync(cwd, { recursive: true });
       const record = this.store.create(cwd, null, { kind: "assistant", title: ASSISTANT_NAME, titleLocked: true });
       this.invalidateSessionFolders();
-      return { ok: true as const, id: record.id, previous };
+      return { ok: true as const, id: record.id, previous, ...(backupId ? { backup_id: backupId } : {}) };
+    });
+  }
+
+  /** Restore assistant persistent state (`spaces/`, tasks, global memory) from a saved backup. */
+  restoreAssistantState(backupId: unknown):
+    { ok: true; restored_id: string; backup_id: string; items: string[] }
+    | { ok: false; status: number; code: string; error: string } {
+    const lock = path.join(this.store.home, "assistant.json");
+    return withFileLock(lock, () => {
+      const existing = this.store.list().find((record) => record.kind === "assistant");
+      if (existing) {
+        const controller = this.controllers.get(existing.id);
+        if (controller && (controller.busy || controller.hasActiveWork())) {
+          return { ok: false, status: 409, code: "assistant-busy", error: "The assistant is running; stop it before restoring a backup." };
+        }
+      }
+      if (this.coordinatorTasks.list().some((task) => task.status === "running")) {
+        return { ok: false, status: 409, code: "tasks-running", error: "Wait for running coordinator tasks to finish or stop them before restoring a backup." };
+      }
+      try {
+        const restored = restoreAssistantBackup(this.store.home, backupId);
+        return { ok: true, ...restored };
+      } catch (err) {
+        if (err instanceof AssistantBackupError) {
+          return { ok: false, status: err.status, code: err.code, error: err.message };
+        }
+        throw err;
+      }
     });
   }
 
@@ -3070,6 +3112,19 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
+  if (parts.join("/") === "api/assistant/backups") {
+    return json(res, 200, { backups: listAssistantBackups(hub.store.home) });
+  }
+  if (parts.join("/") === "api/spaces/tidy-candidates") {
+    const candidates = spacesNeedingTidy(hub.store.home).map((row) => ({
+      id: row.space.id,
+      name: row.space.name,
+      revision: row.context.revision,
+      chars: row.context.content.length,
+      updated_at: row.context.updated_at,
+    }));
+    return json(res, 200, { candidates });
+  }
   if (parts.join("/") === "api/teams") return json(res, 200, hub.teams.readTeamsPayload());
   if (parts.join("/") === "api/teams/reports") {
     try {
@@ -3616,6 +3671,14 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   if (parts[0] === "api" && parts[1] === "assistant" && parts.length === 3 && parts[2] === "new-segment") {
     const result = hub.newAssistantSegment();
     return json(res, result.ok ? 200 : 409, result);
+  }
+  if (parts[0] === "api" && parts[1] === "assistant" && parts.length === 3 && parts[2] === "backups") {
+    const backup = createAssistantBackup(hub.store.home, "manual");
+    return json(res, 200, { ok: true, backup });
+  }
+  if (parts[0] === "api" && parts[1] === "assistant" && parts.length === 4 && parts[2] === "backups" && parts[3] === "restore") {
+    const result = hub.restoreAssistantState(data.id);
+    return json(res, result.ok ? 200 : result.status, result);
   }
 
   // Spaces / worklines: create, update, session membership and the deliverable Library.
@@ -5450,6 +5513,10 @@ async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     } catch (error) {
       return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
     }
+  }
+  if (parts[0] === "api" && parts[1] === "spaces" && parts.length === 5 && parts[3] === "context" && parts[4] === "tidy") {
+    const spaceId = decodeSegment(parts[2]) ?? "";
+    return worklineReply(res, () => tidySpaceContext(hub.store.home, spaceId, data));
   }
   if (parts[0] === "api" && parts[1] === "spaces" && parts.length === 4 && parts[3] === "context") {
     const spaceId = decodeSegment(parts[2]) ?? "";

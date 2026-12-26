@@ -7,7 +7,7 @@ import path from "node:path";
 import {
   WorklineError, addSpaceArtifact, addSpaceSession, createSpace, getSpace, getSpaceContext,
   isSpaceId, listSpaceArtifacts, listSpaces, removeSpaceArtifact, removeSpaceSession,
-  spaceBundle, updateSpace, writeSpaceContext,
+  runSpaceTidyPass, spaceBundle, spacesNeedingTidy, tidySpaceContext, updateSpace, writeSpaceContext,
 } from "../src/workline.js";
 import { SessionStore } from "../src/session.js";
 import { startServer } from "../src/server.js";
@@ -319,6 +319,139 @@ test("space tools: assistant-only workline tools guard the brief with revisions 
     assert.equal(decideBuiltinTool("space_context_write", { id }, "autonomous").action, "allow");
     assert.equal(decideBuiltinTool("space_create", { name: "x" }, "confirm").action, "ask");
     assert.equal(decideBuiltinTool("space_update", { id }, "plan").action, "deny");
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("workline: space_context_write supports partial section patches with code-fence awareness", async () => {
+  const root = tmp("nexon-workline-sections-");
+  try {
+    const space = createSpace(root, { name: "Alpha" });
+    const initial = [
+      "## 最新进展",
+      "",
+      "旧进展。",
+      "",
+      "### 细节",
+      "```bash",
+      "# ## 推进建议",
+      "echo ok",
+      "```",
+      "",
+      "## 推进建议",
+      "",
+      "旧建议。",
+      "",
+      "## 待清理",
+      "",
+      "删掉这一节。",
+      "",
+    ].join("\n");
+    const seeded = writeSpaceContext(root, space.id, { content: initial, expected_revision: 1 });
+    assert.equal(seeded.revision, 2);
+
+    // Passing both content and sections is refused.
+    assert.throws(
+      () => writeSpaceContext(root, space.id, { content: "x", sections: [{ heading: "## A", content: "b" }], expected_revision: 2 }),
+      (err: unknown) => err instanceof WorklineError && err.status === 400,
+    );
+
+    // Update one section, delete another, append a new one — while keeping fenced `#` intact.
+    const patched = await runBuiltinTool("space_context_write", {
+      id: space.id,
+      expected_revision: 2,
+      sections: [
+        { heading: "## 最新进展", content: "新进展，已验证。" },
+        { heading: "## 待清理", content: "" },
+        { heading: "## 备注", content: "新增备注。" },
+      ],
+    }, undefined, { space: { home: root } });
+    assert.equal(patched.ok, true, patched.text);
+    const after = getSpaceContext(root, space.id);
+    assert.equal(after.revision, 3);
+    assert.match(after.content, /新进展，已验证。/);
+    assert.match(after.content, /## 推进建议\n\n旧建议。/, "sibling heading preserved");
+    assert.doesNotMatch(after.content, /### 细节/, "subsection replaced with its parent section");
+    assert.doesNotMatch(after.content, /## 待清理/, "empty section deleted");
+    assert.match(after.content, /## 备注\n\n新增备注。/, "unmatched section appended");
+
+    // Stale revision conflict refuses section patch without modifying the brief.
+    const stale = await runBuiltinTool("space_context_write", {
+      id: space.id,
+      expected_revision: 2,
+      sections: [{ heading: "## 备注", content: "不应覆盖" }],
+    }, undefined, { space: { home: root } });
+    assert.equal(stale.ok, false);
+    assert.match(stale.text, /conflict/i);
+    assert.match(getSpaceContext(root, space.id).content, /新增备注。/);
+
+    // Code-fence headings inside a section do not terminate that section prematurely.
+    const fenceSpace = createSpace(root, { name: "Fence" });
+    writeSpaceContext(root, fenceSpace.id, {
+      content: "## 笔记\n\n```sh\n## 不是标题\necho 1\n```\n\n尾部文本。\n\n## 下节\n\n保持。\n",
+      expected_revision: 1,
+    });
+    const afterFence = writeSpaceContext(root, fenceSpace.id, {
+      sections: [{ heading: "## 笔记", content: "替换后。" }],
+      expected_revision: 2,
+    });
+    assert.doesNotMatch(afterFence.content, /尾部文本/);
+    assert.match(afterFence.content, /## 下节\n\n保持。/);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("workline: tidy enforces shrinking, soft limit, locked sections, and archives the old brief", async () => {
+  const root = tmp("nexon-workline-tidy-");
+  try {
+    const space = createSpace(root, { name: "LongBrief" });
+    const longBody = "详情内容。".repeat(300);
+    const original = `## 最新进展\n\n${longBody}\n\n## 推进建议\n\n继续推进。\n`;
+    const seeded = writeSpaceContext(root, space.id, { content: original, expected_revision: 1 });
+    assert.equal(spacesNeedingTidy(root, 200).length, 1);
+
+    assert.throws(
+      () => tidySpaceContext(root, space.id, { content: `${original}extra`, expected_revision: seeded.revision, soft_limit: 200 }),
+      (err: unknown) => err instanceof WorklineError && err.code === "tidy-not-shorter",
+    );
+    assert.throws(
+      () => tidySpaceContext(root, space.id, { content: longBody.slice(0, 250), expected_revision: seeded.revision, soft_limit: 200 }),
+      (err: unknown) => err instanceof WorklineError && err.code === "tidy-still-too-long",
+    );
+    assert.throws(
+      () => tidySpaceContext(root, space.id, { content: "## 最新进展\n\n精简。\n", expected_revision: seeded.revision, soft_limit: 200 }),
+      (err: unknown) => err instanceof WorklineError && err.code === "tidy-locked-section-missing",
+    );
+    assert.throws(
+      () => tidySpaceContext(root, space.id, { content: "## 最新进展\n\n精简。\n\n## 推进建议\n\n下步。\n", expected_revision: 99, soft_limit: 200 }),
+      (err: unknown) => err instanceof WorklineError && err.code === "revision-conflict",
+    );
+
+    const pass = await runSpaceTidyPass(
+      root,
+      async () => "## 最新进展\n\n精简完成。\n\n## 推进建议\n\n下一步。\n",
+      { softLimit: 200, maxSpaces: 2, now: 1_700_000_000_000 },
+    );
+    assert.deepEqual(pass.tidied, [space.id]);
+    assert.equal(pass.checked, 1);
+    const updated = getSpaceContext(root, space.id);
+    assert.equal(updated.revision, seeded.revision + 1);
+    assert.match(updated.content, /精简完成。/);
+    const archiveDir = path.join(root, "spaces", space.id, "context-archive");
+    const archives = fs.readdirSync(archiveDir).filter((name) => name.endsWith(".md"));
+    assert.equal(archives.length, 1);
+    assert.equal(fs.readFileSync(path.join(archiveDir, archives[0]), "utf8"), original);
+
+    // Rate-limited within minIntervalMs.
+    const blocked = await runSpaceTidyPass(root, async () => "x", {
+      softLimit: 10,
+      lastRunAt: 1_700_000_000_000,
+      now: 1_700_000_000_000 + 60_000,
+    });
+    assert.equal(blocked.stopped, true);
+    assert.equal(blocked.checked, 0);
   } finally {
     cleanup(root);
   }

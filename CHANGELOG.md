@@ -9,7 +9,12 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ### 中文
 
+#### Added
+- 空间简报支持局部章节更新与受检瘦身：`space_context_write` 与 `POST /api/spaces/:id/context` 支持传 `sections`（`{ heading, content }[]`）局部替换/删除/追加 Markdown 标题章节（忽略代码围栏内的 `#` 注释，与整份 `content` 互斥且仍校验 `expected_revision`）；新增 `spacesNeedingTidy`、`tidySpaceContext`、`runSpaceTidyPass` 及 `GET /api/spaces/tidy-candidates` / `POST /api/spaces/:id/context/tidy`，强制校验版本匹配、长度严格变短、低于软上限（12,000 字符）且保留已有的 `## 最新进展` / `## 推进建议` 锁定章节，替换前自动归档旧版本（最多保留 10 份）。
+- 助手持久状态备份与可逆恢复：新增 `src/assistant-backup.ts`（快照 `spaces/`、`tasks.json`、`tasks-events.jsonl` 与 `memory/global/` 至 `<NEXON_HOME>/assistant-backups/`，跳过符号链接、最多保留 20 份）；`POST /api/assistant/new-segment` 切换前自动备份，新增 `GET /api/assistant/backups`、`POST /api/assistant/backups`、`POST /api/assistant/backups/restore`（恢复前先做 `pre-restore` 安全备份，并在助手或任务运行中拒绝恢复）。
+
 #### Changed
+- 协调者工具改为分层回合预算：只读检查（`space_list` / `space_get` / `space_context_read`）共享每回合默认 6 次上限并在过半时附带一次软提醒；协调写操作（`task_*`、`space_create` / `space_update` / `space_context_write`）不占只读额度，统一受 24 次失控安全上限保护。
 - 复核模式简化为「关闭 / 按需复核 / 顾问主动」三档并严格互斥：移除设置页「自动复核」选项与「同时向模型提供复核工具」开关；开启「顾问主动」时内核不再提供且拒绝执行 `review` 工具（旧 `review_mode: "auto"` 仍保留给计划模式安全校验与历史兼容，并在设置页诚实提示并支持一键切换为静默顾问）；切换策略时先写新值且首步失败即停止，避免半更新状态。
 - 「按需复核」提示词升级为三段式清单：首行保持 `NO_CONCERNS` / `CONCERNS`，正文按 `Requirements` / `Risks` / `Earlier advice` 结构给出证据与具体核验步骤（≤300 词），并区分是否支持看图的提示规则。
 
@@ -19,7 +24,12 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ### English
 
+#### Added
+- Partial section patches and checked tidy for space briefs: `space_context_write` and `POST /api/spaces/:id/context` now accept `sections` (`{ heading, content }[]`) to replace, delete, or append Markdown headings (code-fence aware, mutually exclusive with full `content`, preserving `expected_revision` conflict checks). Added `spacesNeedingTidy`, `tidySpaceContext`, `runSpaceTidyPass`, `GET /api/spaces/tidy-candidates`, and `POST /api/spaces/:id/context/tidy`, verifying revision match, strict length reduction, soft-limit compliance (12,000 chars), and preservation of existing locked headings (`## 最新进展`, `## 推进建议`), archiving the previous brief (up to 10 snapshots) before replacing it.
+- Assistant persistent state backup and reversible restore: added `src/assistant-backup.ts` (snapshots `spaces/`, `tasks.json`, `tasks-events.jsonl`, and `memory/global/` under `<NEXON_HOME>/assistant-backups/`, skipping symlinks and retaining up to 20 backups). `POST /api/assistant/new-segment` now snapshots automatically before archiving, and new endpoints `GET /api/assistant/backups`, `POST /api/assistant/backups`, and `POST /api/assistant/backups/restore` (takes a `pre-restore` snapshot first and refuses while the assistant or tasks are running) expose listing, manual backup, and restore.
+
 #### Changed
+- Layered coordinator round budget: inspection reads (`space_list`, `space_get`, `space_context_read`) share the counted per-turn cap (default 6, with a single midpoint reminder), while coordination writes (`task_*`, `space_create`, `space_update`, `space_context_write`) do not consume the read cap and stay bounded by a 24-call runaway safety cap.
 - Simplified review modes to three strictly mutually exclusive choices (`off`, `on_demand`, `proactive advisor`): removed the Automatic option and the "Also offer review tool" toggle from Settings; while proactive advisor is enabled the kernel never offers and refuses the `review` tool (legacy `review_mode: "auto"` stays accepted for plan-change safety and backward compatibility, with an honest banner and one-click switch to silent advisor in Settings). Strategy changes write the new active value first and abort on the first failure to avoid half-saved states.
 - Upgraded the on-demand `review` tool prompt to a structured three-part checklist: leading `NO_CONCERNS` / `CONCERNS` line followed by `Requirements`, `Risks`, and `Earlier advice` (under 300 words), with distinct image vs no-image guidance.
 

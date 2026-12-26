@@ -1162,11 +1162,18 @@ printed therefore never becomes the person's own statement.
   marked read (`POST .../background-work/read`), persisted through journal events.
 - **Worklines (Spaces).** `src/workline.ts` keeps each Space under
   `<NEXON_HOME>/spaces/<id>/`: `space.json` (name, objective, projects, sessions), `context.md`
-  with a `revision` metadata file whose writes require the expected revision, and `artifacts.json`
-  for the deliverable Library. IDs reject traversal and Windows reserved names; writes are locked
-  and atomic. `/api/spaces` exposes create/update, context read/write (409 `revision-conflict`),
-  session membership and artifacts; the Spaces panel shows the brief's `最新进展` / `推进建议`
-  sections above the full editor. The assistant conversation alone is offered the `space_*` tools
+  with a `revision` metadata file whose writes require the expected revision, `context-archive/`
+  for archived briefs, and `artifacts.json` for the deliverable Library. IDs reject traversal and
+  Windows reserved names; writes are locked and atomic. `writeSpaceContext` accepts either full
+  `content` or partial Markdown `sections` (`{ heading, content }` patches matched outside code
+  fences; empty content deletes a section, unmatched headings append). `tidySpaceContext` /
+  `spacesNeedingTidy` / `runSpaceTidyPass` enforce strict length reduction, soft-limit compliance
+  (`12,000` chars), revision matching, and preservation of locked panel headings (`## 最新进展`,
+  `## 推进建议`), archiving the prior brief (up to 10 snapshots) before replacing it. `/api/spaces`
+  exposes create/update, context read/write (409 `revision-conflict`), tidy candidates
+  (`GET /api/spaces/tidy-candidates`), checked tidy (`POST /api/spaces/:id/context/tidy`), session
+  membership and artifacts; the Spaces panel shows the brief's `最新进展` / `推进建议` sections
+  above the full editor. The assistant conversation alone is offered the `space_*` tools
   (`src/tools/space.ts`): reads are always allowed, writes follow the permission mode, and a brief
   write requires the revision it read so a stale write returns the latest content instead of
   overwriting a person's edit. Other conversations and task sessions never see these tools.
@@ -1196,10 +1203,17 @@ printed therefore never becomes the person's own statement.
   send; task events append to `<NEXON_HOME>/tasks-events.jsonl`. The Tasks panel shows a
   "Dispatched tasks" area with each task's status, space, open-session, stop, cancel, continue and
   recorded conclusion. The assistant conversation also has "Start new segment"
-  (`POST /api/assistant/new-segment`): the current assistant session is archived (history stays on
-  disk and searchable) and a fresh assistant session becomes active; global memory, spaces and
-  task records live outside the session and carry over. Coordinator tools share a per-turn budget
-  (24 calls) so a turn reports its state instead of chaining dispatches forever.
+  (`POST /api/assistant/new-segment`): before archiving the current assistant session (history
+  stays on disk and searchable) and activating a fresh one, `src/assistant-backup.ts` snapshots
+  `spaces/`, `tasks.json`, `tasks-events.jsonl` and `memory/global/` under
+  `<NEXON_HOME>/assistant-backups/<id>/` (retaining up to 20 backups, skipping symlinks).
+  `GET /api/assistant/backups`, `POST /api/assistant/backups` and
+  `POST /api/assistant/backups/restore` expose listing, manual backup and reversible restore
+  (which snapshots current state as `pre-restore` first and refuses while the assistant or tasks
+  are running). Coordinator tools use a layered per-turn budget: inspection reads (`space_list`,
+  `space_get`, `space_context_read`) share the counted cap (default 6, midpoint reminder at 3),
+  while coordination writes (`task_*`, `space_create`, `space_update`, `space_context_write`)
+  remain free up to a runaway safety cap (default 24 total calls).
 - **Assistant configuration (`nexon_config`).** The assistant conversation alone is offered
   `nexon_config` (`src/tools/nexon-config.ts`), a whitelisted action tool over the service's own
   HTTP API called through the hub's loopback address with its bearer token. Reads (`settings_get`,

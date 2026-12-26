@@ -191,6 +191,26 @@ export function isCoordinatorTool(name: string): boolean {
   return SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
 
+const COORDINATOR_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "task_create",
+  "task_send",
+  "task_stop",
+  "task_cancel",
+  "task_take_over",
+  "task_summary",
+  "space_create",
+  "space_update",
+  "space_context_write",
+]);
+
+/**
+ * Whether a coordinator tool performs a coordination write (dispatching/managing tasks or updating
+ * spaces/briefs) rather than an inspection read. Writes do not burn the counted exploration budget.
+ */
+export function isCoordinatorWriteTool(name: string): boolean {
+  return COORDINATOR_WRITE_TOOL_NAMES.has(name);
+}
+
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
 export function toolDefinitionName(definition: unknown): string | null {
   const fn = definition && typeof definition === "object"

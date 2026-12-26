@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { startServer } from "../src/server.js";
 import { SessionStore, isScratch, trustFolder } from "../src/session.js";
 import { MemoryStore, globalMemoryDir, memoryIndexText, redactSecrets, redactSecretsWithCount } from "../src/memory.js";
+import { createAssistantBackup, listAssistantBackups, restoreAssistantBackup } from "../src/assistant-backup.js";
+import { createSpace, getSpaceContext, writeSpaceContext } from "../src/workline.js";
 import { RUNTIME_PROMPT, ASSISTANT_NAME } from "../src/prompt.js";
 import { Agent } from "../src/agent.js";
 import type { Provider } from "../src/provider.js";
@@ -682,6 +684,113 @@ test("approval: the page sees a redacted command, the executed command and the j
     assert.ok(!String(replayed.command).includes(secret), `a replayed card is redacted: ${replayed.command}`);
     assert.match(String(replayed.command), /--token \[redacted\]/);
     assert.ok(Number(replayed.redacted) >= 1, "a replayed card says how many values were hidden");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("assistant: layered coordinator budget reminds midway and keeps writes free after reads cap", async () => {
+  const home = tempHome();
+  const scratch = path.join(home, "workspaces", "layered");
+  fs.mkdirSync(scratch, { recursive: true });
+  let step = 0;
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
+      step += 1;
+      if (step <= 7) {
+        return { content: null, toolCalls: [{ id: `r-${step}`, name: "space_list", arguments: {} }], usage };
+      }
+      if (step === 8) {
+        return { content: null, toolCalls: [{ id: "w-1", name: "space_create", arguments: { name: "BudgetSpace" } }], usage };
+      }
+      return { content: "done", toolCalls: [], usage };
+    },
+  };
+  try {
+    const agent = new Agent({
+      sessionDir: path.join(home, "session-layered"),
+      task: "inspect then create",
+      provider,
+      home,
+      sessionKind: "assistant",
+      memoryScope: "global",
+      coordinatorTasks: {} as import("../src/coordinator-tasks.js").CoordinatorTaskService,
+      configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 12 } as Partial<Config>,
+    });
+    await agent.run();
+    const results = agent.transcript.get().filter((message) => message.role === "tool").map((message) => String(message.content));
+    assert.equal(results.length, 8);
+    assert.match(results[2], /reminder: 3\/6 counted coordinator read calls/, "midpoint reminder fires once at read 3");
+    assert.doesNotMatch(results[3], /reminder:/, "reminder fires only once per turn");
+    assert.match(results[6], /coordinator tool budget for this turn is spent \(6 calls\)/, "read 7 is blocked at default cap 6");
+    assert.match(results[7], /Created space/, "coordination write stays free after read cap is spent");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("assistant: backups snapshot persistent state on new-segment and support reversible restore", async () => {
+  const home = tempHome("nexon-assistant-backup-");
+  const space = createSpace(home, { name: "Before" });
+  writeSpaceContext(home, space.id, { content: "## 最新进展\n\n初始。\n", expected_revision: 1 });
+  const tasksPath = path.join(home, "tasks.json");
+  fs.writeFileSync(tasksPath, JSON.stringify({ version: 1, tasks: [] }), "utf8");
+  const memDir = globalMemoryDir(home);
+  fs.mkdirSync(memDir, { recursive: true });
+  fs.writeFileSync(path.join(memDir, "note.md"), "remember-me", "utf8");
+
+  const running = await startServer({ store: new SessionStore(home), mcp: false });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const seg = await (await fetch(`${url.origin}/api/assistant/new-segment`, { method: "POST", headers, body: "{}" })).json() as {
+      ok: boolean; backup_id?: string;
+    };
+    assert.equal(seg.ok, true);
+    assert.ok(seg.backup_id, "new-segment automatically creates a backup");
+
+    const listed = await (await fetch(`${url.origin}/api/assistant/backups`, { headers })).json() as {
+      backups: Array<{ id: string; reason: string; items: string[] }>;
+    };
+    assert.ok(listed.backups.some((row) => row.id === seg.backup_id && row.reason === "new-segment"));
+
+    // Mutate state after backup, then restore via API.
+    writeSpaceContext(home, space.id, { content: "## 最新进展\n\n修改后。\n", expected_revision: 2 });
+    fs.writeFileSync(path.join(memDir, "note.md"), "changed", "utf8");
+    const restored = await (await fetch(`${url.origin}/api/assistant/backups/restore`, {
+      method: "POST", headers, body: JSON.stringify({ id: seg.backup_id }),
+    })).json() as { ok: boolean; restored_id: string; backup_id: string };
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restored_id, seg.backup_id);
+    assert.match(getSpaceContext(home, space.id).content, /初始。/);
+    assert.equal(fs.readFileSync(path.join(memDir, "note.md"), "utf8"), "remember-me");
+
+    // Pre-restore backup holds the state from right before restore.
+    const afterList = listAssistantBackups(home);
+    assert.ok(afterList.some((row) => row.id === restored.backup_id && row.reason === "pre-restore"));
+    restoreAssistantBackup(home, restored.backup_id);
+    assert.match(getSpaceContext(home, space.id).content, /修改后。/);
+
+    // Invalid traversal backup id is refused.
+    const bad = await fetch(`${url.origin}/api/assistant/backups/restore`, {
+      method: "POST", headers, body: JSON.stringify({ id: "../escape" }),
+    });
+    assert.equal(bad.status, 400);
+
+    // Direct helper creates manual backup cleanly.
+    const manual = createAssistantBackup(home, "manual");
+    assert.equal(manual.reason, "manual");
+
+    // Tampered backup missing a declared item refuses restore without deleting live state.
+    fs.rmSync(path.join(home, "assistant-backups", manual.id, "tasks.json"), { force: true });
+    assert.throws(
+      () => restoreAssistantBackup(home, manual.id),
+      /missing declared item "tasks\.json"/,
+    );
+    assert.ok(fs.existsSync(tasksPath), "live tasks.json stays untouched when backup is corrupt");
   } finally {
     running.hub.close();
     running.http.close();

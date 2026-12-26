@@ -131,7 +131,8 @@ export const SPACE_CONTEXT_WRITE_TOOL = {
   function: {
     name: "space_context_write",
     description:
-      "Replace a space's shared brief (context.md) at the revision you read. "
+      "Update a space's shared brief (context.md) at the revision you read. "
+      + "Pass EITHER `content` (replace the whole brief) OR `sections` (update/delete/append specific headings without rewriting the whole file). "
       + "Always pass expected_revision from space_context_read or space_get. If the brief changed since then, "
       + "nothing is written: the call fails and returns the latest revision and content, so re-read, merge and "
       + "write again. Keep the brief short and current: put progress under a `## 最新进展` heading and "
@@ -140,10 +141,26 @@ export const SPACE_CONTEXT_WRITE_TOOL = {
       type: "object",
       properties: {
         id: { type: "string", description: "The space id." },
-        content: { type: "string", description: "The complete new brief text." },
+        content: { type: "string", description: "The complete new brief text. Omit when passing sections." },
+        sections: {
+          type: "array",
+          minItems: 1,
+          description:
+            "Partial section patches. Each {heading, content} replaces that heading through the next heading of equal or higher level. "
+            + "Empty content deletes the section; an unmatched heading is appended. Omit when passing content.",
+          items: {
+            type: "object",
+            properties: {
+              heading: { type: "string", description: "Markdown heading line, e.g. `## 最新进展`." },
+              content: { type: "string", description: "New body for that section, or empty string to delete it." },
+            },
+            required: ["heading", "content"],
+            additionalProperties: false,
+          },
+        },
         expected_revision: { type: "integer", minimum: 0, description: "The revision you read." },
       },
-      required: ["id", "content", "expected_revision"],
+      required: ["id", "expected_revision"],
       additionalProperties: false,
     },
   },
@@ -295,13 +312,24 @@ export function runSpaceTool(name: string, args: unknown, options: SpaceToolOpti
   // space_context_write
   const id = typeof args.id === "string" ? args.id : "";
   if (!id) return refuse(name, "id is required.");
-  if (typeof args.content !== "string") return refuse(name, "content must be text.");
+  const hasContent = args.content !== undefined;
+  const hasSections = args.sections !== undefined;
+  if (hasContent === hasSections) {
+    return refuse(name, "pass either content (full brief) or sections (partial update), not both.");
+  }
+  if (hasContent && typeof args.content !== "string") return refuse(name, "content must be text.");
+  if (hasSections && (!Array.isArray(args.sections) || args.sections.length === 0)) {
+    return refuse(name, "sections must be a non-empty array of { heading, content } items.");
+  }
   const expected = args.expected_revision;
   if (typeof expected !== "number" || !Number.isInteger(expected) || expected < 0) {
     return refuse(name, "expected_revision is required: read the brief first and pass its revision.");
   }
   try {
-    const context = writeSpaceContext(home, id, { content: args.content, expected_revision: expected });
+    const context = writeSpaceContext(home, id, {
+      ...(hasContent ? { content: args.content } : { sections: args.sections }),
+      expected_revision: expected,
+    });
     return { ok: true, text: `Wrote the brief for ${id}; revision is now ${context.revision}.` };
   } catch (err) {
     if (err instanceof WorklineError && err.code === "revision-conflict") {

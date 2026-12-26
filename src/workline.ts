@@ -66,6 +66,13 @@ const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const NAME_MAX = 120;
 const OBJECTIVE_MAX = 4_000;
 const CONTEXT_MAX = 1_000_000;
+/** Soft character limit above which a space brief is eligible for tidy compression. */
+export const SPACE_CONTEXT_SOFT_LIMIT = 12_000;
+/** Panel-visible headings that a tidy pass must preserve whenever they exist in the current brief. */
+export const SPACE_CONTEXT_LOCKED_SECTIONS = ["## 最新进展", "## 推进建议"] as const;
+const SPACE_CONTEXT_ARCHIVE_MAX = 10;
+const SECTION_PATCH_MAX_ITEMS = 32;
+const SECTION_HEADING_MAX = 200;
 const PROJECT_MAX_ITEMS = 64;
 const PROJECT_MAX_LEN = 500;
 const SESSION_MAX_ITEMS = 512;
@@ -200,6 +207,10 @@ function contextFile(dir: string): string {
 
 function contextMetaFile(dir: string): string {
   return path.join(dir, "context.meta.json");
+}
+
+function contextArchiveDir(dir: string): string {
+  return path.join(dir, "context-archive");
 }
 
 function artifactsFile(dir: string): string {
@@ -464,21 +475,190 @@ export function getSpaceContext(home: string, id: unknown): WorklineContext {
   return readContext(spaceDir(home, id), space);
 }
 
+export interface ContextSectionPatch {
+  heading: string;
+  content: string;
+}
+
 export interface WriteContextInput {
   content?: unknown;
+  sections?: unknown;
   expected_revision?: unknown;
 }
 
+interface ParsedHeading {
+  lineIndex: number;
+  level: number;
+  text: string;
+}
+
 /**
- * Replace context.md and increment its revision. When `expected_revision` is supplied and does
- * not match the current revision, the write is refused with 409 and the current revision.
+ * Scan Markdown headings outside fenced code blocks so `# comment` lines inside bash/python
+ * snippets are never mistaken for document sections.
+ */
+function scanMarkdownHeadings(lines: readonly string[]): ParsedHeading[] {
+  const headings: ParsedHeading[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (fenceChar === null) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && /^ {0,3}[`~]+\s*$/.test(line)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceChar !== null) continue;
+    const match = /^ {0,3}(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (match) {
+      headings.push({ lineIndex: i, level: match[1].length, text: `${match[1]} ${match[2]}` });
+    }
+  }
+  return headings;
+}
+
+function normalizeSectionHeading(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^#{1,6}\s+/.test(trimmed)) {
+    const match = /^(#{1,6})\s+(.+?)\s*$/.exec(trimmed);
+    return match ? `${match[1]} ${match[2]}` : trimmed;
+  }
+  return `## ${trimmed}`;
+}
+
+function validateSectionPatches(raw: unknown): ContextSectionPatch[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new WorklineError(400, "sections must be a non-empty array of { heading, content } items.", "context-invalid");
+  }
+  if (raw.length > SECTION_PATCH_MAX_ITEMS) {
+    throw new WorklineError(400, `sections may contain at most ${SECTION_PATCH_MAX_ITEMS} items.`, "context-invalid");
+  }
+  const patches: ContextSectionPatch[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new WorklineError(400, "Each section patch must be an object with heading and content.", "context-invalid");
+    }
+    const row = item as Record<string, unknown>;
+    if (typeof row.heading !== "string") {
+      throw new WorklineError(400, "Each section heading must be text.", "context-invalid");
+    }
+    const heading = row.heading.trim();
+    if (!heading || heading.length > SECTION_HEADING_MAX || hasControl(heading)) {
+      throw new WorklineError(
+        400,
+        `Each section heading must be 1–${SECTION_HEADING_MAX} characters with no control characters or line breaks.`,
+        "context-invalid",
+      );
+    }
+    if (typeof row.content !== "string" || hasControl(row.content, true)) {
+      throw new WorklineError(400, "Each section content must be text with no control characters.", "context-invalid");
+    }
+    patches.push({ heading, content: row.content });
+  }
+  return patches;
+}
+
+/**
+ * Apply partial Markdown section updates to a brief. Matching heading lines are replaced through
+ * the next heading of equal or higher level (outside code fences); empty content removes the
+ * section; unmatched non-empty headings are appended.
+ */
+export function applyContextSections(current: string, sections: readonly ContextSectionPatch[]): string {
+  let doc = current.replace(/\r\n/g, "\n");
+  for (const patch of sections) {
+    const targetHeading = normalizeSectionHeading(patch.heading);
+    const lines = doc.length > 0 ? doc.split("\n") : [];
+    const headings = scanMarkdownHeadings(lines);
+    const matchIdx = headings.findIndex((entry) => entry.text === targetHeading);
+    const body = patch.content.replace(/\r\n/g, "\n").trim();
+
+    if (matchIdx >= 0) {
+      const start = headings[matchIdx].lineIndex;
+      const level = headings[matchIdx].level;
+      let end = lines.length;
+      for (let i = matchIdx + 1; i < headings.length; i += 1) {
+        if (headings[i].level <= level) {
+          end = headings[i].lineIndex;
+          break;
+        }
+      }
+      const before = lines.slice(0, start);
+      while (before.length > 0 && before[before.length - 1].trim() === "") before.pop();
+      const after = lines.slice(end);
+      while (after.length > 0 && after[0].trim() === "") after.shift();
+      const parts: string[] = [];
+      if (before.length > 0) parts.push(before.join("\n"));
+      if (body.length > 0) parts.push(`${targetHeading}\n\n${body}`);
+      if (after.length > 0) parts.push(after.join("\n"));
+      doc = parts.join("\n\n");
+      if (doc.length > 0) doc += "\n";
+      continue;
+    }
+
+    if (body.length === 0) continue;
+    const prefix = doc.trimEnd();
+    const block = `${targetHeading}\n\n${body}\n`;
+    doc = prefix.length > 0 ? `${prefix}\n\n${block}` : block;
+  }
+  return doc;
+}
+
+/** Return the raw Markdown headings (outside code fences) present in a brief. */
+export function listContextHeadings(content: string): string[] {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  return scanMarkdownHeadings(lines).map((entry) => entry.text);
+}
+
+function archiveSpaceContext(dir: string, content: string, revision: number, now: number): string {
+  const archiveDir = contextArchiveDir(dir);
+  fs.mkdirSync(archiveDir, { recursive: true });
+  const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
+  const fileName = `${stamp}-rev${revision}.md`;
+  const target = path.join(archiveDir, fileName);
+  atomicWriteText(target, content);
+  try {
+    const entries = fs.readdirSync(archiveDir)
+      .filter((name) => name.endsWith(".md"))
+      .sort();
+    while (entries.length > SPACE_CONTEXT_ARCHIVE_MAX) {
+      const oldest = entries.shift();
+      if (oldest) fs.rmSync(path.join(archiveDir, oldest), { force: true });
+    }
+  } catch {
+    // Pruning older archives is best effort; the new archive is already saved.
+  }
+  return target;
+}
+
+/**
+ * Replace context.md (with `content`) or patch specific Markdown headings (with `sections`) and
+ * increment its revision. When `expected_revision` is supplied and does not match the current
+ * revision, the write is refused with 409 and the current revision.
  */
 export function writeSpaceContext(home: string, id: unknown, input: WriteContextInput): WorklineContext {
-  if (typeof input.content !== "string") {
-    throw new WorklineError(400, "Context content must be text.", "context-invalid");
+  const hasContent = input.content !== undefined;
+  const hasSections = input.sections !== undefined;
+  if (hasContent === hasSections) {
+    throw new WorklineError(400, "Pass either content (full brief) or sections (partial update), not both.", "context-invalid");
   }
-  if (input.content.length > CONTEXT_MAX) {
-    throw new WorklineError(400, `Context content may be at most ${CONTEXT_MAX} characters.`, "context-invalid");
+  let validatedContent: string | null = null;
+  let validatedSections: ContextSectionPatch[] | null = null;
+  if (hasContent) {
+    if (typeof input.content !== "string") {
+      throw new WorklineError(400, "Context content must be text.", "context-invalid");
+    }
+    if (input.content.length > CONTEXT_MAX) {
+      throw new WorklineError(400, `Context content may be at most ${CONTEXT_MAX} characters.`, "context-invalid");
+    }
+    validatedContent = input.content;
+  } else {
+    validatedSections = validateSectionPatches(input.sections);
   }
   let expected: number | undefined;
   if (input.expected_revision !== undefined && input.expected_revision !== null) {
@@ -500,9 +680,15 @@ export function writeSpaceContext(home: string, id: unknown, input: WriteContext
         { revision: current.revision },
       );
     }
+    const nextContent = validatedSections
+      ? applyContextSections(current.content, validatedSections)
+      : (validatedContent as string);
+    if (nextContent.length > CONTEXT_MAX) {
+      throw new WorklineError(400, `Context content may be at most ${CONTEXT_MAX} characters.`, "context-invalid");
+    }
     const now = Date.now();
     const next: WorklineContext = {
-      content: input.content as string,
+      content: nextContent,
       revision: current.revision + 1,
       updated_at: now,
     };
@@ -511,6 +697,176 @@ export function writeSpaceContext(home: string, id: unknown, input: WriteContext
     writeSpace(dir, { ...space, updated_at: now });
     return next;
   });
+}
+
+/** Spaces whose brief exceeds `softLimit`, longest first. */
+export function spacesNeedingTidy(
+  home: string,
+  softLimit = SPACE_CONTEXT_SOFT_LIMIT,
+): Array<{ space: WorklineSpace; context: WorklineContext }> {
+  const candidates: Array<{ space: WorklineSpace; context: WorklineContext }> = [];
+  for (const space of listSpaces(home)) {
+    try {
+      const context = readContext(spaceDir(home, space.id), space);
+      if (context.content.length > softLimit) {
+        candidates.push({ space, context });
+      }
+    } catch {
+      // Skip unreadable contexts without blocking other spaces.
+    }
+  }
+  return candidates.sort((a, b) => b.context.content.length - a.context.content.length || a.space.id.localeCompare(b.space.id));
+}
+
+export interface TidyContextInput {
+  content?: unknown;
+  expected_revision?: unknown;
+  soft_limit?: number;
+  now?: number;
+}
+
+/**
+ * Commit a compacted brief after checking revision match, strict length reduction, soft-limit
+ * compliance, and preservation of any existing locked panel headings. Archives the prior brief.
+ */
+export function tidySpaceContext(
+  home: string,
+  id: unknown,
+  input: TidyContextInput,
+): { context: WorklineContext; archive_path: string } {
+  if (typeof input.content !== "string") {
+    throw new WorklineError(400, "Context content must be text.", "context-invalid");
+  }
+  if (typeof input.expected_revision !== "number" || !Number.isInteger(input.expected_revision) || input.expected_revision < 0) {
+    throw new WorklineError(400, "expected_revision must be a non-negative integer.", "context-invalid");
+  }
+  const softLimit = typeof input.soft_limit === "number" && Number.isInteger(input.soft_limit) && input.soft_limit > 0
+    ? input.soft_limit
+    : SPACE_CONTEXT_SOFT_LIMIT;
+  const candidate = input.content;
+  const dir = spaceDir(home, id);
+  return withFileLock(spaceFile(dir), () => {
+    const space = readSpace(home, id);
+    const current = readContext(dir, space);
+    if (input.expected_revision !== current.revision) {
+      throw new WorklineError(
+        409,
+        `The context changed since revision ${input.expected_revision}; it is now at revision ${current.revision}.`,
+        "revision-conflict",
+        { revision: current.revision },
+      );
+    }
+    if (candidate.length >= current.content.length) {
+      throw new WorklineError(
+        400,
+        `Tidied context must be shorter than the current brief (${current.content.length} chars).`,
+        "tidy-not-shorter",
+      );
+    }
+    if (candidate.length > softLimit) {
+      throw new WorklineError(
+        400,
+        `Tidied context (${candidate.length} chars) still exceeds the soft limit (${softLimit} chars).`,
+        "tidy-still-too-long",
+      );
+    }
+    const existingHeadings = new Set(listContextHeadings(current.content));
+    const nextHeadings = new Set(listContextHeadings(candidate));
+    for (const locked of SPACE_CONTEXT_LOCKED_SECTIONS) {
+      if (existingHeadings.has(locked) && !nextHeadings.has(locked)) {
+        throw new WorklineError(
+          400,
+          `Tidied context dropped locked section "${locked}".`,
+          "tidy-locked-section-missing",
+          { heading: locked },
+        );
+      }
+    }
+    const now = input.now ?? Date.now();
+    const archivePath = archiveSpaceContext(dir, current.content, current.revision, now);
+    const next: WorklineContext = {
+      content: candidate,
+      revision: current.revision + 1,
+      updated_at: now,
+    };
+    atomicWriteText(contextFile(dir), next.content);
+    atomicWriteJson(contextMetaFile(dir), { version: 1, revision: next.revision, updated_at: now });
+    writeSpace(dir, { ...space, updated_at: now });
+    return { context: next, archive_path: archivePath };
+  });
+}
+
+export interface SpaceTidyPassResult {
+  checked: number;
+  tidied: string[];
+  skipped: string[];
+  failed: Array<{ id: string; reason: string }>;
+  stopped: boolean;
+}
+
+const DEFAULT_TIDY_MAX_SPACES = 3;
+const DEFAULT_TIDY_MIN_INTERVAL_MS = 20 * 3600_000;
+
+/**
+ * Run one bounded tidy pass over the longest briefs past `softLimit`. Each space is committed
+ * independently through `tidySpaceContext` so one bad or stale candidate never blocks the rest.
+ */
+export async function runSpaceTidyPass(
+  home: string,
+  summarize: (target: { space: WorklineSpace; context: WorklineContext }) => Promise<string | null>,
+  options: {
+    softLimit?: number;
+    maxSpaces?: number;
+    minIntervalMs?: number;
+    lastRunAt?: number;
+    now?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<SpaceTidyPassResult> {
+  const now = options.now ?? Date.now();
+  const minInterval = options.minIntervalMs ?? DEFAULT_TIDY_MIN_INTERVAL_MS;
+  const result: SpaceTidyPassResult = { checked: 0, tidied: [], skipped: [], failed: [], stopped: false };
+  if (options.lastRunAt !== undefined && now - options.lastRunAt < minInterval) {
+    result.stopped = true;
+    return result;
+  }
+  const softLimit = options.softLimit ?? SPACE_CONTEXT_SOFT_LIMIT;
+  const maxSpaces = Math.max(1, options.maxSpaces ?? DEFAULT_TIDY_MAX_SPACES);
+  const candidates = spacesNeedingTidy(home, softLimit).slice(0, maxSpaces);
+  for (const target of candidates) {
+    if (options.signal?.aborted) {
+      result.stopped = true;
+      break;
+    }
+    result.checked += 1;
+    let draft: string | null;
+    try {
+      draft = await summarize(target);
+    } catch (err) {
+      result.failed.push({ id: target.space.id, reason: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
+    if (options.signal?.aborted) {
+      result.stopped = true;
+      break;
+    }
+    if (draft === null) {
+      result.skipped.push(target.space.id);
+      continue;
+    }
+    try {
+      tidySpaceContext(home, target.space.id, {
+        content: draft,
+        expected_revision: target.context.revision,
+        soft_limit: softLimit,
+        now,
+      });
+      result.tidied.push(target.space.id);
+    } catch (err) {
+      result.failed.push({ id: target.space.id, reason: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return result;
 }
 
 export function listSpaceArtifacts(home: string, id: unknown): WorklineArtifact[] {

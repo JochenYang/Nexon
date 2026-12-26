@@ -72,6 +72,7 @@ import {
   describeToolCall,
   isBuiltinTool,
   isCoordinatorTool,
+  isCoordinatorWriteTool,
   isFileTool,
   runBuiltinTool,
   toolDefinitionName,
@@ -292,7 +293,7 @@ export interface AgentOptions {
   scheduler?: Scheduler;
   /** Coordinator task service behind the assistant's `task_*` tools. */
   coordinatorTasks?: import("./coordinator-tasks.js").CoordinatorTaskService;
-  /** Tool calls the assistant's coordinator tools may make in one turn; defaults to 24. */
+  /** Counted coordinator read calls allowed per turn (default 6); writes remain free up to the safety cap. */
   coordinatorToolBudget?: number;
   /**
    * The built-in desktop browser's bridge, when the service was started by the desktop app. Null
@@ -1024,9 +1025,14 @@ export class Agent {
   private readonly toolResultStructured = new WeakMap<ChatMessage, unknown>();
   private readonly scheduler: Scheduler | undefined;
   private readonly coordinatorTasks: import("./coordinator-tasks.js").CoordinatorTaskService | undefined;
-  /** Coordinator tool calls spent in the current turn; reset with the computer budget. */
+  /** Counted coordinator read calls spent in the current turn; reset with the computer budget. */
   private coordinatorToolCalls = 0;
+  /** Uncounted coordinator write calls spent in the current turn (guarded by safety cap). */
+  private coordinatorFreeCalls = 0;
+  /** Whether the soft exploration budget reminder has already been appended this turn. */
+  private coordinatorBudgetReminded = false;
   private readonly coordinatorToolBudget: number;
+  private readonly coordinatorSafetyCap: number;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
   /** The service API behind `nexon_config`; present only for the assistant inside the service. */
   private readonly nexonConfig: NexonConfigBridge | undefined;
@@ -2269,7 +2275,8 @@ export class Agent {
     this.coordinatorTasks = opts.coordinatorTasks;
     this.coordinatorToolBudget = typeof opts.coordinatorToolBudget === "number" && Number.isFinite(opts.coordinatorToolBudget)
       ? Math.max(1, Math.floor(opts.coordinatorToolBudget))
-      : 24;
+      : 6;
+    this.coordinatorSafetyCap = Math.max(24, this.coordinatorToolBudget);
     this.browser = opts.browser ?? { bridge: null };
     // The configuration tool is the assistant's; an ordinary conversation must not see or run it,
     // even if a caller hands it a bridge.
@@ -3139,17 +3146,37 @@ export class Agent {
       }
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
     }
-    // The coordinator's own tools share a per-turn budget: a coordinator that keeps chaining
-    // checks or dispatches should report where things stand instead of spending the turn on them.
+    // Layered coordinator budget: inspection reads (`space_list`, `space_get`, `space_context_read`)
+    // share the counted per-turn cap with a soft midpoint reminder; coordination writes (dispatching/
+    // managing tasks, creating/updating spaces and briefs) stay free up to the runaway safety cap.
+    let coordinatorBudgetNotice = "";
     if (builtin && this.sessionKind === "assistant" && isCoordinatorTool(tc.name)) {
-      if (this.coordinatorToolCalls >= this.coordinatorToolBudget) {
-        const text = `[nexon] coordinator tool budget for this turn is spent (${this.coordinatorToolBudget} calls); report where things stand and ask the person before continuing.`;
+      const isWrite = isCoordinatorWriteTool(tc.name);
+      const totalCalls = this.coordinatorToolCalls + this.coordinatorFreeCalls;
+      if (totalCalls >= this.coordinatorSafetyCap) {
+        const text = `[nexon] coordinator safety limit for this turn is reached (${this.coordinatorSafetyCap} total calls); report where things stand and ask the person before continuing.`;
         const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
         this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
         this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied" });
         return { role: "tool", tool_call_id: tc.id, content: text };
       }
-      this.coordinatorToolCalls += 1;
+      if (!isWrite) {
+        if (this.coordinatorToolCalls >= this.coordinatorToolBudget) {
+          const text = `[nexon] coordinator tool budget for this turn is spent (${this.coordinatorToolBudget} calls); report where things stand and ask the person before continuing.`;
+          const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+          this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+          this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied" });
+          return { role: "tool", tool_call_id: tc.id, content: text };
+        }
+        this.coordinatorToolCalls += 1;
+        const remindAt = Math.max(1, Math.floor(this.coordinatorToolBudget / 2));
+        if (!this.coordinatorBudgetReminded && this.coordinatorToolCalls >= remindAt && this.coordinatorToolCalls < this.coordinatorToolBudget) {
+          this.coordinatorBudgetReminded = true;
+          coordinatorBudgetNotice = `\n\n[nexon] reminder: ${this.coordinatorToolCalls}/${this.coordinatorToolBudget} counted coordinator read calls used this turn; prefer dispatching tasks or updating the brief over further inspection.`;
+        }
+      } else {
+        this.coordinatorFreeCalls += 1;
+      }
     }
     if (!builtin && this.isLazyMcpName(tc.name) && !this.liveOffers(tc.name)) {
       return {
@@ -3464,7 +3491,10 @@ export class Agent {
         });
       }
     }
-    const message: ChatMessage = { role: "tool", tool_call_id: tc.id, content };
+    const finalContent = coordinatorBudgetNotice && typeof content === "string"
+      ? `${content}${coordinatorBudgetNotice}`
+      : content;
+    const message: ChatMessage = { role: "tool", tool_call_id: tc.id, content: finalContent };
     if (result.structured !== undefined) this.toolResultStructured.set(message, result.structured);
     return message;
   }
@@ -5829,6 +5859,8 @@ export class Agent {
   async run(): Promise<RunResult> {
     this.computerBudget.used = 0;
     this.coordinatorToolCalls = 0;
+    this.coordinatorFreeCalls = 0;
+    this.coordinatorBudgetReminded = false;
     this.adoptCatalogWindow();
     this.startedAt = new Date().toISOString();
     // A report that is already in the folder belongs to an earlier run, or to whoever put it
@@ -5859,6 +5891,8 @@ export class Agent {
     // count must start over here too, not only in run().
     this.computerBudget.used = 0;
     this.coordinatorToolCalls = 0;
+    this.coordinatorFreeCalls = 0;
+    this.coordinatorBudgetReminded = false;
     // A message the person typed is never turned away by a spent cap; every harness-driven turn
     // (goal continuation, notices, reports, team messages) is stopped by it.
     this.goalStopOnBudget = opts.continuation === true || opts.external === true;
@@ -6599,6 +6633,8 @@ export class Agent {
     this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
     this.computerBudget.used = 0;
     this.coordinatorToolCalls = 0;
+    this.coordinatorFreeCalls = 0;
+    this.coordinatorBudgetReminded = false;
     this.lastRequest = null;
     this.lastCache = null;
     this.contextUsageAnchor = null;
