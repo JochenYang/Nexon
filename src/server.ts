@@ -978,8 +978,13 @@ export class WebHub {
           return { ok: false, status: 409, code: "assistant-busy", error: "The assistant is running; stop it before restoring a backup." };
         }
       }
-      if (this.coordinatorTasks.list().some((task) => task.status === "running")) {
-        return { ok: false, status: 409, code: "tasks-running", error: "Wait for running coordinator tasks to finish or stop them before restoring a backup." };
+      if (this.coordinatorTasks.list().some((task) => (
+        task.status === "running"
+        || task.status === "queued"
+        || task.status === "waiting_approval"
+        || task.status === "waiting_answer"
+      ))) {
+        return { ok: false, status: 409, code: "tasks-running", error: "Wait for active or queued coordinator tasks to finish or stop them before restoring a backup." };
       }
       try {
         const restored = restoreAssistantBackup(this.store.home, backupId);
@@ -3091,6 +3096,16 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts[0] === "api" && parts[1] === "spaces") {
     if (parts.length === 2) return worklineReply(res, () => ({ spaces: listSpaces(hub.store.home) }));
     const spaceId = decodeSegment(parts[2]) ?? "";
+    if (parts.length === 3 && spaceId === "tidy-candidates") {
+      const candidates = spacesNeedingTidy(hub.store.home).map((row) => ({
+        id: row.space.id,
+        name: row.space.name,
+        revision: row.context.revision,
+        chars: row.context.content.length,
+        updated_at: row.context.updated_at,
+      }));
+      return json(res, 200, { candidates });
+    }
     if (parts.length === 3) return worklineReply(res, () => spaceBundle(hub.store.home, spaceId));
     if (parts.length === 4 && parts[3] === "context") {
       return worklineReply(res, () => ({ context: getSpaceContext(hub.store.home, spaceId) }));
@@ -3114,16 +3129,6 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/assistant/backups") {
     return json(res, 200, { backups: listAssistantBackups(hub.store.home) });
-  }
-  if (parts.join("/") === "api/spaces/tidy-candidates") {
-    const candidates = spacesNeedingTidy(hub.store.home).map((row) => ({
-      id: row.space.id,
-      name: row.space.name,
-      revision: row.context.revision,
-      chars: row.context.content.length,
-      updated_at: row.context.updated_at,
-    }));
-    return json(res, 200, { candidates });
   }
   if (parts.join("/") === "api/teams") return json(res, 200, hub.teams.readTeamsPayload());
   if (parts.join("/") === "api/teams/reports") {
@@ -5516,7 +5521,10 @@ async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts[0] === "api" && parts[1] === "spaces" && parts.length === 5 && parts[3] === "context" && parts[4] === "tidy") {
     const spaceId = decodeSegment(parts[2]) ?? "";
-    return worklineReply(res, () => tidySpaceContext(hub.store.home, spaceId, data));
+    return worklineReply(res, () => tidySpaceContext(hub.store.home, spaceId, {
+      content: data.content,
+      expected_revision: data.expected_revision,
+    }));
   }
   if (parts[0] === "api" && parts[1] === "spaces" && parts.length === 4 && parts[3] === "context") {
     const spaceId = decodeSegment(parts[2]) ?? "";

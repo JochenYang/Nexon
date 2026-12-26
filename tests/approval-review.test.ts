@@ -363,7 +363,7 @@ test("auto review on with master review_mode off: asks the person instead of cal
 });
 
 test("auto review on with proactive_advisor enabled and review_mode off: calls the reviewer", async () => {
-  const { home, dir, controller, events, unsubscribe } = setup("mkdir -p target-dir");
+  const { home, dir, work, controller, events, unsubscribe } = setup("mkdir -p target-dir");
   const stub = await reviewerStub([
     { content: "APPROVE because mkdir is harmless." },
     { content: "CLEAR" },
@@ -376,6 +376,30 @@ test("auto review on with proactive_advisor enabled and review_mode off: calls t
     assert.equal(events.filter((event) => event.type === "approval_request").length, 0);
     assert.ok(stub.hits.length >= 1, "approval review runs when proactive_advisor is enabled");
     assert.match(String(stub.hits[0]?.messages[1]?.content ?? ""), /<approval_request\b/, "first reviewer hit judges the approval request");
+    assert.equal(fs.existsSync(path.join(work, "target-dir")), true, "approved command actually executed");
+  } finally {
+    unsubscribe();
+    controller.close();
+    await stub.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("auto review on with proactive_advisor enabled and review_mode off: DENY blocks the command without an approval card", async () => {
+  const { home, dir, work, controller, events, unsubscribe } = setup("mkdir -p denied-dir");
+  const stub = await reviewerStub([
+    { content: "DENY because the directory change is unrequested." },
+    { content: "CLEAR" },
+  ]);
+  configureReviewer(home, stub.url);
+  saveSettings({ review_mode: "off", proactive_advisor: true, auto_review_approvals: true }, home);
+  try {
+    controller.send("go");
+    await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
+    assert.equal(events.filter((event) => event.type === "approval_request").length, 0);
+    assert.ok(stub.hits.length >= 1, "approval review runs under proactive_advisor");
+    assert.match(String(stub.hits[0]?.messages[1]?.content ?? ""), /<approval_request\b/);
+    assert.equal(fs.existsSync(path.join(work, "denied-dir")), false, "denied command must not run");
   } finally {
     unsubscribe();
     controller.close();

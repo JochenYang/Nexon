@@ -14,7 +14,7 @@ import { Ban, Check, ChevronRight, CircleAlert, CircleCheck, CircleX, LoaderCirc
 import { useI18n } from "../i18n";
 import { api } from "../api";
 import type { Item, ReasoningRow, ToolRow, ToolStatus } from "@/lib/thread-items";
-import { approvalReasonKey, diffLinesOf } from "@/lib/thread-items";
+import { approvalReasonKey, diffLinesOf, promptPath } from "@/lib/thread-items";
 import { FileDiff } from "@/components/agents/file-diff";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
@@ -190,10 +190,37 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
     return { files: files.size, additions, deletions };
   }, [allDiffs, item.target]);
   const openReview = useContext(OpenReviewContext);
-  const renderedDiffs = useMemo(
-    () => allDiffs.map((entry) => ({ diff: entry, lines: diffLinesOf(entry) })),
-    [allDiffs],
-  );
+  const renderedDiffs = useMemo(() => {
+    const byPath = new Map<string, {
+      filePath: string;
+      additions: number;
+      deletions: number;
+      truncated: boolean;
+      lines: ReturnType<typeof diffLinesOf>;
+    }>();
+    allDiffs.forEach((entry, idx) => {
+      const filePath = entry.path ?? item.target ?? "";
+      const key = filePath || "file";
+      const lines = diffLinesOf(entry).map((line) => ({ ...line, id: `${idx}:${line.id}` }));
+      const existing = byPath.get(key);
+      if (existing) {
+        existing.additions += entry.additions;
+        existing.deletions += entry.deletions;
+        existing.truncated = existing.truncated || entry.truncated;
+        existing.lines.push(...lines);
+      } else {
+        byPath.set(key, {
+          filePath,
+          additions: entry.additions,
+          deletions: entry.deletions,
+          truncated: entry.truncated,
+          lines,
+        });
+      }
+    });
+    return [...byPath.values()];
+  }, [allDiffs, item.target]);
+  const rbwPath = item.readBeforeWrite ? promptPath(item.readBeforeWritePath ?? item.target) : "";
   const subcallList = item.subcallList ?? [];
   const hasSubcalls = subcallList.length > 0;
   const hasReviewTokens = review && ((review.inputTokens ?? 0) > 0 || (review.outputTokens ?? 0) > 0);
@@ -283,6 +310,14 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
                 : t("reviewVerdictUnavailable")}
           </span>
         ) : null}
+        {item.outputTruncated ? (
+          <span
+            data-testid="step-output-truncated"
+            className="shrink-0 rounded-full bg-pen-orange/15 px-1.5 py-0.5 text-caption text-pen-orange"
+          >
+            {t("stepCodeOutputTruncated")}
+          </span>
+        ) : null}
         {diffTotal ? (
           <span data-testid="step-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
             {diffTotal.files > 1 ? (
@@ -305,12 +340,12 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
             : item.readBeforeWrite === "partial"
               ? t("readBeforeWritePartial")
               : t("readBeforeWriteChanged")}</span>
-          {(item.readBeforeWritePath ?? item.target) ? (
+          {rbwPath ? (
             <button
               type="button"
               data-testid="step-read-before-write-action"
               className="underline underline-offset-2 outline-none"
-              onClick={() => sendPrompt(t("readBeforeWriteAsk", { path: item.readBeforeWritePath ?? item.target ?? "" }))}
+              onClick={() => sendPrompt(t("readBeforeWriteAsk", { path: rbwPath }))}
             >
               {t("readBeforeWriteAction")}
             </button>
@@ -365,18 +400,18 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
             ) : null}
             {renderedDiffs.length > 0 ? (
               <div data-testid="step-diff" className="space-y-1.5 pb-1">
-                {renderedDiffs.map((entry, idx) => {
-                  const filePath = entry.diff.path ?? item.target ?? "";
+                {renderedDiffs.map((entry) => {
+                  const filePath = entry.filePath;
                   const showFileHeader = renderedDiffs.length > 1 || item.name === "code";
                   return (
-                    <div key={`${filePath}:${idx}`} className="min-w-0">
+                    <div key={filePath || "file"} className="min-w-0">
                       {showFileHeader ? (
                         <div className="flex items-center justify-between gap-2 px-2 pb-0.5 text-caption">
                           <span className="min-w-0 truncate font-mono text-foreground/90">{filePath || "file"}</span>
                           <span className="shrink-0 tabular-nums">
-                            <span className="text-pen-green">+{entry.diff.additions}</span>
+                            <span className="text-pen-green">+{entry.additions}</span>
                             {" "}
-                            <span className="text-pen-pink">-{entry.diff.deletions}</span>
+                            <span className="text-pen-pink">-{entry.deletions}</span>
                           </span>
                         </div>
                       ) : null}
@@ -390,7 +425,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
                         language={languageOf(filePath)}
                         maxHeight={200}
                       />
-                      {entry.diff.truncated ? (
+                      {entry.truncated ? (
                         <p className="px-2 pb-0.5 text-caption text-tertiary" data-testid="step-diff-truncated">{t("toolDiffTruncated")}</p>
                       ) : null}
                       <button
@@ -416,7 +451,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
               <div data-testid="step-subcalls" className="mx-1 mb-1 rounded-lg border border-border/50 bg-background/50 px-2.5 py-1.5">
                 <ul className="space-y-0.5 text-caption">
                   {subcallList.map((sub, idx) => (
-                    <li key={`${sub.name}:${idx}`} className="flex min-w-0 items-center gap-1.5">
+                    <li key={sub.id ?? `${sub.name}:${idx}`} className="flex min-w-0 items-center gap-1.5">
                       <span className={cn("shrink-0", sub.ok ? "text-pen-green" : "text-pen-pink")}>
                         {sub.ok ? "✓" : "✗"}
                       </span>
@@ -513,12 +548,12 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
 }) {
   const { t } = useI18n();
   const openReview = useContext(OpenReviewContext);
-  const tools = rows.flatMap(({ item }) => (item.kind === "tool" ? [item] : []));
-  const groupChanges = useMemo(() => {
+  const { tools, groupChanges } = useMemo(() => {
+    const collected = rows.flatMap(({ item }) => (item.kind === "tool" ? [item] : []));
     const byPath = new Map<string, { path: string; additions: number; deletions: number }>();
     let totalAdditions = 0;
     let totalDeletions = 0;
-    for (const tool of tools) {
+    for (const tool of collected) {
       const list = tool.diffs?.length ? tool.diffs : tool.diff ? [tool.diff] : [];
       for (const entry of list) {
         const key = entry.path || tool.target || "file";
@@ -530,8 +565,8 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
         byPath.set(key, cur);
       }
     }
-    return { files: [...byPath.values()], totalAdditions, totalDeletions };
-  }, [tools]);
+    return { tools: collected, groupChanges: { files: [...byPath.values()], totalAdditions, totalDeletions } };
+  }, [rows]);
   const waiting = rows.some(({ item }) => item.kind === "approval" && item.status === "pending");
   const toolRunning = tools.some((tool) => tool.status === "running");
   const thinking = active && rows.some(({ item }) => item.kind === "reasoning" && item.endedAt === undefined);
@@ -630,7 +665,9 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
           ) : null}
           {!working && groupChanges.files.length > 0 ? (
             <span data-testid="group-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
-              <span className="mr-1 text-tertiary">{t("stepCodeFiles", { count: groupChanges.files.length })}</span>
+              {groupChanges.files.length > 1 ? (
+                <span className="mr-1 text-tertiary">{t("stepCodeFiles", { count: groupChanges.files.length })}</span>
+              ) : null}
               <span className="text-pen-green">+{groupChanges.totalAdditions}</span>
               {" "}
               <span className="text-pen-pink">-{groupChanges.totalDeletions}</span>

@@ -73,7 +73,8 @@ const BOOTSTRAP = `
 "use strict";
 const readline = require("node:readline");
 const vm = require("node:vm");
-const logs = [];
+let logs = [];
+let logsTruncated = false;
 const pending = new Map();
 let nextId = 1;
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
@@ -93,7 +94,17 @@ const hostCall = (name, argsJson, resolveText, rejectText) => {
   write({ type: "call", id, name, args });
 };
 const hostLog = (line) => {
-  if (logs.length < ${MAX_LOG_LINES}) logs.push(String(line).slice(0, 2000));
+  const str = String(line);
+  if (logs.length < ${MAX_LOG_LINES}) {
+    if (str.length > 2000) {
+      logs.push(str.slice(0, 2000));
+      logsTruncated = true;
+    } else {
+      logs.push(str);
+    }
+  } else {
+    logsTruncated = true;
+  }
 };
 
 const context = vm.createContext({}, { codeGeneration: { strings: false, wasm: false } });
@@ -142,6 +153,8 @@ const setup = new vm.Script(\`
   const searches = [];
   const inspectedImages = [];
   let inspected = false;
+  let inspectionsTruncated = false;
+  let searchesTruncated = false;
   // The program's own in-memory memory across runs in this session: plain values and closures,
   // never serialized. A stopped or restarted worker starts with a fresh object.
   const state = {};
@@ -156,6 +169,8 @@ const setup = new vm.Script(\`
     searches.length = 0;
     inspectedImages.length = 0;
     inspected = false;
+    inspectionsTruncated = false;
+    searchesTruncated = false;
   };
   const registerImages = (listJson) => {
     if (!listJson) return;
@@ -176,14 +191,28 @@ const setup = new vm.Script(\`
   const inspect = (...values) => {
     inspected = true;
     for (const value of values) {
-      if (inspections.length >= ${MAX_LOG_LINES}) break;
+      if (inspections.length >= ${MAX_LOG_LINES}) {
+        inspectionsTruncated = true;
+        break;
+      }
       if (value && typeof value === "object" && value.__nexonImage === true) {
         if (!inspectedImages.includes(value.id)) inspectedImages.push(value.id);
         inspections.push("[image] " + (value.name || value.id));
       } else if (typeof value === "string") {
-        inspections.push(value.slice(0, 2000));
+        if (value.length > 2000) {
+          inspections.push(value.slice(0, 2000));
+          inspectionsTruncated = true;
+        } else {
+          inspections.push(value);
+        }
       } else {
-        inspections.push(String(fmt(value) ?? value).slice(0, 2000));
+        const text = String(fmt(value) ?? value);
+        if (text.length > 2000) {
+          inspections.push(text.slice(0, 2000));
+          inspectionsTruncated = true;
+        } else {
+          inspections.push(text);
+        }
       }
     }
   };
@@ -191,7 +220,9 @@ const setup = new vm.Script(\`
     inspected,
     inspectedImages: inspectedImages.slice(),
     inspections: inspections.slice(),
+    ...(inspectionsTruncated ? { inspectionsTruncated: true } : {}),
     ...(searches.length > 0 ? { searches: searches.slice() } : {}),
+    ...(searchesTruncated ? { searchesTruncated: true } : {}),
   });
   const parseFacts = (factsJson) => {
     if (!factsJson) return {};
@@ -370,6 +401,16 @@ const setup = new vm.Script(\`
     mount(names);
   };
   const parseArgs = (text) => JSON.parse(String(text));
+  const BRIDGE_TOOL_LABELS = {
+    "${STORE_LOAD}": "load",
+    "${STORE_WRITE}": "store",
+    "${TOOL_SEARCH_CALL}": "search",
+    "${CODE_AGENT_CALL}": "agent",
+    "${CODE_LLM_CALL}": "llm",
+  };
+  const displayToolName = (name) => Object.prototype.hasOwnProperty.call(BRIDGE_TOOL_LABELS, name)
+    ? BRIDGE_TOOL_LABELS[name]
+    : name;
   const call = (name, payload) => new Promise((resolve, reject) => {
     let text;
     try {
@@ -378,7 +419,7 @@ const setup = new vm.Script(\`
       reject(err);
       return;
     }
-    hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson, name)));
+    hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson, displayToolName(name))));
   });
   // Session-scoped values: JSON only, written to the host when the program finishes.
   const store = (key, value, desc) => call("${STORE_WRITE}", {
@@ -400,6 +441,7 @@ const setup = new vm.Script(\`
     if (usable.length > 0) {
       mount(usable);
       if (searches.length < ${MAX_LOG_LINES}) searches.push(String(query) + " -> " + usable.join(", "));
+      else searchesTruncated = true;
     }
     return usable;
   });
@@ -475,12 +517,13 @@ let running = false;
 process.on("unhandledRejection", () => { /* unawaited inner call from the program */ });
 function finishRun(payload) {
   pending.clear();
-  write({ type: "result", ...payload, logs });
+  write({ type: "result", ...payload, logs, ...(logsTruncated ? { logsTruncated: true } : {}) });
   running = false;
 }
 function run(code, argsJson, toolNames) {
   running = true;
   logs.length = 0;
+  logsTruncated = false;
   try {
     bridge.resetInspect();
   } catch { /* a fresh context has nothing to reset */ }
@@ -1238,7 +1281,7 @@ export class CodeWorker {
   const allowedTools = resolvedAllowedTools(options.allowedTools);
   const maxConcurrent = boundedInt(options.maxConcurrent, DEFAULT_MAX_CONCURRENT_SUBCALLS, 1, MAX_CONCURRENT_SUBCALLS);
   const maxSubCallsPerMinute = boundedInt(options.maxSubCallsPerMinute, DEFAULT_MAX_SUBCALLS_PER_MINUTE, 1, 100_000);
-  const maxSubCalls = Math.max(1, Math.floor((timeoutMs / 60_000) * maxSubCallsPerMinute));
+  const maxSubCalls = Math.max(1, Math.floor((timeoutMs * maxSubCallsPerMinute) / 60_000));
   const bridgeBudget = boundedInt(options.bridgeByteBudget, DEFAULT_BRIDGE_BYTES, 1024, MAX_BRIDGE_BYTES);
   const spawned = await this.ensureChild(options);
   if ("error" in spawned) return { ok: false, text: spawned.error };
@@ -1254,8 +1297,11 @@ export class CodeWorker {
     let buffer = "";
     let stderr = "";
     let logs: string[] = [];
+    let logsTruncated = false;
     let inspections: string[] = [];
+    let inspectionsTruncated = false;
     let searches: string[] = [];
+    let searchesTruncated = false;
     let agentCalls = 0;
     let llmCalls = 0;
     let llmAttempts = 0;
@@ -1386,7 +1432,7 @@ export class CodeWorker {
       const build = (shown: string): string => [...head, ...(shown ? [`[result]\n${shown}`] : []), ...tail].join("\n");
       let text = build(value);
       let full: string | undefined;
-      let outputTruncated = logs.length >= MAX_LOG_LINES || inspections.length >= MAX_LOG_LINES;
+      let outputTruncated = logsTruncated || inspectionsTruncated || searchesTruncated;
       if (text.length > MAX_OUTPUT_CHARS) {
         full = text;
         outputTruncated = true;
@@ -1405,11 +1451,20 @@ export class CodeWorker {
     };
 
     const handleLine = (line: string): void => {
-      if (!line.trim()) return;
+      if (settled || !line.trim()) return;
       let msg: Record<string, unknown>;
       try { msg = JSON.parse(line) as Record<string, unknown>; } catch {
         // A raw write from the program is output, not protocol.
-        if (logs.length < MAX_LOG_LINES) logs.push(line.slice(0, 2000));
+        if (logs.length < MAX_LOG_LINES) {
+          if (line.length > 2000) {
+            logs.push(line.slice(0, 2000));
+            logsTruncated = true;
+          } else {
+            logs.push(line);
+          }
+        } else {
+          logsTruncated = true;
+        }
         return;
       }
       if (msg.type === "call") {
@@ -1590,18 +1645,21 @@ export class CodeWorker {
             });
           }).catch((err: unknown) => {
             const failure = err instanceof Error ? err.message : String(err);
+            const errFacts = {
+              approval: "not-required" as const,
+              truncated: false,
+              errorCode: "tool-cancelled",
+            };
             subcallFacts.push({
               order,
               fact: {
                 id: callId,
                 name,
                 ok: false,
-                approval: "not-required",
-                truncated: false,
-                errorCode: "tool-cancelled",
+                ...errFacts,
               },
             });
-            reply({ id, ok: false, error: failure });
+            reply({ id, ok: false, error: failure, facts: errFacts });
           });
         return;
       }
@@ -1611,14 +1669,25 @@ export class CodeWorker {
           ...(typeof msg.value === "string" ? { value: msg.value } : {}),
           ...(typeof msg.error === "string" ? { error: msg.error } : {}),
         };
-        if (Array.isArray(msg.logs)) logs = msg.logs.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
-        if (Array.isArray(msg.inspections)) {
-          inspections = msg.inspections.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
+        if (Array.isArray(msg.logs)) {
+          const allLogs = msg.logs.filter((row): row is string => typeof row === "string");
+          if (allLogs.length > MAX_LOG_LINES) logsTruncated = true;
+          logs = allLogs.slice(0, MAX_LOG_LINES);
         }
+        if (msg.logsTruncated === true) logsTruncated = true;
+        if (Array.isArray(msg.inspections)) {
+          const allInspections = msg.inspections.filter((row): row is string => typeof row === "string");
+          if (allInspections.length > MAX_LOG_LINES) inspectionsTruncated = true;
+          inspections = allInspections.slice(0, MAX_LOG_LINES);
+        }
+        if (msg.inspectionsTruncated === true) inspectionsTruncated = true;
         inspected = msg.inspected === true;
         if (Array.isArray(msg.searches)) {
-          searches = msg.searches.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
+          const allSearches = msg.searches.filter((row): row is string => typeof row === "string");
+          if (allSearches.length > MAX_LOG_LINES) searchesTruncated = true;
+          searches = allSearches.slice(0, MAX_LOG_LINES);
         }
+        if (msg.searchesTruncated === true) searchesTruncated = true;
         inspectedImages = Array.isArray(msg.inspectedImages)
           ? msg.inspectedImages.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES)
           : [];
@@ -1649,6 +1718,7 @@ export class CodeWorker {
           return;
         }
         for (;;) {
+          if (settled) break;
           const at = buffer.indexOf("\n");
           if (at < 0) break;
           const line = buffer.slice(0, at);

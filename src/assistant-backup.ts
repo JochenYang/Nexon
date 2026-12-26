@@ -85,11 +85,21 @@ function newBackupId(now = Date.now()): string {
   return `ab-${now.toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
 }
 
-/** Copy a directory tree without following symlinks, returning total bytes copied. */
+function lstatOrNull(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/** Copy a directory tree without following symlinks (nor copying transient `.lock` files). */
 function copyDirNoSymlinks(src: string, dst: string): number {
   let bytes = 0;
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name.endsWith(".lock")) continue;
     const srcPath = path.join(src, entry.name);
     const dstPath = path.join(dst, entry.name);
     const stat = fs.lstatSync(srcPath);
@@ -104,9 +114,10 @@ function copyDirNoSymlinks(src: string, dst: string): number {
   return bytes;
 }
 
-function copyFileNoSymlink(src: string, dst: string): number {
+/** Copy a single regular non-symlink file. Returns null when skipped, or copied bytes (incl. 0). */
+function copyFileNoSymlink(src: string, dst: string): number | null {
   const stat = fs.lstatSync(src);
-  if (stat.isSymbolicLink() || !stat.isFile()) return 0;
+  if (stat.isSymbolicLink() || !stat.isFile()) return null;
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   fs.copyFileSync(src, dst);
   return stat.size;
@@ -119,7 +130,15 @@ function parseManifest(raw: unknown, expectedId: string): AssistantBackupManifes
   if (typeof row.reason !== "string" || !VALID_REASONS.has(row.reason)) return null;
   if (typeof row.created_at !== "number" || !Number.isFinite(row.created_at)) return null;
   if (!Array.isArray(row.items)) return null;
-  const items = row.items.filter((item): item is string => typeof item === "string" && ALLOWED_ITEM_KEYS.has(item));
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const item of row.items) {
+    if (typeof item !== "string" || !ALLOWED_ITEM_KEYS.has(item)) return null;
+    if (!seen.has(item)) {
+      seen.add(item);
+      items.push(item);
+    }
+  }
   const byteSize = typeof row.byte_size === "number" && Number.isFinite(row.byte_size) && row.byte_size >= 0
     ? row.byte_size
     : 0;
@@ -134,9 +153,24 @@ function parseManifest(raw: unknown, expectedId: string): AssistantBackupManifes
 }
 
 function readBackupManifest(dir: string, id: string): AssistantBackupManifest {
+  const dirStat = lstatOrNull(dir);
+  if (!dirStat) {
+    throw new AssistantBackupError(404, "No such assistant backup.", "backup-not-found");
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new AssistantBackupError(500, "The backup directory is not valid.", "backup-corrupt");
+  }
+  const manifestPath = path.join(dir, "manifest.json");
+  const manifestStat = lstatOrNull(manifestPath);
+  if (!manifestStat) {
+    throw new AssistantBackupError(404, "No such assistant backup.", "backup-not-found");
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new AssistantBackupError(500, "The backup manifest is not readable.", "backup-corrupt");
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+    raw = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       throw new AssistantBackupError(404, "No such assistant backup.", "backup-not-found");
@@ -177,21 +211,56 @@ function listBackupsUnlocked(home: string): AssistantBackupSummary[] {
   return out.sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id));
 }
 
-function pruneBackupsUnlocked(home: string, keepId: string): void {
+function pruneBackupsUnlocked(home: string, keepIds: string | readonly string[]): void {
+  const keep = new Set(Array.isArray(keepIds) ? keepIds : [keepIds]);
   const root = backupsRoot(home);
   const all = listBackupsUnlocked(home);
-  if (all.length <= ASSISTANT_BACKUP_MAX) return;
-  const toRemove = all.filter((row) => row.id !== keepId).slice(Math.max(0, ASSISTANT_BACKUP_MAX - 1));
-  for (const row of toRemove) {
-    try {
-      fs.rmSync(path.join(root, row.id), { recursive: true, force: true });
-    } catch {
-      // Best effort pruning; the newest backup is already safely written.
+  const validIds = new Set(all.map((row) => row.id));
+  if (all.length > ASSISTANT_BACKUP_MAX) {
+    const keepOthers = Math.max(0, ASSISTANT_BACKUP_MAX - keep.size);
+    const toRemove = all.filter((row) => !keep.has(row.id)).slice(keepOthers);
+    for (const row of toRemove) {
+      try {
+        fs.rmSync(path.join(root, row.id), { recursive: true, force: true });
+      } catch {
+        // Best effort pruning; the newest backup is already safely written.
+      }
     }
+  }
+  // Best-effort cleanup of corrupt backup directories when total folders exceed the cap so they
+  // cannot accumulate unboundedly.
+  try {
+    const entries = fs.readdirSync(root, { withFileTypes: true });
+    const corrupt: Array<{ name: string; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !isAssistantBackupId(entry.name)) continue;
+      if (keep.has(entry.name) || validIds.has(entry.name)) continue;
+      try {
+        corrupt.push({ name: entry.name, mtimeMs: fs.lstatSync(path.join(root, entry.name)).mtimeMs });
+      } catch {
+        // Ignore entries disappearing concurrently.
+      }
+    }
+    const maxCorrupt = Math.max(0, ASSISTANT_BACKUP_MAX - Math.min(all.length, ASSISTANT_BACKUP_MAX));
+    corrupt.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    for (const stale of corrupt.slice(maxCorrupt)) {
+      try {
+        fs.rmSync(path.join(root, stale.name), { recursive: true, force: true });
+      } catch {
+        // Best effort cleanup.
+      }
+    }
+  } catch {
+    // Best effort pruning.
   }
 }
 
-function createBackupUnlocked(home: string, reason: AssistantBackupReason, now: number): AssistantBackupSummary {
+function createBackupUnlocked(
+  home: string,
+  reason: AssistantBackupReason,
+  now: number,
+  options: { skipPrune?: boolean; keepIds?: readonly string[] } = {},
+): AssistantBackupSummary {
   const root = backupsRoot(home);
   fs.mkdirSync(root, { recursive: true });
   let id = newBackupId(now);
@@ -204,14 +273,17 @@ function createBackupUnlocked(home: string, reason: AssistantBackupReason, now: 
     fs.mkdirSync(staging, { recursive: true });
     for (const item of BACKUP_ITEMS) {
       const src = path.join(home, item.rel);
-      if (!fs.existsSync(src)) continue;
+      const stat = lstatOrNull(src);
+      if (!stat || stat.isSymbolicLink()) continue;
       const dst = path.join(staging, item.rel);
       if (item.kind === "dir") {
+        if (!stat.isDirectory()) continue;
         byteSize += copyDirNoSymlinks(src, dst);
         items.push(item.key);
       } else {
+        if (!stat.isFile()) continue;
         const copied = copyFileNoSymlink(src, dst);
-        if (copied > 0) {
+        if (copied !== null) {
           byteSize += copied;
           items.push(item.key);
         }
@@ -227,7 +299,9 @@ function createBackupUnlocked(home: string, reason: AssistantBackupReason, now: 
     };
     atomicWriteJson(path.join(staging, "manifest.json"), manifest);
     fs.renameSync(staging, dir);
-    pruneBackupsUnlocked(home, id);
+    if (!options.skipPrune) {
+      pruneBackupsUnlocked(home, [id, ...(options.keepIds ?? [])]);
+    }
     return { id, reason, created_at: now, items, byte_size: byteSize };
   } catch (err) {
     try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* ignore cleanup error */ }
@@ -249,33 +323,137 @@ export function listAssistantBackups(home: string): AssistantBackupSummary[] {
   return listBackupsUnlocked(home);
 }
 
-function replaceDirFromBackup(src: string, dst: string): void {
-  const parent = path.dirname(dst);
-  fs.mkdirSync(parent, { recursive: true });
-  const stage = `${dst}.restore-${process.pid}-${crypto.randomBytes(2).toString("hex")}`;
-  const old = `${dst}.old-${process.pid}-${crypto.randomBytes(2).toString("hex")}`;
-  copyDirNoSymlinks(src, stage);
-  const hadExisting = fs.existsSync(dst);
+interface SwapHandle {
+  rollback: () => void;
+  cleanup: () => void;
+}
+
+function uniqueTempPath(target: string, tag: string): string {
+  return `${target}.${tag}-${process.pid}-${crypto.randomBytes(2).toString("hex")}`;
+}
+
+function removeEntryBestEffort(target: string): void {
   try {
-    if (hadExisting) fs.renameSync(dst, old);
-    fs.renameSync(stage, dst);
-    if (hadExisting) fs.rmSync(old, { recursive: true, force: true });
-  } catch (err) {
-    if (!fs.existsSync(dst) && hadExisting && fs.existsSync(old)) {
-      try { fs.renameSync(old, dst); } catch { /* best effort rollback */ }
-    }
-    try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* ignore cleanup error */ }
-    throw err;
+    fs.rmSync(target, { recursive: true, force: true });
+  } catch {
+    // Best effort cleanup; live state is already swapped.
   }
 }
 
-function replaceFileFromBackup(src: string, dst: string): void {
-  const stat = fs.lstatSync(src);
-  if (stat.isSymbolicLink() || !stat.isFile()) return;
-  fs.mkdirSync(path.dirname(dst), { recursive: true });
-  const tmp = `${dst}.restore-${process.pid}-${crypto.randomBytes(2).toString("hex")}`;
-  fs.copyFileSync(src, tmp);
-  fs.renameSync(tmp, dst);
+/**
+ * Swap contents of a directory in place while preserving a sibling `.lock` file (used for
+ * `spaces/` so `spaces/spaces.json.lock` is never unlinked while held).
+ */
+function swapDirContentsPreservingLock(
+  target: string,
+  stage: string | null,
+  preserveNames: ReadonlySet<string>,
+): SwapHandle {
+  fs.mkdirSync(target, { recursive: true });
+  const oldDir = uniqueTempPath(target, "old");
+  fs.mkdirSync(oldDir, { recursive: true });
+  const movedOut: string[] = [];
+  const movedIn: string[] = [];
+  try {
+    for (const entry of fs.readdirSync(target)) {
+      if (preserveNames.has(entry)) continue;
+      fs.renameSync(path.join(target, entry), path.join(oldDir, entry));
+      movedOut.push(entry);
+    }
+    if (stage !== null) {
+      for (const entry of fs.readdirSync(stage)) {
+        if (preserveNames.has(entry)) continue;
+        fs.renameSync(path.join(stage, entry), path.join(target, entry));
+        movedIn.push(entry);
+      }
+      removeEntryBestEffort(stage);
+    }
+  } catch (err) {
+    for (const entry of movedIn.slice().reverse()) {
+      try { fs.rmSync(path.join(target, entry), { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    for (const entry of movedOut.slice().reverse()) {
+      try { fs.renameSync(path.join(oldDir, entry), path.join(target, entry)); } catch { /* best effort */ }
+    }
+    removeEntryBestEffort(oldDir);
+    throw err;
+  }
+  return {
+    rollback: () => {
+      for (const entry of movedIn.slice().reverse()) {
+        try { fs.rmSync(path.join(target, entry), { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+      for (const entry of movedOut.slice().reverse()) {
+        fs.renameSync(path.join(oldDir, entry), path.join(target, entry));
+      }
+      removeEntryBestEffort(oldDir);
+    },
+    cleanup: () => {
+      removeEntryBestEffort(oldDir);
+    },
+  };
+}
+
+function swapDirWhole(target: string, stage: string | null): SwapHandle {
+  const existing = lstatOrNull(target);
+  const old = uniqueTempPath(target, "old");
+  if (existing) fs.renameSync(target, old);
+  try {
+    if (stage !== null) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.renameSync(stage, target);
+    }
+  } catch (err) {
+    if (existing && lstatOrNull(old) && !lstatOrNull(target)) {
+      try { fs.renameSync(old, target); } catch { /* best effort rollback */ }
+    }
+    throw err;
+  }
+  return {
+    rollback: () => {
+      if (stage !== null && lstatOrNull(target)) {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+      if (existing && lstatOrNull(old)) {
+        fs.renameSync(old, target);
+      }
+    },
+    cleanup: () => {
+      if (existing) removeEntryBestEffort(old);
+    },
+  };
+}
+
+function swapFile(target: string, stage: string | null): SwapHandle {
+  const existing = lstatOrNull(target);
+  const old = uniqueTempPath(target, "old");
+  if (existing) {
+    fs.renameSync(target, old);
+  }
+  try {
+    if (stage !== null) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.renameSync(stage, target);
+    }
+  } catch (err) {
+    if (existing && lstatOrNull(old) && !lstatOrNull(target)) {
+      try { fs.renameSync(old, target); } catch { /* best effort rollback */ }
+    }
+    throw err;
+  }
+  return {
+    rollback: () => {
+      if (stage !== null && lstatOrNull(target)) {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+      if (existing && lstatOrNull(old)) {
+        fs.renameSync(old, target);
+      }
+    },
+    cleanup: () => {
+      if (existing) removeEntryBestEffort(old);
+    },
+  };
 }
 
 /**
@@ -290,28 +468,101 @@ export function restoreAssistantBackup(
   return withFileLock(lockPath(home), () => {
     const dir = backupDir(home, backupId);
     const manifest = readBackupManifest(dir, backupId as string);
-    // Verify every declared item is present in the snapshot before touching live state.
+    // Verify every declared item exists, is not a symlink, and matches its expected kind before
+    // taking the pre-restore snapshot or touching live state.
     for (const item of BACKUP_ITEMS) {
-      if (manifest.items.includes(item.key) && !fs.existsSync(path.join(dir, item.rel))) {
+      if (!manifest.items.includes(item.key)) continue;
+      const src = path.join(dir, item.rel);
+      const stat = lstatOrNull(src);
+      if (!stat) {
         throw new AssistantBackupError(500, `Backup is missing declared item "${item.key}".`, "backup-corrupt");
       }
-    }
-    // Snapshot current state before touching anything on disk.
-    const safety = createBackupUnlocked(home, "pre-restore", now);
-    for (const item of BACKUP_ITEMS) {
-      const target = path.join(home, item.rel);
-      const src = path.join(dir, item.rel);
-      if (manifest.items.includes(item.key)) {
-        if (item.kind === "dir") {
-          replaceDirFromBackup(src, target);
-        } else {
-          replaceFileFromBackup(src, target);
-        }
-      } else if (fs.existsSync(target)) {
-        // An item absent when the backup was taken is removed so restored state matches the snapshot.
-        fs.rmSync(target, { recursive: true, force: true });
+      if (stat.isSymbolicLink()) {
+        throw new AssistantBackupError(500, `Backup item "${item.key}" must not be a symlink.`, "backup-corrupt");
+      }
+      if (item.kind === "dir" && !stat.isDirectory()) {
+        throw new AssistantBackupError(500, `Backup item "${item.key}" is not a directory.`, "backup-corrupt");
+      }
+      if (item.kind === "file" && !stat.isFile()) {
+        throw new AssistantBackupError(500, `Backup item "${item.key}" is not a regular file.`, "backup-corrupt");
       }
     }
-    return { restored_id: manifest.id, backup_id: safety.id, items: manifest.items };
+    const tasksLockTarget = path.join(home, "tasks.json");
+    const spacesRoot = path.join(home, "spaces");
+    const spacesLockTarget = path.join(spacesRoot, "spaces.json");
+    const spacesExistedBefore = lstatOrNull(spacesRoot) !== null;
+    const outcome = withFileLock(tasksLockTarget, () => withFileLock(spacesLockTarget, () => {
+      // Snapshot current state without pruning so restoring the oldest backup at the retention cap
+      // cannot delete the backup we are about to read.
+      const safety = createBackupUnlocked(home, "pre-restore", now, { skipPrune: true });
+      const staged = new Map<BackupItemKey, string>();
+      try {
+        for (const item of BACKUP_ITEMS) {
+          if (!manifest.items.includes(item.key)) continue;
+          const src = path.join(dir, item.rel);
+          const target = path.join(home, item.rel);
+          const stage = uniqueTempPath(target, "restore");
+          staged.set(item.key, stage);
+          if (item.kind === "dir") {
+            fs.mkdirSync(path.dirname(stage), { recursive: true });
+            copyDirNoSymlinks(src, stage);
+          } else {
+            const copied = copyFileNoSymlink(src, stage);
+            if (copied === null) {
+              throw new AssistantBackupError(500, `Backup item "${item.key}" is not a regular file.`, "backup-corrupt");
+            }
+          }
+        }
+      } catch (err) {
+        for (const stage of staged.values()) removeEntryBestEffort(stage);
+        throw err;
+      }
+
+      const swapped: SwapHandle[] = [];
+      try {
+        for (const item of BACKUP_ITEMS) {
+          const target = path.join(home, item.rel);
+          const stage = staged.get(item.key) ?? null;
+          if (stage === null && !lstatOrNull(target)) continue;
+          if (item.key === "spaces") {
+            swapped.push(swapDirContentsPreservingLock(target, stage, new Set(["spaces.json.lock"])));
+          } else if (item.kind === "dir") {
+            swapped.push(swapDirWhole(target, stage));
+          } else {
+            swapped.push(swapFile(target, stage));
+          }
+          staged.delete(item.key);
+        }
+      } catch (err) {
+        let rollbackFailed = false;
+        for (const handle of swapped.slice().reverse()) {
+          try {
+            handle.rollback();
+          } catch {
+            rollbackFailed = true;
+          }
+        }
+        for (const stage of staged.values()) removeEntryBestEffort(stage);
+        const detail = err instanceof Error ? err.message : String(err);
+        const suffix = rollbackFailed ? " Rollback was incomplete;" : " Changes were rolled back;";
+        throw new AssistantBackupError(
+          500,
+          `Restore failed (${detail}).${suffix} pre-restore backup saved as ${safety.id}.`,
+          "backup-restore-failed",
+        );
+      }
+
+      for (const handle of swapped) handle.cleanup();
+      pruneBackupsUnlocked(home, [safety.id]);
+      return { restored_id: manifest.id, backup_id: safety.id, items: manifest.items };
+    }));
+    if (!spacesExistedBefore && !manifest.items.includes("spaces")) {
+      try {
+        fs.rmdirSync(spacesRoot);
+      } catch {
+        // Keep if a concurrent operation added entries.
+      }
+    }
+    return outcome;
   });
 }

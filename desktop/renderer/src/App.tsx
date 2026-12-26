@@ -513,6 +513,8 @@ export default function App() {
   );
 }
 
+const EMPTY_SKILLS: AddContextSkill[] = [];
+
 /** Keep a trailing space on a bare leading invocation token so it restores as a composer chip. */
 function withTokenTrailingSpace(text: string): string {
   const trimmed = text.trim();
@@ -925,14 +927,19 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const { t: settingsT } = useSettingsStrings();
   const [teamsPayload, setTeamsPayload] = useState<TeamsPayload | null>(null);
-  const [skills, setSkills] = useState<AddContextSkill[]>([]);
+  const [skillsState, setSkillsState] = useState<{ owner: string | null; items: AddContextSkill[] }>({ owner: null, items: EMPTY_SKILLS });
+  const skills = skillsState.owner === sessionId ? skillsState.items : EMPTY_SKILLS;
   const [subagents, setSubagents] = useState<SlashPanelSubagent[]>([]);
-  /** Whether this conversation's skills were asked for, so the `/` panel does not ask twice. */
-  const skillsLoaded = useRef(false);
+  /** Which session's skills have finished loading, so the `/` panel does not ask twice. */
+  const skillsLoadedOwner = useRef<string | null | undefined>(undefined);
+  /** Which session's skills request is currently in flight. */
+  const skillsLoadingOwner = useRef<string | null | undefined>(undefined);
   /** Whether available sub-agents have been fetched since the last settings or extension change. */
   const subagentsLoaded = useRef(false);
   /** Which skills request the panel's list still answers for. */
   const skillsTicket = useRef(0);
+  /** Which command-catalog request the panel's list still answers for. */
+  const commandsTicket = useRef(0);
   const subagentsTicket = useRef(0);
   /** Where the event stream is: the last number applied and the turn and tool call it is on. */
   const trackRef = useRef<Track>(newTrack());
@@ -1188,6 +1195,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     if (!sessionId) {
       setSession(null);
       setItems([]);
+      commandsTicket.current += 1;
       setCommands([]);
       setSuggestions([]);
       setPendingItems([]);
@@ -1496,9 +1504,14 @@ function Workbench({ settings, changeSetting, setSettings }: {
     void read().then(() => {
       if (!alive) return;
       void refreshAttachments(sessionId);
+      const ticket = ++commandsTicket.current;
       void api.commandCatalog({ session: sessionId })
-        .then((data) => setCommands(commandItems(data.catalog.commands)))
-        .catch(() => setCommands([]));
+        .then((data) => {
+          if (ticket === commandsTicket.current) setCommands(commandItems(data.catalog.commands));
+        })
+        .catch(() => {
+          if (ticket === commandsTicket.current) setCommands([]);
+        });
     });
     return () => {
       alive = false;
@@ -1811,18 +1824,28 @@ function Workbench({ settings, changeSetting, setSettings }: {
   /** Skills belong to a conversation (or the current folder before one is started). */
   const loadSkills = useCallback(async (id: string | null) => {
     const ticket = ++skillsTicket.current;
+    skillsLoadingOwner.current = id;
     try {
       const data = id ? await api.skills(id) : await api.skillsWithoutSession();
       // A session opened while the list was loading owns the panel now.
       if (ticket !== skillsTicket.current) return;
       // A skill the service could not read, or one whose name the prompt cannot carry, would be
       // written into the prompt and sent as plain text: it is not offered.
-      setSkills(data.skills
-        .filter((row) => !row.error && /^[A-Za-z0-9._-]+$/.test(row.name))
-        .map((row) => ({ name: row.name, description: row.description, source: row.source })));
+      setSkillsState({
+        owner: id,
+        items: data.skills
+          .filter((row) => !row.error && /^[A-Za-z0-9._-]+$/.test(row.name))
+          .map((row) => ({ name: row.name, description: row.description, source: row.source })),
+      });
+      skillsLoadedOwner.current = id;
     } catch {
       // The panel stays open with the attachment row; it just has no skills to offer.
-      if (ticket === skillsTicket.current) setSkills([]);
+      if (ticket === skillsTicket.current) {
+        skillsLoadedOwner.current = undefined;
+        setSkillsState({ owner: id, items: EMPTY_SKILLS });
+      }
+    } finally {
+      if (ticket === skillsTicket.current) skillsLoadingOwner.current = undefined;
     }
   }, []);
 
@@ -2202,22 +2225,29 @@ function Workbench({ settings, changeSetting, setSettings }: {
       window.removeEventListener("resize", measure);
     };
   }, [sessionId, slashOpen, mentionOpen, addOpen, teamPickerOpen, pickerOpen]);
-  // A retry, conversation switch, or trust change reads the available skills afresh without
-  // wiping them first, so skill chips in the composer and thread do not drop to plain text.
+  // A retry, conversation switch, or trust change reads the available skills afresh. Keeping the
+  // list keyed by owner prevents cross-session leakage while avoiding flicker during same-session
+  // reloads so skill chips in the composer and thread do not drop to plain text.
+  const sessionTrusted = session?.id === sessionId ? session.trusted : undefined;
+  const blankCommandCwd = sessionId === null ? mentionCwd : "";
   useEffect(() => {
     if (sessionFailure !== null) {
-      skillsLoaded.current = false;
-      setSkills([]);
+      skillsLoadedOwner.current = undefined;
+      skillsLoadingOwner.current = undefined;
+      skillsTicket.current += 1;
+      setSkillsState({ owner: sessionId, items: EMPTY_SKILLS });
       return;
     }
-    skillsLoaded.current = true;
     void loadSkills(sessionId);
     if (sessionId === null) {
-      void api.commandCatalog({ cwd: mentionCwd || undefined })
-        .then((data) => setCommands(commandItems(data.catalog.commands)))
+      const ticket = ++commandsTicket.current;
+      void api.commandCatalog({ cwd: blankCommandCwd || undefined })
+        .then((data) => {
+          if (ticket === commandsTicket.current) setCommands(commandItems(data.catalog.commands));
+        })
         .catch(() => undefined);
     }
-  }, [sessionId, reconnect, session?.trusted, sessionFailure, mentionCwd, loadSkills]);
+  }, [sessionId, reconnect, sessionTrusted, sessionFailure, blankCommandCwd, loadSkills]);
   // Custom sub-agents live in user settings; reload when they change.
   useEffect(() => {
     subagentsLoaded.current = false;
@@ -2227,18 +2257,23 @@ function Workbench({ settings, changeSetting, setSettings }: {
   // were read once for this conversation; they are read again, so the change is offered here
   // without the conversation being reopened.
   useEffect(() => onExtensionsChanged(() => {
-    skillsLoaded.current = false;
+    skillsLoadedOwner.current = undefined;
+    skillsLoadingOwner.current = undefined;
     subagentsLoaded.current = false;
     void loadSubagents();
     if (sessionId === null) {
       // No conversation: the panel asks for the folder's commands and skills again when it next opens.
+      commandsTicket.current += 1;
       setCommands([]);
-      setSkills([]);
+      setSkillsState({ owner: null, items: EMPTY_SKILLS });
       return;
     }
     void loadSkills(sessionId);
+    const ticket = ++commandsTicket.current;
     void api.commandCatalog({ session: sessionId })
-      .then((data) => setCommands(commandItems(data.catalog.commands)))
+      .then((data) => {
+        if (ticket === commandsTicket.current) setCommands(commandItems(data.catalog.commands));
+      })
       .catch(() => undefined);
   }), [sessionId, loadSkills, loadSubagents]);
   useEffect(() => {
@@ -2252,16 +2287,18 @@ function Workbench({ settings, changeSetting, setSettings }: {
     }
     // A conversation that could not be read has no skills to list: nothing more is asked of it.
     if (sessionFailure !== null) return;
-    if (!skillsLoaded.current) {
-      skillsLoaded.current = true;
+    if (skillsLoadedOwner.current !== sessionId && skillsLoadingOwner.current !== sessionId) {
       void loadSkills(sessionId);
     }
     if (!sessionId && commands.length === 0) {
+      const ticket = ++commandsTicket.current;
       void api.commandCatalog({ cwd: mentionCwd || undefined })
-        .then((data) => setCommands(commandItems(data.catalog.commands)))
+        .then((data) => {
+          if (ticket === commandsTicket.current) setCommands(commandItems(data.catalog.commands));
+        })
         .catch(() => undefined);
     }
-  }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills, loadSubagents]);
+  }, [slashOpen, sessionId, sessionFailure, commands.length, mentionCwd, loadSkills, loadSubagents]);
   useEffect(() => {
     if (!mentionOpen) {
       setMentionLoading(false);
@@ -3208,7 +3245,13 @@ function Workbench({ settings, changeSetting, setSettings }: {
       // again. A draft already there keeps its place, with the restored words after it.
       if (retractedText.trim()) {
         const restored = withTokenTrailingSpace(retractedText);
-        setDraft((current) => (current.trim() ? `${current.replace(/\s+$/, "")}\n${restored}` : restored));
+        setDraft((current) => {
+          if (!current.trim()) return restored;
+          const kept = /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+[ \t]+$/.test(current)
+            ? `${current.trimEnd()} `
+            : current.replace(/\s+$/, "");
+          return `${kept}\n${restored}`;
+        });
       }
       // Everything after the message is gone, and the line that says so is what the person was
       // looking at: the thread is put at its end again. The meter follows the context that is left.

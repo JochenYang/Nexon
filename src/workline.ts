@@ -505,10 +505,13 @@ function scanMarkdownHeadings(lines: readonly string[]): ParsedHeading[] {
     const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (fenceMatch) {
       const marker = fenceMatch[1];
+      const rest = line.slice(fenceMatch[0].length);
       if (fenceChar === null) {
+        // CommonMark: backtick fence info strings cannot contain backticks (those are inline code).
+        if (marker[0] === "`" && rest.includes("`")) continue;
         fenceChar = marker[0];
         fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen && /^ {0,3}[`~]+\s*$/.test(line)) {
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && /^[ \t]*$/.test(rest)) {
         fenceChar = null;
         fenceLen = 0;
       }
@@ -540,6 +543,7 @@ function validateSectionPatches(raw: unknown): ContextSectionPatch[] {
     throw new WorklineError(400, `sections may contain at most ${SECTION_PATCH_MAX_ITEMS} items.`, "context-invalid");
   }
   const patches: ContextSectionPatch[] = [];
+  let totalChars = 0;
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new WorklineError(400, "Each section patch must be an object with heading and content.", "context-invalid");
@@ -558,6 +562,13 @@ function validateSectionPatches(raw: unknown): ContextSectionPatch[] {
     }
     if (typeof row.content !== "string" || hasControl(row.content, true)) {
       throw new WorklineError(400, "Each section content must be text with no control characters.", "context-invalid");
+    }
+    if (row.content.length > CONTEXT_MAX) {
+      throw new WorklineError(400, `Each section content may be at most ${CONTEXT_MAX} characters.`, "context-invalid");
+    }
+    totalChars += row.content.length;
+    if (totalChars > CONTEXT_MAX) {
+      throw new WorklineError(400, `Combined section content may be at most ${CONTEXT_MAX} characters.`, "context-invalid");
     }
     patches.push({ heading, content: row.content });
   }
@@ -592,6 +603,7 @@ export function applyContextSections(current: string, sections: readonly Context
       while (before.length > 0 && before[before.length - 1].trim() === "") before.pop();
       const after = lines.slice(end);
       while (after.length > 0 && after[0].trim() === "") after.shift();
+      while (after.length > 0 && after[after.length - 1].trim() === "") after.pop();
       const parts: string[] = [];
       if (before.length > 0) parts.push(before.join("\n"));
       if (body.length > 0) parts.push(`${targetHeading}\n\n${body}`);

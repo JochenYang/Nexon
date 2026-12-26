@@ -437,8 +437,9 @@ exclusive active modes alongside `off` (default): `on_demand` (the working model
 `review` tool for a structured `Requirements` / `Risks` / `Earlier advice` check starting with
 `NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`, periodic checks
 every `review_every_steps` tool rounds plus one before the final reply). Legacy `review_mode: "auto"`
-remains accepted by the schema/API for plan-change safety (`reviewPlanChange`) and backward
-compatibility, and is shown as proactive advisor in the settings UI.
+remains accepted by the schema/API for backward compatibility, and is shown as proactive advisor in
+the settings UI. Plan-change safety (`reviewPlanChange`) runs unconditionally whenever a reviewer
+model is configured, independent of `review_mode`.
 
 When `proactive_advisor` is on, the `review` tool is strictly disabled (never offered and refused
 if called) even if a legacy config still carries `review_mode: "on_demand"`. Approval auto-review
@@ -1170,8 +1171,8 @@ printed therefore never becomes the person's own statement.
   `spacesNeedingTidy` / `runSpaceTidyPass` enforce strict length reduction, soft-limit compliance
   (`12,000` chars), revision matching, and preservation of locked panel headings (`## 最新进展`,
   `## 推进建议`), archiving the prior brief (up to 10 snapshots) before replacing it. `/api/spaces`
-  exposes create/update, context read/write (409 `revision-conflict`), tidy candidates
-  (`GET /api/spaces/tidy-candidates`), checked tidy (`POST /api/spaces/:id/context/tidy`), session
+  exposes create/update, context read/write (`PUT /api/spaces/:id/context`, 409 `revision-conflict`), tidy candidates
+  (`GET /api/spaces/tidy-candidates`), checked tidy (`PUT /api/spaces/:id/context/tidy`), session
   membership and artifacts; the Spaces panel shows the brief's `最新进展` / `推进建议` sections
   above the full editor. The assistant conversation alone is offered the `space_*` tools
   (`src/tools/space.ts`): reads are always allowed, writes follow the permission mode, and a brief

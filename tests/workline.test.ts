@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  WorklineError, addSpaceArtifact, addSpaceSession, createSpace, getSpace, getSpaceContext,
-  isSpaceId, listSpaceArtifacts, listSpaces, removeSpaceArtifact, removeSpaceSession,
+  WorklineError, addSpaceArtifact, addSpaceSession, applyContextSections, createSpace, getSpace, getSpaceContext,
+  isSpaceId, listContextHeadings, listSpaceArtifacts, listSpaces, removeSpaceArtifact, removeSpaceSession,
   runSpaceTidyPass, spaceBundle, spacesNeedingTidy, tidySpaceContext, updateSpace, writeSpaceContext,
 } from "../src/workline.js";
 import { SessionStore } from "../src/session.js";
@@ -452,6 +452,133 @@ test("workline: tidy enforces shrinking, soft limit, locked sections, and archiv
     });
     assert.equal(blocked.stopped, true);
     assert.equal(blocked.checked, 0);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("workline: fence edge cases, CRLF patches, patch size caps, XOR wording, and tidy HTTP routes", async () => {
+  const root = tmp("nexon-workline-audit-");
+  try {
+    // Backtick info string containing backtick is inline code (not a fence opener), so headings after it stay visible.
+    const inlineTick = "```js`\n\n## 推进建议\n\n保持可见。\n";
+    assert.deepEqual(listContextHeadings(inlineTick), ["## 推进建议"]);
+
+    // Mixed closing fences must not close an open fence prematurely.
+    const mixedClose = [
+      "## 笔记",
+      "",
+      "```sh",
+      "## 假标题1",
+      "```~",
+      "## 假标题2",
+      "```",
+      "",
+      "## 推进建议",
+      "",
+      "真正标题。",
+      "",
+    ].join("\n");
+    assert.deepEqual(listContextHeadings(mixedClose), ["## 笔记", "## 推进建议"]);
+    const patchedMixed = applyContextSections(mixedClose, [{ heading: "## 笔记", content: "已替换。" }]);
+    assert.doesNotMatch(patchedMixed, /假标题/);
+    assert.match(patchedMixed, /## 推进建议\n\n真正标题。/);
+
+    // Tilde fence cannot be closed by backticks.
+    const tildeFence = "## 甲\n\n~~~md\n## 假甲\n```\n## 假乙\n~~~\n\n## 乙\n\n内容。\n";
+    assert.deepEqual(listContextHeadings(tildeFence), ["## 甲", "## 乙"]);
+
+    // CRLF input is normalized cleanly on section patch.
+    const crlfDoc = "## 最新进展\r\n\r\n旧内容。\r\n\r\n## 推进建议\r\n\r\n旧建议。\r\n";
+    const crlfPatched = applyContextSections(crlfDoc, [{ heading: "## 最新进展", content: "新一行\r\n第二行" }]);
+    assert.equal(crlfPatched, "## 最新进展\n\n新一行\n第二行\n\n## 推进建议\n\n旧建议。\n");
+
+    // Cumulative / per-patch size limit is enforced before applyContextSections allocates.
+    const sizeSpace = createSpace(root, { name: "SizeCheck" });
+    assert.throws(
+      () => writeSpaceContext(root, sizeSpace.id, {
+        expected_revision: 1,
+        sections: [
+          { heading: "## A", content: "a".repeat(600_000) },
+          { heading: "## B", content: "b".repeat(500_000) },
+        ],
+      }),
+      (err: unknown) => err instanceof WorklineError && err.status === 400,
+    );
+    assert.throws(
+      () => writeSpaceContext(root, sizeSpace.id, {
+        expected_revision: 1,
+        sections: [{ heading: "## A", content: "a".repeat(1_000_001) }],
+      }),
+      (err: unknown) => err instanceof WorklineError && err.status === 400,
+    );
+
+    // space_context_write XOR message distinguishes missing both vs passing both.
+    const missingBoth = await runBuiltinTool("space_context_write", {
+      id: sizeSpace.id,
+      expected_revision: 1,
+    }, undefined, { space: { home: root } });
+    assert.equal(missingBoth.ok, false);
+    assert.doesNotMatch(missingBoth.text, /not both/);
+    const passedBoth = await runBuiltinTool("space_context_write", {
+      id: sizeSpace.id,
+      expected_revision: 1,
+      content: "x",
+      sections: [{ heading: "## A", content: "y" }],
+    }, undefined, { space: { home: root } });
+    assert.equal(passedBoth.ok, false);
+    assert.match(passedBoth.text, /not both/);
+
+    // HTTP routes: GET /api/spaces/tidy-candidates is not shadowed by GET /api/spaces/:id,
+    // and PUT /api/spaces/:id/context/tidy ignores untrusted now/soft_limit from request body.
+    const longSpace = createSpace(root, { name: "HttpTidy" });
+    const longText = `## 最新进展\n\n${"细节。".repeat(4_500)}\n\n## 推进建议\n\n继续。\n`;
+    const seeded = writeSpaceContext(root, longSpace.id, { content: longText, expected_revision: 1 });
+    const running = await startServer({ store: new SessionStore(root), mcp: false });
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+    try {
+      const candRes = await fetch(`${url.origin}/api/spaces/tidy-candidates`, { headers });
+      assert.equal(candRes.status, 200);
+      const candBody = await candRes.json() as { candidates: Array<{ id: string; revision: number }> };
+      assert.ok(candBody.candidates.some((row) => row.id === longSpace.id && row.revision === seeded.revision));
+
+      // Untrusted soft_limit cannot raise the 12,000-char limit.
+      const tooLong = `## 最新进展\n\n${"短。".repeat(6_200)}\n\n## 推进建议\n\n继续。\n`;
+      assert.ok(tooLong.length > 12_000 && tooLong.length < longText.length);
+      const deniedSoft = await fetch(`${url.origin}/api/spaces/${longSpace.id}/context/tidy`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          content: tooLong,
+          expected_revision: seeded.revision,
+          soft_limit: 999_999,
+          now: 1e20,
+        }),
+      });
+      assert.equal(deniedSoft.status, 400);
+      const deniedBody = await deniedSoft.json() as { code?: string };
+      assert.equal(deniedBody.code, "tidy-still-too-long");
+
+      // Valid tidy with bogus now: 1e20 succeeds using server time (never throws RangeError 500).
+      const beforeAt = Date.now();
+      const okRes = await fetch(`${url.origin}/api/spaces/${longSpace.id}/context/tidy`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          content: "## 最新进展\n\n精简。\n\n## 推进建议\n\n下一步。\n",
+          expected_revision: seeded.revision,
+          now: 1e20,
+        }),
+      });
+      assert.equal(okRes.status, 200);
+      const okBody = await okRes.json() as { context: { revision: number; updated_at: number } };
+      assert.equal(okBody.context.revision, seeded.revision + 1);
+      assert.ok(okBody.context.updated_at >= beforeAt && okBody.context.updated_at < beforeAt + 60_000);
+    } finally {
+      running.hub.close();
+      running.http.close();
+    }
   } finally {
     cleanup(root);
   }

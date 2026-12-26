@@ -120,10 +120,22 @@ const MAX_VERDICT_CHARS = 4_000;
  * One wrapper tag as it appears in the review prompt. A copy inside the conversation is escaped
  * so the conversation cannot close a wrapper early and speak as the framework.
  */
-const TAG = /<\/?(system_prompt|user|assistant|prev_model_think|tool_call|tool_result|transcript|review_rules|conversation)>/gi;
+const TAG = /<\/?\s*(system_prompt|user|assistant|prev_model_think|tool_call|tool_result|transcript|review_rules|conversation)\b[^>]*>/gi;
 
 function escapeTags(text: string): string {
   return text.replace(TAG, (match) => match.replace("<", "&lt;").replace(">", "&gt;"));
+}
+
+function escapeUserText(text: string): string {
+  for (const preamble of [REVIEW_PREAMBLE, FINAL_REVIEW_PREAMBLE]) {
+    const prefix = `[nexon] ${preamble}\n<advice>\n`;
+    const suffix = "\n</advice>";
+    if (text.startsWith(prefix) && text.endsWith(suffix)) {
+      const inner = text.slice(prefix.length, text.length - suffix.length);
+      return `[nexon] ${preamble}\n<advice>\n${escapeAdvice(inner)}\n</advice>`;
+    }
+  }
+  return escapeAdvice(text);
 }
 
 function partsToText(content: ChatMessage["content"]): string {
@@ -133,20 +145,20 @@ function partsToText(content: ChatMessage["content"]): string {
 }
 
 function flattenMessage(message: ChatMessage): string {
-  if (message.role === "system") return `<system_prompt>\n${escapeTags(redactSecrets(partsToText(message.content)))}\n</system_prompt>`;
-  if (message.role === "user") return `<user>\n${escapeTags(redactSecrets(partsToText(message.content)))}\n</user>`;
+  if (message.role === "system") return `<system_prompt>\n${escapeAdvice(redactSecrets(partsToText(message.content)))}\n</system_prompt>`;
+  if (message.role === "user") return `<user>\n${escapeUserText(redactSecrets(partsToText(message.content)))}\n</user>`;
   if (message.role === "assistant") {
     const lines: string[] = [];
     const text = partsToText(message.content);
-    if (text) lines.push(escapeTags(redactSecrets(text)));
+    if (text) lines.push(escapeAdvice(redactSecrets(text)));
     for (const call of message.tool_calls ?? []) {
       const name = escapeTags(redactSecrets(call.name)).replace(/"/g, "&quot;");
-      lines.push(`<tool_call name="${name}">\n${escapeTags(redactSecrets(JSON.stringify(call.arguments ?? {})))}\n</tool_call>`);
+      lines.push(`<tool_call name="${name}">\n${escapeAdvice(redactSecrets(JSON.stringify(call.arguments ?? {})))}\n</tool_call>`);
     }
     return `<assistant>\n${lines.join("\n")}\n</assistant>`;
   }
   const toolName = escapeTags(redactSecrets(String((message as { name?: unknown }).name ?? "tool"))).replace(/"/g, "&quot;");
-  return `<tool_result name="${toolName}">\n${escapeTags(redactSecrets(partsToText(message.content)))}\n</tool_result>`;
+  return `<tool_result name="${toolName}">\n${escapeAdvice(redactSecrets(partsToText(message.content)))}\n</tool_result>`;
 }
 
 export interface FlattenOptions {

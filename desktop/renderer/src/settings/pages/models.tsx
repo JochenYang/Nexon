@@ -519,14 +519,23 @@ function ReviewCard({ settings, change, session }: {
   const applyStrategy = (next: ReviewStrategy) => {
     void (async () => {
       if (next === "off") {
+        const prevProactive = settings.proactive_advisor === true;
         if (await change("proactive_advisor", false)) return;
-        await change("review_mode", "off");
+        if (await change("review_mode", "off")) {
+          if (prevProactive) await change("proactive_advisor", true, true);
+        }
       } else if (next === "on_demand") {
-        if (await change("review_mode", "on_demand")) return;
-        await change("proactive_advisor", false);
+        const prevProactive = settings.proactive_advisor === true;
+        if (await change("proactive_advisor", false)) return;
+        if (await change("review_mode", "on_demand")) {
+          if (prevProactive) await change("proactive_advisor", true, true);
+        }
       } else {
+        const prevProactive = settings.proactive_advisor === true;
         if (await change("proactive_advisor", true)) return;
-        await change("review_mode", "off");
+        if (await change("review_mode", "off")) {
+          if (!prevProactive) await change("proactive_advisor", false, true);
+        }
       }
     })();
   };
@@ -574,13 +583,20 @@ function ReviewCard({ settings, change, session }: {
         ) : null}
         <Row label={t("reviewStrategy")} hint={t("reviewStrategyHint")}>
           <Select
-            value={strategy}
-            onValueChange={(value) => applyStrategy(value as ReviewStrategy)}
+            value={legacyAuto ? "legacy_auto" : strategy}
+            onValueChange={(value) => {
+              if (value === "off" || value === "on_demand" || value === "advisor") {
+                applyStrategy(value);
+              }
+            }}
           >
             <SelectTrigger compact className="w-64" aria-label={t("reviewStrategy")} data-testid="review-strategy">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              {legacyAuto ? (
+                <SelectItem value="legacy_auto" disabled>{t("reviewModeAuto")}</SelectItem>
+              ) : null}
               <SelectItem value="off">{t("reviewStrategyOff")}</SelectItem>
               <SelectItem value="on_demand">{t("reviewStrategyOnDemand")}</SelectItem>
               <SelectItem value="advisor">{t("reviewStrategyAdvisor")}</SelectItem>

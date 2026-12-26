@@ -98,6 +98,8 @@ export type Item =
       subcallListTruncated?: boolean;
       /** File path associated with a `readBeforeWrite` refusal (especially from inside `code`). */
       readBeforeWritePath?: string;
+      /** True when a `code` call truncated its captured output, logs, or inspections. */
+      outputTruncated?: boolean;
       /** When the command began and ended, for how long it took. */
       startedAt?: number;
       endedAt?: number;
@@ -596,6 +598,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const readBeforeWrite = readBeforeWriteOf(ev);
       const readBeforeWritePath = typeof ev.readBeforeWritePath === "string" && ev.readBeforeWritePath
         ? ev.readBeforeWritePath : undefined;
+      const outputTruncated = ev.outputTruncated === true;
       const artifact = artifactOf(ev.artifact);
       const completed = Number(ev.completed) > 0 ? Number(ev.completed) : undefined;
       const toolImages = eventToolImages(ev);
@@ -621,6 +624,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
+          ...(outputTruncated ? { outputTruncated: true } : {}),
           ...(artifact ? { artifact } : {}),
           ...(completed ? { completed } : {}),
           endedAt: at,
@@ -640,6 +644,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
+          ...(outputTruncated ? { outputTruncated: true } : {}),
           ...(artifact ? { artifact } : {}),
           ...(completed ? { completed } : {}),
         }];
@@ -664,6 +669,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const readBeforeWrite = readBeforeWriteOf(ev);
       const readBeforeWritePath = typeof ev.readBeforeWritePath === "string" && ev.readBeforeWritePath
         ? ev.readBeforeWritePath : undefined;
+      const outputTruncated = ev.outputTruncated === true;
       const toolImages = eventToolImages(ev);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
@@ -688,6 +694,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         ...(subcallListTruncated ? { subcallListTruncated: true } : {}),
         ...(readBeforeWrite ? { readBeforeWrite } : {}),
         ...(readBeforeWritePath ? { readBeforeWritePath } : {}),
+        ...(outputTruncated ? { outputTruncated: true } : {}),
         // The journal keeps when the call began and ended, so a row read back from it can still
         // say how long it took.
         ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),

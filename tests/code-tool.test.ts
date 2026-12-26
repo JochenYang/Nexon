@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
-import { parseCodeArguments, runCodeProgram, SCRIPT_ALLOWLIST_FILE } from "../src/code-runner.js";
+import { CodeWorker, parseCodeArguments, runCodeProgram, SCRIPT_ALLOWLIST_FILE } from "../src/code-runner.js";
 import { SessionController, type UiEvent } from "../src/controller.js";
 import { decideBuiltinTool } from "../src/policy.js";
 import { RUNTIME_PROMPT } from "../src/prompt.js";
@@ -954,5 +954,400 @@ test("prompt: code-only surface places rules and example ahead of the tool list"
     assert.match(prompt, /Example:\s*`code\(\{/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("code: ToolCallError maps helper names, passes facts on rejection, and respects quota precision/reset", async () => {
+  const cwd = tmp("nexon-code-tce-extra-");
+  const worker = new CodeWorker({ workdir: cwd });
+  try {
+    // 1. call.json throws ToolCallError with toolName/code/facts.
+    const jsonErr = await runCodeProgram(
+      `try { await tools.read.json({ path: "x" }); } catch (err) { return { isTce: err instanceof ToolCallError, toolName: err.toolName, code: err.code }; }`,
+      {
+        workdir: cwd,
+        runTool: async () => ({ ok: false, text: "boom", facts: { errorCode: "tool-failed" } }),
+      },
+    );
+    assert.equal(jsonErr.ok, true, jsonErr.text);
+    assert.match(jsonErr.text, /"isTce":true/);
+    assert.match(jsonErr.text, /"toolName":"read"/);
+    assert.match(jsonErr.text, /"code":"tool-failed"/);
+
+    // 2. Rejected runTool promise includes facts with errorCode tool-cancelled.
+    const rejectRun = await runCodeProgram(
+      `try { await tools.read({ path: "x" }); } catch (err) { return { isTce: err instanceof ToolCallError, code: err.code, hasFacts: Boolean(err.facts) }; }`,
+      {
+        workdir: cwd,
+        runTool: async () => {
+          throw new Error("cancelled");
+        },
+      },
+    );
+    assert.equal(rejectRun.ok, true, rejectRun.text);
+    assert.match(rejectRun.text, /"isTce":true/);
+    assert.match(rejectRun.text, /"code":"tool-cancelled"/);
+    assert.match(rejectRun.text, /"hasFacts":true/);
+
+    // 3. Helper bridge errors report user-facing toolName instead of internal __nexon_* names.
+    const helperErr = await runCodeProgram(
+      `const out = {};
+       for (const [label, fn] of [
+         ["search", () => search("q")],
+         ["agent", () => agent("p")],
+         ["llm", () => llm("p")],
+         ["store", () => store("k", 1)],
+         ["load", () => load("k")],
+       ]) {
+         try { await fn(); } catch (err) { out[label] = err instanceof ToolCallError ? err.toolName : String(err); }
+       }
+       return out;`,
+      { workdir: cwd, runTool: async () => ({ ok: true, text: "ok" }) },
+    );
+    assert.equal(helperErr.ok, true, helperErr.text);
+    assert.match(helperErr.text, /"search":"search"/);
+    assert.match(helperErr.text, /"agent":"agent"/);
+    assert.match(helperErr.text, /"llm":"llm"/);
+    assert.match(helperErr.text, /"store":"store"/);
+    assert.match(helperErr.text, /"load":"load"/);
+    assert.doesNotMatch(helperErr.text, /__nexon_/);
+
+    // 4. Float precision: (11_000 * 300) / 60_000 === 55 (not 54).
+    const store = new Map<string, string>();
+    let calls = 0;
+    const preciseRun = await worker.run(
+      `await store("partial", "nope");
+       for (let i = 0; i < 60; i++) {
+         try { await tools.read({ path: "a" }); } catch {}
+       }
+       return "unreachable";`,
+      {
+        workdir: cwd,
+        timeoutMs: 11_000,
+        maxSubCallsPerMinute: 300,
+        store,
+        runTool: async () => {
+          calls += 1;
+          return { ok: true, text: "ok" };
+        },
+      },
+    );
+    assert.equal(preciseRun.ok, false);
+    assert.equal(preciseRun.errorCode, "subcall-limit");
+    assert.equal(calls, 55, "all 55 permitted calls ran; call 56 stopped the program");
+    assert.equal(store.has("partial"), false, "staged store writes are not committed when quota kills run");
+
+    // 5. Quota resets cleanly across runs in a resident CodeWorker.
+    calls = 0;
+    const secondRun = await worker.run(
+      `await tools.read({ path: "a" }); return "reset-ok";`,
+      {
+        workdir: cwd,
+        timeoutMs: 60_000,
+        maxSubCallsPerMinute: 2,
+        runTool: async () => {
+          calls += 1;
+          return { ok: true, text: "ok" };
+        },
+      },
+    );
+    assert.equal(secondRun.ok, true, secondRun.text);
+    assert.equal(calls, 1);
+  } finally {
+    worker.close();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code: outputTruncated distinguishes exact 200 lines from dropped or clipped lines", async () => {
+  const cwd = tmp("nexon-code-trunc-");
+  try {
+    const exact200 = await runCodeProgram(
+      `for (let i = 0; i < 200; i++) console.log("l" + i); return "ok";`,
+      { workdir: cwd, runTool: async () => ({ ok: true, text: "ok" }) },
+    );
+    assert.equal(exact200.ok, true);
+    assert.equal(Boolean(exact200.outputTruncated), false, "exactly 200 short lines are not truncated");
+
+    const line201 = await runCodeProgram(
+      `for (let i = 0; i < 201; i++) console.log("l" + i); return "ok";`,
+      { workdir: cwd, runTool: async () => ({ ok: true, text: "ok" }) },
+    );
+    assert.equal(line201.ok, true);
+    assert.equal(line201.outputTruncated, true, "201 lines trigger outputTruncated");
+
+    const longLog = await runCodeProgram(
+      `console.log("x".repeat(2500)); return "ok";`,
+      { workdir: cwd, runTool: async () => ({ ok: true, text: "ok" }) },
+    );
+    assert.equal(longLog.ok, true);
+    assert.equal(longLog.outputTruncated, true, "single clipped console.log triggers outputTruncated");
+
+    const longInspect = await runCodeProgram(
+      `inspect("y".repeat(2500)); return "ok";`,
+      { workdir: cwd, runTool: async () => ({ ok: true, text: "ok" }) },
+    );
+    assert.equal(longInspect.ok, true);
+    assert.equal(longInspect.outputTruncated, true, "single clipped inspect triggers outputTruncated");
+
+    const searchOverflow = await runCodeProgram(
+      `for (let i = 0; i < 201; i++) await search("q" + i); return "ok";`,
+      {
+        workdir: cwd,
+        resolveTools: async () => ["read"],
+        runTool: async () => ({ ok: true, text: "ok" }),
+      },
+    );
+    assert.equal(searchOverflow.ok, true, searchOverflow.text);
+    assert.equal(searchOverflow.outputTruncated, true, "search log overflow triggers outputTruncated");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code tool: subcallList preserves raw pattern/query targets for pathless grep", async () => {
+  const home = tmp("nexon-code-target-home-");
+  const cwd = tmp("nexon-code-target-cwd-");
+  fs.writeFileSync(path.join(cwd, "sample.txt"), "needle_token\n", "utf8");
+  const toolEnds: Array<Record<string, unknown>> = [];
+  try {
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "c-tgt",
+        name: "code",
+        arguments: {
+          code: `return await tools.grep({ pattern: "needle_token" });`,
+        },
+      }]),
+      reply("done"),
+    ]);
+    const agent = new Agent({
+      sessionDir: path.join(home, "session"),
+      task: "grep",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        const row = (data ?? {}) as Record<string, unknown>;
+        if (kind === "tool_end" && row.name === "code") toolEnds.push(row);
+      },
+    });
+    agent.setGate(async () => "allow");
+    assert.equal((await agent.run()).status, "done");
+    const subcallList = toolEnds[0]?.subcallList as Array<{ name: string; target?: string }>;
+    assert.equal(subcallList[0]?.name, "grep");
+    assert.equal(subcallList[0]?.target, "needle_token");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code: confirm-mode codeApproved enforces explicit user approval, allowlist, rules, and always_ask", async () => {
+  async function runScenario(opts: {
+    code: string;
+    settings?: Record<string, unknown>;
+    denyOnSecond?: boolean;
+  }): Promise<{ approvals: UiEvent[]; events: UiEvent[]; work: string }> {
+    const dir = tmp("nexon-code-guard-");
+    const home = path.join(dir, "home");
+    const work = path.join(dir, "work");
+    fs.mkdirSync(work, { recursive: true });
+    if (opts.settings) saveSettings(opts.settings, home);
+    const store = new SessionStore(home);
+    const record = store.create(work);
+    trustFolder(work, home);
+    store.patch(record.id, { mode: "confirm" });
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "c-guard",
+        name: "code",
+        arguments: { rationale: "guard check", code: opts.code },
+      }]),
+      reply("done"),
+    ]);
+    const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+    const events: UiEvent[] = [];
+    const approvals: UiEvent[] = [];
+    const unsubscribe = controller.subscribe((event) => {
+      events.push(event);
+      if (event.type === "approval_request") {
+        approvals.push(event);
+        const allow = opts.denyOnSecond ? approvals.length === 1 : true;
+        controller.approve(String(event.id), allow);
+      }
+    });
+    try {
+      controller.send("go");
+      const deadline = Date.now() + 10_000;
+      while (!events.some((event) => event.type === "idle") && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.ok(events.some((event) => event.type === "idle"), "turn completed");
+      return { approvals, events, work };
+    } finally {
+      unsubscribe();
+      controller.close();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+
+  // 1. code tool policy always_allow must NOT grant codeApproved to inner write.
+  const alwaysAllowCode = await runScenario({
+    code: `await tools.write({ path: "a.txt", content: "1\\n" }); return "ok";`,
+    settings: { tool_policies: { code: "always_allow" } },
+  });
+  assert.equal(alwaysAllowCode.approvals.length, 1, "inner write still prompts when code was auto-allowed");
+  assert.match(String(alwaysAllowCode.approvals[0]?.command ?? ""), /write/i);
+
+  // 2. always_ask policy on write still prompts inside user-approved code.
+  const alwaysAskWrite = await runScenario({
+    code: `await tools.write({ path: "a.txt", content: "1\\n" }); return "ok";`,
+    settings: { tool_policies: { write: "always_ask" } },
+  });
+  assert.equal(alwaysAskWrite.approvals.length, 2, "outer code + always_ask write both prompt");
+
+  // 3. Stored deny rule blocks inner write inside user-approved code without auto-allowing.
+  const deniedWrite = await runScenario({
+    code: `try { await tools.write({ path: "secret.txt", content: "x" }); return "wrote"; } catch (e) { return "denied:" + e.message; }`,
+    settings: { permission_rules: [{ tool: "write", match: "secret.txt", decision: "deny" }] },
+  });
+  assert.equal(deniedWrite.approvals.length, 1, "only outer code prompts; deny rule stops write");
+  const deniedToolEnd = deniedWrite.events.find((e) => e.type === "tool_end" && e.name === "code");
+  assert.match(String(deniedToolEnd?.output ?? ""), /denied:/);
+
+  // 4. Destructive bash command still prompts inside user-approved code.
+  const destructiveBash = await runScenario({
+    code: `await tools.bash({ command: "rm -rf ./missing_dir_xyz", description: "remove" }); return "ok";`,
+    denyOnSecond: true,
+  });
+  assert.equal(destructiveBash.approvals.length, 2, "destructive bash still prompts inside approved code");
+  assert.match(String(destructiveBash.approvals[1]?.command ?? ""), /rm -rf/);
+
+  // 5. Non-routine tools (computer, browser click, ssh_exec, plugin, schedule, nexon_config)
+  // still prompt even when codeApproved is true in confirm mode.
+  {
+    const dir = tmp("nexon-code-nonroutine-");
+    const home = path.join(dir, "home");
+    const work = path.join(dir, "work");
+    fs.mkdirSync(work, { recursive: true });
+    const store = new SessionStore(home);
+    const record = store.create(work);
+    trustFolder(work, home);
+    store.patch(record.id, { mode: "confirm" });
+    const controller = new SessionController({
+      id: record.id,
+      cwd: record.cwd,
+      store,
+      provider: new ScriptProvider([reply("done")]),
+    });
+    const approvals: UiEvent[] = [];
+    const unsubscribe = controller.subscribe((event) => {
+      if (event.type === "approval_request") {
+        approvals.push(event);
+        controller.approve(String(event.id), false);
+      }
+    });
+    try {
+      const gate = (controller as unknown as {
+        gate: (cmd: string, tool?: { name: string; args: unknown }, ctx?: { codeApproved?: boolean }) => Promise<unknown>;
+      }).gate.bind(controller);
+      const cases: Array<[string, { name: string; args: unknown }]> = [
+        ["computer screenshot", { name: "computer", args: { actions: [{ kind: "screenshot" }] } }],
+        ["browser click", { name: "browser", args: { action: "click", selector: "#btn" } }],
+        ["ssh_exec ls", { name: "ssh_exec", args: { command: "ls" } }],
+        ["ssh_write /tmp/x", { name: "ssh_write", args: { path: "/tmp/x", content: "a" } }],
+        ["plugin install", { name: "plugin", args: { action: "install", id: "x" } }],
+        ["schedule run", { name: "schedule", args: { action: "run", id: "s1" } }],
+      ];
+      for (const [label, tool] of cases) {
+        const before = approvals.length;
+        const verdict = await gate(label, tool, { codeApproved: true });
+        assert.equal(verdict, "deny", `${label} must not be auto-allowed by codeApproved`);
+        assert.equal(approvals.length, before + 1, `${label} must prompt even with codeApproved`);
+      }
+    } finally {
+      unsubscribe();
+      controller.close();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+
+  // 6. Sanitizing diffs in controller preserves valid diff bounds and redacts secrets.
+  const secretHome = tmp("nexon-code-diffsan-home-");
+  const secretWork = tmp("nexon-code-diffsan-work-");
+  fs.mkdirSync(secretWork, { recursive: true });
+  const sStore = new SessionStore(secretHome);
+  const sRec = sStore.create(secretWork);
+  trustFolder(secretWork, secretHome);
+  const sProvider = new ScriptProvider([
+    reply(null, [{
+      id: "c-sec",
+      name: "code",
+      arguments: {
+        code: `await tools.write({ path: "tok.txt", content: "Authorization: Bearer abcdef123456\\n" }); return "ok";`,
+      },
+    }]),
+    reply("done"),
+  ]);
+  const sCtrl = new SessionController({ id: sRec.id, cwd: sRec.cwd, store: sStore, provider: sProvider });
+  const sEvents: UiEvent[] = [];
+  const sUnsub = sCtrl.subscribe((event) => {
+    sEvents.push(event);
+    if (event.type === "approval_request") sCtrl.approve(String(event.id), true);
+  });
+  try {
+    sCtrl.send("go");
+    const deadline = Date.now() + 10_000;
+    while (!sEvents.some((event) => event.type === "idle") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    const end = sEvents.find((e) => e.type === "tool_end" && e.name === "code");
+    const diffs = end?.diffs as Array<{ hunks: Array<{ lines: string[] }> }> | undefined;
+    assert.ok(diffs && diffs.length === 1);
+    const lineText = diffs[0].hunks[0]?.lines.join("\n") ?? "";
+    assert.doesNotMatch(lineText, /abcdef123456/, "diff line secrets are redacted by controller");
+    assert.match(lineText, /\[redacted\]/);
+  } finally {
+    sUnsub();
+    sCtrl.close();
+    fs.rmSync(secretHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(secretWork, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("review: executeReview refuses legacy review_mode auto", async () => {
+  const home = tmp("nexon-review-legacy-home-");
+  const cwd = tmp("nexon-review-legacy-cwd-");
+  const reviewEnds: Array<Record<string, unknown>> = [];
+  try {
+    saveSettings({
+      review_mode: "auto",
+      proactive_advisor: false,
+    }, home);
+    const provider = new ScriptProvider([
+      reply(null, [{ id: "r1", name: "review", arguments: {} }]),
+      reply("done"),
+    ]);
+    const agent = new Agent({
+      sessionDir: path.join(home, "session"),
+      task: "review check",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        const row = (data ?? {}) as Record<string, unknown>;
+        if (kind === "tool_end" && row.name === "review") reviewEnds.push(row);
+      },
+    });
+    agent.setGate(async () => "allow");
+    const run = await agent.run();
+    assert.equal(run.status, "done");
+    assert.equal(reviewEnds.length, 1);
+    assert.equal(reviewEnds[0]?.ok, false);
+    assert.match(String(reviewEnds[0]?.output ?? ""), /on-demand review is not enabled/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
   }
 });

@@ -633,12 +633,57 @@ test("proactive advisor strictly hides and refuses the review tool even when rev
     const agent = advisorAgent(home, work, "session-strict-mutex", main, events);
     const result = await agent.run();
     assert.equal(result.status, "done");
+    assert.ok(offered.length >= 2, "loop runs a second turn after refusing the review tool");
     assert.equal(offered[0]?.includes("review"), false, "review tool is not offered while proactive advisor is on");
     assert.equal(systemPrompts[0]?.includes("`review` tool"), false, "system prompt omits review tool instructions");
     const toolEnd = events.find((event) => event.kind === "tool_end" && event.data.name === "review");
     assert.ok(toolEnd, "refused call records an error tool_end");
     assert.equal(toolEnd?.data.status, "error");
     assert.match(String(toolEnd?.data.output ?? ""), /proactive advisor mode is active/);
+    assert.equal(
+      stub.hits.some((hit) => String(hit.messages[0]?.content ?? "").includes("1. Requirements.")),
+      false,
+      "refused review tool call must not dispatch the on-demand toolPrompt to the reviewer",
+    );
+  } finally {
+    await stub.close();
+    cleanup(home);
+    cleanup(work);
+  }
+});
+
+test("legacy review_mode auto also hides and refuses the review tool when proactive advisor is off", async () => {
+  const home = tempHome();
+  const work = path.join(home, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const stub = await reviewerStub([{ content: "NO_CONCERNS" }]);
+  configureReviewer(home, stub.url, { proactive: false, mode: "auto" });
+  try {
+    const offered: string[][] = [];
+    const main: Provider = {
+      async chat(_messages, tools) {
+        offered.push(tools.map((tool) => String(((tool as { function?: { name?: string } }).function?.name) ?? "")));
+        if (offered.length === 1) {
+          return reply(null, [{ id: "r1", name: "review", arguments: {} }]);
+        }
+        return reply("done");
+      },
+    };
+    const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const agent = advisorAgent(home, work, "session-legacy-auto-mutex", main, events);
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    assert.ok(offered.length >= 2, "loop continues after refusing the review tool");
+    assert.equal(offered[0]?.includes("review"), false, "review tool is hidden under legacy auto mode");
+    const toolEnd = events.find((event) => event.kind === "tool_end" && event.data.name === "review");
+    assert.ok(toolEnd, "refused call records an error tool_end");
+    assert.equal(toolEnd?.data.status, "error");
+    assert.match(String(toolEnd?.data.output ?? ""), /model_unavailable/);
+    assert.equal(
+      stub.hits.some((hit) => String(hit.messages[0]?.content ?? "").includes("1. Requirements.")),
+      false,
+      "refused review tool call under legacy auto must not dispatch the on-demand toolPrompt",
+    );
   } finally {
     await stub.close();
     cleanup(home);

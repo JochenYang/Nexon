@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { groupSummary, stepLine, stepPhrase, stepTarget, type StepTranslate } from "../desktop/renderer/src/lib/step-text.js";
+import { promptPath, reduceEvent, subcallListOf, type Item } from "../desktop/renderer/src/lib/thread-items.js";
 
 type Row = Parameters<typeof stepTarget>[0];
 
@@ -116,4 +117,41 @@ test("code steps show rationale and group summaries expand inner subcalls", () =
     "运行了 code",
     "bare char-count headers stay compact",
   );
+});
+
+test("reduceEvent preserves outputTruncated and subcall ids while promptPath strips control chars", () => {
+  const started = reduceEvent([], {
+    type: "tool_start",
+    callId: "c1",
+    name: "code",
+    args: { command: "code: test" },
+  });
+  const ended = reduceEvent(started, {
+    type: "tool_end",
+    callId: "c1",
+    name: "code",
+    ok: true,
+    output: "done",
+    outputTruncated: true,
+    subcallList: [{ id: "c1:code:1", name: "edit", target: "a.ts", ok: true }],
+  });
+  const liveRow = ended[0] as Extract<Item, { kind: "tool" }>;
+  assert.equal(liveRow.outputTruncated, true);
+  assert.equal(liveRow.subcallList?.[0]?.id, "c1:code:1");
+
+  const replayed = reduceEvent([], {
+    type: "tool",
+    callId: "c2",
+    name: "code",
+    ok: true,
+    output: "done",
+    outputTruncated: true,
+    subcallList: [{ id: "c2:code:1", name: "write", target: "b.ts", ok: true }],
+  });
+  const journalRow = replayed[0] as Extract<Item, { kind: "tool" }>;
+  assert.equal(journalRow.outputTruncated, true);
+  assert.deepEqual(subcallListOf(journalRow.subcallList), [{ id: "c2:code:1", name: "write", target: "b.ts", ok: true }]);
+
+  assert.equal(promptPath("src/a.ts\u001b[31m\t\u0000"), "src/a.ts [31m");
+  assert.equal(promptPath("x".repeat(250)).length, 200);
 });

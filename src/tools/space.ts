@@ -314,7 +314,10 @@ export function runSpaceTool(name: string, args: unknown, options: SpaceToolOpti
   if (!id) return refuse(name, "id is required.");
   const hasContent = args.content !== undefined;
   const hasSections = args.sections !== undefined;
-  if (hasContent === hasSections) {
+  if (!hasContent && !hasSections) {
+    return refuse(name, "pass either content (full brief) or sections (partial update).");
+  }
+  if (hasContent && hasSections) {
     return refuse(name, "pass either content (full brief) or sections (partial update), not both.");
   }
   if (hasContent && typeof args.content !== "string") return refuse(name, "content must be text.");

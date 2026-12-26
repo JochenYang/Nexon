@@ -17,7 +17,7 @@ import { runBash, filterEnv } from "./bash.js";
 import { BackgroundTaskManager, formatTaskNotice, noticeOwed, type BackgroundTaskRecord } from "./tasks.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 import {
-  ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, rememberableReason,
+  ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, inspectCommand, rememberableReason,
   type PermissionMode,
 } from "./policy.js";
 import { approvalOutcomeAllows, normalizeApprovalOutcome, type ApprovalOutcome } from "./harness-contracts.js";
@@ -2288,10 +2288,45 @@ export class SessionController {
           ? d.diff as Record<string, unknown>
           : null;
         // Multiple bounded diffs collected from inner write/edit calls inside a `code` program.
+        const sanitizeDiff = (entry: Record<string, unknown>): Record<string, unknown> | null => {
+          if (typeof entry.path !== "string" || !entry.path) return null;
+          const nonNegInt = (value: unknown): number =>
+            typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+          const hunks = Array.isArray(entry.hunks)
+            ? (entry.hunks as unknown[]).slice(0, 8).flatMap((raw) => {
+              if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+              const h = raw as Record<string, unknown>;
+              const lines = Array.isArray(h.lines)
+                ? (h.lines as unknown[])
+                  .filter((line): line is string => typeof line === "string")
+                  .slice(0, 160)
+                  .map((line) => sanitizeText(line, 2000))
+                : [];
+              return [{
+                oldStart: nonNegInt(h.oldStart),
+                oldLines: nonNegInt(h.oldLines),
+                newStart: nonNegInt(h.newStart),
+                newLines: nonNegInt(h.newLines),
+                lines,
+              }];
+            })
+            : [];
+          return {
+            path: sanitizeText(entry.path, 240),
+            additions: nonNegInt(entry.additions),
+            deletions: nonNegInt(entry.deletions),
+            hunks,
+            truncated: entry.truncated === true,
+          };
+        };
         const diffs = Array.isArray(d.diffs)
           ? (d.diffs as unknown[])
             .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry))
             .slice(0, 20)
+            .flatMap((entry) => {
+              const clean = sanitizeDiff(entry);
+              return clean ? [clean] : [];
+            })
           : [];
         const diffsTruncated = d.diffsTruncated === true;
         // Compact summaries of inner calls made inside a `code` program.
@@ -5092,6 +5127,20 @@ export class SessionController {
       if (grant.allowed) return "allow";
       if (grant.stale) grantStale = true;
     }
+    // Routine confirm-mode asks for ordinary workspace ops inside a user-approved `code` program
+    // reuse that single approval before invoking auto-review. Only `write`, `edit`, and
+    // non-destructive `bash` are eligible; explicit deny/ask rules, `always_ask` policies,
+    // risky/outside/network/opaque/destructive checks, remote/desktop/browser mutations, plugin
+    // tools, and coordinator/schedule mutations still go through normal prompting.
+    const codeRoutineAllowed = toolName === "write"
+      || toolName === "edit"
+      || (toolName === "bash" && !inspectCommand(command, this.cwd).destructive);
+    if (ruled.action === "ask" && ruled.source === "policy" && ruled.reason === "confirm"
+      && decided === undefined && toolPolicy !== "always_ask"
+      && mode === "confirm" && context?.codeApproved === true
+      && codeRoutineAllowed) {
+      return "allow";
+    }
     // Hard refusals above (deny) are never turned into an allow by a per-tool policy, and plan
     // mode's own network question is kept: the mode is the person's read-only promise.
     // Automatic approval review: an ask may be handed to the reviewer model when the person
@@ -5121,18 +5170,6 @@ export class SessionController {
     if (ruled.action === "ask" && ruled.source === "policy" && ruled.reason === "confirm"
       && decided === undefined && toolPolicy !== "always_ask"
       && toolName === "computer" && mode === "confirm" && context?.sessionGranted === true) {
-      return "allow";
-    }
-    // Routine confirm-mode asks for ordinary inner tool calls inside an already-approved `code`
-    // program reuse that single approval instead of popping a card per loop iteration. Explicit
-    // deny rules, stored ask rules, `always_ask` policies, risky/outside/network/opaque checks,
-    // plugin tools, and coordinator/schedule mutations still go through normal prompting.
-    if (ruled.action === "ask" && ruled.source === "policy" && ruled.reason === "confirm"
-      && decided === undefined && toolPolicy !== "always_ask"
-      && mode === "confirm" && context?.codeApproved === true
-      && toolName !== "plugin" && !toolName.startsWith("plugin__")
-      && toolName !== "schedule" && toolName !== "nexon_config"
-      && !toolName.startsWith("task_") && !toolName.startsWith("space_")) {
       return "allow";
     }
     if (verdict.terminal === true) {
@@ -5198,11 +5235,13 @@ export class SessionController {
     this.agent.setComputerPaused(true, "approval");
     const outcome = await answer.finally(() => this.agent.setComputerPaused(false));
     const allowed = approvalOutcomeAllows(outcome);
+    let confirmedNowMode: PermissionMode = mode;
     if (allowed) {
       // Re-run the policy after the approval: a rule, mode or tool-policy change while the card
       // was open must not be bypassed by an old answer.
       const nowInfo = this.info();
       const nowMode = (nowInfo?.mode ?? "confirm") as PermissionMode;
+      confirmedNowMode = nowMode;
       const freshVerdict = gated
         ? decideBuiltinTool(toolName, tool?.args, nowMode, this.cwd, this.approvalLedger, this.store.home, this.agent.sessionDir)
         : decide(command, nowMode, this.cwd, this.approvalLedger, this.store.home);
@@ -5220,6 +5259,9 @@ export class SessionController {
       if (recheck.action === "deny") {
         this.emit({ type: "approval_result", id, allow: false });
         return { deny: recheck.message ?? "policy recheck after approval refused this call" };
+      }
+      if (mode === "confirm" && confirmedNowMode === "confirm" && context?.onUserApproved) {
+        context.onUserApproved();
       }
     }
     // A session-scoped grant for a desktop app is recorded only after the approval recheck passed

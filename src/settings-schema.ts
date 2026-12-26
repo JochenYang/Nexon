@@ -68,7 +68,7 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   review_provider: { kind: "string", project: true },
   review_mode: { kind: "string", values: ["off", "on_demand", "auto"], default: "off" },
   review_every_steps: { kind: "number", integer: true, min: 1, max: 1000, default: 10, project: true },
-  proactive_advisor: { kind: "boolean", default: false, project: true },
+  proactive_advisor: { kind: "boolean", default: false },
   auto_review_approvals: { kind: "boolean", default: false },
   media_max_image_bytes: { kind: "number", integer: true, min: 1, project: true },
   media_max_images_per_request: { kind: "number", integer: true, min: 1, project: true },

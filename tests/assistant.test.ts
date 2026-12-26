@@ -797,3 +797,170 @@ test("assistant: backups snapshot persistent state on new-segment and support re
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("assistant: budget resets across send() turns", async () => {
+  const home = tempHome("nexon-assistant-budget-reset-");
+  const scratch = path.join(home, "workspaces", "budget-reset");
+  fs.mkdirSync(scratch, { recursive: true });
+  let turnCall = 0;
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
+      turnCall += 1;
+      if (turnCall === 1 || turnCall === 3) {
+        return { content: null, toolCalls: [{ id: `r-${turnCall}`, name: "space_list", arguments: {} }], usage };
+      }
+      return { content: "ok", toolCalls: [], usage };
+    },
+  };
+  try {
+    const agent = new Agent({
+      sessionDir: path.join(home, "session-reset"),
+      task: "turn reset",
+      provider,
+      home,
+      sessionKind: "assistant",
+      memoryScope: "global",
+      coordinatorToolBudget: 2,
+      coordinatorTasks: {} as import("../src/coordinator-tasks.js").CoordinatorTaskService,
+      configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 6 } as Partial<Config>,
+    });
+    await agent.send("turn 1");
+    const firstTools = agent.transcript.get().filter((m) => m.role === "tool").map((m) => String(m.content));
+    assert.equal(firstTools.length, 1);
+    assert.match(firstTools[0], /reminder: 1\/2 counted coordinator read calls/);
+
+    await agent.send("turn 2");
+    const allTools = agent.transcript.get().filter((m) => m.role === "tool").map((m) => String(m.content));
+    assert.equal(allTools.length, 2);
+    assert.match(allTools[1], /reminder: 1\/2 counted coordinator read calls/, "counter and reminder reset on next send()");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("assistant: backup retention restore, symlinks, kind checks, 0-byte files, manifest, HTTP create, and queued task guard", async () => {
+  const home = tempHome("nexon-assistant-backup-hard-");
+  const outside = tempHome("nexon-assistant-outside-");
+  const memDir = globalMemoryDir(home);
+  fs.mkdirSync(memDir, { recursive: true });
+  fs.writeFileSync(path.join(memDir, "note.md"), "v0", "utf8");
+  const space = createSpace(home, { name: "Origin" });
+  writeSpaceContext(home, space.id, { content: "## 最新进展\n\nv0\n", expected_revision: 1 });
+  const tasksPath = path.join(home, "tasks.json");
+  fs.writeFileSync(tasksPath, JSON.stringify({ version: 1, tasks: [] }), "utf8");
+  const eventsPath = path.join(home, "tasks-events.jsonl");
+  fs.writeFileSync(eventsPath, "", "utf8"); // 0-byte file must be preserved in items
+
+  try {
+    // 1. 0-byte file stays in manifest items and restores as empty instead of deleting live file.
+    const oldest = createAssistantBackup(home, "manual", 1_700_000_000_000);
+    assert.ok(oldest.items.includes("tasks-events.jsonl"), "0-byte file is preserved in backup items");
+    fs.writeFileSync(eventsPath, "{\"at\":1}\n", "utf8");
+
+    // 2. Fill up to ASSISTANT_BACKUP_MAX (20) backups, then restore the 20th oldest backup.
+    for (let i = 1; i <= 19; i += 1) {
+      fs.writeFileSync(path.join(memDir, "note.md"), `v${i}`, "utf8");
+      createAssistantBackup(home, "manual", 1_700_000_000_000 + i * 1_000);
+    }
+    assert.equal(listAssistantBackups(home).length, 20);
+    const restoredOldest = restoreAssistantBackup(home, oldest.id, 1_700_000_050_000);
+    assert.equal(restoredOldest.restored_id, oldest.id);
+    assert.equal(fs.readFileSync(path.join(memDir, "note.md"), "utf8"), "v0");
+    assert.equal(fs.existsSync(eventsPath), true, "0-byte file exists after restore");
+    assert.equal(fs.readFileSync(eventsPath, "utf8"), "");
+    assert.equal(listAssistantBackups(home).length, 20);
+
+    // 3. Manifest with unknown item key is rejected as corrupt.
+    const badManifestBackup = createAssistantBackup(home, "manual", 1_700_000_060_000);
+    const badManifestPath = path.join(home, "assistant-backups", badManifestBackup.id, "manifest.json");
+    const badManifest = JSON.parse(fs.readFileSync(badManifestPath, "utf8")) as Record<string, unknown>;
+    badManifest.items = ["spaces", "unknown-item"];
+    fs.writeFileSync(badManifestPath, JSON.stringify(badManifest), "utf8");
+    assert.throws(() => restoreAssistantBackup(home, badManifestBackup.id), /manifest is not valid/i);
+
+    // 4. Declared file replaced with a directory (wrong kind) is refused before modifying live state.
+    const wrongKind = createAssistantBackup(home, "manual", 1_700_000_070_000);
+    const declaredTasks = path.join(home, "assistant-backups", wrongKind.id, "tasks.json");
+    fs.rmSync(declaredTasks, { force: true });
+    fs.mkdirSync(declaredTasks, { recursive: true });
+    fs.writeFileSync(path.join(memDir, "note.md"), "stay-intact", "utf8");
+    assert.throws(() => restoreAssistantBackup(home, wrongKind.id), /not a regular file/i);
+    assert.equal(fs.readFileSync(path.join(memDir, "note.md"), "utf8"), "stay-intact");
+
+    // 5. Symlinked/junctioned top-level directory item in a backup is refused (never followed).
+    const symBackup = createAssistantBackup(home, "manual", 1_700_000_080_000);
+    const symMem = path.join(home, "assistant-backups", symBackup.id, "memory", "global");
+    fs.writeFileSync(path.join(outside, "secret.txt"), "do-not-copy", "utf8");
+    fs.rmSync(symMem, { recursive: true, force: true });
+    let linked = false;
+    try {
+      fs.symlinkSync(outside, symMem, process.platform === "win32" ? "junction" : "dir");
+      linked = true;
+    } catch {
+      // Skip symlink assertion only if the OS denies creating symlinks/junctions.
+    }
+    if (linked) {
+      assert.throws(() => restoreAssistantBackup(home, symBackup.id), /must not be a symlink/i);
+      assert.equal(fs.existsSync(path.join(memDir, "secret.txt")), false);
+    }
+
+    // 6. HTTP POST /api/assistant/backups creates a manual backup, and queued/waiting tasks block restore.
+    const running = await startServer({ store: new SessionStore(home), mcp: false });
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+    try {
+      const createdRes = await fetch(`${url.origin}/api/assistant/backups`, { method: "POST", headers, body: "{}" });
+      assert.equal(createdRes.status, 200);
+      const createdBody = await createdRes.json() as { ok: boolean; backup: { id: string; reason: string } };
+      assert.equal(createdBody.ok, true);
+      assert.equal(createdBody.backup.reason, "manual");
+
+      for (const status of ["queued", "waiting_approval", "waiting_answer"]) {
+        fs.writeFileSync(tasksPath, JSON.stringify({
+          version: 1,
+          tasks: [{
+            id: "task_0123456789abcdef",
+            title: "Active",
+            brief: "b",
+            user_words: "",
+            done_when: "d",
+            project: outside,
+            space_id: null,
+            attachments: [],
+            worktree: false,
+            session_id: null,
+            cwd: outside,
+            status,
+            closed: false,
+            stop_reason: null,
+            created_at: 1,
+            updated_at: 1,
+            queued_at: 1,
+            started_at: null,
+            ended_at: null,
+            round: 1,
+            last_reply: "",
+            report: null,
+            summary: null,
+            pending_messages: [],
+          }],
+        }), "utf8");
+        const blocked = await fetch(`${url.origin}/api/assistant/backups/restore`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ id: createdBody.backup.id }),
+        });
+        assert.equal(blocked.status, 409, `${status} task must block restore`);
+        const blockedBody = await blocked.json() as { code?: string };
+        assert.equal(blockedBody.code, "tasks-running");
+      }
+    } finally {
+      running.hub.close();
+      running.http.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

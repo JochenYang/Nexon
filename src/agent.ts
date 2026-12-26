@@ -485,10 +485,16 @@ export interface GateContext {
    */
   sessionGranted?: boolean;
   /**
-   * True when the enclosing `code` call was already approved by the session gate. Inside `confirm`
-   * mode, routine confirmation asks for non-privileged inner calls may reuse that approval; hard
-   * denies, `always_ask` policies, stored ask rules, risky/outside/network/opaque checks, and plugin
-   * runtime tools still ask or deny normally.
+   * Called when the person interactively approved this call via a `confirm` prompt (not an
+   * automatic allow, standing grant, `always_allow` policy, or auto-review approval).
+   */
+  onUserApproved?: () => void;
+  /**
+   * True when the enclosing `code` call was interactively approved by the person in `confirm`
+   * mode. Only routine workspace ops (`write`/`edit` and non-destructive `bash`) may reuse that
+   * approval; hard denies, `always_ask` policies, stored ask rules, risky/outside/network/opaque
+   * checks, destructive shell commands, remote/desktop/browser mutations, and plugin/coordinator
+   * tools still ask or deny normally.
    */
   codeApproved?: boolean;
 }
@@ -545,6 +551,7 @@ function subcallTargetOf(name: string, args: unknown): string | undefined {
 /** State carried across awaits of one `code` sub-call: events stay quiet and facts accumulate. */
 interface SubcallScope {
   id?: string;
+  target?: string;
   suppressEvents: boolean;
   codeApproved?: boolean;
   pause?: () => () => void;
@@ -2329,7 +2336,7 @@ export class Agent {
     this.coordinatorToolBudget = typeof opts.coordinatorToolBudget === "number" && Number.isFinite(opts.coordinatorToolBudget)
       ? Math.max(1, Math.floor(opts.coordinatorToolBudget))
       : 6;
-    this.coordinatorSafetyCap = Math.max(24, this.coordinatorToolBudget);
+    this.coordinatorSafetyCap = Math.max(24, this.coordinatorToolBudget + 12);
     this.browser = opts.browser ?? { bridge: null };
     // The configuration tool is the assistant's; an ordinary conversation must not see or run it,
     // even if a caller hands it a bridge.
@@ -2641,7 +2648,7 @@ export class Agent {
             ? row.readBeforeWrite
             : undefined;
           const subName = typeof row?.name === "string" && row.name ? row.name : "tool";
-          const target = subcallTargetOf(subName, args);
+          const target = subcall.target ?? subcallTargetOf(subName, args);
           if (rbw && !collector.firstReadBeforeWrite) {
             collector.firstReadBeforeWrite = { reason: rbw, ...(target ? { path: target } : {}) };
           }
@@ -3968,9 +3975,12 @@ export class Agent {
     this.beforeCall?.();
     let codeApproved = false;
     if (this.gate) {
-      const verdict = await this.gate(label, { name: tc.name, args: codeArgs });
+      const verdict = await this.gate(label, { name: tc.name, args: codeArgs }, {
+        onUserApproved: () => {
+          if (this.permissionMode() === "confirm") codeApproved = true;
+        },
+      });
       if (verdict !== "allow") return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
-      codeApproved = true;
     }
     this.observe("tool_start", { name: tc.name, args: card });
     await this.beforeWrite?.();
@@ -4033,11 +4043,13 @@ export class Agent {
       } : {}),
       runTool: async (name, args, runSignal, control) => {
         const callId = `${tc.id}:code:${++this.nextSubcallSeq}`;
+        const target = subcallTargetOf(name, args);
         const facts: CodeToolFacts = { approval: "not-required", truncated: false };
         const subcall: SubcallScope = {
           id: callId,
+          ...(target ? { target } : {}),
           suppressEvents: true,
-          ...(codeApproved ? { codeApproved: true } : {}),
+          ...(codeApproved && this.permissionMode() === "confirm" ? { codeApproved: true } : {}),
           wideLimit: Math.max(512_000, Math.min(3_500_000, (this.codeBridgeBytes ?? 8_000_000) - 512_000)),
           ...(control ? { pause: control.pause } : {}),
           facts,
@@ -5240,7 +5252,7 @@ export class Agent {
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
     if (settings.proactive_advisor === true) return unavailable("proactive advisor mode is active; the review tool is disabled");
-    if (settings.review_mode === "off" || !settings.review_mode) return unavailable("review is switched off in settings");
+    if (settings.review_mode !== "on_demand") return unavailable("on-demand review is not enabled in settings");
     if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return unavailable("only the main conversation may ask for a review");
     if (signal?.aborted) return unavailable("the turn was stopped before the review started");
     let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string } | null;
