@@ -7,6 +7,38 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-27
+
+### 中文
+
+#### Added
+- 任务栏角标新增即时状态同步：通过全局事件流推送会话开始、等待审批或提问、回合结束和错误状态，前台查看其他会话时也能立即显示角标，最小化时角标先于通知触发。
+- 顾问主动模式新增「自动（改动与验证）」检查节奏，在文件修改、测试和构建等关键节点后台复核，并支持增量确认、合并待检查变化和清除失效证据。
+- 按需复核的 `review` 工具支持 `focus`、`question` 和 `targets` 定向参数，兼容无参数调用；相同证据与问题的重复复核会复用本轮成功结果。
+
+#### Changed
+- 两种复核模式共用按模型上下文窗口动态分配预算的复核引擎，优先保留最新用户要求、最终回答、验证失败、关键改动和定向目标证据，避免长对话中丢弃当前需求。
+- 复核等待上限默认从 45 秒调整为 120 秒，并新增独立的「交付前等待上限」（默认 30 秒，按回合累计）；支持识别响应头、首段内容和流式停滞阶段，并将超时、上下文溢出、模型不可用、证据不足、格式异常和取消分别记录。
+- 复核设置页新增自动检查节奏和交付前等待上限；各供应商协议支持复核请求独立的输出预算与响应计时。
+
+#### Fixed
+- 修复回合结束保存快照期间概览仍显示运行中而清除刚显示的任务栏角标的问题；独立审批命令不再把上一轮已读回复重新标记为未读。
+
+### English
+
+#### Added
+- Add immediate taskbar badge updates: the global event stream reports turn starts, pending approvals or questions, turn endings, and errors, so a conversation finishing elsewhere appears immediately while the app is in the foreground, and the dot is set before the notification when minimized.
+- Add an Automatic (changes and verification) advisor cadence that checks edits, tests, and builds in the background, with incremental confirmation, coalesced pending changes, and invalidation of stale evidence.
+- Extend the on-demand `review` tool with optional `focus`, `question`, and `targets` parameters while keeping unscoped calls compatible; identical requests with unchanged evidence reuse the turn's successful result.
+
+#### Changed
+- Unify both review modes on an engine that budgets evidence from the reviewer's context window, preserving the latest requirements, final answers, failed checks, key edits, and scoped targets instead of dropping current requirements in long conversations.
+- Raise the default per-review wait limit from 45 to 120 seconds and add a separate cumulative Final review wait (default 30 seconds per turn); report response headers, first content, and stalled streams, distinguishing timeout, context overflow, model unavailability, insufficient evidence, malformed verdicts, and cancellation in diagnostics.
+- Add automatic cadence and final-wait controls to the review settings page, with per-request output budgets and response timing across supported provider protocols.
+
+#### Fixed
+- Fix completed taskbar badges being cleared while the final snapshot was still saving, and stop standalone approval commands from marking the previous read reply as unseen again.
+
 ## [2.4.3] - 2026-12-26
 
 ### 中文
@@ -833,7 +865,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.4.3...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.5.0...HEAD
+[2.5.0]: https://github.com/JochenYang/Nexon/compare/v2.4.3...v2.5.0
 [2.4.3]: https://github.com/JochenYang/Nexon/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/JochenYang/Nexon/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/JochenYang/Nexon/compare/v2.4.0...v2.4.1
