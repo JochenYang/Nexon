@@ -549,6 +549,8 @@ interface ProviderRow {
   defaultModel: string;
   pinned: boolean;
   enabled: boolean;
+  sessionAffinity?: "auto" | "on" | "off";
+  promptCacheKey?: "auto" | "on" | "off";
   key: KeyDescription;
 }
 
@@ -566,6 +568,8 @@ function providerRow(home: string, profile: ProviderProfile): ProviderRow {
     pinned: profile.pinned === true,
     // Explicit so the page never has to infer "absent means enabled".
     enabled: profile.enabled !== false,
+    ...(profile.sessionAffinity ? { sessionAffinity: profile.sessionAffinity } : {}),
+    ...(profile.promptCacheKey ? { promptCacheKey: profile.promptCacheKey } : {}),
     key: describeKey(home, profile.id),
   };
   if (signedIn) {

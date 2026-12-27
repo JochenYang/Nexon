@@ -691,15 +691,14 @@ export async function runReview(
   const started = Date.now();
   const timeout = options.timeoutMs ?? 120_000;
   try {
-    const reply = await withTimeout((signal, idle) => {
-      // Buffered transports may not publish a single delta. Only start the stream idle clock
-      // once actual content arrives. Neither headers nor keepalives extend the hard deadline.
+    const reply = await withTimeout((signal) => {
+      // Stage marks are diagnostics only: the request is bounded by the total budget and the
+      // caller's cancellation, never by a first-token or stream-idle deadline.
       const progress = (event: unknown) => {
         if (!event || typeof event !== "object" || !("type" in event) || signal.aborted) return;
         if ((event.type === "delta" || event.type === "reasoning_delta") && "text" in event && event.text) {
           carried.firstTokenMs ??= Date.now() - started;
           carried.phase = "stream";
-          idle(30_000);
         }
       };
       return provider.chat(messages, [], config, progress, {
@@ -708,7 +707,6 @@ export async function runReview(
           if (signal.aborted || carried.firstTokenMs !== undefined) return;
           carried.responseMs ??= Date.now() - started;
           carried.phase = "first_token";
-          idle(60_000);
         },
         ...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
       });
@@ -841,26 +839,20 @@ export async function reviewApproval(
   }
 }
 
-async function withTimeout<T>(work: (signal: AbortSignal, idle: (ms: number) => void) => Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) throw new Error("aborted");
   const request = new AbortController();
   const onAbort = (): void => request.abort(new Error("aborted"));
   signal?.addEventListener("abort", onAbort, { once: true });
   const expire = () => request.abort(new Error("review timed out"));
   const timer = setTimeout(expire, timeoutMs);
-  let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  const idle = (ms: number) => {
-    clearTimeout(idleTimer);
-    if (ms < timeoutMs) idleTimer = setTimeout(expire, ms);
-  };
   try {
     // A provider may ignore cancellation. Settle the deadline before its own abort handler runs.
     const cancelled = new Promise<never>((_, reject) => {
       request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
     });
-    return await Promise.race([cancelled, work(request.signal, idle)]);
+    return await Promise.race([cancelled, work(request.signal)]);
   } finally {
-    clearTimeout(idleTimer);
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }

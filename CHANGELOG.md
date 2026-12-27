@@ -7,6 +7,44 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-27
+
+### 中文
+
+#### Added
+- 供应商新增「会话亲和请求头」与「前缀缓存键」两项独立配置：OpenCode 网关自动发送 `x-opencode-session`，Responses 协议默认发送 `prompt_cache_key`；设置页可按供应商切换为自动、开启或关闭。子任务共享根会话的亲和标识。
+- CodeMode 后台任务支持结构化调用：`bash.json` 直接返回 `task_id` 和状态，`task.json` 支持列表、读取和停止；`.safe()` 成功时也返回事实字段，精简了模型可见的回执文本与默认子调用字段，程序异常退出后仍可通过任务 ID 找回并管理已启动的后台进程。
+
+#### Changed
+- 顾问交付前等待上限默认值从 30 秒提高到 120 秒，与单次复核上限对齐；顾问请求只受总预算与用户停止约束，不再因响应头后 60 秒或流式空闲 30 秒被提前中止，超时后仍继续交付本轮回复。
+- 长会话缓存前缀稳定性增强：`code_only` 下 `tool_search` 和程序内搜索加载的工具改为追加增量签名，不再原地改写系统提示；重复传入相同项目指令不再触发系统提示重建；压缩时再将增量合入系统提示。
+- 历史工具结果折叠不再因整体请求校准系数放大局部文本收益，并只折叠能保留最长前缀的后缀区段；历史图片在字节超限且新图无法容纳时不再先删旧图，需要腾空间时按精确差额批量淘汰。
+- Anthropic 协议请求为最后一个客户端工具补充缓存断点（总断点数不超过 4，计入已有断点，全动态尾部不标断点）；上游拒收 `cache_control` 时仅在未输出前自动剥离并重试一次。
+
+#### Fixed
+- 修复第三方中转使用 `openai-responses` 协议时返回 `error: null` 被误判为请求失败的问题；Responses 请求遇到上游明确拒收 `prompt_cache_key` 时会自动剥离该字段重试并记住。
+- 修复 PostToolUse hook 替换结果后 CodeMode 仍能通过 `.json()` 读取原始任务列表或日志文本的脱敏旁路，以及顶层直接调用 `task` 绕过整工具拒绝规则的问题。
+- 修复 Windows 下停止后台任务或中止前台 bash 时可能留下孙进程残留（继续占用端口或文件夹）的问题：命令改在 Windows 内核 Job 中运行，强制停止时随宿主句柄关闭一并终止所有子进程；正常结束仍保留 `nohup ... &` 后台作业。
+- 修复工具增量快照被误判为用户最新消息，导致图片预算裁剪时错误淘汰用户最新图片的问题；同步修正六种语言的顾问等待说明文案。
+
+### English
+
+#### Added
+- Add per-provider Session affinity header and Prompt cache key settings: OpenCode gateways automatically receive `x-opencode-session` and Responses endpoints send `prompt_cache_key` by default; each can be set to auto, on, or off in provider settings. Sub-agents share the root conversation's affinity identity.
+- Add structured background-task calls in CodeMode: `bash.json` returns `task_id` and status directly, `task.json` supports list/output/stop, and `.safe()` carries success facts; model-visible receipts omit repeated guidance and default sub-call fields while task IDs remain recoverable if the program throws later.
+
+#### Changed
+- Raise the default final-review wait limit from 30 to 120 seconds to align with the per-review limit; advisor calls are bounded only by the total budget and user stop, removing premature 60s first-token and 30s stream-idle aborts while still delivering replies on timeout.
+- Improve prefix-cache stability in long conversations: dynamically loaded tools in `code_only` append incremental signatures after tool results instead of rewriting the system prompt, identical instruction strings no longer force a system rebuild, and compaction merges pending increments into the system prompt.
+- Make old tool-result folding avoid inflating local text savings by the whole-request calibration factor and fold only the suffix needed to keep the longest earlier prefix; transcript byte-pressure pruning never rewrites history for an attachment that cannot fit and retires only the needed oldest bytes and count.
+- Add an ephemeral breakpoint on the last client tool for Anthropic requests within the four-breakpoint budget (never marking an all-dynamic tail), retrying once without breakpoints only when a relay rejects `cache_control` before output.
+
+#### Fixed
+- Fix Responses endpoints returning `error: null` on successful JSON bodies being misread as request failures, and retry once without `prompt_cache_key` when a relay explicitly rejects it.
+- Close a redaction bypass where PostToolUse `replaceResult` text replacements were exposed to CodeMode `.json()` for task lists or bash IDs, and enforce whole-tool permission deny rules on direct `task` calls.
+- Fix Windows command stops leaving orphaned grandchild processes behind (holding ports or working folders): commands run inside a kernel Job so forced stops end all descendants through handle closure, while normal exits keep intentional `nohup ... &` jobs alive.
+- Classify tool-SDK incremental snapshots as harness messages so image pruning still protects the person's latest image, and synchronize advisor wait-limit hints across all six languages.
+
 ## [2.5.0] - 2026-12-27
 
 ### 中文
@@ -865,7 +903,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.5.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.0...HEAD
+[2.6.0]: https://github.com/JochenYang/Nexon/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/JochenYang/Nexon/compare/v2.4.3...v2.5.0
 [2.4.3]: https://github.com/JochenYang/Nexon/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/JochenYang/Nexon/compare/v2.4.1...v2.4.2

@@ -16,6 +16,7 @@
  * message ever echoes a key.
  */
 
+import { isSessionAffinityMode, type SessionAffinityMode } from "./session-affinity.js";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -88,6 +89,10 @@ export interface ProviderProfile {
   models?: ProviderModel[];
   defaultModel?: string;
   pinned?: boolean;
+  /** Session-affinity headers: auto (OpenCode targets only) by default, on (x-session-id too), off. */
+  sessionAffinity?: SessionAffinityMode;
+  /** prompt_cache_key body field: auto (Responses on, Chat official/opt-in), on, or off. */
+  promptCacheKey?: SessionAffinityMode;
   /** Absent means enabled; `false` keeps the profile out of default selection. */
   enabled?: boolean;
   createdAt: number;
@@ -108,6 +113,8 @@ export interface ProviderDraft {
   oauth?: OAuthDescriptor | null;
   models?: (string | ProviderModel)[] | null;
   defaultModel?: string | null;
+  sessionAffinity?: SessionAffinityMode | null;
+  promptCacheKey?: SessionAffinityMode | null;
   pinned?: boolean | null;
   enabled?: boolean | null;
   /**
@@ -896,6 +903,8 @@ function parseStoredProvider(raw: unknown): ProviderProfile | undefined {
   if (auth.oauth !== undefined) profile.oauth = auth.oauth;
   if (models !== undefined) profile.models = models;
   if (defaultModel !== undefined) profile.defaultModel = defaultModel;
+  if (isSessionAffinityMode(row.sessionAffinity)) profile.sessionAffinity = row.sessionAffinity;
+  if (isSessionAffinityMode(row.promptCacheKey)) profile.promptCacheKey = row.promptCacheKey;
   if (typeof row.pinned === "boolean") profile.pinned = row.pinned;
   if (typeof row.enabled === "boolean") profile.enabled = row.enabled;
   return profile;
@@ -979,6 +988,8 @@ function publicProfile(profile: ProviderProfile): ProviderProfile {
   if (profile.models !== undefined) out.models = profile.models.map((model) => ({ ...model }));
   if (profile.defaultModel !== undefined) out.defaultModel = profile.defaultModel;
   if (profile.pinned !== undefined) out.pinned = profile.pinned;
+  if (profile.sessionAffinity !== undefined) out.sessionAffinity = profile.sessionAffinity;
+  if (profile.promptCacheKey !== undefined) out.promptCacheKey = profile.promptCacheKey;
   if (profile.enabled !== undefined) out.enabled = profile.enabled;
   return out;
 }
@@ -1218,6 +1229,18 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
     if (defaultModel !== undefined) profile.defaultModel = defaultModel;
   } else if (current?.defaultModel !== undefined) {
     profile.defaultModel = current.defaultModel;
+  }
+  if (input.sessionAffinity !== undefined && input.sessionAffinity !== null) {
+    if (!isSessionAffinityMode(input.sessionAffinity)) throw new Error('sessionAffinity must be "auto", "on" or "off".');
+    if (input.sessionAffinity !== "auto") profile.sessionAffinity = input.sessionAffinity;
+  } else if (current?.sessionAffinity !== undefined) {
+    profile.sessionAffinity = current.sessionAffinity;
+  }
+  if (input.promptCacheKey !== undefined && input.promptCacheKey !== null) {
+    if (!isSessionAffinityMode(input.promptCacheKey)) throw new Error('promptCacheKey must be "auto", "on" or "off".');
+    if (input.promptCacheKey !== "auto") profile.promptCacheKey = input.promptCacheKey;
+  } else if (current?.promptCacheKey !== undefined) {
+    profile.promptCacheKey = current.promptCacheKey;
   }
   if (pinned !== undefined) profile.pinned = pinned;
   if (enabled !== undefined) profile.enabled = enabled;

@@ -32,6 +32,8 @@ export interface ChatOpts {
    * Chat Completions and Responses APIs). Derived per conversation; other endpoints ignore it.
    */
   cacheKey?: string;
+  /** Extra per-call headers (session affinity), never overriding authorization or content-type. */
+  headers?: Record<string, string>;
   /**
    * Override the provider's model-level server search for this call. A side question carries this
    * so a provider with `nativeSearch` enabled cannot add a server web-search tool beside its
@@ -78,15 +80,58 @@ export function resolveOutputLimit(
 }
 
 /**
- * Whether an endpoint is entitled to receive `prompt_cache_key`. Only the official OpenAI API is
- * known to accept the field; OpenAI-compatible relays may reject unknown request members, so they
- * keep automatic prefix caching without the key.
+ * Hosts explicitly opted in to receive `prompt_cache_key`, comma-separated. Each entry is an
+ * exact hostname or a `*.domain` wildcard covering its subdomains; an unset or malformed value
+ * opts nothing in, so the default request body stays unchanged for relays that reject the field.
  */
-export function supportsPromptCacheKey(baseUrl: string | undefined): boolean {
+export const PROMPT_CACHE_KEY_HOSTS_ENV = "NEXON_PROMPT_CACHE_KEY_HOSTS";
+
+const HOSTNAME_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function validHostname(host: string): boolean {
+  if (host.length === 0 || host.length > 253) return false;
+  return host.split(".").every((label) => HOSTNAME_LABEL.test(label));
+}
+
+/**
+ * The validated host opt-ins from the environment. Malformed entries are ignored rather than
+ * guessed, so a typo cannot widen the opt-in to a host the person did not name.
+ */
+export function promptCacheKeyHosts(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env[PROMPT_CACHE_KEY_HOSTS_ENV];
+  if (typeof raw !== "string" || raw.trim() === "") return [];
+  const hosts: string[] = [];
+  for (const part of raw.split(",")) {
+    const entry = part.trim().toLowerCase();
+    if (!entry) continue;
+    const wildcard = entry.startsWith("*.");
+    const host = wildcard ? entry.slice(2) : entry;
+    if (!validHostname(host)) continue;
+    // A bare TLD wildcard would opt in far more than a domain the person named.
+    if (wildcard && !host.includes(".")) continue;
+    if (!hosts.includes(entry)) hosts.push(entry);
+  }
+  return hosts;
+}
+
+/**
+ * Whether an endpoint is entitled to receive `prompt_cache_key`. The official OpenAI API is
+ * always included; OpenAI-compatible relays may reject unknown request members, so they only get
+ * the key when the person names their host in `NEXON_PROMPT_CACHE_KEY_HOSTS`.
+ */
+export function supportsPromptCacheKey(
+  baseUrl: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
   if (!baseUrl) return false;
   try {
     const url = new URL(baseUrl);
-    return url.protocol === "https:" && url.hostname.toLowerCase() === "api.openai.com";
+    const host = url.hostname.toLowerCase();
+    if (url.protocol === "https:" && host === "api.openai.com") return true;
+    return promptCacheKeyHosts(env).some((entry) =>
+      entry.startsWith("*.")
+        ? host.length > entry.length - 1 && host.endsWith(entry.slice(1))
+        : host === entry);
   } catch {
     return false;
   }
@@ -579,6 +624,8 @@ export interface OpenAIProviderOptions {
    * `content-type` are ignored here: the transport sets both from the credential it was given.
    */
   extraHeaders?: Record<string, string>;
+  /** For Chat Completions: auto (official OpenAI + opt-in hosts only), on (always send), off (never send). */
+  promptCacheKey?: "auto" | "on" | "off";
 }
 
 function requestBase(cfg: Config, override?: string): string {
@@ -1130,7 +1177,8 @@ export class OpenAIChatProvider implements Provider {
       ...(tools.length > 0 ? { tools, tool_choice: opts?.toolChoice ?? "auto" } : {}),
       // Official OpenAI routes requests with the same key to the same cached prefix. Compatible
       // relays may refuse unknown fields, so the key is only sent where it is known to work.
-      ...(opts?.cacheKey && supportsPromptCacheKey(base) ? { prompt_cache_key: opts.cacheKey } : {}),
+      ...(opts?.cacheKey && this.options.promptCacheKey !== "off"
+        && (this.options.promptCacheKey === "on" || supportsPromptCacheKey(base)) ? { prompt_cache_key: String(opts.cacheKey).slice(0, 64) } : {}),
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
       ...reasoningField(cfg),
@@ -1140,7 +1188,7 @@ export class OpenAIChatProvider implements Provider {
     assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
     let mediaRetryUsed = false;
-    const headers = withExtraHeaders(authHeader(cfg, this.options.apiKey), this.options.extraHeaders);
+    const headers = withExtraHeaders(withExtraHeaders(authHeader(cfg, this.options.apiKey), this.options.extraHeaders), opts?.headers);
     const key = credentialOf(cfg, this.options.apiKey);
     const maxRetries = resolveMaxRetries(opts, 3);
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
@@ -1278,7 +1326,8 @@ export class OpenAIJsonProvider implements Provider {
       messages: chatWireMessages(wireMessages),
       // No tools means no tool fields at all: some endpoints refuse an empty `tools` array.
       ...(tools.length > 0 ? { tools, tool_choice: opts?.toolChoice ?? "auto" } : {}),
-      ...(opts?.cacheKey && supportsPromptCacheKey(base) ? { prompt_cache_key: opts.cacheKey } : {}),
+      ...(opts?.cacheKey && this.options.promptCacheKey !== "off"
+        && (this.options.promptCacheKey === "on" || supportsPromptCacheKey(base)) ? { prompt_cache_key: String(opts.cacheKey).slice(0, 64) } : {}),
       temperature: 0,
       ...reasoningField(cfg),
       ...maxTokensField(outputLimit),
@@ -1295,7 +1344,7 @@ export class OpenAIJsonProvider implements Provider {
     for (;;) {
       res = await fetch(url, {
         method: "POST",
-        headers: withExtraHeaders(authHeader(cfg, this.options.apiKey), this.options.extraHeaders),
+        headers: withExtraHeaders(withExtraHeaders(authHeader(cfg, this.options.apiKey), this.options.extraHeaders), opts?.headers),
         body: prepared.serialized,
         signal: requestSignal,
         redirect: "manual",

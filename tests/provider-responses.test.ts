@@ -10,6 +10,7 @@ import { Agent } from "../src/agent.js";
 import { startServer, type RunningServer } from "../src/server.js";
 import { SessionStore, saveSettings } from "../src/session.js";
 import { providerForResolved } from "../src/providers/factory.js";
+import { OpenAIResponsesProvider } from "../src/providers/responses.js";
 import { discoverProviderModels } from "../src/providers/discovery.js";
 import { probeProvider } from "../src/providers/probe.js";
 import { resolveProvider } from "../src/providers/resolve.js";
@@ -537,5 +538,31 @@ test("the web server sends a session to the Responses endpoint of its saved prov
     if (running) await new Promise<void>((resolve) => running!.http.close(() => resolve()));
     await server.close();
     cleanup(home);
+  }
+});
+
+test("non-streaming Responses treats a null error field as success, not a failure", async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      id: "resp_null_error",
+      object: "response",
+      status: "completed",
+      error: null,
+      incomplete_details: null,
+      output: [{ id: "m1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "non-stream ok", annotations: [] }] }],
+      usage: { input_tokens: 40, output_tokens: 5, total_tokens: 45, input_tokens_details: { cached_tokens: 32 } },
+    }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const provider = new OpenAIResponsesProvider({ baseUrl: `http://127.0.0.1:${port}/v1`, model: "m" });
+    const reply = await provider.chat([{ role: "user", content: "hi" }], [], baseCfg, undefined);
+    assert.equal(reply.content, "non-stream ok");
+    assert.equal(reply.usage?.cachedPromptTokens, 32);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

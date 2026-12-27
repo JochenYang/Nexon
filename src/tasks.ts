@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { blockedNetworkHosts } from "./policy.js";
 import { resolveTrustedBinary } from "./trusted-bin.js";
+import { killTaskShell, spawnTaskShell } from "./win-job-runner.js";
 
 export type BackgroundTaskStatus = "running" | "exited" | "stopped" | "failed" | "interrupted";
 export type BackgroundTaskStopReason = "exited" | "stopped_by_model" | "stopped_by_user" | "shutdown";
@@ -198,13 +199,7 @@ export class BackgroundTaskManager {
     stream.on("error", () => { /* a log write failure must not crash the service */ });
     let child: ChildProcess;
     try {
-      child = spawn(shell, ["-lc", trimmed], {
-        cwd: this.workdir,
-        env,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
+      child = spawnTaskShell(shell, trimmed, this.workdir, env);
     } catch (error) {
       stream.end();
       return { ok: false, text: `[task] could not start bash: ${messageOf(error)}` };
@@ -282,9 +277,9 @@ export class BackgroundTaskManager {
   }
 
   /** Tail of a task's log, bounded to `maxChars`; `truncated` says earlier output was dropped. */
-  output(id: string, maxChars = 16_000): { ok: boolean; task?: BackgroundTaskRecord; text: string } {
+  output(id: string, maxChars = 16_000): { ok: boolean; task?: BackgroundTaskRecord; text: string; truncated: boolean } {
     const live = this.tasks.get(id);
-    if (!live) return { ok: false, text: `[task] no task with ID ${id}` };
+    if (!live) return { ok: false, text: `[task] no task with ID ${id}`, truncated: false };
     let text = "";
     try {
       text = fs.readFileSync(live.record.logPath, "utf8");
@@ -294,7 +289,7 @@ export class BackgroundTaskManager {
     const limit = Math.max(200, Math.min(maxChars, MAX_LIST_OUTPUT));
     const truncated = text.length > limit;
     if (truncated) text = `…[earlier output omitted]…\n${text.slice(-limit)}`;
-    return { ok: true, task: { ...live.record }, text: text || "(no output yet)" };
+    return { ok: true, task: { ...live.record }, text: text || "(no output yet)", truncated };
   }
 
   /**
@@ -377,10 +372,7 @@ export class BackgroundTaskManager {
     const pid = child.pid;
     if (pid === undefined) return;
     if (process.platform === "win32") {
-      try {
-        spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000, windowsHide: true });
-      } catch { /* fall through to child.kill */ }
-      try { child.kill("SIGKILL"); } catch { /* gone */ }
+      killTaskShell(child);
       return;
     }
     try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch { /* gone */ } }
@@ -405,8 +397,7 @@ export class BackgroundTaskManager {
       const pid = child?.pid;
       if (child && pid !== undefined && child.exitCode === null && child.signalCode === null) {
         if (process.platform === "win32") {
-          try { spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000, windowsHide: true }); } catch { /* gone */ }
-          try { child.kill("SIGKILL"); } catch { /* gone */ }
+          killTaskShell(child);
         } else {
           try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* gone */ } }
         }

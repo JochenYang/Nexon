@@ -72,11 +72,12 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   proactive_advisor: { kind: "boolean", default: false },
   auto_review_approvals: { kind: "boolean", default: false },
   // The reviewer's own tuning, apart from the working model's effort: "" leaves the level to the
-  // model itself; screenshots are off unless turned on; a check may take 10 to 300 seconds.
+  // model itself; screenshots are off unless turned on. `review_timeout_s` (10-300s) and
+  // `review_final_wait_s` (5-300s) are both ceilings: one check is bounded by the smaller of the two.
   review_effort: { kind: "string", values: ["", "off", "low", "medium", "high", "xhigh", "max"], default: "low" },
   review_images: { kind: "boolean", default: false },
   review_timeout_s: { kind: "number", integer: true, min: 10, max: 300, default: 120 },
-  review_final_wait_s: { kind: "number", integer: true, min: 5, max: 300, default: 30 },
+  review_final_wait_s: { kind: "number", integer: true, min: 5, max: 300, default: 120 },
   media_max_image_bytes: { kind: "number", integer: true, min: 1, project: true },
   media_max_images_per_request: { kind: "number", integer: true, min: 1, project: true },
   media_max_request_body_bytes: { kind: "number", integer: true, min: 1, project: true },

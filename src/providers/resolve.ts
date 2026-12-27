@@ -20,6 +20,7 @@ import { loadConfig } from "../config.js";
 import type { ReasoningEffort } from "../types.js";
 import { lookupModelCached } from "./model-catalog.js";
 import type { OAuthDescriptor } from "./oauth-types.js";
+import type { SessionAffinityMode } from "./session-affinity.js";
 import {
   getProvider,
   listProviders,
@@ -85,6 +86,9 @@ export interface ResolvedProvider {
    * `false` means a session may never choose `off`; absent means it may.
    */
   reasoningOff?: boolean;
+  /** Profile's session-affinity header mode (`auto` when unset). */
+  sessionAffinity?: SessionAffinityMode;
+  promptCacheKey?: SessionAffinityMode;
   /**
    * The reply's output limit as the harness plans with it: the profile entry's own figure, else
    * what the public catalog lists for the model. It sizes the prompt's limit statement, the
@@ -248,6 +252,8 @@ function fromProfile(
   if (signedIn) {
     resolved.oauth = { home: input.home, descriptor: profile.oauth as OAuthDescriptor };
   }
+  if (profile.sessionAffinity) resolved.sessionAffinity = profile.sessionAffinity;
+  if (profile.promptCacheKey) resolved.promptCacheKey = profile.promptCacheKey;
   // The model's own window, then the window the person configured, then what the catalog lists.
   // A configured default is a deliberate choice and outranks a catalog entry; the catalog only
   // answers for a model nothing else said anything about.

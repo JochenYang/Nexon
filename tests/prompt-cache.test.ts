@@ -144,7 +144,7 @@ test("prompt cache key is offered only to the official OpenAI endpoint", () => {
   assert.equal(supportsPromptCacheKey("http://127.0.0.1:8080/v1"), false);
 });
 
-test("Chat Completions and Responses send prompt_cache_key only to the official OpenAI endpoint", async () => {
+test("Chat Completions sends prompt_cache_key to official/opt-in hosts while Responses auto sends it", async () => {
   const originalFetch = globalThis.fetch;
   const bodies: Array<Record<string, unknown>> = [];
   globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -171,7 +171,7 @@ test("Chat Completions and Responses send prompt_cache_key only to the official 
     assert.equal(bodies[0].prompt_cache_key, "nexon-key", "Chat Completions official endpoint");
     assert.equal(bodies[1].prompt_cache_key, "nexon-key", "Responses official endpoint");
     assert.equal(bodies[2].prompt_cache_key, undefined, "Chat Completions relay keeps the field out");
-    assert.equal(bodies[3].prompt_cache_key, undefined, "Responses relay keeps the field out");
+    assert.equal(bodies[3].prompt_cache_key, "nexon-key", "Responses auto sends prompt_cache_key to relays for prefix caching");
     const wire = bodies[2].messages as Array<Record<string, unknown>>;
     assert.equal("line" in wire[0], false, "internal metadata is stripped from the wire");
   } finally {

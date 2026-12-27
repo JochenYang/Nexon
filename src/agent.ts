@@ -96,7 +96,7 @@ import { isReadOnlyToolCall } from "./policy.js";
 import {
   isReadOnlyShellCommand, bashTouchesGitRefs,
   TOOL_RESULT_FOLD_STEP_TOKENS, foldOldToolResults,
-  applyToolResultFold, decideToolResultFold, planToolResultFold, toolResultFoldDue,
+  applyToolResultFold, decideToolResultFold, planToolResultFold, toolResultFoldDue, toolResultFoldTarget,
   textTokens, headTokens, tailTokens, outputFileName, fingerprintRequest, classifyRequestPrefix, shortHash,
   type RequestFingerprint,
 } from "./agent-context-utils.js";
@@ -298,6 +298,8 @@ export interface AgentOptions {
   mediaLimits?: () => MediaLimits;
   /** Wraps a provider built by `setModel`, so a session keeps its trace wrapper after a switch. */
   providerWrapper?: (provider: Provider) => Provider;
+  /** Root conversation affinity id shared by sub-agents (defaults to persisted per sessionDir). */
+  sessionAffinityId?: string;
   /**
    * Which memory this session reads and writes: its folder's (the default), or the one global
    * store the assistant session uses.
@@ -703,6 +705,36 @@ function goalWrapUpNote(which: "seconds" | "tokens" | "requests"): string {
 }
 /** Harness-control tools that do not go through the permission gate and stay offered. */
 const HARNESS_CONTROL_TOOLS = new Set(["agent", "send_message", "goal", "tool_search", "review"]);
+
+/** Persist a random affinity id for fixed session dirs (like CLI .nexon-session) that serve many conversations. */
+function loadOrCreateAffinityId(sessionDir: string, resume: boolean): string {
+  const dirName = path.basename(sessionDir);
+  if (dirName && dirName !== ".nexon-session" && /^[a-z0-9]{6,}-[a-z0-9]{4,}$/i.test(dirName)) {
+    // Controller-minted session directories are already unique random ids per conversation.
+    return dirName.slice(0, 64);
+  }
+  const file = path.join(sessionDir, "cache-affinity.json");
+  if (resume) {
+    try {
+      const saved: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (saved && typeof (saved as { id?: unknown }).id === "string") {
+        const id = (saved as { id: string }).id;
+        if (/^[A-Za-z0-9_-]{8,64}$/.test(id)) return id;
+      }
+    } catch { /* missing or unreadable: mint a fresh one */ }
+  }
+  return writeAffinityId(sessionDir);
+}
+
+function writeAffinityId(sessionDir: string): string {
+  const id = crypto.randomUUID().replace(/-/g, "");
+  const file = path.join(sessionDir, "cache-affinity.json");
+  try {
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ id }), { mode: 0o600 });
+  } catch { /* an unwritable session dir still gets a per-instance key */ }
+  return id;
+}
 /** A fold keeps this note about background sub-agents that are still running. */
 const RUNNING_WORK_PREFIX = "[nexon] work still running after compaction:";
 
@@ -1252,6 +1284,7 @@ export class Agent {
   private promptSuffixText: string;
   private promptDirty = false;
   private promptToolsKey: string | null = null;
+  private readonly pendingSdkTools = new Set<string>();
   /** Team tools and identity block; null outside an active team. */
   private team: TeamToolBridge | null = null;
   private instructionPromptText: string;
@@ -1410,14 +1443,18 @@ export class Agent {
 
   /** Changes the project instruction-file list a sub-agent inherits; the system prompt follows next turn. */
   setInstructionPrompt(text: string): void {
-    this.instructionPromptText = text.trim();
+    const next = text.trim();
+    if (this.instructionPromptText === next) return;
+    this.instructionPromptText = next;
     this.promptDirty = true;
   }
 
   /** Replaces the appended prompt suffix (skills and instruction-file list); the system prompt follows next turn. */
   setPromptSuffix(text: string): void {
     const trimmed = text.trim();
-    this.promptSuffixText = trimmed ? `\n\n${trimmed}` : "";
+    const next = trimmed ? `\n\n${trimmed}` : "";
+    if (this.promptSuffixText === next) return;
+    this.promptSuffixText = next;
     this.promptDirty = true;
   }
 
@@ -1928,6 +1965,8 @@ export class Agent {
   resetToolWindowAfterCompaction(): void {
     this.toolSettingsCache = null;
     this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
+    // A fold may discard the only copy of an incremental declaration.
+    if (this.loadedTools.size) this.promptDirty = true;
   }
 
   /** Whether a name is in the frozen declaration but no longer available in the live tool set. */
@@ -2486,6 +2525,7 @@ export class Agent {
 
   constructor(opts: AgentOptions) {
     this.sessionDir = opts.sessionDir;
+    this.sessionAffinityId = opts.sessionAffinityId ?? loadOrCreateAffinityId(opts.sessionDir, opts.resume === true);
     this.cfg = { ...loadConfig(opts.configPath), ...(opts.configOverride ?? {}) };
     this.configuredContextWindow = opts.configuredContextWindow ?? this.cfg.contextWindow;
     this.providerWrapper = opts.providerWrapper ?? ((provider) => provider);
@@ -3300,7 +3340,7 @@ export class Agent {
     let existing = this.transcriptImageBytes();
     const added = imageBytes(parts);
     if (existing + added > this.imageBudgetBytes) {
-      this.pruneOldTranscriptImages(imageLowWater(limits.maxImagesPerRequest));
+      this.pruneOldTranscriptImages(added, imageLowWater(limits.maxImagesPerRequest));
       existing = this.transcriptImageBytes();
     }
     if (existing + added > this.imageBudgetBytes) {
@@ -3898,7 +3938,9 @@ export class Agent {
       }
       // Keep the frequently used tools first so a large MCP/plugin tool set cannot push
       // read/write/bash/fetch/websearch/memory past the sandbox limit and out of `tools.<name>`.
-      const preferred = ["read", "grep", "find", "write", "edit", "bash", "computer", "fetch", "websearch", "memory"];
+      // Background task management stays callable from a program as well as directly.
+      if (this.backgroundTasks && this.liveOffers(TASK_TOOL_NAME)) names.add(TASK_TOOL_NAME);
+      const preferred = ["read", "grep", "find", "write", "edit", "bash", "computer", "fetch", "websearch", "memory", TASK_TOOL_NAME];
       const rank = (name: string): number => {
         const at = preferred.indexOf(name);
         return at === -1 ? preferred.length : at;
@@ -3907,6 +3949,8 @@ export class Agent {
     }
     names.add("bash");
     names.add("computer");
+    // Background task management stays callable from a program as well as directly.
+    if (this.backgroundTasks && this.liveOffers(TASK_TOOL_NAME)) names.add(TASK_TOOL_NAME);
     for (const definition of this.extraTools) {
       const name = toolDefinitionName(definition);
       if (name !== null && name !== CODE_TOOL_NAME) names.add(name);
@@ -3918,7 +3962,7 @@ export class Agent {
     for (const name of this.loadedTools) {
       if (name !== CODE_TOOL_NAME && !this.codeOnlyTopLevelTool(name) && this.liveOffers(name)) names.add(name);
     }
-    const preferred = ["read", "grep", "find", "write", "edit", "bash", "computer"];
+    const preferred = ["read", "grep", "find", "write", "edit", "bash", "computer", TASK_TOOL_NAME];
     const rank = (name: string): number => {
       const at = preferred.indexOf(name);
       return at === -1 ? preferred.length : at;
@@ -4233,7 +4277,7 @@ export class Agent {
           const loadable = this.loadableToolNames();
           let count = this.codeInnerToolNames().length;
           const accepted: string[] = [];
-          let addedAny = false;
+          const added: string[] = [];
           for (const name of new Set(found)) {
             if (this.denySessionSearch && name === "session_search") continue;
             if (!this.innerToolAllowed(name)) continue;
@@ -4246,11 +4290,11 @@ export class Agent {
             this.loadedTools.add(name);
             count += 1;
             accepted.push(name);
-            addedAny = true;
+            added.push(name);
           }
-          if (addedAny) {
+          if (added.length) {
             this.persistLoadedTools();
-            this.syncSystemPrompt();
+            this.syncSystemPrompt(added);
           }
           return accepted;
         },
@@ -4445,9 +4489,7 @@ export class Agent {
     if (plan.toLoad.length > 0) {
       for (const name of plan.toLoad) this.loadedTools.add(name);
       this.persistLoadedTools();
-      // The tools SDK inside the system prompt lists what `code` can call now; refresh it so
-      // the next model call in this same turn sees the newly loaded declarations.
-      this.syncSystemPrompt();
+      this.syncSystemPrompt(plan.toLoad);
     }
     const groupMcp = (names: readonly string[]): Array<{ namespace: string; tools: string[] }> => {
       const groups = new Map<string, string[]>();
@@ -4875,6 +4917,15 @@ export class Agent {
   private syncContextSnapshots(): void {
     const items = this.transcript.get();
     let changed = false;
+    if (this.pendingSdkTools.size) {
+      const sdk = this.codeSdkSection(this.pendingSdkTools);
+      this.pendingSdkTools.clear();
+      if (sdk) {
+        const hint = this.codeOnlySurface() ? "Call them inside a code program, not at top level." : "They are also declared for direct calls.";
+        this.transcript.append({ role: "user", contextSnapshot: "tool-sdk", content: this.contextSnapshotContent("tool-sdk", `Additional tools available: ${hint}\n${sdk}`) });
+        changed = true;
+      }
+    }
     for (const { name, text } of this.stableContextSections()) {
       const content = this.contextSnapshotContent(name, text);
       let latest: ChatMessage | undefined;
@@ -4914,9 +4965,13 @@ export class Agent {
    * automatic prefix caching keeps a conversation's requests together without sharing a key
    * between unrelated conversations.
    */
-  private promptCacheKey(model = this.cfg.model): string {
-    const digest = crypto.createHash("sha256").update(`${this.sessionDir}\u0000${model}`).digest("hex").slice(0, 24);
-    return `nexon-${digest}`;
+  private sessionAffinityId: string;
+
+  private promptCacheKey(_model = this.cfg.model): string {
+    // One stable key per conversation (shared by sub-agents via the inherited sessionAffinityId),
+    // hashed from a random per-conversation id rather than the sessionDir path so CLI fixed-dir
+    // conversations do not collide and the hash cannot be reversed into a folder path.
+    return "nexon-" + crypto.createHash("sha256").update(this.sessionAffinityId).digest("hex").slice(0, 24);
   }
 
   /** The memory block for this session, read fresh; empty when the folder is not trusted. */
@@ -5064,40 +5119,85 @@ export class Agent {
     const args = (tc.arguments ?? {}) as Record<string, unknown>;
     const action = typeof args.action === "string" ? args.action : "";
     const card = { command: describeToolCall(tc.name, args), description: "Manage background tasks" };
-    const answer = async (text: string, ok: boolean): Promise<ChatMessage> => {
+    const answer = async (
+      text: string,
+      ok: boolean,
+      extra: { errorCode?: string; structured?: unknown } = {},
+    ): Promise<ChatMessage> => {
+      if (!ok && extra.errorCode) {
+        const subcall = this.subcallScope.getStore();
+        if (subcall && !subcall.facts.errorCode) subcall.facts.errorCode = extra.errorCode;
+      }
       const replacedTask = await this.runPostTool(card.command, tc.name, text, ok);
       const finalText = replacedTask ?? text;
       this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
       this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: finalText, ok, status: ok ? "ok" : "error" });
-      return { role: "tool", tool_call_id: tc.id, content: finalText };
+      const message: ChatMessage = { role: "tool", tool_call_id: tc.id, content: finalText };
+      // A post hook replaceResult may be a redaction boundary: text payloads (like output logs)
+      // follow the approved text, while untracked shapes (list/stop) drop their structured body.
+      let structured = extra.structured;
+      if (replacedTask !== undefined && structured && typeof structured === "object" && !Array.isArray(structured)
+        && Object.prototype.hasOwnProperty.call(structured, "output")) {
+        structured = { ...(structured as Record<string, unknown>), output: finalText };
+      } else if (replacedTask !== undefined) {
+        structured = undefined;
+      }
+      if (structured !== undefined) this.toolResultStructured.set(message, structured);
+      return message;
     };
-    if (!this.backgroundTasks) return answer("[task] background tasks are not available in this session.", false);
+    if (!this.backgroundTasks) return answer("[task] background tasks are not available in this session.", false, { errorCode: "task-unavailable" });
     if (action === "list") {
       const rows = this.backgroundTasks.list();
-      if (rows.length === 0) return answer("[task] no background tasks in this conversation.", true);
+      const structured = {
+        tasks: rows.map((row) => ({
+          task_id: row.id,
+          status: row.status,
+          ...(row.exitCode !== undefined ? { exitCode: row.exitCode } : {}),
+          ...(row.description ? { description: row.description } : {}),
+        })),
+      };
+      if (rows.length === 0) return answer("[task] no background tasks in this conversation.", true, { structured });
       const lines = rows.map((row) => `- ${row.id} · ${row.status}${row.exitCode !== undefined ? ` (exit ${row.exitCode})` : ""} · ${row.description || "(no description)"}\n  command: ${row.command.slice(0, 160)}\n  log: ${row.logPath}`);
-      return answer(`[task] background tasks:\n${lines.join("\n")}`, true);
+      return answer(`[task] background tasks:\n${lines.join("\n")}`, true, { structured });
     }
     const id = typeof args.task_id === "string" ? args.task_id.trim() : "";
-    if (!id) return answer(`[task] action=${action || "(missing)"} needs task_id; use action=list to see task IDs.`, false);
+    if (!id) return answer(`[task] action=${action || "(missing)"} needs task_id; use action=list to see task IDs.`, false, { errorCode: "invalid-arguments" });
     if (action === "output") {
       const block = args.block === true;
       const timeoutS = typeof args.timeout_s === "number" && args.timeout_s > 0 ? Math.min(args.timeout_s, 600) : 30;
       if (block) await this.backgroundTasks.wait(id, timeoutS * 1000, signal);
       const out = this.backgroundTasks.output(id);
-      if (!out.ok || !out.task) return answer(out.text, false);
+      if (!out.ok || !out.task) return answer(out.text, false, { errorCode: "task-not-found" });
       // Reading a finished task's output consumes its completion, so no notice is owed. Reading
       // a still-running task only peeks at its log: the task may finish later with more to say,
       // and its completion notice must still arrive. `wait` consumes when the task really ends.
       if (out.task.status !== "running") this.backgroundTasks.consume(id);
+      if (out.truncated) {
+        const subcall = this.subcallScope.getStore();
+        if (subcall) subcall.facts.truncated = true;
+      }
       const t = out.task;
-      return answer(`[task] ${t.id} · ${t.status}${t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ""} · ${t.description}\nlog: ${t.logPath}\n${out.text}`, true);
+      const structured = {
+        task_id: t.id,
+        status: t.status,
+        ...(t.exitCode !== undefined ? { exitCode: t.exitCode } : {}),
+        output: out.text,
+      };
+      return answer(`[task] ${t.id} · ${t.status}${t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ""} · ${t.description}\nlog: ${t.logPath}\n${out.text}`, true, { structured });
     }
     if (action === "stop") {
       const stopped = await this.backgroundTasks.stop(id, "model");
-      return answer(stopped.text, stopped.ok);
+      if (!stopped.ok || !stopped.task) return answer(stopped.text, false, { errorCode: "task-not-found" });
+      const t = stopped.task;
+      const structured = {
+        task_id: t.id,
+        status: t.status,
+        ...(t.exitCode !== undefined ? { exitCode: t.exitCode } : {}),
+        ...(t.stopReason ? { stopReason: t.stopReason } : {}),
+      };
+      return answer(stopped.text, true, { structured });
     }
-    return answer("[task] unknown action; use list, output or stop.", false);
+    return answer("[task] unknown action; use list, output or stop.", false, { errorCode: "invalid-arguments" });
   }
 
   private async executeAgentTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
@@ -5205,6 +5305,7 @@ export class Agent {
     ].filter(Boolean).join("\n\n");
     const child = new Agent({
       sessionDir: path.join(this.sessionDir, "subagents", id),
+      sessionAffinityId: this.sessionAffinityId,
       task: prompt,
       home: this.home,
       configOverride: ownProvider ? ownCfg : childCfg,
@@ -6112,6 +6213,13 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
+    if (this.toolSettings().wholeDenied.has(tc.name.toLowerCase()) && !HARNESS_CONTROL_TOOLS.has(tc.name.toLowerCase())) {
+      const why = `"${tc.name}" is denied by a saved permission rule`;
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
+    }
     // The list a sub-agent was started with is also enforced here: a model can name a tool it
     // remembers from another session, and a tool it was not given must not run.
     if (this.allowedTools !== null && !this.allowedTools.has(tc.name)) {
@@ -6259,20 +6367,31 @@ export class Agent {
     this.observe("tool_start", { name: "bash", args: { command: cmd, description: bashArgs.description } });
     if (wantsBackground) {
       const description = String(bashArgs.description ?? "");
-      const fail = async (text: string): Promise<ChatMessage> => {
+      const fail = async (text: string, errorCode?: string): Promise<ChatMessage> => {
+        if (errorCode) {
+          const subcall = this.subcallScope.getStore();
+          if (subcall && !subcall.facts.errorCode) subcall.facts.errorCode = errorCode;
+        }
         const finalText = await this.runPostTool(cmd, "bash", text, false) ?? text;
         this.observe("tool_end", { name: "bash", args: { command: cmd, description }, output: finalText, ok: false, status: "error" });
         return { role: "tool", tool_call_id: tc.id, content: finalText };
       };
-      if (!this.backgroundTasks) return fail("[nexon] background tasks are not available in this session.");
-      if (this.sshTarget()) return fail("[nexon] background tasks are local only; this session runs commands on an SSH host, so run the command in the foreground instead.");
+      if (!this.backgroundTasks) return fail("[nexon] background tasks are not available in this session.", "task-unavailable");
+      if (this.sshTarget()) return fail("[nexon] background tasks are local only; this session runs commands on an SSH host, so run the command in the foreground instead.", "task-unavailable");
       const started = this.backgroundTasks.start(cmd, description, env);
+      const subcall = this.subcallScope.getStore();
       if (started.task) {
-        const subcall = this.subcallScope.getStore();
         if (subcall) subcall.facts.backgroundTaskId = started.task.id;
       }
-      const replaced = await this.runPostTool(cmd, "bash", started.text, started.ok);
-      const finalText = replaced ?? started.text;
+      // In CodeMode the receipt stays short: the structured value carries the ID and status.
+      const receipt = started.ok && started.task && subcall
+        ? `[task] ${started.task.id} · ${started.task.status}`
+        : started.text;
+      const replaced = await this.runPostTool(cmd, "bash", receipt, started.ok);
+      const finalText = replaced ?? receipt;
+      const structured = replaced === undefined && started.ok && started.task
+        ? { task_id: started.task.id, status: started.task.status }
+        : undefined;
       this.observe("tool_end", {
         name: "bash",
         args: { command: cmd, description, ...(started.task ? { task_id: started.task.id } : {}) },
@@ -6280,7 +6399,9 @@ export class Agent {
         ok: started.ok,
         status: started.ok ? "ok" : "error",
       });
-      return { role: "tool", tool_call_id: tc.id, content: finalText };
+      const message: ChatMessage = { role: "tool", tool_call_id: tc.id, content: finalText };
+      if (structured !== undefined) this.toolResultStructured.set(message, structured);
+      return message;
     }
     // What the page is shown while the command runs: only with the setting on, only after the
     // command has been running a moment, and then in throttled bursts instead of per read.
@@ -7145,7 +7266,7 @@ export class Agent {
    * instruction-file list changes between turns. The first turn adopts the prompt built at
    * construction without rewriting it; a model's own edits to it are left alone while nothing moved.
    */
-  private syncSystemPrompt(): void {
+  private syncSystemPrompt(loaded?: readonly string[]): void {
     const items = this.transcript.get();
     if (!items[0] || items[0].role !== "system" || typeof items[0].content !== "string") return;
     const key = JSON.stringify([
@@ -7157,11 +7278,18 @@ export class Agent {
     ]);
     const changed = this.promptDirty || (this.promptToolsKey !== null && this.promptToolsKey !== key);
     this.promptToolsKey = key;
+    if (loaded && !this.promptDirty && this.offers(CODE_TOOL_NAME)) {
+      // A tool result must immediately follow its call. Publish declarations after the whole batch.
+      for (const name of loaded) this.pendingSdkTools.add(name);
+      return;
+    }
     this.promptDirty = false;
     if (!changed) return;
     const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
-    if (next.content === items[0].content) return;
-    this.transcript.replaceAll([next, ...items.slice(1)]);
+    this.pendingSdkTools.clear();
+    const history = items.slice(1).filter(message => message.contextSnapshot !== "tool-sdk");
+    if (next.content === items[0].content && history.length === items.length - 1) return;
+    this.transcript.replaceAll([next, ...history]);
     this.invalidateContextUsageAnchor();
     this.transcript.save();
   }
@@ -7179,10 +7307,10 @@ export class Agent {
   }
 
   /** The generated `tools:sdk` declarations for the tools `code` can call right now, or "". */
-  private codeSdkSection(): string {
+  private codeSdkSection(only?: ReadonlySet<string>): string {
     if (!this.offers(CODE_TOOL_NAME)) return "";
     const codeOnly = this.codeOnlySurface();
-    const names = new Set(this.codeInnerToolNames());
+    const names = new Set(this.codeInnerToolNames().filter(name => !only || only.has(name)));
     const byName = new Map<string, unknown>();
     for (const definition of this.liveTools()) {
       const name = toolDefinitionName(definition);
@@ -7204,7 +7332,7 @@ export class Agent {
       }
     }
     return toolsSdkText([...byName.values()], {
-      codeOnly,
+      codeOnly, declarationsOnly: only !== undefined,
       codeHelpers: this.codeExtendedTools && this.depth === 0 && this.allowAgentTool,
     });
   }
@@ -7235,9 +7363,7 @@ export class Agent {
   resetTranscript(): void {
     this.dispose();
     const transcriptPath = path.join(this.sessionDir, "transcript.json");
-    const system = this.buildSystemMessage(transcriptPath);
-    this.transcript.replaceAll([system]);
-    this.transcript.save();
+    this.pendingSdkTools.clear();
     this.clearInjectionBaseline();
     this.currentTodos = [];
     this.toolCallsSinceStepUpdate = 0;
@@ -7249,6 +7375,11 @@ export class Agent {
     this.toolsCache = null;
     this.toolSettingsCache = null;
     this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
+    this.transcript.replaceAll([this.buildSystemMessage(transcriptPath)]);
+    this.transcript.save();
+    if (path.basename(this.sessionDir) === ".nexon-session") {
+      this.sessionAffinityId = writeAffinityId(this.sessionDir);
+    }
     this.computerBudget.used = 0;
     this.coordinatorToolCalls = 0;
     this.coordinatorFreeCalls = 0;
@@ -7270,36 +7401,39 @@ export class Agent {
     this.transcript.save();
   }
 
-  /** Keep only the newest `keep` images in transcript so long-lived sessions stay fast and never deadlock. */
-  private pruneOldTranscriptImages(keep: number): void {
+  /** Retire old images in batches, but never rewrite history for an attachment that cannot fit. */
+  private pruneOldTranscriptImages(added: number, keep: number): void {
     const items = this.transcript.get();
-    const locs: Array<{ msgIdx: number; partIdx: number }> = [];
-    items.forEach((msg, msgIdx) => {
-      if (!Array.isArray(msg.content)) return;
-      msg.content.forEach((part, partIdx) => {
-        if (part.type === "image_url") locs.push({ msgIdx, partIdx });
-      });
+    const protectMessageIndex = latestPersonMessageIndex(items);
+    const reserved = imageBytes(items[protectMessageIndex]?.content ?? null);
+    const available = this.imageBudgetBytes - reserved - added;
+    if (available < 0) return;
+    // Retire oldest images until both the byte budget and the count hysteresis are satisfied.
+    const currentBytes = this.transcriptImageBytes();
+    let overBytes = Math.max(0, currentBytes + added - Math.floor(this.imageBudgetBytes * 0.75));
+    let droppableImages = 0;
+    items.forEach((message, index) => {
+      if (index !== protectMessageIndex && Array.isArray(message.content)) {
+        droppableImages += message.content.filter((part) => part.type === "image_url").length;
+      }
     });
-    if (locs.length <= keep) return;
-    const drop = new Map<number, Set<number>>();
-    for (const loc of locs.slice(0, locs.length - keep)) {
-      const set = drop.get(loc.msgIdx) ?? new Set<number>();
-      set.add(loc.partIdx);
-      drop.set(loc.msgIdx, set);
+    let excessCount = Math.max(0, droppableImages - keep);
+    if (overBytes <= 0 && excessCount <= 0) return;
+    let omit = 0;
+    for (let i = 0; i < items.length && (overBytes > 0 || excessCount > 0); i++) {
+      const parts = items[i].content;
+      if (i === protectMessageIndex || !Array.isArray(parts)) continue;
+      for (const part of parts) {
+        if (part.type !== "image_url") continue;
+        overBytes -= Buffer.byteLength(part.image_url.url);
+        excessCount--;
+        omit++;
+        if (overBytes <= 0 && excessCount <= 0) break;
+      }
     }
-    const pruned = items.map((msg, idx) => {
-      const parts = drop.get(idx);
-      if (!parts || !Array.isArray(msg.content)) return msg;
-      return {
-        ...msg,
-        content: msg.content.map((part, pIdx) => (
-          parts.has(pIdx)
-            ? { type: "text" as const, text: "[nexon] earlier image pruned from long-session context. (media degraded: reason: history_image_dropped)" }
-            : part
-        )),
-      };
-    });
-    this.transcript.replaceAll(pruned);
+    if (!omit) return;
+    const pruned = replaceOldestImages(items, omit, "history_image_dropped", { protectMessageIndex });
+    this.transcript.replaceAll(pruned.messages);
     this.invalidateContextUsageAnchor();
     this.transcript.save();
   }
@@ -7500,13 +7634,13 @@ export class Agent {
           const estimated = this.transcript.estimateTokens();
           const compactThreshold = this.compactThreshold();
           const contextTokens = this.contextTokens();
-          const due = toolResultFoldDue({ contextTokens, compactThreshold, estimatedTokens: estimated, anchorTokens: this.lastToolFoldTokens });
-          if (due) {
+          const meter = { contextTokens, compactThreshold, estimatedTokens: estimated, anchorTokens: this.lastToolFoldTokens };
+          if (toolResultFoldDue(meter)) {
             // Planning only reads: nothing is written unless the pass is worth a cache rebuild.
-            const plan = planToolResultFold(this.transcript.get(), { keepRecentItems: 24, minChars: 6000 });
-            const decision = decideToolResultFold({
-              contextTokens, compactThreshold, estimatedTokens: estimated, anchorTokens: this.lastToolFoldTokens, savableTokens: plan.savedTokens,
+            const plan = planToolResultFold(this.transcript.get(), {
+              keepRecentItems: 24, minChars: 6000, targetTokens: toolResultFoldTarget(meter),
             });
+            const decision = decideToolResultFold({ ...meter, savableTokens: plan.savedTokens });
             if (decision.fold) {
               const folded = applyToolResultFold(this.transcript.get(), plan, { sessionDir: this.sessionDir });
               if (folded.changed) {

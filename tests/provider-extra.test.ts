@@ -481,7 +481,8 @@ test("Anthropic: tools, tool_use/tool_result blocks and image data URLs are conv
       name: "bash",
       description: "run a command",
       input_schema: { type: "object", properties: { command: { type: "string" } } },
-    });
+      cache_control: { type: "ephemeral" },
+    }, "the last tool carries the tools cache breakpoint");
     assert.deepEqual(body.messages[1].content[0], {
       type: "tool_use", id: "t1", name: "bash", input: { command: "ls" },
     });

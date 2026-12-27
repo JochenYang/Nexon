@@ -419,19 +419,20 @@ test("F1: at the watermark a pass folds only when it saves enough to pay for one
   // Due at exactly 80% of the threshold, not one token below.
   assert.equal(api.toolResultFoldDue({ contextTokens: 719_999, compactThreshold, estimatedTokens: 240_000, anchorTokens: 0 }), false);
   assert.equal(api.toolResultFoldDue({ contextTokens: 720_000, compactThreshold, estimatedTokens: 240_000, anchorTokens: 0 }), true);
-  // The saving is read in the meter's units: at a 3x calibration 30k local tokens are 90k, the minimum here.
-  const thin = decide(720_000, 29_000);
+  // A 3x whole-request calibration cannot triple the savings from plain text.
+  const thin = decide(720_000, 30_000);
   assert.equal(thin.due, true);
-  assert.equal(thin.savedTokens, 87_000);
+  assert.equal(thin.savedTokens, 30_000);
   assert.equal(thin.minSavedTokens, 90_000);
-  assert.equal(thin.fold, false, "a pass that saves too little is skipped: the next request would re-bill the whole context");
-  assert.equal(decide(720_000, 30_000).fold, true);
-  // A small window scales down: 10% of a 180k threshold (a 200k window) is 18k, read at a 2.4x calibration.
+  assert.equal(thin.fold, false);
+  assert.equal(decide(720_000, 89_999).fold, false);
+  assert.equal(decide(720_000, 90_000).fold, true);
+  // Keep downward calibration when the meter weighs the request below the local estimate.
   const smallWindow = (savableTokens: number) =>
-    api.decideToolResultFold({ contextTokens: 144_000, compactThreshold: 180_000, estimatedTokens: 60_000, anchorTokens: 0, savableTokens });
-  assert.equal(smallWindow(7_499).minSavedTokens, 18_000);
-  assert.equal(smallWindow(7_499).fold, false);
-  assert.equal(smallWindow(7_500).fold, true);
+    api.decideToolResultFold({ contextTokens: 144_000, compactThreshold: 180_000, estimatedTokens: 288_000, anchorTokens: 0, savableTokens });
+  assert.equal(smallWindow(35_999).minSavedTokens, 18_000);
+  assert.equal(smallWindow(35_999).fold, false);
+  assert.equal(smallWindow(36_000).fold, true);
   // Below a tenth of 160k the floor of 16k holds.
   const floor = (savableTokens: number) =>
     api.decideToolResultFold({ contextTokens: 100_000, compactThreshold: 100_000, estimatedTokens: 100_000, anchorTokens: 0, savableTokens });

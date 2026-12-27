@@ -177,6 +177,8 @@ export interface ProviderViewRow {
   defaultModel?: string;
   pinned?: boolean;
   enabled?: boolean;
+  sessionAffinity?: "auto" | "on" | "off";
+  promptCacheKey?: "auto" | "on" | "off";
   /** Where a key for this profile is requested, when a preset says so. */
   keyUrl?: string;
   /** The mark of the preset this profile was made from, when one matches. */
@@ -193,6 +195,8 @@ export interface ProviderChanges {
   models?: ProviderModelView[];
   enabled?: boolean;
   pinned?: boolean;
+  sessionAffinity?: "auto" | "on" | "off";
+  promptCacheKey?: "auto" | "on" | "off";
   /** A model id, or `null` to follow the list's order again. */
   defaultModel?: string | null;
   /** Said after the person was told that a key will be sent to the new host of the endpoint. */
@@ -1269,6 +1273,32 @@ function ProviderDetail({
             </SelectContent>
           </Select>
         </Field>
+
+        {row.protocol === "openai-chat" || row.protocol === "openai-responses" ? (
+          <Field label={t("providersAffinity")} hint={t("providersAffinityHint")}>
+            <Select value={row.sessionAffinity ?? "auto"} onValueChange={(value) => onChange({ sessionAffinity: value as "auto" | "on" | "off" })}>
+              <SelectTrigger compact className="w-full" data-testid="provider-affinity" aria-label={t("providersAffinity")}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">{t("providersAffinityAuto")}</SelectItem>
+                <SelectItem value="on">{t("providersAffinityOn")}</SelectItem>
+                <SelectItem value="off">{t("providersAffinityOff")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+        ) : null}
+
+        {row.protocol === "openai-chat" || row.protocol === "openai-responses" ? (
+          <Field label={t("providersPromptKey")} hint={t("providersPromptKeyHint")}>
+            <Select value={row.promptCacheKey ?? "auto"} onValueChange={(value) => onChange({ promptCacheKey: value as "auto" | "on" | "off" })}>
+              <SelectTrigger compact className="w-full" data-testid="provider-prompt-cache-key" aria-label={t("providersPromptKey")}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">{t("providersPromptKeyAuto")}</SelectItem>
+                <SelectItem value="on">{t("providersPromptKeyOn")}</SelectItem>
+                <SelectItem value="off">{t("providersPromptKeyOff")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+        ) : null}
       </div>
 
       <Field label={t("providersBaseUrl")}>

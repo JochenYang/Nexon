@@ -167,7 +167,8 @@ test("Anthropic sends the server search tool only when the model declares native
       name: "bash",
       description: "run a command",
       input_schema: { type: "object", properties: { command: { type: "string" } } },
-    }]);
+      cache_control: { type: "ephemeral" },
+    }], "the last client tool carries the tools cache breakpoint");
   } finally {
     await server.close();
   }

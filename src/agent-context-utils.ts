@@ -98,6 +98,18 @@ export function toolResultFoldDue(input: {
   return input.anchorTokens > 0 && input.estimatedTokens - input.anchorTokens >= TOOL_RESULT_FOLD_STEP_TOKENS;
 }
 
+function foldBudget(input: { contextTokens: number; compactThreshold: number; estimatedTokens: number }) {
+  // Whole-request overhead (tools, media, prompt) cannot be recovered by folding plain text.
+  const scale = input.contextTokens > 0 && input.estimatedTokens > 0 ? Math.min(1, input.contextTokens / input.estimatedTokens) : 1;
+  const minSavedTokens = Math.max(TOOL_RESULT_FOLD_MIN_SAVED_TOKENS, Math.round(input.compactThreshold * TOOL_RESULT_FOLD_MIN_SAVED_RATIO));
+  return { scale, minSavedTokens };
+}
+
+export function toolResultFoldTarget(input: Parameters<typeof foldBudget>[0]): number {
+  const { scale, minSavedTokens } = foldBudget(input);
+  return Math.ceil(minSavedTokens / scale);
+}
+
 /**
  * Whether a due pass is worth what it costs: one whole-context cache miss. The saving a plan
  * promises is in the transcript's local estimate and is read in the meter's units here.
@@ -111,11 +123,8 @@ export function decideToolResultFold(input: {
   savableTokens: number;
 }): { fold: boolean; due: boolean; savedTokens: number; minSavedTokens: number } {
   const due = toolResultFoldDue(input);
-  const scale = input.contextTokens > 0 && input.estimatedTokens > 0 ? input.contextTokens / input.estimatedTokens : 1;
+  const { scale, minSavedTokens } = foldBudget(input);
   const savedTokens = input.savableTokens * scale;
-  const minSavedTokens = input.compactThreshold > 0
-    ? Math.max(TOOL_RESULT_FOLD_MIN_SAVED_TOKENS, Math.round(input.compactThreshold * TOOL_RESULT_FOLD_MIN_SAVED_RATIO))
-    : TOOL_RESULT_FOLD_MIN_SAVED_TOKENS;
   return { fold: due && savedTokens >= minSavedTokens, due, savedTokens, minSavedTokens };
 }
 
@@ -141,7 +150,7 @@ export interface ToolResultFoldPlan {
  */
 export function planToolResultFold(
   items: readonly ChatMessage[],
-  opts: { keepRecentItems: number; minChars: number },
+  opts: { keepRecentItems: number; minChars: number; targetTokens?: number },
 ): ToolResultFoldPlan {
   const keepRecent = Math.max(1, Math.floor(opts.keepRecentItems));
   const minChars = Math.max(500, Math.floor(opts.minChars));
@@ -149,15 +158,18 @@ export function planToolResultFold(
   const indexes: number[] = [];
   let savedChars = 0;
   let savedTokens = 0;
-  items.forEach((msg, index) => {
-    if (index >= cutoff || msg.role !== "tool" || typeof msg.content !== "string") return;
-    if (msg.content.includes(FOLDED_TOOL_MARKER)) return;
-    if (msg.content.length < minChars || msg.content.length > MAX_ARTIFACT_BYTES) return;
+  // Stop at the newest suffix that pays for the pass, leaving the longest cached prefix intact.
+  for (let index = cutoff - 1; index >= 0; index--) {
+    const msg = items[index];
+    if (msg.role !== "tool" || typeof msg.content !== "string") continue;
+    if (msg.content.length < minChars || msg.content.length > MAX_ARTIFACT_BYTES) continue;
+    if (msg.content.includes(FOLDED_TOOL_MARKER) || Buffer.byteLength(msg.content) > MAX_ARTIFACT_BYTES) continue;
     indexes.push(index);
     savedChars += Math.max(0, msg.content.length - FOLDED_RECEIPT_CHARS);
     savedTokens += Math.max(0, textTokens(msg.content) - FOLDED_RECEIPT_TOKENS);
-  });
-  return { indexes, savedChars, savedTokens };
+    if (opts.targetTokens !== undefined && savedTokens >= opts.targetTokens) break;
+  }
+  return { indexes: indexes.reverse(), savedChars, savedTokens };
 }
 
 /**

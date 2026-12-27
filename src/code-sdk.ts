@@ -133,8 +133,34 @@ function argShape(parameters: unknown): string {
   return shape.length > 140 ? `${shape.slice(0, 139)}…` : shape;
 }
 
+export interface ToolsSdkOptions {
+  codeOnly?: boolean;
+  codeHelpers?: boolean;
+  /** Return only tool sections, without the preamble, for appending a tool increment. */
+  declarationsOnly?: boolean;
+}
+
+/** Whether the declared tools can start and manage background tasks (bash + task). */
+function supportsBackgroundTasks(tools: readonly FunctionDefinition[]): boolean {
+  const bash = tools.find((tool) => tool.name === "bash");
+  if (!bash || !tools.some((tool) => tool.name === "task")) return false;
+  const parameters = bash.parameters && typeof bash.parameters === "object" && !Array.isArray(bash.parameters)
+    ? bash.parameters as ToolSchemaNode
+    : undefined;
+  return Boolean(parameters?.properties && Object.prototype.hasOwnProperty.call(parameters.properties, "run_in_background"));
+}
+
+/** One paragraph describing the background task contract, only when both bash and task are present. */
+function backgroundTaskGuidance(tools: readonly FunctionDefinition[]): string[] {
+  if (!supportsBackgroundTasks(tools)) return [];
+  return [
+    "",
+    "Background tasks: `await tools.bash.json({ ...args, run_in_background: true })` resolves `{ task_id, status }` while the command keeps running; its completion is notified automatically unless its output is read after exit or the task is stopped, so do not poll it with sleep or repeated reads. `await tools.task.json({ action: \"list\" })` resolves `{ tasks: [{ task_id, status, exitCode?, description? }] }`; `await tools.task.json({ action: \"output\", task_id })` resolves `{ task_id, status, exitCode?, output }` (`block: true, timeout_s` waits, and a timeout while still running returns `status: \"running\"`); `await tools.task.json({ action: \"stop\", task_id })` resolves `{ task_id, status, exitCode?, stopReason? }`. An unknown task ID fails with code `task-not-found` (missing `task_id` or an unknown action fails with `invalid-arguments`). Judge three layers separately: the program (`[code] done` or `[code] failed`), each sub-call (`[subcalls]` id, name, ok), and the task (`task_id`, `status`, `exitCode`); only `status: \"exited\"` with exit code 0 means the command completed. `tools.<name>.safe(args)` resolves `{ ok, text, facts }` without throwing, and success facts may include `backgroundTaskId`.",
+  ];
+}
+
 /** Renders the SDK block for the tools exposed inside `code`. `definitions` are OpenAI tool specs. */
-export function toolsSdkText(definitions: readonly unknown[], options: { codeOnly?: boolean; codeHelpers?: boolean } = {}): string {
+export function toolsSdkText(definitions: readonly unknown[], options: ToolsSdkOptions = {}): string {
   const all = definitions
     .map(functionDefinition)
     .filter((row): row is FunctionDefinition => row !== null && row.name !== "code")
@@ -156,46 +182,6 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
     rows.push(tool);
     servers.set(parts.server, rows);
   }
-  const preamble = [
-    "## Writing code for `code`",
-    "",
-    "`code` runs one JavaScript program against the tools below. Call them as `await tools.<name>(args)` (quoted access for other names: `tools[\"my-tool\"](args)`); each returns its text result and rejects on failure. `tools.<name>.safe(args)` resolves `{ ok, text, facts }` instead of throwing, and `tools.<name>.json(args)` resolves the structured value when the tool provides one.",
-    ...(options.codeOnly === true
-      ? [
-        "",
-        "In this session only `code` and the interactive control tools are declared directly; call every `tools.<name>` below from inside a `code` program instead of as a top-level tool call.",
-      ]
-      : []),
-    "",
-    "```ts",
-    "declare function inspect(...values: unknown[]): void;",
-    "declare const images: Array<{ id: string; name?: string; path?: string }>;",
-    "declare const store: (key: string, value: unknown, desc?: string) => Promise<void>;",
-    "declare const load: (key: string) => Promise<unknown>;",
-    "declare const state: Record<string, unknown>;",
-    "declare function resetState(): void;",
-    "declare function search(query: string): Promise<string[]>;",
-    ...(options.codeHelpers === true
-      ? [
-        "declare function agent(prompt: string, options?: { description?: string; subagent_type?: string }): Promise<string>;",
-        "declare function llm(prompt: string, options?: { system?: string; schema?: object; retries?: number }): Promise<unknown>;",
-      ]
-      : []),
-    "```",
-    "",
-    "Call `inspect(...values)` to show selected text or images; once a program calls `inspect`, only the inspected images are attached to the result.",
-    "`state` is an in-memory object that persists across `code` calls in this session (values and closures); `resetState()` clears it, and a timeout, abort, crash or idle recycle restarts the worker with empty state. Use `store`/`load` for JSON that must survive a restart.",
-    "`await search(query)` finds tools that are not loaded yet; the names it returns are callable right away (also under their MCP namespace, `tools.<server>.<tool>`).",
-    ...(options.codeHelpers === true
-      ? [
-        "`await agent(prompt, opts)` runs a foreground sub-agent and returns its report; one code run may call it at most 2 times. `await llm(prompt, opts)` makes a model call (with `schema`, one per attempt) with no tools or history and returns its text or the checked value; at most 8 `llm()` calls (16 model attempts including schema retries) per run. After a usage or rate-limit error, further agent()/llm() calls fail immediately.",
-        "Use `agent()` only when the person asks for parallel sub-agents or the task clearly needs several independent workers; use `llm()` to classify, extract, summarize or verify text the script already has.",
-        "With `schema` (a JSON Schema object) `llm()` returns the checked value instead of text: the reply is parsed, validated, retried up to `retries` times (0-3, default 1) with the validation errors, and then throws if it still does not match. Supported keywords: type, enum, const, properties, required, additionalProperties, items, prefixItems, additionalItems, contains, length/size/item/property bounds, uniqueItems, numeric bounds/multipleOf, allOf/anyOf/oneOf/not, local $ref/$defs; any other keyword is refused before a call.",
-      ]
-      : []),
-    "MCP tools can also be called by full name: `tools[\"mcp__<server>__<tool>\"](args)`.",
-    "Arguments may contain promises: they are awaited before the tool receives them, so a missing `await` inside an argument does not send `{}`.",
-  ];
   const sections = tools.map((tool) => {
     const signature = `tools.${tool.name}: (args: ${schemaToTs(tool.parameters)}) => Promise<string>`;
     const capped = signature.length > MAX_SIGNATURE_CHARS
@@ -228,5 +214,47 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
         "```",
       ].join("\n");
     });
+  if (options.declarationsOnly === true) return [...sections, ...serverSections].join("\n\n");
+  const preamble = [
+    "## Writing code for `code`",
+    "",
+    "`code` runs one JavaScript program against the tools below. Call them as `await tools.<name>(args)` (quoted access for other names: `tools[\"my-tool\"](args)`); each returns its text result and rejects on failure. `tools.<name>.safe(args)` resolves `{ ok, text, facts }` instead of throwing, and `tools.<name>.json(args)` resolves the structured value when the tool provides one.",
+    ...(options.codeOnly === true
+      ? [
+        "",
+        "In this session only `code` and the interactive control tools (such as `task`) are declared directly; call operational tools (such as `fetch` or `websearch`) inside a `code` program — a direct top-level call to one is refused with an error.",
+      ]
+      : []),
+    ...backgroundTaskGuidance(all),
+    "",
+    "```ts",
+    "declare function inspect(...values: unknown[]): void;",
+    "declare const images: Array<{ id: string; name?: string; path?: string }>;",
+    "declare const store: (key: string, value: unknown, desc?: string) => Promise<void>;",
+    "declare const load: (key: string) => Promise<unknown>;",
+    "declare const state: Record<string, unknown>;",
+    "declare function resetState(): void;",
+    "declare function search(query: string): Promise<string[]>;",
+    ...(options.codeHelpers === true
+      ? [
+        "declare function agent(prompt: string, options?: { description?: string; subagent_type?: string }): Promise<string>;",
+        "declare function llm(prompt: string, options?: { system?: string; schema?: object; retries?: number }): Promise<unknown>;",
+      ]
+      : []),
+    "```",
+    "",
+    "Call `inspect(...values)` to show selected text or images; once a program calls `inspect`, only the inspected images are attached to the result.",
+    "`state` is an in-memory object that persists across `code` calls in this session (values and closures); `resetState()` clears it, and a timeout, abort, crash or idle recycle restarts the worker with empty state. Use `store`/`load` for JSON that must survive a restart.",
+    "`await search(query)` finds tools that are not loaded yet; the names it returns are callable right away (also under their MCP namespace, `tools.<server>.<tool>`).",
+    ...(options.codeHelpers === true
+      ? [
+        "`await agent(prompt, opts)` runs a foreground sub-agent and returns its report; one code run may call it at most 2 times. `await llm(prompt, opts)` makes a model call (with `schema`, one per attempt) with no tools or history and returns its text or the checked value; at most 8 `llm()` calls (16 model attempts including schema retries) per run. After a usage or rate-limit error, further agent()/llm() calls fail immediately.",
+        "Use `agent()` only when the person asks for parallel sub-agents or the task clearly needs several independent workers; use `llm()` to classify, extract, summarize or verify text the script already has.",
+        "With `schema` (a JSON Schema object) `llm()` returns the checked value instead of text: the reply is parsed, validated, retried up to `retries` times (0-3, default 1) with the validation errors, and then throws if it still does not match. Supported keywords: type, enum, const, properties, required, additionalProperties, items, prefixItems, additionalItems, contains, length/size/item/property bounds, uniqueItems, numeric bounds/multipleOf, allOf/anyOf/oneOf/not, local $ref/$defs; any other keyword is refused before a call.",
+      ]
+      : []),
+    "MCP tools can also be called by full name: `tools[\"mcp__<server>__<tool>\"](args)`.",
+    "Arguments may contain promises: they are awaited before the tool receives them, so a missing `await` inside an argument does not send `{}`.",
+  ];
   return [preamble.join("\n"), ...sections, ...serverSections].join("\n\n");
 }

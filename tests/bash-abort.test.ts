@@ -57,3 +57,30 @@ test("an aborted command ends what it started, not just its shell", async () => 
   await new Promise((resolve) => setTimeout(resolve, 2600));
   assert.equal(fs.existsSync(marker), false, "what the command started was ended with it");
 });
+
+test("an aborted node grandchild is also ended on Windows (job control breaks taskkill /T)", { skip: process.platform !== "win32" }, async () => {
+  const dir = tmp("bash-abort-node");
+  const started = path.join(dir, "started.txt");
+  const marker = path.join(dir, "leaked.txt");
+  const shellPath = (file: string) => file.split(path.sep).join("/");
+  const controller = new AbortController();
+  const childCode = `setTimeout(()=>require('fs').writeFileSync('${shellPath(marker)}','x'),2200)`;
+  const run = runBash(
+    `node -e "${childCode.replace(/"/g, '\\"')}" & echo $! > "${shellPath(started)}"; wait`,
+    dir,
+    30,
+    process.env as Record<string, string>,
+    controller.signal,
+  );
+  const deadline = Date.now() + 8000;
+  while (!fs.existsSync(started)) {
+    if (Date.now() > deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(fs.existsSync(started), true, "the node child started");
+  controller.abort();
+  await run;
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  assert.equal(fs.existsSync(marker), false, "the node grandchild did not survive to write its marker");
+});

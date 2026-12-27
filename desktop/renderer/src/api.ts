@@ -943,6 +943,9 @@ export interface ProviderRow {
   /** The model a conversation starts with while this profile is the default; `null` or absent when none is set. */
   defaultModel?: string | null;
   pinned?: boolean;
+  /** Session-affinity headers: auto (OpenCode only) by default, on (x-session-id too), off. */
+  sessionAffinity?: "auto" | "on" | "off";
+  promptCacheKey?: "auto" | "on" | "off";
   /** Absent means enabled; a profile that is off is never picked for a session. */
   enabled?: boolean;
   /** Which of the provider's marks to show, when a preset matches the profile; the page fills it in. */
@@ -995,6 +998,8 @@ export interface ProviderDraft {
   models?: (string | ProviderModel)[] | null;
   defaultModel?: string | null;
   pinned?: boolean | null;
+  sessionAffinity?: "auto" | "on" | "off" | null;
+  promptCacheKey?: "auto" | "on" | "off" | null;
   enabled?: boolean;
   /** `oauth` creates/keeps an account-based profile; absent or `apiKey` keeps the keyed profile. */
   auth?: "apiKey" | "oauth";

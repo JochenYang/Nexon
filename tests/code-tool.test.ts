@@ -518,9 +518,9 @@ test("code tool: bash and MCP/plugin tools inside code use the same gate and hoo
         id: "call_1",
         name: "code",
         arguments: {
-          code: `const a = await tools.bash({ command: "echo code-bash" });
+          code: `const a = await tools.bash.safe({ command: "echo code-bash" });
 const b = await tools["mcp__demo__echo"]({ text: "hi" });
-result = (a.includes("code-bash") ? "bash-ok" : a) + "|" + b;`,
+result = (a.text.includes("code-bash") ? "bash-ok" : a.text) + "|" + b + "|" + a.facts.approval;`,
         },
       }]),
       reply("done"),
@@ -557,8 +557,9 @@ result = (a.includes("code-bash") ? "bash-ok" : a) + "|" + b;`,
     const result = await agent.run();
     assert.equal(result.status, "done");
     const output = outputs.at(-1) ?? "";
-    assert.match(output, /\[result\]\nbash-ok\|echo:hi/);
-    assert.match(output, /"name":"bash"[^}]*"approval":"allowed"/);
+    assert.match(output, /\[result\]\nbash-ok\|echo:hi\|allowed/);
+    assert.match(output, /"name":"bash","ok":true/);
+    assert.doesNotMatch(output, /"approval":"allowed"/);
     assert.match(output, /"name":"mcp__demo__echo"/);
     assert.deepEqual(foreignCalls, [{ name: "mcp__demo__echo", args: { text: "hi" } }]);
     assert.ok(hookTools.includes("code"), "outer code call reaches hooks");

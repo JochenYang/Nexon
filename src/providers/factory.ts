@@ -27,6 +27,22 @@ import { getOAuthAccessToken, oauthAccountId, oauthTransportOverrides } from "./
 import type { OAuthDescriptor } from "./oauth-types.js";
 import type { ResolvedProvider } from "./resolve.js";
 import { OpenAIResponsesProvider } from "./responses.js";
+import { resolveSessionAffinityHeaders } from "./session-affinity.js";
+
+/** Wraps a provider so each call carries the right session-affinity header for the resolved target. */
+function withSessionAffinity(inner: Provider, resolved: ResolvedProvider): Provider {
+  if (resolved.sessionAffinity === "off") return inner;
+  return {
+    promptCache: inner.promptCache,
+    async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
+      const affinity = resolveSessionAffinityHeaders({
+        apiBase: resolved.apiBase, providerId: resolved.providerId, mode: resolved.sessionAffinity, sessionId: opts?.cacheKey,
+      });
+      if (!Object.keys(affinity).length) return inner.chat(messages, tools, cfg, onEvent, opts);
+      return inner.chat(messages, tools, cfg, onEvent, { ...opts, headers: { ...opts?.headers, ...affinity } });
+    },
+  };
+}
 
 /** A signed-in profile's login: where its token lives and how to refresh one that expired. */
 interface OAuthLogin {
@@ -161,7 +177,7 @@ class OAuthBackedProvider implements Provider {
   }
 }
 
-export function providerForResolved(resolved: ResolvedProvider): Provider {
+function bareProviderForResolved(resolved: ResolvedProvider): Provider {
   if (resolved.oauth) return new OAuthBackedProvider(resolved, resolved.oauth);
   const key = resolved.apiKey;
   switch (resolved.protocol) {
@@ -170,8 +186,8 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
       // is optional here, so only a figure this profile's own entry states is sent: the catalog's
       // is about the model in general, and an endpoint that caps the field lower refuses it.
       return new FallbackProvider(
-        new OpenAIChatProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.declaredMaxOutput }),
-        new OpenAIJsonProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.declaredMaxOutput }),
+        new OpenAIChatProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.declaredMaxOutput, ...(resolved.promptCacheKey ? { promptCacheKey: resolved.promptCacheKey } : {}) }),
+        new OpenAIJsonProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.declaredMaxOutput, ...(resolved.promptCacheKey ? { promptCacheKey: resolved.promptCacheKey } : {}) }),
       );
     case "anthropic":
       // The wire requires `max_tokens`, so the planned figure is used: the entry's own, else the
@@ -190,6 +206,7 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
         model: resolved.model,
         maxOutput: resolved.declaredMaxOutput,
         nativeSearch: resolved.nativeSearch === true,
+        ...(resolved.promptCacheKey ? { promptCacheKey: resolved.promptCacheKey } : {}),
       });
     case "google-generative-ai":
       return new GoogleGenerativeAIProvider({
@@ -212,4 +229,11 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
       throw new Error(`Unsupported provider protocol: ${String(protocol)}`);
     }
   }
+}
+
+export function providerForResolved(resolved: ResolvedProvider): Provider {
+  const inner = bareProviderForResolved(resolved);
+  return resolved.protocol === "openai-chat" || resolved.protocol === "openai-responses"
+    ? withSessionAffinity(inner, resolved)
+    : inner;
 }

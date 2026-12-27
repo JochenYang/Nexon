@@ -43,7 +43,10 @@ test("conformance code: golden result and structured sub-call facts are byte-sta
   assert.equal(outcome.text, [
     "[code] done",
     "[subcalls]",
-    JSON.stringify(expectedFacts),
+    JSON.stringify([
+      { id: 1, name: "read", ok: true },
+      { id: 2, name: "write", ok: true, truncated: true, backgroundTaskId: "bg-abc123" },
+    ]),
     "[result]",
     "A|written",
   ].join("\n"));

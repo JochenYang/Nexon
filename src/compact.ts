@@ -840,7 +840,7 @@ function stripToolResults(items: ChatMessage[]): ChatMessage[] {
 }
 
 function recentUserKept(items: ChatMessage[]): ChatMessage[] {
-  return items.filter((item) => item.role === "user" && !isSummaryMessage(item)).slice(-2);
+  return items.filter((item) => item.role === "user" && item.contextSnapshot === undefined && !isSummaryMessage(item)).slice(-2);
 }
 
 export type CompactionCandidate = "primary" | "strip_media" | "strip_old_tool_results" | "skeleton_recent_user";

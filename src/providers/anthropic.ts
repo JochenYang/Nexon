@@ -557,6 +557,18 @@ function rejectedSearchTool(err: unknown): boolean {
 }
 
 /**
+ * Whether a refusal names `cache_control` itself: a compatible relay that does not implement
+ * explicit prompt caching refuses every request carrying a breakpoint. Only the named field
+ * counts, so an unrelated 400 keeps the breakpoints and fails as before.
+ */
+function rejectedCacheControl(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  if (status !== 400 && status !== 422) return false;
+  const message = err instanceof Error ? err.message : String(err);
+  return /cache_control/i.test(message);
+}
+
+/**
  * What an upstream error says, field by field: its reason is often split across `type`, `code`
  * and a request id that the provider's own log is keyed by — and the id is as often beside the
  * error as inside it. Only these fields are read, so nothing else an error carries is echoed.
@@ -613,21 +625,48 @@ function newStreamBlock(start: Block): StreamBlock {
   return { type: "", id: "", name: "", text: "", signature: "", data: "", json: "", start, citations: [] };
 }
 
+/** Anthropic accepts at most four cache breakpoints across tools, system and messages. */
+const MAX_CACHE_BREAKPOINTS = 4;
+
+function hasCacheControl(block: Block): boolean {
+  return block.cache_control !== undefined && block.cache_control !== null;
+}
+
+/** A copy without breakpoints, so a caller-owned echoed block is never mutated. */
+function withoutCacheControl(blocks: readonly Block[]): Block[] {
+  return blocks.map((block) => {
+    if (!hasCacheControl(block)) return block;
+    const copy = { ...block };
+    delete copy.cache_control;
+    return copy;
+  });
+}
+
 /**
  * One explicit cache breakpoint on the last content block of the conversation, so the next
  * request reads the whole earlier prefix back from the provider's cache instead of paying for it
  * again. A request that already carries a breakpoint (the reviewer marks its transcript prefix
  * itself) is left as it is. The block is copied, never mutated: an echoed native block belongs to
- * the transcript.
+ * the transcript. Returns the updated breakpoint count.
  */
-function markConversationCache(messages: AnthropicMessage[], cacheTail = 0): void {
-  if (messages.some((message) => message.content.some((block) => "cache_control" in block))) return;
+function markConversationCache(messages: AnthropicMessage[], cacheTail = 0, used = 0): number {
+  if (used >= MAX_CACHE_BREAKPOINTS) return used;
+  if (messages.some((message) => message.content.some(hasCacheControl))) return used;
   // The last stable message before the per-call tail: the environment, goal and wrap-up notes
-  // change between calls, so a breakpoint on them would move every time and reuse nothing.
-  const last = messages[messages.length - Math.max(0, cacheTail) - 1];
-  if (!last || last.content.length === 0) return;
-  const tail = last.content[last.content.length - 1];
-  last.content = [...last.content.slice(0, -1), { ...tail, cache_control: { type: "ephemeral" } }];
+  // change between calls, so a breakpoint on them would move every time and reuse nothing. A tail
+  // covering the whole transcript leaves nothing stable, so no message breakpoint is placed.
+  const tail = Number.isFinite(cacheTail) ? Math.max(0, Math.trunc(cacheTail)) : 0;
+  const stableIndex = messages.length - tail - 1;
+  if (stableIndex < 0) return used;
+  // An empty message cannot carry a breakpoint; the nearest earlier non-empty message can.
+  for (let index = stableIndex; index >= 0; index -= 1) {
+    const candidate = messages[index];
+    if (!candidate || candidate.content.length === 0) continue;
+    const lastBlock = candidate.content[candidate.content.length - 1];
+    candidate.content = [...candidate.content.slice(0, -1), { ...lastBlock, cache_control: { type: "ephemeral" } }];
+    return used + 1;
+  }
+  return used;
 }
 
 /**
@@ -647,6 +686,8 @@ export class AnthropicProvider implements Provider {
   private readonly nativeSearch: boolean;
   /** Set when the endpoint answered that it does not know the server-side search tool. */
   private nativeSearchRejected = false;
+  /** Set when the endpoint refused `cache_control` breakpoints altogether. */
+  private cacheRejected = false;
   private readonly version: string;
   private readonly authScheme: "x-api-key" | "bearer";
 
@@ -717,6 +758,12 @@ export class AnthropicProvider implements Provider {
         // built-in search returns to the tool list on the next model call.
         if (!emitted && this.nativeSearch && !this.nativeSearchRejected && opts?.disableNativeSearch !== true && rejectedSearchTool(err)) {
           this.nativeSearchRejected = true;
+          continue;
+        }
+        // A relay that refuses cache breakpoints refuses the whole request. Dropping them keeps
+        // the conversation working, at the cost of explicit caching on that endpoint.
+        if (!emitted && !this.cacheRejected && rejectedCacheControl(err)) {
+          this.cacheRejected = true;
           continue;
         }
         if (emitted || attempt >= maxRetries || opts?.signal?.aborted || !worthRetrying(err)) throw err;
@@ -832,7 +879,6 @@ export class AnthropicProvider implements Provider {
   ): Record<string, unknown> {
     const model = this.resolvedModel(cfg);
     const converted = convertMessages(messages, model);
-    markConversationCache(converted.messages, opts?.cacheTail ?? 0);
     const explicitLimit = resolveOutputLimit(this.maxOutput, opts?.maxOutput, cfg.contextWindow);
     const maxTokens = explicitLimit ?? DEFAULT_MAX_TOKENS;
     const body: Record<string, unknown> = {
@@ -840,19 +886,49 @@ export class AnthropicProvider implements Provider {
       max_tokens: maxTokens,
       messages: converted.messages,
     };
-    // A breakpoint on the system block caches the tools and system prompt as a fallback: when the
-    // conversation prefix changes (compaction, a tool list change), this part still hits.
-    if (converted.system) {
-      body.system = [{ type: "text", text: converted.system, cache_control: { type: "ephemeral" } }];
-    }
-
     const mappedTools = convertTools(tools);
     // The server tool is declared next to the client's own; the API runs it itself, so it never
-    // reaches the harness's tool runner.
+    // reaches the harness's tool runner. It keeps its declared shape: the breakpoint goes on the
+    // last client tool rather than on a server-tool declaration.
+    const clientToolCount = mappedTools.length;
     if (this.nativeSearch && !this.nativeSearchRejected && opts?.disableNativeSearch !== true) mappedTools.push(nativeSearchTool());
     if (mappedTools.length) {
       body.tools = mappedTools;
       body.tool_choice = opts?.toolChoice === "none" ? { type: "none" } : { type: "auto" };
+    }
+
+    if (this.cacheRejected) {
+      for (const message of converted.messages) {
+        if (message.content.some(hasCacheControl)) message.content = withoutCacheControl(message.content);
+      }
+      for (const tool of mappedTools) delete tool.cache_control;
+      if (converted.system) body.system = [{ type: "text", text: converted.system }];
+    } else {
+      // Existing breakpoints (a caller marking its own transcript prefix) count toward the API's
+      // four-breakpoint budget and are never stripped or added past the budget.
+      let breakpoints = converted.messages.reduce(
+        (sum, message) => sum + message.content.filter(hasCacheControl).length,
+        0,
+      );
+      // The tools breakpoint caches the schema prefix; it is optional on relays that refuse it,
+      // which the chat loop handles by retrying once without breakpoints.
+      if (clientToolCount > 0 && breakpoints < MAX_CACHE_BREAKPOINTS) {
+        mappedTools[clientToolCount - 1].cache_control = { type: "ephemeral" };
+        breakpoints += 1;
+      }
+      // A breakpoint on the system block caches the tools and system prompt as a fallback: when
+      // the conversation prefix changes (compaction, a tool list change), this part still hits.
+      // The system prompt itself is always sent; only its breakpoint yields to a spent budget.
+      if (converted.system) {
+        const withBreakpoint = breakpoints < MAX_CACHE_BREAKPOINTS;
+        body.system = [{
+          type: "text",
+          text: converted.system,
+          ...(withBreakpoint ? { cache_control: { type: "ephemeral" } } : {}),
+        }];
+        if (withBreakpoint) breakpoints += 1;
+      }
+      markConversationCache(converted.messages, opts?.cacheTail ?? 0, breakpoints);
     }
 
     const effort = resolveReasoning(cfg);

@@ -563,7 +563,7 @@ function ReviewCard({ settings, change, session }: {
       ? savedSteps
       : 0;
   const stepOptions = [...new Set([0, 5, 10, 15, 20, 30, ...(typeof steps === "number" ? [steps] : [])])].sort((a, b) => a - b);
-  const finalWait = typeof settings.review_final_wait_s === "number" ? settings.review_final_wait_s : 30;
+  const finalWait = typeof settings.review_final_wait_s === "number" ? settings.review_final_wait_s : REVIEW_TIMEOUT_DEFAULT;
   // The reviewer's effort: nothing saved is the default level, a saved empty value the model's own
   // default, and anything else is the level itself.
   const savedEffort = settings.review_effort;
@@ -727,7 +727,7 @@ function ReviewCard({ settings, change, session }: {
             ) : null}
             {milestones && strategy === "advisor" ? (
               <Row label={t("reviewFinalWait")} hint={t("reviewFinalWaitHint")}>
-                <Select value={String(finalWait)} onValueChange={value => void change("review_final_wait_s", Number(value) === 30 ? null : Number(value))}>
+                <Select value={String(finalWait)} onValueChange={value => void change("review_final_wait_s", Number(value) === REVIEW_TIMEOUT_DEFAULT ? null : Number(value))}>
                   <SelectTrigger compact className="w-44" aria-label={t("reviewFinalWait")} data-testid="review-final-wait"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {[...new Set([5, 10, 15, 30, 45, 60, 90, 120, finalWait])].sort((a, b) => a - b).map(seconds => (

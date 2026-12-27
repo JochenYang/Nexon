@@ -63,6 +63,12 @@ export interface ResponsesOptions {
    * for encrypted reasoning so it can be replayed on the next turn.
    */
   codex?: boolean;
+  /** Whether to send prompt_cache_key: auto (default on Responses) | on | off. */
+  promptCacheKey?: "auto" | "on" | "off";
+}
+
+function rejectedPromptCacheKey(status: number, bodyText: string): boolean {
+  return (status === 400 || status === 422) && /prompt_cache_key/i.test(bodyText);
 }
 
 type Block = Record<string, unknown>;
@@ -362,7 +368,7 @@ function parseReply(
   if (!root) {
     throw new Error(`unexpected Responses payload from ${sanitizeUrl(url)}: expected an object`);
   }
-  if (root.error !== undefined || root.status === "failed") {
+  if ((root.error !== undefined && root.error !== null) || root.status === "failed") {
     const err = new Error(`Responses error: ${redact(errorMessageOf(root), key)}`);
     // A refusal for the request's own shape would come again: it is marked like a 4xx so the call
     // is not tried again. The streamed path marks the same errors.
@@ -692,6 +698,8 @@ export class OpenAIResponsesProvider implements Provider {
   private readonly codex: boolean;
   /** Set when the endpoint answered that it does not know `web_search_preview`. */
   private nativeSearchRejected = false;
+  private readonly promptCacheKeyMode: "auto" | "on" | "off";
+  private promptCacheKeyRejected = false;
 
   constructor(options: ResponsesOptions = {}) {
     this.apiKey = options.apiKey;
@@ -701,6 +709,7 @@ export class OpenAIResponsesProvider implements Provider {
     this.nativeSearch = options.nativeSearch === true;
     this.extraHeaders = options.extraHeaders;
     this.codex = options.codex === true;
+    this.promptCacheKeyMode = options.promptCacheKey ?? "auto";
   }
 
   /** Whether this model searches on the provider's side; the agent then leaves the built-in search out. */
@@ -727,7 +736,10 @@ export class OpenAIResponsesProvider implements Provider {
       input: converted.input,
     };
     if (converted.instructions) body.instructions = converted.instructions;
-    if (opts?.cacheKey && supportsPromptCacheKey(base)) body.prompt_cache_key = opts.cacheKey;
+    if (opts?.cacheKey && !this.promptCacheKeyRejected && this.promptCacheKeyMode !== "off"
+      && (this.promptCacheKeyMode === "on" || supportsPromptCacheKey(base) || this.promptCacheKeyMode === "auto")) {
+      body.prompt_cache_key = String(opts.cacheKey).slice(0, 64);
+    }
 
     const mappedTools = convertTools(tools);
     // The server tool is declared next to the client's own; the API runs it itself, so it never
@@ -832,13 +844,18 @@ export class OpenAIResponsesProvider implements Provider {
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    const buildPreparedWithoutPromptKey = () => {
+      const cloned = { ...(prepared.body as Block) };
+      delete cloned.prompt_cache_key;
+      return { ...prepared, body: cloned, serialized: JSON.stringify(cloned) };
+    };
     assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
     const key = this.credential(cfg);
 
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (key) headers.Authorization = `Bearer ${key}`;
-    const requestHeaders = withExtraHeaders(headers, this.extraHeaders);
+    const requestHeaders = withExtraHeaders(withExtraHeaders(headers, this.extraHeaders), opts?.headers);
 
     const abort = linkAbort(opts?.signal);
     try {
@@ -863,6 +880,11 @@ export class OpenAIResponsesProvider implements Provider {
         const err = new Error(`Responses HTTP ${res.status} from ${sanitizeUrl(url)}: ${redact(text, key)}`);
         (err as { status?: number }).status = res.status;
         const hinted = withRetryHint(err, res, text);
+        if (!this.promptCacheKeyRejected && rejectedPromptCacheKey(res.status, text)) {
+          this.promptCacheKeyRejected = true;
+          prepared = buildPreparedWithoutPromptKey();
+          continue;
+        }
         if (!mediaRetryUsed && isRequestTooLargeError(hinted)) {
           const next = degradePreparedRequest(prepared, buildBody);
           if (next) {

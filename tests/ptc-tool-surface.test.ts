@@ -347,8 +347,9 @@ test("code_only refreshes the SDK after tool_search loads a lazy tool", async ()
     });
     agent.setGate(async () => "allow");
     assert.equal((await agent.run()).status, "done");
-    const afterLoad = systemText(provider.messagesSeen[2] ?? []);
-    assert.match(afterLoad, /tools\.fetch: \(args: \{/, "the SDK lists the newly loaded tool");
+    const afterLoad = provider.messagesSeen[2]!;
+    assert.ok(systemText(afterLoad) === systemText(provider.messagesSeen[0]!), "loading leaves the cached system unchanged");
+    assert.match(afterLoad.slice(1).map(m => m.content).join("\n"), /tools\.fetch: \(args: \{/, "the SDK lists the newly loaded tool in history");
     assert.match(String(endings.find((row) => row.name === "code")?.output ?? ""), /\[result\]\nfunction/);
     const names = toolNames(provider.toolsSeen[2] ?? []);
     assert.equal(names.includes("fetch"), false, "a lazily loaded operational tool stays off the top-level list");

@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { blockedNetworkHosts } from "./policy.js";
 import { resolveTrustedBinary } from "./trusted-bin.js";
+import { killTaskShell, spawnTaskShell } from "./win-job-runner.js";
 
 export interface BashResult {
   output: string;
@@ -154,12 +155,7 @@ export function runBash(
   }
   const t0 = Date.now();
   return new Promise((resolve) => {
-    const child = spawn(shell, [opts?.nonLogin ? "-c" : "-lc", command], {
-      cwd: workdir,
-      env,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawnTaskShell(shell, command, workdir, env, undefined, opts?.nonLogin !== true);
     let out = "";
     let timedOut = false;
     let aborted = false;
@@ -199,12 +195,7 @@ export function runBash(
       if (pid === undefined) return;
       killing = true;
       if (process.platform === "win32") {
-        try {
-          spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 });
-        } catch {
-          // `taskkill` is part of Windows; if it could not be run, the shell is still ended below.
-        }
-        try { child.kill("SIGKILL"); } catch { /* the shell is already gone */ }
+        killTaskShell(child);
         return;
       }
       try { process.kill(-pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }

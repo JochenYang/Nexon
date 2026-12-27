@@ -326,9 +326,9 @@ const setup = new vm.Script(\`
       hostCall(
         name,
         text,
-        (output, imagesJson, structuredJson) => {
+        (output, imagesJson, structuredJson, factsJson) => {
           registerImages(imagesJson || "");
-          onOk(output, structuredJson);
+          onOk(output, structuredJson, factsJson);
         },
         onErr,
       );
@@ -341,7 +341,7 @@ const setup = new vm.Script(\`
     call.safe = (args) => new Promise((resolve) => {
       callRaw(
         args,
-        (output) => resolve({ ok: true, text: String(output), facts: {} }),
+        (output, _structuredJson, factsJson) => resolve({ ok: true, text: String(output), facts: parseFacts(factsJson) }),
         (message, factsJson) => resolve({ ok: false, text: String(message), facts: parseFacts(factsJson) }),
       );
     });
@@ -349,15 +349,15 @@ const setup = new vm.Script(\`
     call.json = (args) => new Promise((resolve, reject) => {
       callRaw(
         args,
-        (output, structuredJson) => {
+        (output, structuredJson, factsJson) => {
           if (typeof structuredJson !== "string") {
-            resolve({ ok: true, text: String(output), facts: {} });
+            resolve({ ok: true, text: String(output), facts: parseFacts(factsJson) });
             return;
           }
           try {
             resolve(JSON.parse(structuredJson));
           } catch {
-            resolve({ ok: true, text: String(output), facts: {} });
+            resolve({ ok: true, text: String(output), facts: parseFacts(factsJson) });
           }
         },
         (message, factsJson) => reject(makeError(message, factsJson, name)),
@@ -611,10 +611,18 @@ rl.on("line", (line) => {
       } catch { /* the text result still comes back */ }
     }
     const imagesJson = Array.isArray(msg.images) ? JSON.stringify(msg.images) : "";
+    let factsJson = "";
+    if (msg.facts !== undefined) {
+      try {
+        const encoded = JSON.stringify(msg.facts);
+        if (typeof encoded === "string") factsJson = encoded;
+      } catch { /* the text result still comes back */ }
+    }
     waiter.resolveText(
       String(msg.text === undefined ? "" : msg.text),
       imagesJson,
       structuredJson,
+      factsJson,
     );
   } else {
     waiter.rejectText(String(msg.error || "tool failed"), msg.facts ? JSON.stringify(msg.facts) : "");
@@ -1324,6 +1332,16 @@ export class CodeWorker {
     const subcallFacts: Array<{ order: number; fact: SubcallFact }> = [];
     const orderedCompleted = (): string[] => [...completed].sort((a, b) => a.order - b.order).map((row) => row.label);
     const orderedFacts = (): SubcallFact[] => [...subcallFacts].sort((a, b) => a.order - b.order).map((row) => row.fact);
+    /** Model-visible sub-call facts omit only the default approval and non-truncated fields. */
+    const compactFacts = (facts: SubcallFact[]): Array<Record<string, unknown>> => facts.map((fact) => ({
+      id: fact.id,
+      name: fact.name,
+      ok: fact.ok,
+      ...(fact.approval !== "allowed" ? { approval: fact.approval } : {}),
+      ...(fact.truncated ? { truncated: true } : {}),
+      ...(fact.backgroundTaskId ? { backgroundTaskId: fact.backgroundTaskId } : {}),
+      ...(fact.errorCode ? { errorCode: fact.errorCode } : {}),
+    }));
     const completedText = (): string => {
       const rows = orderedCompleted();
       if (rows.length === 0) return "";
@@ -1426,7 +1444,7 @@ export class CodeWorker {
       if (inspections.length > 0) head.push(`[inspect]\n${inspections.join("\n")}`);
       if (searches.length > 0) head.push(`[search]\n${searches.join("\n")}`);
       const facts = orderedFacts();
-      if (facts.length > 0) head.push(`[subcalls]\n${JSON.stringify(facts)}`);
+      if (facts.length > 0) head.push(`[subcalls]\n${JSON.stringify(compactFacts(facts))}`);
       const tail = result?.ok ? [] : [completedText().trim()].filter(Boolean);
       const value = result?.value ?? "";
       const build = (shown: string): string => [...head, ...(shown ? [`[result]\n${shown}`] : []), ...tail].join("\n");
@@ -1641,7 +1659,8 @@ export class CodeWorker {
               text: outcome.text,
               ...(outcome.images && outcome.images.length > 0 ? { images: outcome.images } : {}),
               ...(outcome.structured !== undefined ? { structured: outcome.structured } : {}),
-              ...(outcome.ok ? {} : { error: outcome.text, facts: reported }),
+              ...(Object.keys(reported).length > 0 ? { facts: reported } : {}),
+              ...(outcome.ok ? {} : { error: outcome.text }),
             });
           }).catch((err: unknown) => {
             const failure = err instanceof Error ? err.message : String(err);
