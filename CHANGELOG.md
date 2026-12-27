@@ -7,6 +7,24 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-27
+
+### 中文
+
+#### Fixed
+- 修复 Windows 命令通过 Job 宿主运行时标准输入被脚本管道占用导致 `read` 吞掉后续命令行、长命令输出 base64 被截断，以及带后台子进程命令被误判超时的问题；命令现在直接传给 Bash 执行，超长命令明确拒绝并提示写入脚本文件。
+- 修复默认开启会话亲和时模型同时拿到原生搜索与内置搜索工具、OAuth 登录供应商忽略前缀缓存键关闭设置的问题；供应商亲和与缓存键的拒收回退改为按单次请求独立重试，Anthropic Messages 协议同样支持会话亲和设置。
+- 后台任务停止改为确认进程退出后再返回，不再提前写入 `-1` 退出码；无法停止时明确返回失败并保持运行状态，避免误报已停止。
+- 修复连续加载多个工具时增量声明互相声称替换前一条的问题，并让顾问复核把运行时快照与用户消息区分开；会话缓存标识在恢复、清空和打开冲突时保持一致与正确隔离。
+
+### English
+
+#### Fixed
+- Fix Windows commands running through the Job host losing script lines to `read`, corrupting long commands via base64, or reporting false timeouts when background children were started; commands now reach Bash directly as arguments, and oversized command lines are refused with guidance to write a script file.
+- Fix models receiving both native and built-in web search when session affinity is enabled, and OAuth profiles ignoring the prompt cache key toggle; affinity and prompt cache key fallbacks now retry per request, and Anthropic Messages endpoints also support session affinity.
+- Background task stops now settle once the process actually exits without inventing an `exitCode` of `-1`, and report failure with the task still running when termination cannot stop it.
+- Fix incremental tool declarations claiming to replace earlier ones when multiple tools load in sequence, separate runtime context snapshots from user messages in advisor reviews, and keep per-conversation cache identities stable across resume, reset, and conflicting opens.
+
 ## [2.6.0] - 2026-12-27
 
 ### 中文
@@ -903,7 +921,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.1...HEAD
+[2.6.1]: https://github.com/JochenYang/Nexon/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/JochenYang/Nexon/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/JochenYang/Nexon/compare/v2.4.3...v2.5.0
 [2.4.3]: https://github.com/JochenYang/Nexon/compare/v2.4.2...v2.4.3
