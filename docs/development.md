@@ -126,8 +126,10 @@ gate uses `scripts/check-deps.mjs` (TypeScript compiler API) to require every ex
 `src/` to be declared in `package.json`; `deps-pinned` checks version specs are explicit semver
 ranges or exact versions (no `*`/`latest`/URLs/`file:`/`workspace:`). Security boundaries and
 out-of-scope reports are documented in [SECURITY.md](../SECURITY.md).
-`tests/prompt-cache.test.ts` covers the cache-tail marker, the status line staying out of the
-request prefix, Anthropic explicit breakpoints and the official-OpenAI-only cache key.
+`tests/prompt-cache.test.ts` covers the cache-tail marker, placement of the status line and
+protocol-specific cache key defaults. `tests/agent-cache-contract.test.ts` checks session identity,
+resuming tool declarations and review evidence. `tests/session-affinity.test.ts` and
+`tests/provider-cache-routing.test.ts` exercise provider routing and explicit breakpoints.
 Further suites cover the contracts added with the harness batch: command catalog/template
 expansion (`tests/commands.test.ts`, `tests/command-catalog.test.ts`), rewind scope and branch
 projection (`tests/rewind-scope.test.ts`, `tests/branch-tree.test.ts`), unified background work

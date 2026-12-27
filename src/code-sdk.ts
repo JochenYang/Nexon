@@ -156,6 +156,7 @@ function backgroundTaskGuidance(tools: readonly FunctionDefinition[]): string[] 
   return [
     "",
     "Background tasks: `await tools.bash.json({ ...args, run_in_background: true })` resolves `{ task_id, status }` while the command keeps running; its completion is notified automatically unless its output is read after exit or the task is stopped, so do not poll it with sleep or repeated reads. `await tools.task.json({ action: \"list\" })` resolves `{ tasks: [{ task_id, status, exitCode?, description? }] }`; `await tools.task.json({ action: \"output\", task_id })` resolves `{ task_id, status, exitCode?, output }` (`block: true, timeout_s` waits, and a timeout while still running returns `status: \"running\"`); `await tools.task.json({ action: \"stop\", task_id })` resolves `{ task_id, status, exitCode?, stopReason? }`. An unknown task ID fails with code `task-not-found` (missing `task_id` or an unknown action fails with `invalid-arguments`). Judge three layers separately: the program (`[code] done` or `[code] failed`), each sub-call (`[subcalls]` id, name, ok), and the task (`task_id`, `status`, `exitCode`); only `status: \"exited\"` with exit code 0 means the command completed. `tools.<name>.safe(args)` resolves `{ ok, text, facts }` without throwing, and success facts may include `backgroundTaskId`.",
+    "If a hook replaces a launch, list or stop result, `.json()` returns `{ ok, text, facts }` instead. Recover a started task from `facts.backgroundTaskId` before retrying. For output reads, `output` contains the replacement text.",
   ];
 }
 
@@ -174,7 +175,8 @@ export function toolsSdkText(definitions: readonly unknown[], options: ToolsSdkO
   const tools: FunctionDefinition[] = [];
   for (const tool of all) {
     const parts = mcpParts(tool.name);
-    if (!parts || flatNames.has(parts.server)) {
+    // A later batch may add more methods to the same server. Only a full SDK declares its namespace.
+    if (!parts || options.declarationsOnly || flatNames.has(parts.server)) {
       tools.push(tool);
       continue;
     }
@@ -183,13 +185,15 @@ export function toolsSdkText(definitions: readonly unknown[], options: ToolsSdkO
     servers.set(parts.server, rows);
   }
   const sections = tools.map((tool) => {
-    const signature = `tools.${tool.name}: (args: ${schemaToTs(tool.parameters)}) => Promise<string>`;
+    const access = options.declarationsOnly && mcpParts(tool.name)
+      ? `tools[${JSON.stringify(tool.name)}]` : `tools.${tool.name}`;
+    const signature = `${access}: (args: ${schemaToTs(tool.parameters)}) => Promise<string>`;
     const capped = signature.length > MAX_SIGNATURE_CHARS
       ? `${signature.slice(0, MAX_SIGNATURE_CHARS - 1)}…`
       : signature;
     const description = capProse(tool.description, MAX_DESCRIPTION_CHARS);
     return [
-      `### tools.${tool.name}${description ? ` — ${description}` : ""}`,
+      `### ${access}${description ? ` — ${description}` : ""}`,
       "```ts",
       capped,
       "```",

@@ -22,7 +22,9 @@ test("session affinity headers follow auto / on / off and OpenCode target rules"
   assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://opencode.ai/inference/go/v1", mode: "auto", sessionId: id }), { "x-opencode-session": id });
   assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://opencode.ai/v1", mode: "auto", sessionId: id }), {}, "other opencode.ai paths are not OpenCode Go");
   assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://evilopencode.ai/zen/go/v1", mode: "auto", sessionId: id }), {}, "lookalike domain never gets x-opencode-session");
-  assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://relay.example.com/v1", providerId: "opencode-go-local", mode: "auto", sessionId: id }), { "x-opencode-session": id }, "providerId opencode-go also counts");
+  assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "http://opencode.ai/zen/go/v1", mode: "auto", sessionId: id }), {}, "plain HTTP target never gets the dedicated header");
+  assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://sub.opencode.ai/zen/go/v1", mode: "auto", sessionId: id }), {}, "a subdomain is not the opencode.ai Go target");
+  assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://relay.example.com/v1", providerId: "opencode-go-local", mode: "auto", sessionId: id }), {}, "providerId alone never sends the dedicated header to a third party");
 
   assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://relay.example.com/v1", mode: "on", sessionId: id }), { "x-session-id": id });
   assert.deepEqual(resolveSessionAffinityHeaders({ apiBase: "https://relay.example.com/v1", mode: "off", sessionId: id }), {});
@@ -113,7 +115,7 @@ test("CLI fixed session directories get distinct persisted affinity keys while s
   assert.equal((child as any).promptCacheKey(), (a1 as any).promptCacheKey(), "subagents share the root conversation's affinity key");
 });
 
-test("Responses sends prompt_cache_key by default like Pi, supports on/off, and drops it when a relay refuses it", async (t) => {
+test("Responses sends prompt_cache_key by default, supports on/off, and drops it when a relay refuses it", async (t) => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   const bodies: Array<Record<string, unknown>> = [];
@@ -166,4 +168,54 @@ test("profile promptCacheKey option flows from store through resolve and factory
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("Anthropic session affinity follows OpenCode Go target and generic on/off without letting callers override auth headers", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const seen: Array<{ headers: Record<string, string> }> = [];
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    seen.push({ headers: Object.fromEntries(Object.entries((init?.headers as Record<string, string>) ?? {})) });
+    return new Response(JSON.stringify({
+      content: [{ type: "text", text: "ok" }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  const run = async (apiBase: string, sessionAffinity?: "auto" | "on" | "off", opts?: { headers?: Record<string, string> }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-aff-anthropic-"));
+    try {
+      const p = saveProvider(home, { name: "A", protocol: "anthropic", apiBase, defaultModel: "m", ...(sessionAffinity ? { sessionAffinity } : {}) });
+      setKey(home, p.id, "test-key-123456");
+      const provider = providerForResolved(resolveProvider({ home, providerId: p.id, model: "m" }));
+      await provider.chat([{ role: "user", content: "hi" }], [], { ...cfg, apiBase }, undefined, { cacheKey: "my-session-key-1", ...opts });
+      return seen.at(-1)!.headers;
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  };
+
+  const goAuto = await run("https://opencode.ai/zen/go/v1");
+  assert.equal(goAuto["x-opencode-session"], "my-session-key-1");
+  assert.equal(goAuto["x-session-id"], undefined);
+  const goOn = await run("https://opencode.ai/zen/go/v1", "on");
+  assert.equal(goOn["x-opencode-session"], "my-session-key-1");
+  const goOff = await run("https://opencode.ai/zen/go/v1", "off");
+  assert.equal(goOff["x-opencode-session"], undefined);
+
+  const plainAuto = await run("https://relay.example.test/v1");
+  assert.equal(plainAuto["x-session-id"], undefined);
+  assert.equal(plainAuto["x-opencode-session"], undefined);
+  const plainOn = await run("https://relay.example.test/v1", "on");
+  assert.equal(plainOn["x-session-id"], "my-session-key-1");
+  const plainOff = await run("https://relay.example.test/v1", "off");
+  assert.equal(plainOff["x-session-id"], undefined);
+
+  const overridden = await run("https://relay.example.test/v1", "on", {
+    headers: { Authorization: "Bearer evil", "x-api-key": "evil", "anthropic-version": "1999-01-01" },
+  });
+  assert.equal(overridden.Authorization, undefined);
+  assert.equal(overridden["x-api-key"], "test-key-123456");
+  assert.equal(overridden["anthropic-version"], "2023-06-01");
+  assert.equal(overridden["x-session-id"], "my-session-key-1");
 });

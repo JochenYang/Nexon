@@ -140,6 +140,41 @@ export function supportsPromptCacheKey(
 /** Upper bound on configurable per-call model retries. */
 export const MAX_MODEL_RETRIES = 999;
 
+function fieldMentioned(bodyText: string, field: string): boolean {
+  return bodyText.slice(0, 8192).toLowerCase().includes(field.toLowerCase());
+}
+
+/**
+ * Whether an HTTP refusal names a request field (e.g. an endpoint refusing `prompt_cache_key`).
+ * The caller still decides whether the request actually carried the field before retrying.
+ */
+export function refusesRequestField(status: number, bodyText: string, field: string): boolean {
+  return (status === 400 || status === 422) && fieldMentioned(bodyText, field);
+}
+
+/**
+ * Whether an endpoint refused a field because it explicitly does not recognize/support that
+ * parameter itself (whitelist phrases), rather than an invalid value, placement or budget error.
+ * Non-matching errors retry once for the current request without disabling caching permanently.
+ */
+export function refusesUnknownField(status: number, bodyText: string, field: string): boolean {
+  if (!refusesRequestField(status, bodyText, field)) return false;
+  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").toLowerCase();
+  const f = `(?:[a-z0-9_.\\[\\]]*\\.)?${escaped}(?:\\b|["'\`]?)`;
+  const text = bodyText.slice(0, 8192).toLowerCase();
+  const patterns = [
+    new RegExp(`unrecognized\\s+request\\s+argument[^:]*:\\s*${f}`),
+    new RegExp(`${f}\\s*(?:is|are)\\s+not\\s+supported\\s+(?:by|in|on)\\s+(?:this|the)\\s+(?:endpoint|model|api|provider|server)`),
+    new RegExp(`unknown\\s+(?:field|parameter|argument)\\s*[:'"\` ]+${f}`),
+    new RegExp(`(?:unrecognized|unknown)\\s+(?:field|parameter|argument)\\s+${f}`),
+    new RegExp(`${f}\\s*:?\\s*extra\\s+inputs?\\s+are\\s+not\\s+permitted`),
+    new RegExp(`extra\\s+inputs?\\s+are\\s+not\\s+permitted[^\\n]{0,60}${f}`),
+    new RegExp(`${f}\\s*:?\\s*extra\\s+fields?\\s+(?:not\\s+permitted|forbidden)`),
+    new RegExp(`additional\\s+propert(?:y|ies)\\s+['"\`]?${escaped}['"\`]?\\s+(?:not\\s+allowed|is\\s+not\\s+allowed)`),
+  ];
+  return patterns.some((pattern) => pattern.test(text));
+}
+
 /** Resolves the retry count for one call, preferring explicit `maxRetries` over legacy `streamMaxRetries`. */
 export function resolveMaxRetries(opts: ChatOpts | undefined, fallback: number): number {
   const raw = opts?.maxRetries ?? opts?.streamMaxRetries;

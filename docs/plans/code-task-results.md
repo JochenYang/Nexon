@@ -213,3 +213,21 @@ inspect(task)
 | 1 | 2026-12-27 | `tsc --noEmit` exit 0；`build:core` exit 0；V2 16/16 PASS、V3 40/40 PASS；真实后台进程续接/停止/钩子在 `tests/code-task-results.test.ts` 验证。五问：主张复核（T1–T8 PASS）、最小性（仅改既有桥接/投影）、新风险（旧脚本若依赖英文回执已在 Rollback 记录）、反例（T3 不存在 ID、T8 钩子替换不泄露原文）、可检查性 `check-level: test`。审查：`.devflow/code-task-results/review-1.md`、`guard-1.md`，`review-gate.mjs` 返回 `converged`（exit 0） | Gate 通过 |
 | 2 | 2026-12-27 | `build:renderer` exit 0；V5 28/28 PASS；独立桌面窗口（隔离 NEXON_HOME/user-data-dir）验证默认 120 秒、切换 30 秒持久化、恢复 120 秒为 null、标题栏退出后窗口与服务退出。五问：主张复核（T9–T11 PASS）、最小性（仅预算默认值与计时）、新风险（慢尾最长等待增加，保留显式小预算）、反例（T11 显式 5s 预算按时 timeout 且主流程继续）、可检查性 `check-level: test`。审查：`.devflow/code-task-results/review-1.md`、`guard-1.md`，`review-gate.mjs` `converged`（exit 0） | Gate 通过 |
 | 3 | 2026-12-27 | V7 49/49 PASS，最新核心验收与冻结集合 72/72 PASS（另 10 文件集合此前 89/89 PASS）；`tests/unit.test.ts` 13/13 PASS。五问：主张复核（T12–T15 PASS，`code_only` 前缀由 `system` 改写变为 `append-only`）、最小性（复用现有 `contextSnapshot`/`toolResultStructured`/`prompt_cache_key` 通道，无新依赖）、新风险（standard 仍因顶层 `tools` 声明变化触发 `tools` 窗口，已在 T12 明确）、反例（高 scale 不再虚增收益、放不下新图不删历史、拒绝未知 ID 带错误码）、可检查性 `check-level: test`。审查：`.devflow/code-task-results/review-1.md`、`guard-1.md`、`review-summary.md`，`review-gate.mjs` `converged`（exit 0）。全量非集成测试 2721/2736 PASS，6 项失败在基线复现或串行重跑通过（证据 `.devflow/code-task-results/full-suite.log`、`baseline-*.log`、`retry-5.log`） | Gate 通过 |
+
+## 2.6.0 发布后独立复审与修复（2026-12-27）
+
+`v2.6.0`（`27174fd`）发布前的新增测试未覆盖后续追加的会话亲和包装器、Windows Job 宿主边界与任务停止确认。外部独立复审发现并由用户授权修复以下问题（均先补红测，再改实现）：
+
+| 根因 | 后果 | 修复与回归 |
+|---|---|---|
+| Job 宿主以 `echo base64 \| base64 -d \| bash` 通过 stdin 喂脚本 | `read`/Node 读取 stdin 吞掉后续脚本行且退出码为 0；约 6.1KB 命令输出 base64；约 31KB 抛 Win32Exception | 宿主用 `CreateProcessW` 挂起创建绝对路径 Bash、先 `AssignProcessToJobObject` 再 `ResumeThread`，命令作为直接参数传入；stdin 为 `NUL`（EOF），stdout/stderr 直接继承不经宿主中转；命令行超 8000 UTF-16 单元（Git Bash 约 8190 处静默截断）或含 NUL 时显式拒绝并提示写入脚本文件执行。`tests/windows-job.test.ts` |
+| 宿主 `Join(1500)*2` 等待输出泵线程 | 带 `&` 后台子进程的短命令被误判超时并杀掉 | 去掉输出泵，宿主只等待主 Bash 退出，由 `runBash`/`tasks` 监听句柄处理退出 |
+| `withSessionAffinity` 未转发 `searchesItself` | 默认 `auto`/`on` 下原生搜索模型同时看到内置 `websearch` | getter 动态透传 `searchesItself` 与 `promptCache` |
+| OAuth 构造器未透传 `promptCacheKey` | 用户在设置页选 `off` 仍发送 `prompt_cache_key` | OAuth Chat/JSON/Responses 三路径均透传，并补测试 |
+| `prompt_cache_key` / `cache_control` 拒收用实例布尔短路重试 | 并发请求被拒时只有一个重试成功；参数/断点错误也永久降级 | 每个请求按自身是否携带该字段独立重试一次；只有明确“未知/不支持字段”的拒收才记入实例能力；Anthropic 合并 `opts.headers` 且不允许覆盖认证与版本头 |
+| 自动专用头仅凭 `providerId` 前缀；Anthropic 不接亲和头 | 自定义 `opencode-*` ID 指向第三方也发专用头；OpenCode Messages 模板无亲和且设置页无开关 | `auto` 仅按 `https://opencode.ai` Go 路径判定；Anthropic Messages 同样接入亲和头与设置页控件 |
+| `tool-sdk` 快照沿用“替换此前快照”文案，分批 MCP 生成互相覆盖的命名空间签名 | 先加载 A 再加载 B 时模型误以为 A 声明失效 | `tool-sdk` 明确为累计追加；`declarationsOnly` 下 MCP 按扁平 `tools["mcp__…"]` 逐项声明 |
+| 目录名匹配正则直接当亲和键、`resetTranscript` 只重置 `.nexon-session`、拒绝打开前即写 `cache-affinity.json` | 不同会话共享亲和键、清空后沿用旧键、误开已有目录改坏原键 | 亲和键统一持久化随机 UUID 并原子写入；通过打开检查后加载，`resetTranscript` 统一换新键；子代理仍继承根会话键 |
+| `tool-sdk` 消息在顾问输入中包成 `<user>`；`</context_snapshot>` 未加入转义表 | 顾问可能把运行时说明误当用户要求 | 使用 `<context_snapshot>` 标签，补充顾问规则说明并在标签转义正则中登记 |
+| `BackgroundTaskManager.stop` 发信号后立即写 `stopped`、`-1` 退出码并提前唤醒 waiters/清掉强杀计时器 | 进程尚未退出就报告终态，且伪造 `exitCode` | `stop` 等待 `exit` 事件再结算，未知退出码省略；并发 `stop` 共享同一结算 Promise；保留首个停止原因；强杀失败或超时仍存活返回 `ok:false` 并保持 `running` |
+| 审查追加：Anthropic 递归删除 `cache_control` 键名；缓存宿主仅验 `MZ`；`runBash` 结算后仍累加后台子进程 stdout；能力记忆短语匹配过宽；`cache-affinity.json` 读写异常阻塞 resume | 破坏同名业务 schema/参数；缓存文件被替换/损坏后运行坏文件或错误二进制；后台长驻输出导致内存增长与越界回调；错误永久关闭缓存；目录只读或损坏时打不开会话 | Anthropic 仅剥真实断点（复用 `buildBody(..., strip=true)` 重建）；宿主校验 PE 头 + SHA-256 sidecar 并收紧缓存目录 ACL，PowerShell/icacls 用系统绝对路径；`runBash` 结算时摘除 data 监听并恢复 drain（不杀后台作业）；`refusesUnknownField` 改白名单精确短语；亲和键读写失败回退内存随机键不阻塞会话 |

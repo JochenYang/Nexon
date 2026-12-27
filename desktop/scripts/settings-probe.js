@@ -7,14 +7,16 @@
 // starts clean. Prints one line per check plus a report path, and exits non-zero on any failure.
 const fs = require("node:fs");
 const path = require("node:path");
-const os = require("node:os");
 const net = require("node:net");
 const { spawn, execFileSync } = require("node:child_process");
 
 const ROOT = path.resolve(__dirname, "..", "..");
-const HOME = path.join(os.tmpdir(), "nexon-settings-probe-home");
-const WORK = path.join(os.tmpdir(), "nexon-settings-probe-work");
-const USER_DATA = path.join(os.tmpdir(), "nexon-settings-probe-userdata");
+const TEMP = path.join(ROOT, ".devflow", "tmp");
+fs.mkdirSync(TEMP, { recursive: true });
+const runDir = fs.mkdtempSync(path.join(TEMP, "settings-"));
+const HOME = path.join(runDir, "home");
+const WORK = path.join(runDir, "work");
+const USER_DATA = path.join(runDir, "userdata");
 const REPORT = path.join(ROOT, ".devflow", "tmp", "settings-probe-report.json");
 const SHOT = path.join(ROOT, ".devflow", "tmp", "settings-probe.png");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -32,14 +34,9 @@ function writeJson(file, value) {
   fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-function daemons() {
-  try {
-    const script = "Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'electron.exe' -or $_.Name -eq 'node.exe') -and $_.CommandLine -match 'cli\\.js web --daemon' } | ForEach-Object { $_.ProcessId }";
-    const out = execFileSync("powershell", ["-NoProfile", "-Command", script], { encoding: "utf8", windowsHide: true });
-    return out.split(/\r?\n/).map((line) => Number(line.trim())).filter((pid) => pid > 0);
-  } catch {
-    return [];
-  }
+function running(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
 }
 
 function killTree(pid) {
@@ -54,12 +51,10 @@ async function main() {
   }
   const report = { checks: [], notes: {} };
   const check = (name, ok, detail) => { report.checks.push({ name, ok: Boolean(ok), detail }); };
-  let appPid = 0;
+  let app = null;
   let cdp = null;
-  const before = new Set(daemons());
   try {
     const port = await freePort(9571);
-    for (const dir of [HOME, WORK, USER_DATA]) fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(WORK, { recursive: true });
     // No providers file on purpose: the first-run empty page offers the configure entry.
     writeJson(path.join(HOME, "settings.json"), { language: "en", next_question: false });
@@ -69,7 +64,7 @@ async function main() {
     const probeEnv = { ...process.env, NEXON_HOME: HOME };
     // The probe owns NEXON_HOME; an inherited profile would move the app's state into a nested folder.
     delete probeEnv.NEXON_PROFILE;
-    const app = spawn(electron, [
+    app = spawn(electron, [
       ".", `--remote-debugging-port=${port}`, `--user-data-dir=${USER_DATA}`,
       "--disable-features=CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows",
       "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
@@ -78,7 +73,6 @@ async function main() {
       env: probeEnv,
       stdio: "ignore",
     });
-    appPid = app.pid ?? 0;
 
     let target = null;
     for (const deadline = Date.now() + 90_000; Date.now() < deadline && !target;) {
@@ -205,6 +199,36 @@ async function main() {
       && await evaluate(`document.querySelector("[data-testid=models-panel-providers]") !== null`),
       { page: await pageNow() });
 
+    // The two routing controls persist independently when switching protocols.
+    await press("[data-testid=provider-add]");
+    await press("[data-testid=provider-preset-custom]");
+    await typeInto("[data-testid=provider-name]", "Routing check");
+    await typeInto("[data-testid=provider-endpoint]", "http://127.0.0.1:1/v1");
+    await press("[data-testid=provider-save]");
+    const routing = field => `[data-testid=provider-${field}]`;
+    const select = async (field, label) => {
+      await until(`document.querySelector('${routing(field)}')`, 10000, field);
+      await press(routing(field));
+      await pressOption(label);
+    };
+    const saved = condition => until(`(await fetch('/api/providers', {cache:'no-store'}).then(r => r.json()))
+      .providers.some(p => p.name === 'Routing check' && (${condition}))`, 10000, condition);
+    await select("prompt-cache-key", "Off");
+    await saved(`p.promptCacheKey === 'off'`);
+    await select("protocol", "Anthropic Messages");
+    await saved(`p.protocol === 'anthropic'`);
+    check("Messages exposes affinity without an OpenAI prompt key",
+      await evaluate(`!!document.querySelector('${routing("affinity")}') && !document.querySelector('${routing("prompt-cache-key")}')`));
+    await select("affinity", "Off");
+    await saved(`p.sessionAffinity === 'off'`);
+    await select("protocol", "Responses");
+    await saved(`p.protocol === 'openai-responses' && p.promptCacheKey === 'off' && p.sessionAffinity === 'off'`);
+    await select("affinity", "Auto");
+    await saved(`!p.sessionAffinity && p.promptCacheKey === 'off'`);
+    await select("prompt-cache-key", "Auto");
+    await saved(`!p.sessionAffinity && !p.promptCacheKey`);
+    check("both routing preferences persist and reset independently", true);
+
     // 2. Tablist keyboard: focus the selected tab and move to the next one with the arrow key.
     const firstTab = await evaluate(`(() => {
       const list = document.querySelector('[role="tablist"]');
@@ -302,15 +326,22 @@ async function main() {
   } catch (error) {
     report.error = String(error && error.stack ? error.stack : error).slice(0, 1500);
   } finally {
-    try { cdp?.close(); } catch { /* already closed */ }
-    killTree(appPid);
-    for (let round = 0; round < 3; round++) {
-      await wait(800);
-      const fresh = daemons().filter((pid) => !before.has(pid));
-      if (fresh.length === 0) break;
-      for (const pid of fresh) killTree(pid);
+    // Only the isolated app owns this service. Other windows may have opened during the walk.
+    let servicePid;
+    try { servicePid = JSON.parse(fs.readFileSync(path.join(HOME, "web.json"), "utf8")).pid; } catch { /* no service */ }
+    if (cdp) {
+      try {
+        await Promise.race([cdp.send("Runtime.evaluate", { expression: `window.nexonDesktop.windowCloseAction('quit')` }), wait(1000)]);
+        cdp.close();
+      } catch { /* already closed */ }
     }
-    report.notes.daemonsLeft = daemons().filter((pid) => !before.has(pid));
+    for (let i = 0; i < 80 && (running(app?.pid) || running(servicePid)); i++) await wait(100);
+    if (app && app.exitCode === null && app.signalCode === null) killTree(app.pid);
+    report.notes.daemonsLeft = running(servicePid) ? [servicePid] : [];
+    if (!report.notes.daemonsLeft.length) {
+      try { fs.rmSync(runDir, { recursive: true, force: true, maxRetries: 5 }); }
+      catch (error) { report.error ??= String(error); }
+    }
   }
   fs.mkdirSync(path.dirname(REPORT), { recursive: true });
   fs.writeFileSync(REPORT, `${JSON.stringify(report, null, 2)}\n`);

@@ -44,7 +44,7 @@ import { reviewEvidence, reviewRequest, reviewMilestone, ReviewCheckpoint } from
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, isReviewEnabled, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type AdvisorOutcome, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { planToolLoadRequest, rankTools, toolNamespace, type DeferredTool } from "./tool-search.js";
-import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
+import { atomicWriteJson, modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { collectBashReadSources } from "./bash-read-sources.js";
 import { runSshCommand } from "./ssh-transport.js";
@@ -706,13 +706,8 @@ function goalWrapUpNote(which: "seconds" | "tokens" | "requests"): string {
 /** Harness-control tools that do not go through the permission gate and stay offered. */
 const HARNESS_CONTROL_TOOLS = new Set(["agent", "send_message", "goal", "tool_search", "review"]);
 
-/** Persist a random affinity id for fixed session dirs (like CLI .nexon-session) that serve many conversations. */
+/** Directory names are caller-controlled. Only the persisted identity belongs to the conversation. */
 function loadOrCreateAffinityId(sessionDir: string, resume: boolean): string {
-  const dirName = path.basename(sessionDir);
-  if (dirName && dirName !== ".nexon-session" && /^[a-z0-9]{6,}-[a-z0-9]{4,}$/i.test(dirName)) {
-    // Controller-minted session directories are already unique random ids per conversation.
-    return dirName.slice(0, 64);
-  }
   const file = path.join(sessionDir, "cache-affinity.json");
   if (resume) {
     try {
@@ -721,18 +716,12 @@ function loadOrCreateAffinityId(sessionDir: string, resume: boolean): string {
         const id = (saved as { id: string }).id;
         if (/^[A-Za-z0-9_-]{8,64}$/.test(id)) return id;
       }
-    } catch { /* missing or unreadable: mint a fresh one */ }
+    } catch { /* missing, unreadable or damaged: fall through to a fresh identity */ }
   }
-  return writeAffinityId(sessionDir);
-}
-
-function writeAffinityId(sessionDir: string): string {
   const id = crypto.randomUUID().replace(/-/g, "");
-  const file = path.join(sessionDir, "cache-affinity.json");
   try {
-    fs.mkdirSync(sessionDir, { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ id }), { mode: 0o600 });
-  } catch { /* an unwritable session dir still gets a per-instance key */ }
+    atomicWriteJson(file, { id }, 0o600);
+  } catch { /* a read-only or broken cache hint must never prevent opening the conversation */ }
   return id;
 }
 /** A fold keeps this note about background sub-agents that are still running. */
@@ -2525,7 +2514,6 @@ export class Agent {
 
   constructor(opts: AgentOptions) {
     this.sessionDir = opts.sessionDir;
-    this.sessionAffinityId = opts.sessionAffinityId ?? loadOrCreateAffinityId(opts.sessionDir, opts.resume === true);
     this.cfg = { ...loadConfig(opts.configPath), ...(opts.configOverride ?? {}) };
     this.configuredContextWindow = opts.configuredContextWindow ?? this.cfg.contextWindow;
     this.providerWrapper = opts.providerWrapper ?? ((provider) => provider);
@@ -2666,7 +2654,8 @@ export class Agent {
       ? opts.instructionFiles.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
       : [];
     this.globalInstructionsText = opts.globalInstructions?.trim() ?? "";
-    if (opts.resume && fs.existsSync(transcriptPath)) {
+    const resuming = opts.resume === true && fs.existsSync(transcriptPath);
+    if (resuming) {
       // Resume: load the existing transcript rather than clobbering it.
       this.transcript = Transcript.load(transcriptPath);
       // A session resumed with new skills (or new tools) still gets them in its system prompt, and
@@ -2708,6 +2697,8 @@ export class Agent {
       this.transcript.save();
       if (opts.task) fs.writeFileSync(path.join(opts.sessionDir, "task.md"), opts.task + "\n", "utf8");
     }
+    // A rejected start must not replace the identity of an existing conversation.
+    this.sessionAffinityId = opts.sessionAffinityId ?? loadOrCreateAffinityId(this.sessionDir, resuming);
     // A resumed session keeps the plan its transcript still carries; a fresh one has none.
     this.currentTodos = lastPlanIn(this.transcript.get());
   }
@@ -4907,6 +4898,7 @@ export class Agent {
   }
 
   private contextSnapshotContent(section: string, text: string): string {
+    if (section === "tool-sdk") return `[nexon] context snapshot (tool-sdk; adds to earlier declarations):\n${text}`;
     if (text) {
       return `[nexon] context snapshot (${section}; current — replaces earlier ${section} snapshots):\n${text}`;
     }
@@ -7377,9 +7369,7 @@ export class Agent {
     this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
     this.transcript.replaceAll([this.buildSystemMessage(transcriptPath)]);
     this.transcript.save();
-    if (path.basename(this.sessionDir) === ".nexon-session") {
-      this.sessionAffinityId = writeAffinityId(this.sessionDir);
-    }
+    this.sessionAffinityId = loadOrCreateAffinityId(this.sessionDir, false);
     this.computerBudget.used = 0;
     this.coordinatorToolCalls = 0;
     this.coordinatorFreeCalls = 0;

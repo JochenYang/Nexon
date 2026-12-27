@@ -4,6 +4,8 @@ import {
   DEFAULT_RETRY_BUDGET_MS,
   planRetryWait,
   recordRetryWait,
+  refusesRequestField,
+  refusesUnknownField,
   resolveMaxRetries,
   resolveOutputLimit,
   resolveReasoning,
@@ -91,6 +93,21 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+/** Caller-supplied headers minus the ones the transport owns (credential and wire version). */
+function withExtraHeaders(
+  headers: Record<string, string>,
+  extra: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!extra) return headers;
+  const out = { ...headers };
+  for (const [name, value] of Object.entries(extra)) {
+    const lower = name.toLowerCase();
+    if (lower === "authorization" || lower === "x-api-key" || lower === "content-type" || lower === "anthropic-version") continue;
+    out[name] = value;
+  }
+  return out;
 }
 
 function num(value: unknown): number {
@@ -557,18 +574,6 @@ function rejectedSearchTool(err: unknown): boolean {
 }
 
 /**
- * Whether a refusal names `cache_control` itself: a compatible relay that does not implement
- * explicit prompt caching refuses every request carrying a breakpoint. Only the named field
- * counts, so an unrelated 400 keeps the breakpoints and fails as before.
- */
-function rejectedCacheControl(err: unknown): boolean {
-  const status = (err as { status?: unknown } | null)?.status;
-  if (status !== 400 && status !== 422) return false;
-  const message = err instanceof Error ? err.message : String(err);
-  return /cache_control/i.test(message);
-}
-
-/**
  * What an upstream error says, field by field: its reason is often split across `type`, `code`
  * and a request id that the provider's own log is keyed by — and the id is as often beside the
  * error as inside it. Only these fields are read, so nothing else an error carries is echoed.
@@ -639,6 +644,17 @@ function withoutCacheControl(blocks: readonly Block[]): Block[] {
     const copy = { ...block };
     delete copy.cache_control;
     return copy;
+  });
+}
+
+/** Check only real breakpoint carriers: top-level tools and message content blocks, never nested schemas or inputs. */
+function bodyHasCacheBreakpoints(body: Block): boolean {
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  if (tools.some(tool => asRecord(tool) !== null && hasCacheControl(asRecord(tool)!))) return true;
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  return messages.some((message) => {
+    const content = asRecord(message)?.content;
+    return Array.isArray(content) && content.some(block => asRecord(block) !== null && hasCacheControl(asRecord(block)!));
   });
 }
 
@@ -760,12 +776,6 @@ export class AnthropicProvider implements Provider {
           this.nativeSearchRejected = true;
           continue;
         }
-        // A relay that refuses cache breakpoints refuses the whole request. Dropping them keeps
-        // the conversation working, at the cost of explicit caching on that endpoint.
-        if (!emitted && !this.cacheRejected && rejectedCacheControl(err)) {
-          this.cacheRejected = true;
-          continue;
-        }
         if (emitted || attempt >= maxRetries || opts?.signal?.aborted || !worthRetrying(err)) throw err;
         const plan = planRetryWait(attempt, err, RETRY_DELAYS_MS);
         if (plan.vetoed) throw err;
@@ -799,7 +809,9 @@ export class AnthropicProvider implements Provider {
     const stream = Boolean(onEvent) && !opts?.observeOnly;
     const model = this.resolvedModel(cfg);
     const limits = resolveRequestMediaLimits(opts);
-    const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
+    let stripCacheControlForRequest = false;
+    const buildBody = (wireMessages: ChatMessage[]) =>
+      this.buildBody(wireMessages, tools, cfg, opts, stream, stripCacheControlForRequest);
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
     assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
@@ -813,16 +825,23 @@ export class AnthropicProvider implements Provider {
       if (this.authScheme === "bearer") headers.Authorization = `Bearer ${key}`;
       else headers["x-api-key"] = key;
     }
+    const requestHeaders = withExtraHeaders(headers, opts?.headers);
 
     const abort = linkAbort(opts?.signal);
     try {
       let res: Response | null = null;
       let mediaRetryUsed = false;
+      let cacheRetryUsed = false;
+      const buildPreparedWithoutCacheControl = () => {
+        stripCacheControlForRequest = true;
+        const body = this.buildBody(messages, tools, cfg, opts, stream, true);
+        return { ...prepared, body, serialized: JSON.stringify(body) };
+      };
       for (;;) {
         try {
           res = await fetch(url, {
             method: "POST",
-            headers,
+            headers: requestHeaders,
             body: prepared.serialized,
             signal: abort.signal,
             // A redirect could carry x-api-key to another host.
@@ -846,6 +865,16 @@ export class AnthropicProvider implements Provider {
         const err = new Error(`Anthropic HTTP ${res.status} from ${sanitizeUrl(url)}: ${redactKey(text, key)}`);
         (err as { status?: number }).status = res.status;
         const hinted = withRetryHint(err, res, text);
+        if (!cacheRetryUsed && bodyHasCacheBreakpoints(prepared.body)
+          && refusesRequestField(res.status, text, "cache_control")) {
+          // Each request that carried breakpoints may retry once without them, independently of
+          // concurrent calls. Only a genuine capability refusal (unknown field) is remembered;
+          // invalid values and breakpoint-budget errors must not permanently disable caching.
+          if (refusesUnknownField(res.status, text, "cache_control")) this.cacheRejected = true;
+          cacheRetryUsed = true;
+          prepared = buildPreparedWithoutCacheControl();
+          continue;
+        }
         if (!mediaRetryUsed && isRequestTooLargeError(hinted)) {
           const next = degradePreparedRequest(prepared, buildBody);
           if (next) {
@@ -876,6 +905,7 @@ export class AnthropicProvider implements Provider {
     cfg: Config,
     opts: ChatOpts | undefined,
     stream: boolean,
+    stripCacheControl = false,
   ): Record<string, unknown> {
     const model = this.resolvedModel(cfg);
     const converted = convertMessages(messages, model);
@@ -897,7 +927,7 @@ export class AnthropicProvider implements Provider {
       body.tool_choice = opts?.toolChoice === "none" ? { type: "none" } : { type: "auto" };
     }
 
-    if (this.cacheRejected) {
+    if (this.cacheRejected || stripCacheControl) {
       for (const message of converted.messages) {
         if (message.content.some(hasCacheControl)) message.content = withoutCacheControl(message.content);
       }

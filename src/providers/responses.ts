@@ -18,11 +18,12 @@ import {
   DEFAULT_RETRY_BUDGET_MS,
   planRetryWait,
   recordRetryWait,
+  refusesRequestField,
+  refusesUnknownField,
   resolveMaxRetries,
   resolveOutputLimit,
   resolveReasoning,
   retryBudgetExceeded,
-  supportsPromptCacheKey,
   toolArguments,
   waitForRetry,
   wireReasoningEffort,
@@ -65,10 +66,6 @@ export interface ResponsesOptions {
   codex?: boolean;
   /** Whether to send prompt_cache_key: auto (default on Responses) | on | off. */
   promptCacheKey?: "auto" | "on" | "off";
-}
-
-function rejectedPromptCacheKey(status: number, bodyText: string): boolean {
-  return (status === 400 || status === 422) && /prompt_cache_key/i.test(bodyText);
 }
 
 type Block = Record<string, unknown>;
@@ -736,8 +733,7 @@ export class OpenAIResponsesProvider implements Provider {
       input: converted.input,
     };
     if (converted.instructions) body.instructions = converted.instructions;
-    if (opts?.cacheKey && !this.promptCacheKeyRejected && this.promptCacheKeyMode !== "off"
-      && (this.promptCacheKeyMode === "on" || supportsPromptCacheKey(base) || this.promptCacheKeyMode === "auto")) {
+    if (opts?.cacheKey && !this.promptCacheKeyRejected && this.promptCacheKeyMode !== "off") {
       body.prompt_cache_key = String(opts.cacheKey).slice(0, 64);
     }
 
@@ -861,6 +857,9 @@ export class OpenAIResponsesProvider implements Provider {
     try {
       let res: Response | null = null;
       let mediaRetryUsed = false;
+      let promptKeyRetryUsed = false;
+      const carriesPromptCacheKey = (): boolean =>
+        Object.prototype.hasOwnProperty.call(prepared.body as Block, "prompt_cache_key");
       for (;;) {
         try {
           res = await fetch(url, {
@@ -880,8 +879,13 @@ export class OpenAIResponsesProvider implements Provider {
         const err = new Error(`Responses HTTP ${res.status} from ${sanitizeUrl(url)}: ${redact(text, key)}`);
         (err as { status?: number }).status = res.status;
         const hinted = withRetryHint(err, res, text);
-        if (!this.promptCacheKeyRejected && rejectedPromptCacheKey(res.status, text)) {
-          this.promptCacheKeyRejected = true;
+        if (!promptKeyRetryUsed && carriesPromptCacheKey()
+          && refusesRequestField(res.status, text, "prompt_cache_key")) {
+          // Only a request that actually carried the field retries once, and each concurrent call
+          // makes that decision for itself. The instance remembers only a genuine capability
+          // refusal (unknown field), never an invalid value or a transient validation error.
+          if (refusesUnknownField(res.status, text, "prompt_cache_key")) this.promptCacheKeyRejected = true;
+          promptKeyRetryUsed = true;
           prepared = buildPreparedWithoutPromptKey();
           continue;
         }

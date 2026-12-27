@@ -81,6 +81,8 @@ interface LiveTask {
   truncated: boolean;
   waiters: Array<(record: BackgroundTaskRecord) => void>;
   stopTimer?: NodeJS.Timeout;
+  /** Shared settlement for concurrent stop() calls; resolves once the process exit is observed. */
+  stopping?: Promise<BackgroundTaskRecord | null>;
 }
 
 export interface BackgroundTaskManagerOptions {
@@ -223,13 +225,13 @@ export class BackgroundTaskManager {
     child.stderr?.on("data", append);
     child.on("error", (error) => {
       append(Buffer.from(`[nexon] bash spawn error: ${messageOf(error)}\n`, "utf8"));
-      this.finish(live, -1, "failed");
+      this.finish(live, undefined, "failed");
     });
-    child.on("exit", (code, signal) => {
+    child.on("exit", (code) => {
       if (live.record.status !== "running") return;
-      if (live.record.stopReason) this.finish(live, code ?? -1, "stopped");
+      if (live.record.stopReason) this.finish(live, code ?? undefined, "stopped");
       else if (code === 0) this.finish(live, 0, "exited");
-      else this.finish(live, code ?? (signal ? -1 : 1), "failed");
+      else this.finish(live, code ?? undefined, "failed");
     });
     this.persist();
     this.emit("started", record);
@@ -245,11 +247,13 @@ export class BackgroundTaskManager {
     };
   }
 
-  private finish(live: LiveTask, exitCode: number, status: "exited" | "failed" | "stopped"): void {
+  private finish(live: LiveTask, exitCode: number | undefined, status: "exited" | "failed" | "stopped"): void {
     if (live.record.status !== "running") return;
     if (live.stopTimer) { clearTimeout(live.stopTimer); live.stopTimer = undefined; }
     live.record.endedAt = Date.now();
-    live.record.exitCode = exitCode;
+    // Only a numeric code observed from the child is recorded; a signal kill leaves exitCode unknown.
+    if (typeof exitCode === "number") live.record.exitCode = exitCode;
+    else delete live.record.exitCode;
     live.record.status = status;
     live.record.stopReason = live.record.stopReason ?? (status === "exited" ? "exited" : status === "stopped" ? "stopped_by_user" : "exited");
     // An ended task whose completion nobody consumed owes a notice; one whose output was already
@@ -353,34 +357,77 @@ export class BackgroundTaskManager {
     });
   }
 
-  /** Stop one running task; kills only the process handle this manager started. */
+  /**
+   * Stop one running task; kills only the process handle this manager started and settles when the
+   * process actually exits. Concurrent callers share one settlement and keep the first reason.
+   */
   async stop(id: string, by: "model" | "user"): Promise<{ ok: boolean; task?: BackgroundTaskRecord; text: string }> {
     const live = this.tasks.get(id);
     if (!live) return { ok: false, text: `[task] no task with ID ${id}` };
-    if (live.record.status !== "running") return { ok: true, task: { ...live.record }, text: `[task] ${id} is not running (${live.record.status}).` };
-    live.record.stopReason = by === "model" ? "stopped_by_model" : "stopped_by_user";
-    this.kill(live);
-    for (const resolve of live.waiters.splice(0)) resolve({ ...live.record });
-    // Mark it stopped right away; the exit event may arrive a moment later.
-    this.finish(live, live.record.exitCode ?? -1, "stopped");
-    return { ok: true, task: { ...live.record }, text: `[task] ${id} stopped.` };
+    if (live.record.status !== "running") {
+      return { ok: true, task: { ...live.record }, text: `[task] ${id} is not running (${live.record.status}).` };
+    }
+    if (!live.stopping) {
+      live.record.stopReason = by === "model" ? "stopped_by_model" : "stopped_by_user";
+      this.persist();
+      live.stopping = new Promise<BackgroundTaskRecord | null>((resolve) => {
+        let settled = false;
+        const settle = (record: BackgroundTaskRecord | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(record);
+        };
+        // Backstop: a process that still has not exited after escalation is reported as a failed stop.
+        const timer = setTimeout(() => {
+          live.stopping = undefined;
+          live.record.stopReason = undefined;
+          this.persist();
+          settle(null);
+        }, 10_000);
+        timer.unref?.();
+        const onEnded = (record: BackgroundTaskRecord) => settle(record);
+        live.waiters.push(onEnded);
+        if (!this.kill(live)) {
+          // Nothing could be signalled (or the process already exited). Drop the pending state now.
+          live.waiters = live.waiters.filter((entry) => entry !== onEnded);
+          live.stopping = undefined;
+          if (live.record.status === "running") {
+            live.record.stopReason = undefined;
+            this.persist();
+          }
+          settle(null);
+        }
+      });
+    }
+    const task = await live.stopping;
+    if (!task || task.status === "running") {
+      return { ok: false, task: { ...live.record }, text: `[task] failed to stop ${id}: it is still running.` };
+    }
+    return { ok: true, task, text: `[task] ${id} stopped (${task.status}).` };
   }
 
-  private kill(live: LiveTask): void {
+  /** Send a termination request to the live process group/handle. Returns false when nothing can be signalled. */
+  private kill(live: LiveTask): boolean {
     const child = live.child;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return false;
     const pid = child.pid;
-    if (pid === undefined) return;
-    if (process.platform === "win32") {
-      killTaskShell(child);
-      return;
+    if (pid === undefined) {
+      try { return child.kill("SIGKILL"); } catch { return false; }
     }
-    try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch { /* gone */ } }
+    if (process.platform === "win32") {
+      return killTaskShell(child);
+    }
+    let sent = false;
+    try { process.kill(-pid, "SIGTERM"); sent = true; } catch {
+      try { sent = child.kill("SIGTERM"); } catch { sent = false; }
+    }
     live.stopTimer = setTimeout(() => {
       if (live.record.status !== "running") return;
       try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* gone */ } }
     }, 1000);
     live.stopTimer.unref?.();
+    return sent;
   }
 
   /**
@@ -402,7 +449,7 @@ export class BackgroundTaskManager {
           try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* gone */ } }
         }
       }
-      this.finish(live, -1, "stopped");
+      this.finish(live, undefined, "stopped");
     }
   }
 }

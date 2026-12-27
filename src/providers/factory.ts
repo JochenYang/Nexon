@@ -33,7 +33,12 @@ import { resolveSessionAffinityHeaders } from "./session-affinity.js";
 function withSessionAffinity(inner: Provider, resolved: ResolvedProvider): Provider {
   if (resolved.sessionAffinity === "off") return inner;
   return {
-    promptCache: inner.promptCache,
+    get searchesItself() {
+      return inner.searchesItself;
+    },
+    get promptCache() {
+      return inner.promptCache;
+    },
     async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
       const affinity = resolveSessionAffinityHeaders({
         apiBase: resolved.apiBase, providerId: resolved.providerId, mode: resolved.sessionAffinity, sessionId: opts?.cacheKey,
@@ -115,6 +120,7 @@ class OAuthBackedProvider implements Provider {
             baseUrl,
             model: resolved.model,
             maxOutput: resolved.declaredMaxOutput,
+            ...(resolved.promptCacheKey ? { promptCacheKey: resolved.promptCacheKey } : {}),
             ...(headers ? { extraHeaders: headers } : {}),
           }),
           new OpenAIJsonProvider({
@@ -122,6 +128,7 @@ class OAuthBackedProvider implements Provider {
             baseUrl,
             model: resolved.model,
             maxOutput: resolved.declaredMaxOutput,
+            ...(resolved.promptCacheKey ? { promptCacheKey: resolved.promptCacheKey } : {}),
             ...(headers ? { extraHeaders: headers } : {}),
           }),
         );
@@ -144,6 +151,7 @@ class OAuthBackedProvider implements Provider {
           model: resolved.model,
           maxOutput: resolved.declaredMaxOutput,
           nativeSearch: resolved.nativeSearch === true,
+          ...(resolved.promptCacheKey ? { promptCacheKey: resolved.promptCacheKey } : {}),
           ...(this.oauth.descriptor.contract === "openai-codex" ? { codex: true } : {}),
           ...(headers ? { extraHeaders: headers } : {}),
         });
@@ -233,7 +241,9 @@ function bareProviderForResolved(resolved: ResolvedProvider): Provider {
 
 export function providerForResolved(resolved: ResolvedProvider): Provider {
   const inner = bareProviderForResolved(resolved);
-  return resolved.protocol === "openai-chat" || resolved.protocol === "openai-responses"
+  return resolved.protocol === "openai-chat"
+    || resolved.protocol === "openai-responses"
+    || resolved.protocol === "anthropic"
     ? withSessionAffinity(inner, resolved)
     : inner;
 }

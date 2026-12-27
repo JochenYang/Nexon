@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { blockedNetworkHosts } from "./policy.js";
 import { resolveTrustedBinary } from "./trusted-bin.js";
 import { killTaskShell, spawnTaskShell } from "./win-job-runner.js";
@@ -155,37 +155,49 @@ export function runBash(
   }
   const t0 = Date.now();
   return new Promise((resolve) => {
-    const child = spawnTaskShell(shell, command, workdir, env, undefined, opts?.nonLogin !== true);
+    let child: ChildProcess;
+    try {
+      child = spawnTaskShell(shell, command, workdir, env, undefined, opts?.nonLogin !== true);
+    } catch (err) {
+      resolve({
+        output: err instanceof Error ? err.message : String(err),
+        exitCode: 126,
+        truncated: false,
+        timedOut: false,
+        aborted: false,
+        durationMs: Date.now() - t0,
+      });
+      return;
+    }
     let out = "";
     let timedOut = false;
     let aborted = false;
-    child.stdout?.on("data", (d) => {
+    let settled = false;
+    const onStdout = (d: Buffer | string) => {
+      if (settled) return;
       const text = d.toString();
       out += text;
       onOutput?.(text);
-    });
-    child.stderr?.on("data", (d) => {
+    };
+    const onStderr = (d: Buffer | string) => {
+      if (settled) return;
       const text = d.toString();
       out += text;
       onOutput?.(text);
-    });
+    };
+    child.stdout?.on("data", onStdout);
+    child.stderr?.on("data", onStderr);
 
     /**
-     * End what this command started, not just its shell. Windows has no process groups to signal,
-     * so a negative pid is refused there and only the shell would die: what it started keeps
-     * running, and keeps holding the folder it was started in. `taskkill /T` ends the whole tree.
+     * End what this command started, not just its shell. On Windows, spawnTaskShell places the
+     * shell in a Job Object while it is still suspended; killing the host closes the Job handle
+     * and the kernel ends every descendant, including detached grandchildren. The plain-bash
+     * fallback when the host is unavailable still uses taskkill /T.
      *
-     * A child created in the instant the tree is read can still slip through, and no process tree
-     * walk can be asked to close that race; a Windows job object would, and Node does not offer one.
-     * The headless conhost Windows gives a console child can also outlive the tree by a moment and
-     * keep the folder open. Both are noted in the plan's Deferred; callers that delete the folder
-     * retry.
-     *
-     * Nothing is signalled once the shell has ended: `taskkill` takes a pid as text and cannot
-     * tell an ended process from a live one, so a stop that lands in the 150 ms between the shell
-     * ending and this command finishing could otherwise end a tree that inherited the number.
-     * `taskkill` is run synchronously and blocks the loop for the moment it takes (bounded by the
-     * timeout below); it is the only way to reach the whole tree from Node.
+     * Nothing is signalled once the shell has ended: the fallback `taskkill` takes a pid as text
+     * and cannot tell an ended process from a live one, so a stop that lands in the 150 ms
+     * between the shell ending and this command finishing could otherwise end a tree that
+     * inherited the number.
      */
     let killing = false;
     const killGroup = () => {
@@ -208,12 +220,17 @@ export function runBash(
     const onAbort = () => { aborted = true; killGroup(); };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    let settled = false;
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      // Detach from local stdio pipes without killing surviving `nohup ... &` jobs: a background
+      // child that keeps stdout open must not keep appending to `out` or firing `onOutput` here.
+      child.stdout?.off("data", onStdout);
+      child.stderr?.off("data", onStderr);
+      child.stdout?.resume();
+      child.stderr?.resume();
       // Do NOT kill the process group on a normal exit: a background job
       // started with `nohup CMD > LOG 2>&1 &` must survive (the tool's own
       // description advertises it). Only the timeout path kills the group.

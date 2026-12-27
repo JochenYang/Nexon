@@ -529,7 +529,8 @@ timings are diagnostic only. A user stop or budget expiry cancels the request an
 20-second limit. `review_check` includes the phase, observed response and first-delta timings,
 input estimates before and after selection, covered prefix length and requested output budget.
 On-demand checks use kind `tool`. Diagnostics distinguish concerns, invalid format and insufficient
-evidence. The settings card exposes controls only when the service reports the corresponding keys.
+evidence. Runtime context snapshots are labelled `<context_snapshot>` and are not treated as user
+requirements. The settings card exposes controls only when the service reports the corresponding keys.
 
 ### Permission modes
 
@@ -895,13 +896,22 @@ token check; claim in plan mode is denied like sending.
 ### Background tasks
 
 `bash` takes `run_in_background: true` for long-running commands (dev servers, watchers). It starts
-the command in its own process group (inside a Windows Job Object owned by a small cached host
-compiled from `src/win-job-runner.ts` so forced stops terminate detached grandchildren as well,
-while normal exits keep `nohup ... &` jobs alive) without a timeout and returns a task id (`bg-…`), a short
+the command in its own process group (inside a Windows Job Object owned by a cached host compiled
+from `src/win-job-runner.ts`). On Windows the host starts Bash suspended with `CreateProcessW`, puts
+it in the Job before resuming, and passes the command as a direct argument to `bash -lc` or `bash -c`.
+Stdin is EOF (`NUL`), so a command reading stdin never consumes script text, and output is not
+proxied through the host. Natural exit clears kill-on-close so `nohup ... &` jobs survive; forced
+stop kills the host and lets the kernel end the Job. Git Bash truncates command lines near 8192
+UTF-16 units, so the host refuses command lines above 8000 and the model is told to write a script
+file instead. Background tasks run without a timeout and return a task id (`bg-…`), a short
 description, status and the log path under `<session>/log/tasks/<id>.log` (capped at 8 MB); the
 run is still subject to the same permission gate, hooks and environment filtering as a foreground
 command. A single `task` tool lists, reads/waits on and stops tasks of the same session; stopping
-only acts on the runtime handle, never on a PID read from disk. On exit a task emits one
+only acts on the runtime handle, never on a PID read from disk. Stopping marks the task `stopped`
+after the process exits. An unknown exit code is omitted rather than filled with `-1`. If the
+process cannot be signalled or still runs after the stop deadline, `stop` returns failure and the
+task stays `running` rather than reporting a fake terminal state. The cached Windows host binary
+is verified against its SHA-256 manifest and PE header in a user-only cache directory before use. On exit a task emits one
 `background_task_end` event (reason `exited`, `stopped_by_model`, `stopped_by_user` or
 `interrupted`); when the session is idle the event opens a turn in the same way a sub-agent
 report does, and a running turn queues it for the turn's end. Running tasks stay in the
@@ -1043,22 +1053,26 @@ previous round's tools are reflected in the next request's environment (git stat
 staying after the cache breakpoint. Anthropic Messages marks the last client tool, the system
 block and the last stable history block with ephemeral `cache_control`, allowing at most four
 breakpoints including caller-supplied marks. A wholly dynamic tail gets no conversation mark.
-A relay that rejects the field can be retried without the unsupported marks before output begins.
-Protocol choice affects caching on multi-instance gateways: some relays keep a persistent prefix pool on
-`/responses` while routing `/chat/completions` across instances with independent caches. On one such
-relay, identical 17k-token conversations measured 98.4%–99.6% cached on Responses versus intermittent
-0% drops on Chat Completions. Responses `error: null` is treated as absence of error. Chat Completions
-and Responses derive `prompt_cache_key` from a per-conversation random key (sub-agents inherit
-the root conversation's key; CLI fixed session directories persist one per conversation, and
-`resetTranscript` mints a new one). Profiles accept `sessionAffinity` (`auto` by default, `on`, `off`):
-under `auto` OpenCode Go targets receive `x-opencode-session` and other relays receive none; `on`
-sends `x-session-id` to non-OpenCode relays; `off` disables them. Profiles also accept `promptCacheKey`
-(`auto` by default, `on`, `off`): Responses `auto` sends `prompt_cache_key` to any Responses endpoint
-(like Pi), Chat `auto` sends it to the official OpenAI endpoint or hosts listed in
-`NEXON_PROMPT_CACHE_KEY_HOSTS` (comma-separated exact hostnames or `*.example.com`; malformed entries
-are ignored). `on` always sends it on Chat and Responses, `off` never sends it. If a Responses
-endpoint answers 400/422 naming `prompt_cache_key`, the request is retried without it and later
-requests omit it. This requests affinity without guaranteeing a cache hit. The Chat Completions
+
+The root conversation persists a random identity in `cache-affinity.json`. Resume reuses it,
+`resetTranscript` rotates it, and sub-agents inherit the root identity. A hash of the identity
+provides a routing hint. Cache hit rates depend on the endpoint and workload.
+
+- `sessionAffinity` applies to Chat Completions, Responses and Anthropic Messages. `auto` sends
+  `x-opencode-session` only to HTTPS Go gateway URLs on `opencode.ai`. The
+  provider name and ID do not authorize this header. `on` additionally sends `x-session-id` on
+  other endpoints. `off` disables both headers.
+- `promptCacheKey` controls the body field independently for API key and OAuth profiles. In `auto`,
+  Responses sends `prompt_cache_key` to any endpoint. Chat sends it to the official OpenAI endpoint
+  or hosts listed in `NEXON_PROMPT_CACHE_KEY_HOSTS` (comma-separated hostnames or `*.example.com`).
+  `on` requests the field on both protocols and `off` disables it.
+- If an endpoint explicitly rejects `prompt_cache_key` on Responses or `cache_control` on Messages,
+  each affected request can retry once without the field before emitting output. Later calls on
+  that provider instance omit the unsupported field only when the error explicitly reports an
+  unknown/unrecognized field. Invalid values or placement alone retry once for that request and
+  do not disable caching. Responses treats `error: null` as absence of error.
+
+The Chat Completions
 wire strips internal fields (`line`, `native`, `nativeModel`) so identical conversations send
 byte-identical bodies. Goal-budget wrap-up calls keep the tool definitions declared and send
 `tool_choice: "none"` instead of an empty tool list, keeping the tools prefix cache-compatible.
@@ -1101,6 +1115,8 @@ lookup can return `failed` and a nonzero `exitCode`. `[code] done` reports only 
 `[subcalls]` reports each tool invocation and the task ID survives a later program error. Only the
 model-facing summary omits `approval: "allowed"` and `truncated: false`. The program receives
 success facts through `.safe()` and can resume work by ID without parsing the text receipt.
+If a PostToolUse hook replaces a launch, list or stop result, `.json()` falls back to
+`{ ok, text, facts }`; a started launch keeps `facts.backgroundTaskId` for cleanup.
 `store(key, value, desc?)` and `load(key)` keep JSON-serializable values across `code` calls in the
 same session (in memory, bounded per value and key count); a program's writes are committed when it
 reports its own result, including when it throws, and discarded when it is stopped or times out.
@@ -1120,7 +1136,10 @@ already done. The system prompt carries a generated `tools:sdk` block (`src/code
 the tools `code` can call in lexicographic order with one-line descriptions and TypeScript-style
 parameter/return signatures, so the model programs against the actual schema and the block stays
 byte-stable across lazy loads. `tool_search` and program `search` append new signatures as a
-`tool-sdk` context snapshot after all tool results. Compaction merges them into the rebuilt SDK.
+`tool-sdk` context snapshot after all tool results. Each snapshot adds to earlier declarations
+(it does not replace them), and partial MCP loads list flat `tools["mcp__..."]` signatures so a
+server namespace is not redefined per batch. Compaction merges them into the rebuilt SDK. The
+reviewer receives runtime snapshots in `<context_snapshot>` blocks, separate from `<user>` text.
 In `code_only` the direct declarations stay stable for inner tools. Standard mode still declares
 new direct tools immediately and records the resulting `tools` prefix change. `inspect(...values)` shows selected text/objects and
 inner images (`images` array) explicitly; once a program calls `inspect`, only the inspected

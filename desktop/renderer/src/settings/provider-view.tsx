@@ -1274,7 +1274,7 @@ function ProviderDetail({
           </Select>
         </Field>
 
-        {row.protocol === "openai-chat" || row.protocol === "openai-responses" ? (
+        {row.protocol === "openai-chat" || row.protocol === "openai-responses" || row.protocol === "anthropic" ? (
           <Field label={t("providersAffinity")} hint={t("providersAffinityHint")}>
             <Select value={row.sessionAffinity ?? "auto"} onValueChange={(value) => onChange({ sessionAffinity: value as "auto" | "on" | "off" })}>
               <SelectTrigger compact className="w-full" data-testid="provider-affinity" aria-label={t("providersAffinity")}><SelectValue /></SelectTrigger>
