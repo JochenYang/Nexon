@@ -19,6 +19,7 @@ import {
   planRetryWait,
   recordRetryWait,
   resolveMaxRetries,
+  resolveOutputLimit,
   resolveReasoning,
   retryBudgetExceeded,
   supportsPromptCacheKey,
@@ -743,7 +744,8 @@ export class OpenAIResponsesProvider implements Provider {
     if (effort) body.reasoning = { effort: wireReasoningEffort(effort) };
 
     // Responses names the output limit `max_output_tokens`; add it only when one was set.
-    if (this.maxOutput !== undefined) body.max_output_tokens = this.maxOutput;
+    const outputLimit = resolveOutputLimit(this.maxOutput, opts?.maxOutput, cfg.contextWindow);
+    if (outputLimit !== undefined) body.max_output_tokens = outputLimit;
 
     if (this.codex) {
       body.store = false;
@@ -826,7 +828,7 @@ export class OpenAIResponsesProvider implements Provider {
   ): Promise<ModelReply> {
     const base = (this.baseUrl ?? cfg.apiBase).replace(/\/$/, "");
     const url = `${base}/responses`;
-    const stream = Boolean(onEvent) || this.codex;
+    const stream = (Boolean(onEvent) && !opts?.observeOnly) || this.codex;
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
@@ -873,6 +875,7 @@ export class OpenAIResponsesProvider implements Provider {
         throw hinted;
       }
       if (!res) throw new Error(`Responses request failed for ${sanitizeUrl(url)}`);
+      opts?.onResponse?.();
 
       if (stream) {
         return await this.readStream(res, onEvent ?? (() => undefined), key, abort.touch,

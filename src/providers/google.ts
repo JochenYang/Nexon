@@ -15,6 +15,7 @@ import {
   planRetryWait,
   recordRetryWait,
   resolveMaxRetries,
+  resolveOutputLimit,
   resolveReasoning,
   retryBudgetExceeded,
   toolArguments,
@@ -476,7 +477,8 @@ export class GoogleGenerativeAIProvider implements Provider {
       };
     }
     const generationConfig: Block = {};
-    if (this.maxOutput !== undefined) generationConfig.maxOutputTokens = this.maxOutput;
+    const outputLimit = resolveOutputLimit(this.maxOutput, opts?.maxOutput, cfg.contextWindow);
+    if (outputLimit !== undefined) generationConfig.maxOutputTokens = outputLimit;
     const thinking = thinkingConfigOf(model, cfg);
     if (thinking) generationConfig.thinkingConfig = thinking;
     if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
@@ -540,7 +542,7 @@ export class GoogleGenerativeAIProvider implements Provider {
   ): Promise<ModelReply> {
     const model = this.model && this.model !== "" ? this.model : cfg.model;
     const base = baseOf(this.baseUrl ?? cfg.apiBase ?? DEFAULT_BASE_URL);
-    const stream = Boolean(onEvent);
+    const stream = Boolean(onEvent) && !opts?.observeOnly;
     const url = stream
       ? `${base}/models/${modelPath(model)}:streamGenerateContent?alt=sse`
       : `${base}/models/${modelPath(model)}:generateContent`;
@@ -597,6 +599,7 @@ export class GoogleGenerativeAIProvider implements Provider {
         throw hinted;
       }
       if (!res) throw new Error(`Gemini request failed for ${sanitizeUrl(url)}`);
+      opts?.onResponse?.();
       if (stream) {
         return await this.readStream(res, onEvent as (e: unknown) => void, key, model, abort.touch,
           guards ?? createReplyLoopGuards({ enabled: cfg.loopGuard !== false }));

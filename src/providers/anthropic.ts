@@ -5,6 +5,7 @@ import {
   planRetryWait,
   recordRetryWait,
   resolveMaxRetries,
+  resolveOutputLimit,
   resolveReasoning,
   retryBudgetExceeded,
   toolArguments,
@@ -748,7 +749,7 @@ export class AnthropicProvider implements Provider {
     guards?: ReplyLoopGuards,
   ): Promise<ModelReply> {
     const url = `${this.baseUrl}/messages`;
-    const stream = Boolean(onEvent);
+    const stream = Boolean(onEvent) && !opts?.observeOnly;
     const model = this.resolvedModel(cfg);
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
@@ -810,6 +811,7 @@ export class AnthropicProvider implements Provider {
         throw hinted;
       }
       if (!res) throw new Error(`Anthropic request failed for ${sanitizeUrl(url)}`);
+      opts?.onResponse?.();
 
       if (stream) {
         return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch, model,
@@ -831,7 +833,8 @@ export class AnthropicProvider implements Provider {
     const model = this.resolvedModel(cfg);
     const converted = convertMessages(messages, model);
     markConversationCache(converted.messages, opts?.cacheTail ?? 0);
-    const maxTokens = this.maxOutput ?? DEFAULT_MAX_TOKENS;
+    const explicitLimit = resolveOutputLimit(this.maxOutput, opts?.maxOutput, cfg.contextWindow);
+    const maxTokens = explicitLimit ?? DEFAULT_MAX_TOKENS;
     const body: Record<string, unknown> = {
       model,
       max_tokens: maxTokens,
@@ -861,7 +864,7 @@ export class AnthropicProvider implements Provider {
       // Anthropic requires a thinking budget strictly below max_tokens. A model output limit also
       // has to leave room for the answer: a quarter of the limit, at least 256 tokens. Without a
       // limit the previous one-token margin stays, so the default body is unchanged.
-      const room = this.maxOutput !== undefined
+      const room = explicitLimit !== undefined
         ? Math.max(256, Math.floor(maxTokens / 4))
         : 1;
       const budget = Math.min(THINKING_BUDGET[effort], maxTokens - room);

@@ -38,7 +38,7 @@ export const REVIEW_HIT_KEYS = [
   "misled_by_tool_result",
   "answer_mismatch",
 ] as const;
-export const REVIEW_FAILURE_KEYS = ["timeout", "context_overflow", "model_unavailable"] as const;
+export const REVIEW_FAILURE_KEYS = ["timeout", "context_overflow", "model_unavailable", "inconclusive"] as const;
 
 export type Item =
   | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean;

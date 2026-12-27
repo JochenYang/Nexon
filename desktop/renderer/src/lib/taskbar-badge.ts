@@ -14,6 +14,8 @@ export type UnseenOutcome = "done" | "error";
 export interface AttentionRow {
   id: string;
   busy: boolean;
+  /** The reply is available even while the turn is saving its final snapshot. */
+  turn_outcome?: UnseenOutcome;
   pending_approvals?: number;
   status?: string;
 }
@@ -89,7 +91,7 @@ export function settleLedger(
 ): AttentionLedger {
   const running: Record<string, true> = {};
   for (const row of rows) {
-    if (row.busy) running[row.id] = true;
+    if (row.busy && !row.turn_outcome) running[row.id] = true;
   }
   const unseen: Record<string, UnseenOutcome> = {};
   for (const row of rows) {
@@ -98,7 +100,7 @@ export function settleLedger(
     if (before) {
       unseen[row.id] = before;
     } else if (ledger.running[row.id] && row.id !== viewed) {
-      unseen[row.id] = row.status === "error" ? "error" : "done";
+      unseen[row.id] = row.turn_outcome ?? (row.status === "error" ? "error" : "done");
     }
   }
   return { running, unseen };

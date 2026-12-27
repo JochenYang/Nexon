@@ -39,6 +39,8 @@ import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, loadEffectiveSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, userSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
+import { reviewSeconds } from "./settings-schema.js";
+import { reviewEvidence, reviewRequest, reviewMilestone, ReviewCheckpoint } from "./review-policy.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, isReviewEnabled, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type AdvisorOutcome, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { planToolLoadRequest, rankTools, toolNamespace, type DeferredTool } from "./tool-search.js";
@@ -727,17 +729,12 @@ const AUTO_REVIEW_MAX_FOLLOW_UPS = 2;
  * blocking the working model and its result is applied at a later boundary.
  */
 const ADVISOR_GRACE_MS = 750;
-/** Bounds of the reviewer's wait setting; a value outside them falls back to the default. */
-const REVIEW_TIMEOUT_DEFAULT_S = 45;
-const REVIEW_TIMEOUT_MIN_S = 10;
-const REVIEW_TIMEOUT_MAX_S = 300;
 
 /** The reviewer's resolved profile for one check: model, transport, effort, screenshots and wait. */
 interface ReviewerProfile {
   provider: Provider;
   cfg: Config;
   seesImages: boolean;
-  maxChars?: number;
   providerId: string;
   timeoutMs: number;
   effortSkipped: boolean;
@@ -771,12 +768,16 @@ interface PendingAdvisorCheck {
 function advisorOutcomeOf(settlement: AdvisorSettlement): AdvisorOutcome {
   if (settlement.aborted) return "aborted";
   const result = settlement.result;
-  if (result.unavailable === "timeout") return "timeout";
-  if (result.unavailable === "empty") return "empty";
-  if (result.unavailable) return advisorFailureOf(result);
+  if (result.unavailable === "model_unavailable" && advisorFailureOf(result) === "context_overflow") return "context_overflow";
+  if (result.unavailable) return result.unavailable;
   if (result.hit && typeof result.advice === "string" && result.advice.trim()) return "hit";
   if (result.clear) return "clear";
   return "silent";
+}
+
+function reviewDiagnostics(result: ReviewResult) {
+  const { phase, responseMs, firstTokenMs, originalTokens, selectedTokens, outputBudget, coveredMessages } = result;
+  return { phase, responseMs, firstTokenMs, originalTokens, selectedTokens, outputBudget, coveredMessages };
 }
 
 function reviewUsageEvent(usage: Usage | undefined): Record<string, number> | undefined {
@@ -1726,16 +1727,6 @@ export class Agent {
       : typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= REVIEW_EVERY_MAX ? raw : REVIEW_EVERY_DEFAULT;
   }
 
-  /** The reviewer's wait limit in seconds: the saved 10-300 integer, else the default. */
-  private reviewTimeoutMs(): number {
-    const raw = loadSettings(this.home).review_timeout_s;
-    const seconds = typeof raw === "number" && Number.isInteger(raw)
-      && raw >= REVIEW_TIMEOUT_MIN_S && raw <= REVIEW_TIMEOUT_MAX_S
-      ? raw
-      : REVIEW_TIMEOUT_DEFAULT_S;
-    return seconds * 1000;
-  }
-
   /**
    * The reviewer's own profile, resolved per call so a settings change applies at once. Its model,
    * key, window, reasoning level, screenshot choice and wait limit are the reviewer's own; a failure
@@ -1795,15 +1786,9 @@ export class Agent {
     const catalog = entryInputs === undefined ? lookupModelCached(this.home, resolved.model) : undefined;
     const knownInputs = entryInputs ?? (catalog?.found ? catalog.inputs : undefined);
     const seesImages = s.review_images === true && (knownInputs === undefined || knownInputs.includes("image"));
-    // The transcript may take a share of the reviewer's own window, leaving room for the prompt and
-    // its answer; without a declared window the module's default cap applies.
-    const maxChars = contextWindow > 0
-      ? Math.max(16_000, Math.min(120_000, Math.floor(contextWindow * 0.65 * 3)))
-      : undefined;
     return {
       provider, cfg, seesImages, providerId: resolved.providerId ?? providerId ?? "",
-      timeoutMs: this.reviewTimeoutMs(), effortSkipped,
-      ...(maxChars !== undefined ? { maxChars } : {}),
+      timeoutMs: 1000 * reviewSeconds("review_timeout_s", s.review_timeout_s), effortSkipped,
     };
   }
 
@@ -5516,17 +5501,15 @@ export class Agent {
     };
   }
 
-  /**
-   * The zero-argument `review` tool: ask the separate reviewer model to look over this
-   * conversation. Its tokens are counted apart from the working session's, and a reviewer that
-   * cannot be reached is reported as `model_unavailable` — never replaced by the working model.
-   */
+  /** One successful on-demand check, discarded at the next turn or change of evidence. */
+  private lastReview?: { key: string; result: ReviewResult };
+
   private async executeReview(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     const card = { description: "reviewing the conversation" };
     const settings = loadSettings(this.home);
     const configuredModel = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
-    const unavailable = (why: string): ChatMessage => {
-      const text = `[review] model_unavailable: ${why}. No review was done; this is not a clearance.`;
+    const unavailable = (why: string, reason = "model_unavailable"): ChatMessage => {
+      const text = `[review] ${reason}: ${why}. No review was done; this is not a clearance.`;
       const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
         { model: configuredModel, durationMs: 0 });
       this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
@@ -5544,30 +5527,39 @@ export class Agent {
       return unavailable(error instanceof Error ? error.message : String(error));
     }
     if (!profile) return unavailable("no reviewer model is set in settings");
+    const request = reviewRequest(tc.arguments ?? {});
+    if (!request) return unavailable("invalid focus, question or targets for review", "invalid_request");
+    const goal = readGoal(this.sessionDir);
+    const transcript = this.transcript.get();
+    const key = crypto.createHash("sha256").update(JSON.stringify([
+      profile.providerId, profile.cfg.apiBase, profile.cfg.model, profile.cfg.reasoningEffort, profile.seesImages,
+      profile.cfg.contextWindow, request, goal?.objective, goal?.rubric, goal?.status, reviewEvidence(transcript),
+    ])).digest("hex");
+    const reused = this.lastReview?.key === key ? this.lastReview.result : undefined;
+    this.lastReview = undefined;
     this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
     const startedMs = Date.now();
-    const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
-      signal, kind: "tool", seesImages: profile.seesImages, timeoutMs: profile.timeoutMs,
-      goal: readGoal(this.sessionDir),
+    const result = reused ?? await runReview(profile.provider, profile.cfg, transcript, {
+      signal, kind: "tool", request, seesImages: profile.seesImages, timeoutMs: profile.timeoutMs,
+      goal,
       cacheKey: this.promptCacheKey(profile.cfg.model),
-      ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
-    const durationMs = Date.now() - startedMs;
-    this.recordReviewUsage(result, durationMs);
+    const durationMs = reused ? 0 : Date.now() - startedMs;
+    if (!reused) this.recordReviewUsage(result, durationMs);
     const review: ReviewMeta = reviewSummary(result, {
       model: profile.cfg.model, ...(profile.providerId ? { provider: profile.providerId } : {}), durationMs,
     });
+    if (!reused) this.observe("review_check", { kind: "tool", model: profile.cfg.model, durationMs,
+      outcome: result.unavailable ?? (result.clear ? "clear" : "concerns"), usage: reviewUsageEvent(result.usage),
+      inputChars: result.inputChars, images: result.images, ...reviewDiagnostics(result) });
     if (result.unavailable) {
-      const why = result.unavailable === "empty"
-        ? "the reviewer answered nothing"
-        : result.unavailable === "timeout"
-          ? "the reviewer timed out"
-          : `the reviewer model could not be reached${result.text ? `: ${result.text}` : ""}`;
-      const text = `[review] model_unavailable: ${why}. No review was done; this is not a clearance.`;
+      const why = reviewErrorDetail(result.text);
+      const text = `[review] ${result.unavailable}: ${why || "no verdict"}. No review was done; this is not a clearance.`;
       this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
       return { role: "tool", tool_call_id: tc.id, content: text };
     }
     const text = `[review] ${result.text}`;
+    this.lastReview = { key, result: { ...result, usage: undefined } };
     this.observe("tool_end", {
       name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
       status: result.clear ? "ok" : "concerns", clear: result.clear, review,
@@ -5600,6 +5592,8 @@ export class Agent {
     kind: "periodic" | "final",
     signal: AbortSignal,
     snapshot: readonly ChatMessage[],
+    checkpoint: ReviewCheckpoint,
+    remainingMs = Infinity,
   ): PendingAdvisorCheck {
     const settings = loadSettings(this.home);
     const configuredModel = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
@@ -5633,7 +5627,11 @@ export class Agent {
     pending.promise = (async (): Promise<AdvisorSettlement> => {
       let settlement: AdvisorSettlement;
       try {
-        if (checkController.signal.aborted) {
+        if (remainingMs <= 0) {
+          const expired = unavailable("Review wait budget exhausted.", false);
+          expired.result.unavailable = "timeout";
+          settlement = expired;
+        } else if (checkController.signal.aborted) {
           settlement = unavailable("aborted", true);
         } else {
           let profile: ReviewerProfile | null = null;
@@ -5648,13 +5646,12 @@ export class Agent {
           } else {
             const result = await runReview(profile.provider, profile.cfg, snapshot, {
               signal: checkController.signal,
-              timeoutMs: profile.timeoutMs,
-              kind,
+              timeoutMs: Math.min(profile.timeoutMs, remainingMs),
+              checkpoint, reviewerId: profile.providerId, kind,
               seesImages: profile.seesImages,
               goal: readGoal(this.sessionDir),
               cacheKey: this.promptCacheKey(profile.cfg.model),
               advisor: true,
-              ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
             });
             const durationMs = Date.now() - startedAt;
             this.recordReviewUsage(result, durationMs);
@@ -5689,7 +5686,7 @@ export class Agent {
   private advisorCheckEvent(settlement: AdvisorSettlement, outcome: AdvisorOutcome): Record<string, unknown> {
     const usage = reviewUsageEvent(settlement.result.usage);
     return {
-      kind: settlement.kind, outcome, durationMs: settlement.durationMs,
+      kind: settlement.kind, outcome, durationMs: settlement.durationMs, ...reviewDiagnostics(settlement.result),
       ...(usage ? { usage } : {}),
       inputChars: settlement.inputChars, images: settlement.images,
       model: settlement.model,
@@ -5717,6 +5714,10 @@ export class Agent {
     const usage = reviewUsageEvent(result.usage);
     const raw = advisorOutcomeOf(settlement);
     const card = { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" };
+    if (result.unavailable === "invalid_format" && /^HIT:/i.test(result.text)) {
+      this.observe("review_check", this.advisorCheckEvent(settlement, raw));
+      return { outcome: raw, injected: false };
+    }
     if (result.unavailable) {
       const failure = advisorFailureOf(result);
       const detail = reviewErrorDetail(result.text);
@@ -5893,7 +5894,6 @@ export class Agent {
       goal: readGoal(this.sessionDir),
       cacheKey: this.promptCacheKey(profile.cfg.model),
       ...(advisor ? { advisor: true } : {}),
-      ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
     const durationMs = Date.now() - startedMs;
     this.recordReviewUsage(result, durationMs);
@@ -7411,6 +7411,12 @@ export class Agent {
     const advisorFailuresThisTurn = new Set<string>();
     /** Proactive advisor checks run beside the working model; legacy automatic review stays in line. */
     const advisorMode = settings.proactive_advisor === true;
+    this.lastReview = undefined;
+    const checkpoint = new ReviewCheckpoint();
+    const automatic = settings.review_every_steps == null;
+    let finalWaitMs = 1000 * reviewSeconds("review_final_wait_s", settings.review_final_wait_s);
+    let milestoneDue = false;
+    let milestoneChecks = 0;
     /** The periodic interval multiplier after consecutive failures: doubles to x8, resets on success. */
     let advisorBackoff = 1;
     /** The periodic check currently running beside the turn, if any. */
@@ -8033,8 +8039,9 @@ export class Agent {
             && reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS
             && readGoal(this.sessionDir)?.status !== "complete") {
             if (advisorMode) {
-              const finalCheck = this.launchAdvisorCheck("final", controller.signal, this.transcript.snapshot());
+              const finalCheck = this.launchAdvisorCheck("final", controller.signal, this.transcript.snapshot(), checkpoint, finalWaitMs);
               const settlement = await finalCheck.promise;
+              finalWaitMs = Math.max(0, finalWaitMs - settlement.durationMs);
               if (controller.signal.aborted) {
                 // Stopped while the final check was out: its answer is recorded as aborted and
                 // nothing more is written, whatever it would have said.
@@ -8239,15 +8246,19 @@ export class Agent {
           // A periodic check that came back while the tools ran is applied at this boundary.
           applyPendingAdvisor();
           roundsSinceReview += 1;
-          // An interval of zero is no periodic checks at all: `roundsSinceReview >= 0` would hold
-          // on every round, so the interval is asked for first.
-          if (reviewEvery > 0 && !pendingAdvisor && roundsSinceReview >= advisorInterval() && roomForAnotherCall() && !goalBudgetBlocked()) {
+          // Coalesce changes while a check is running. An explicit zero always means final only.
+          if (automatic && reviewMilestone(reply.toolCalls)) milestoneDue = true;
+          const due = automatic ? milestoneDue && (milestoneChecks === 0 || roundsSinceReview >= 3 * advisorBackoff)
+            : reviewEvery > 0 && roundsSinceReview >= advisorInterval();
+          if (due && !pendingAdvisor && roomForAnotherCall() && !goalBudgetBlocked()) {
             roundsSinceReview = 0;
-            const pending = this.launchAdvisorCheck("periodic", controller.signal, this.transcript.snapshot());
+            milestoneDue = false;
+            milestoneChecks++;
+            const pending = this.launchAdvisorCheck("periodic", controller.signal, this.transcript.snapshot(), checkpoint);
             pendingAdvisor = pending;
             // A fast reviewer answers inside the short grace window and is applied right here, as
             // before; a slower one no longer holds the working model.
-            const returned = await pending.wait(ADVISOR_GRACE_MS);
+            const returned = !automatic && await pending.wait(ADVISOR_GRACE_MS);
             // A stop that came while the turn waited for the check is looked for first: a stopped
             // turn is not written to, whatever the check answered.
             const stoppedWhileWaiting = controller.signal.aborted;

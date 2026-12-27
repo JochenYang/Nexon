@@ -38,6 +38,43 @@ export interface ChatOpts {
    * read-only tool list.
    */
   disableNativeSearch?: boolean;
+  /**
+   * Per-call output budget in tokens. The wire sends the smaller of this and the provider's
+   * configured limit, clamped to a known context window. A non-positive or fractional value is
+   * ignored, and an absent value keeps the existing request body unchanged.
+   */
+  maxOutput?: number;
+  /**
+   * Called once per successful HTTP response, after its headers arrive and before its body is
+   * read. A failed HTTP response never calls it.
+   */
+  onResponse?: () => void;
+  /** Observe events without opting a normally buffered call into streaming. */
+  observeOnly?: boolean;
+}
+
+/**
+ * Effective output limit for one request: the smaller of the provider's configured limit and the
+ * caller's per-call budget, capped by a known context window. Invalid request values are ignored;
+ * when the caller gave none the configured value is returned untouched so existing requests keep
+ * their exact shape.
+ */
+export function resolveOutputLimit(
+  configured: number | undefined,
+  requested: number | undefined,
+  contextWindow?: number,
+): number | undefined {
+  if (typeof requested !== "number" || !Number.isSafeInteger(requested) || requested <= 0) {
+    return configured;
+  }
+  const providerCap = typeof configured === "number" && Number.isSafeInteger(configured) && configured > 0
+    ? configured
+    : undefined;
+  let limit = providerCap !== undefined ? Math.min(providerCap, requested) : requested;
+  if (typeof contextWindow === "number" && Number.isSafeInteger(contextWindow) && contextWindow > 0) {
+    limit = Math.min(limit, contextWindow);
+  }
+  return limit;
 }
 
 /**
@@ -1086,6 +1123,7 @@ export class OpenAIChatProvider implements Provider {
     const base = requestBase(cfg, this.options.baseUrl);
     const url = `${base}/chat/completions`;
     const limits = resolveRequestMediaLimits(opts);
+    const outputLimit = resolveOutputLimit(this.options.maxOutput, opts?.maxOutput, cfg.contextWindow);
     const buildBody = (wireMessages: ChatMessage[]) => ({
       model: requestModel(cfg, this.options.model), messages: chatWireMessages(wireMessages),
       // No tools means no tool fields at all: some endpoints refuse an empty `tools` array.
@@ -1096,7 +1134,7 @@ export class OpenAIChatProvider implements Provider {
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
       ...reasoningField(cfg),
-      ...maxTokensField(this.options.maxOutput),
+      ...maxTokensField(outputLimit),
     });
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
     assertBoundedRequest(prepared, limits);
@@ -1144,6 +1182,7 @@ export class OpenAIChatProvider implements Provider {
           (err as { status?: number }).status = res.status;
           throw withRetryHint(err, res, text);
         }
+        opts?.onResponse?.();
         if (!res.body) throw new Error("empty response body");
         linked.touch();
         const complete = await feedSSE(res.body, state, attempt > 0, key, report, linked.touch, guards);
@@ -1233,6 +1272,7 @@ export class OpenAIJsonProvider implements Provider {
     const url = `${base}/chat/completions`;
     const key = credentialOf(cfg, this.options.apiKey);
     const limits = resolveRequestMediaLimits(opts);
+    const outputLimit = resolveOutputLimit(this.options.maxOutput, opts?.maxOutput, cfg.contextWindow);
     const buildBody = (wireMessages: ChatMessage[]) => ({
       model: requestModel(cfg, this.options.model),
       messages: chatWireMessages(wireMessages),
@@ -1241,7 +1281,7 @@ export class OpenAIJsonProvider implements Provider {
       ...(opts?.cacheKey && supportsPromptCacheKey(base) ? { prompt_cache_key: opts.cacheKey } : {}),
       temperature: 0,
       ...reasoningField(cfg),
-      ...maxTokensField(this.options.maxOutput),
+      ...maxTokensField(outputLimit),
     });
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
     assertBoundedRequest(prepared, limits);
@@ -1278,6 +1318,7 @@ export class OpenAIJsonProvider implements Provider {
       }
       throw hinted;
     }
+    opts?.onResponse?.();
     let j: Record<string, unknown>;
     try {
       j = (await res.json()) as Record<string, unknown>;

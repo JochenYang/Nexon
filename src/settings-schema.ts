@@ -67,16 +67,16 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   review_model: { kind: "string", project: true },
   review_provider: { kind: "string", project: true },
   review_mode: { kind: "string", values: ["off", "on_demand", "auto"], default: "off" },
-  // Zero: the advisor checks only before the final reply (the default); a positive number is the
-  // tool rounds between periodic checks.
-  review_every_steps: { kind: "number", integer: true, min: 0, max: 1000, default: 0, project: true },
+  // Unset follows milestones. Zero disables checks before the final reply.
+  review_every_steps: { kind: "number", integer: true, min: 0, max: 1000, project: true },
   proactive_advisor: { kind: "boolean", default: false },
   auto_review_approvals: { kind: "boolean", default: false },
   // The reviewer's own tuning, apart from the working model's effort: "" leaves the level to the
   // model itself; screenshots are off unless turned on; a check may take 10 to 300 seconds.
   review_effort: { kind: "string", values: ["", "off", "low", "medium", "high", "xhigh", "max"], default: "low" },
   review_images: { kind: "boolean", default: false },
-  review_timeout_s: { kind: "number", integer: true, min: 10, max: 300, default: 45 },
+  review_timeout_s: { kind: "number", integer: true, min: 10, max: 300, default: 120 },
+  review_final_wait_s: { kind: "number", integer: true, min: 5, max: 300, default: 30 },
   media_max_image_bytes: { kind: "number", integer: true, min: 1, project: true },
   media_max_images_per_request: { kind: "number", integer: true, min: 1, project: true },
   media_max_request_body_bytes: { kind: "number", integer: true, min: 1, project: true },
@@ -139,6 +139,10 @@ export const SETTING_KEYS: readonly string[] = Object.keys(SETTINGS_SCHEMA);
 
 /** Keys a trusted project `.nexon/settings.json` may override. */
 export const PROJECT_SETTING_KEYS: readonly string[] = SETTING_KEYS.filter((key) => SETTINGS_SCHEMA[key]?.project === true);
+
+export function reviewSeconds(key: "review_timeout_s" | "review_final_wait_s", value: unknown): number {
+  return typeof value === "number" && !validateSettingValue(key, value) ? value : Number(SETTINGS_SCHEMA[key].default);
+}
 
 export function isSettingKey(key: string): boolean {
   return Object.prototype.hasOwnProperty.call(SETTINGS_SCHEMA, key);

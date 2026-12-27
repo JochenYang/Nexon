@@ -10,7 +10,7 @@ import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, loadEffectiveSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
   trustedFolders, isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath, clearProjectSettingOverride,
 } from "./session.js";
-import { validateSettingValue } from "./settings-schema.js";
+import { reviewSeconds, validateSettingValue } from "./settings-schema.js";
 import { createSideSession, forkSession, ForkError } from "./fork.js";
 import { branchOriginOf, buildSessionTree, setSessionBranchLabel, type BranchOrigin, type SessionTreeProjection } from "./branch-tree.js";
 import {
@@ -461,6 +461,7 @@ interface SessionRow {
   branch: string;
   calls: number;
   busy: boolean;
+  turn_outcome?: "done" | "error";
   pending_approvals: number;
   status: "approval" | "running" | "error" | "idle";
   pinned: boolean;
@@ -1048,7 +1049,10 @@ export class WebHub {
   }
 
   private broadcastTaskNotice(notice: TaskCompletionNotice): void {
-    const payload = { type: "task_complete", ...notice };
+    this.broadcastGlobal({ type: "task_complete", ...notice });
+  }
+
+  private broadcastGlobal(payload: unknown): void {
     for (const listener of this.globalListeners) {
       try { listener(payload); } catch { /* listener gone */ }
     }
@@ -1214,6 +1218,24 @@ export class WebHub {
         ...(this.internalBaseUrl !== null ? { nexonConfig: this.nexonConfigBridge() } : {}),
       });
       this.controllers.set(id, c);
+      if (record.kind !== "side") {
+        const controller = c;
+        controller.subscribe(({ type }) => {
+          if (!this.globalListeners.size) return;
+          switch (type) {
+            case "user": case "subagent_notice": case "task_notice": case "goal_notice":
+            case "approval_request": case "approval_result": case "ask_request": case "ask_result":
+            case "turn_end": {
+              const current = this.store.get(id);
+              if (!current || current.archived) return;
+              // Only the status crosses sessions. Never forward the request or its answer.
+              this.broadcastGlobal({ type: "session_attention", id, busy: controller.busy,
+                pending_approvals: controller.approvalPending,
+                ...(type === "turn_end" && controller.lastStatus ? { turn_outcome: controller.lastStatus } : {}) });
+            }
+          }
+        });
+      }
       this.teams?.attachController(c);
       this.coordinatorTasks?.attachController(c);
       c.setTeamContext(this.teams?.teamContextFor(id) ?? null);
@@ -1571,6 +1593,7 @@ export class WebHub {
       branch: "",
       calls: record.turns,
       busy,
+      ...(busy && c?.lastStatus ? { turn_outcome: c.lastStatus } : {}),
       pending_approvals: pendingApprovals,
       status,
       pinned: Boolean(record.pinned),
@@ -1894,9 +1917,8 @@ export class WebHub {
         // defaults, and an empty level stays the choice it is.
         review_effort: typeof s.review_effort === "string" ? s.review_effort : "low",
         review_images: s.review_images === true,
-        review_timeout_s: typeof s.review_timeout_s === "number" && Number.isInteger(s.review_timeout_s)
-          ? s.review_timeout_s
-          : 45,
+        review_timeout_s: reviewSeconds("review_timeout_s", s.review_timeout_s),
+        review_final_wait_s: reviewSeconds("review_final_wait_s", s.review_final_wait_s),
         // The working-state ledger is off unless the person turns it on.
         working_ledger: s.working_ledger === true,
         token_budget: typeof s.token_budget === "number" && Number.isInteger(s.token_budget) && s.token_budget > 0
@@ -4184,7 +4206,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
-      "review_effort", "review_images", "review_timeout_s",
+      "review_effort", "review_images", "review_timeout_s", "review_final_wait_s",
       "working_ledger",
       "token_budget", "tool_policies", "close_action", "side_questions", "trash_auto_clean", "trash_retention_days",
       "mcp_npm_registry",

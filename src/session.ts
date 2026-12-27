@@ -1609,7 +1609,7 @@ export interface Settings {
   review_provider?: string | null;
   /** off | on_demand | auto. Absent or off means no review. */
   review_mode?: string | null;
-  /** Tool rounds between automatic periodic reviews (1..1000); absent means 10. */
+  /** Advisor milestones when absent, final only at zero, otherwise a tool round interval. */
   review_every_steps?: number | null;
   /**
    * Proactive advisor: run the automatic review flow (periodic + before the final reply) in the
@@ -1625,8 +1625,10 @@ export interface Settings {
   review_effort?: string | null;
   /** Whether a review attaches recent screenshots, when the reviewer's model reads images; off unless turned on. */
   review_images?: boolean | null;
-  /** Seconds one review may take before the turn goes on without it; absent means 45. */
+  /** Hard deadline for one review, in seconds. */
   review_timeout_s?: number | null;
+  /** Cumulative wait for final advisor checks during one turn. */
+  review_final_wait_s?: number | null;
   /** Whether post-turn memory writes go to the append-only working-state ledger; off by default. */
   working_ledger?: boolean | null;
   /** Whether a question may be asked beside a running conversation (a side branch); off by default. */

@@ -57,7 +57,11 @@ test("the reviewer's reasoning, screenshots and wait limit are its own: read wit
     assert.equal(first.status, 200);
     assert.equal(first.body.values.review_effort, "low", "unset, the reviewer thinks at a low level");
     assert.equal(first.body.values.review_images, false, "unset, a check reads the text only");
-    assert.equal(first.body.values.review_timeout_s, 45, "unset, one check may take 45 seconds");
+    assert.equal(first.body.values.review_timeout_s, 120);
+    assert.equal(first.body.values.review_final_wait_s, 30);
+    assert.equal((await h.call("POST", "/api/settings", { key: "review_final_wait_s", value: 15 })).status, 200);
+    assert.equal((await h.call("GET", "/api/settings")).body.values.review_final_wait_s, 15);
+    assert.equal((await h.call("POST", "/api/settings", { key: "review_final_wait_s", value: -1 })).status, 400);
 
     // The reasoning level is the reviewer's and only the reviewer's.
     assert.equal((await h.call("POST", "/api/settings", { key: "review_effort", value: "medium" })).status, 200);
@@ -97,7 +101,7 @@ test("the reviewer's reasoning, screenshots and wait limit are its own: read wit
     }
     assert.equal((await h.call("GET", "/api/settings")).body.values.review_timeout_s, 120);
     assert.equal((await h.call("POST", "/api/settings", { key: "review_timeout_s", value: null })).status, 200);
-    assert.equal((await h.call("GET", "/api/settings")).body.values.review_timeout_s, 45);
+    assert.equal((await h.call("GET", "/api/settings")).body.values.review_timeout_s, 120);
   } finally {
     await h.close();
   }

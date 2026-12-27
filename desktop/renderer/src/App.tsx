@@ -70,7 +70,7 @@ import { escapeClaimed } from "@/lib/layers";
 import { collectTurnSources, sourceDomain } from "@/lib/turn-sources";
 import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
-import { attentionCounts, createOverviewGate, emptyLedger, forget, markFinished, overviewRows, settleLedger } from "@/lib/taskbar-badge";
+import { type AttentionRow, attentionCounts, createOverviewGate, emptyLedger, forget, markFinished, overviewRows, settleLedger } from "@/lib/taskbar-badge";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
 import {
@@ -547,8 +547,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
   /** The session the composer shows right now; an answer for another one is dropped. */
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
-  const overviewRef = useRef(overview);
-  overviewRef.current = overview;
   const applyResetStateRef = useRef<(state: SessionState | null) => void>(() => {});
   const [session, setSession] = useState<SessionState | null>(null);
   /** Removes one setting from the folder's `.nexon/settings.json`, restoring the inherited value. */
@@ -1061,8 +1059,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
 
   /**
    * The dot on the app's taskbar button. A conversation counts as looked at only while the window is
-   * on screen: one that ends while the window is hidden has something to read, and a question card
-   * in the open conversation is the one wait the overview does not know about.
+   * showing it. Live status changes and overview snapshots feed the same ledger.
    *
    * Every change is reported, and the shell is the one that remembers what it last drew: it can also
    * be told to clear by no one else, and a page that kept its own copy of "what was sent" would never
@@ -1071,12 +1068,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const attentionLedgerRef = useRef(emptyLedger());
   const attentionTRef = useRef(t);
   attentionTRef.current = t;
-  /** Whether the open conversation shows a question card the person has not answered. */
-  const questionPendingRef = useRef(false);
+  const attentionRowsRef = useRef<AttentionRow[]>([]);
+  const visibleChatRef = useRef<string | null>(null);
+  visibleChatRef.current = view === "chat" && !settingsOpen ? sessionId : null;
   const pushAttention = useCallback(() => {
-    const viewed = sessionIdRef.current;
-    const counts = attentionCounts(attentionLedgerRef.current, overviewRows(overviewRef.current),
-      viewed && questionPendingRef.current ? [viewed] : []);
+    const counts = attentionCounts(attentionLedgerRef.current, attentionRowsRef.current);
     const translate = attentionTRef.current;
     const parts = [
       counts.waiting > 0 ? translate(counts.waiting === 1 ? "attentionWaitingOne" : "attentionWaitingOther", { count: counts.waiting }) : "",
@@ -1090,8 +1086,10 @@ function Workbench({ settings, changeSetting, setSettings }: {
 
   /** Which look at the overview is the newest: an older answer that arrives late is left alone. */
   const overviewGateRef = useRef(createOverviewGate());
+  const attentionChanges = useRef(new Map<string, AttentionRow>());
   const loadOverview = useCallback(async () => {
     const look = overviewGateRef.current.begin();
+    attentionChanges.current.clear();
     try {
       const next = await api.overview();
       // Looks are started from many places and answer in no order. An older answer describes a
@@ -1100,8 +1098,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
       if (!overviewGateRef.current.isCurrent(look)) return;
       // A conversation that was running and is not any more, out of sight of the person, is
       // something to read from here on.
-      attentionLedgerRef.current = settleLedger(attentionLedgerRef.current, overviewRows(next), document.hidden ? null : sessionIdRef.current);
-      overviewRef.current = next;
+      // Keep transitions delivered while this snapshot was in flight.
+      const rows = new Map(overviewRows(next).map((row) => [row.id, row]));
+      for (const [id, row] of attentionChanges.current) rows.set(id, row);
+      attentionRowsRef.current = [...rows.values()];
+      attentionLedgerRef.current = settleLedger(attentionLedgerRef.current, attentionRowsRef.current, document.hidden ? null : visibleChatRef.current);
       setOverview(next);
       pushAttentionRef.current();
     } catch {
@@ -1196,14 +1197,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
     };
   }, [session?.busy, hasActiveBackground, loadOverview]);
 
-  // Opening a conversation, or the window coming back on screen with one open, is what makes its end
-  // seen; a question card up in the open conversation waits on the person until it is answered.
-  const questionPending = useMemo(() => items.some((item) => item.kind === "ask" && item.status === "pending"), [items]);
-  questionPendingRef.current = questionPending;
+  // Only showing the conversation clears its unread result. A pending request survives focus.
   useEffect(() => {
     const seen = () => {
-      if (document.hidden || !sessionIdRef.current) return;
-      attentionLedgerRef.current = forget(attentionLedgerRef.current, sessionIdRef.current);
+      if (document.hidden || !visibleChatRef.current) return;
+      attentionLedgerRef.current = forget(attentionLedgerRef.current, visibleChatRef.current);
       pushAttentionRef.current();
     };
     seen();
@@ -1213,7 +1211,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       document.removeEventListener("visibilitychange", seen);
       window.removeEventListener("focus", seen);
     };
-  }, [sessionId, questionPending]);
+  }, [sessionId, view, settingsOpen]);
 
   // The dot's description is in the page's language: one chosen while a dot is up is not left
   // saying it in the language it was drawn in.
@@ -1586,14 +1584,13 @@ function Workbench({ settings, changeSetting, setSettings }: {
               .catch(() => setSuggestions([]));
           }
           const taskNotice = event.notice === true;
-          // Out of sight of the person, the end is something to read: the taskbar button's dot says
-          // so until the conversation is opened. It does not follow the notice setting: a dot is
-          // not a notice.
+          // The two event streams can arrive in either order. Report before opening the notification.
           if (document.hidden) {
             attentionLedgerRef.current = markFinished(attentionLedgerRef.current, sessionId,
-              event.status === "error" ? "error" : "done");
+              event.status === "error" || event.status === "stopped_token_budget" ? "error" : "done");
             pushAttentionRef.current();
-          }          if (document.hidden && notifyRef.current !== "off" && (!taskNotice || notifyTasksRef.current !== false)) {
+          }
+          if (document.hidden && notifyRef.current !== "off" && (!taskNotice || notifyTasksRef.current !== false)) {
             bridge()?.notify?.(
               // The completed conversation's own name is the card's title; the generic placeholder is
               // only a fallback for a conversation that has not been named yet.
@@ -3019,6 +3016,19 @@ function Workbench({ settings, changeSetting, setSettings }: {
   useEffect(() => { showToastRef.current = showToast; }, [showToast]);
   useEffect(() => {
     return globalEvents((event) => {
+      if (event.type === "session_attention") {
+        attentionChanges.current.set(event.id, event);
+        const rows = attentionRowsRef.current.filter((row) => row.id !== event.id);
+        rows.push(event);
+        attentionRowsRef.current = rows;
+        const viewed = document.hidden ? null : visibleChatRef.current;
+        const ledger = settleLedger(attentionLedgerRef.current, rows, viewed);
+        // A short turn can finish before the first snapshot or during a reconnect.
+        attentionLedgerRef.current = event.turn_outcome && event.id !== viewed
+          ? markFinished(ledger, event.id, event.turn_outcome) : ledger;
+        pushAttentionRef.current();
+        return;
+      }
       const { locale, t } = streamRef.current;
       const zh = locale.startsWith("zh");
       const kindLabel = event.kind === "automation" ? t("automations") : t("scheduledTasks");
@@ -5410,7 +5420,8 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
     // A proactive advisor's line: one fixed hit category can open to its advice, or one fixed
     // failure cause stays a quiet aside with a shortcut back to review settings.
     if (item.failure) {
-      const failureKey = item.failure === "timeout" ? "advisorFailureTimeout"
+      const failureKey = item.failure === "inconclusive" ? "advisorFailureInconclusive"
+        : item.failure === "timeout" ? "advisorFailureTimeout"
         : item.failure === "context_overflow" ? "advisorFailureContextOverflow"
           : "advisorFailureModelUnavailable";
       return (

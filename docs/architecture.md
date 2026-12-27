@@ -175,9 +175,13 @@ centred where Windows 11 lays an overlay, towards the bottom right on Windows 10
 conversation waits on the person (a pending approval or question), the error colour when one ended
 with an error unseen, green when one replied unseen. The most urgent wins the one dot and the
 overlay's description counts them. The page is the only source: `lib/taskbar-badge.ts` keeps which
-conversations ended while they were not the one on screen (from the overview's busy and
-pending-approval facts and the open conversation's events) and reports the counts over IPC only when
-they change; the shell validates the report and draws. Opening a conversation clears its unseen end,
+conversations ended out of sight and reports counts over IPC. The shell validates and deduplicates
+reports. The global event stream sends `session_attention` on user messages (including steering),
+notice turns, approval and question changes, and turn end. It carries only the session ID, busy flag,
+pending count and optional `turn_outcome`. The outcome marks a finished reply even while busy. There
+is no separate idle frame on this stream. A busy overview row includes `turn_outcome` during snapshot
+saving so it cannot undo a completion.
+Live changes received during an overview request take precedence over that snapshot. Opening a conversation clears its unseen end,
 a wait clears when it is answered, and the dot does not follow the notification settings. While
 something runs the page keeps refreshing the overview when hidden, so the dot hears of a
 conversation ending out of sight. Scheduled and automation completions are not counted: they have
@@ -454,8 +458,14 @@ the profile's first letter when none is available.
 
 ### Review and proactive advisor
 
-The reviewer is a separate model with no tools; it reads a flattened, tag-escaped copy of the
-conversation and answers a short verdict. What it reads of the conversation is what judging needs
+The reviewer is a separate model with no tools. Both strategies use `runReview` and
+`review-policy.ts` to select redacted, tag-escaped evidence. Instructions, images and output reserve
+space in the reviewer's context window before selection. Estimated text budgets are 8,192 tokens
+for periodic checks and 16,384 for final and on-demand checks. Current requests, the latest answer,
+corrections, targets, failures and changes take priority over bulk output. A clipped request or last
+message prevents clearance. Provider output caps still apply. A successful periodic check can mark
+an unchanged prefix as reviewed for this turn. A changed request, reviewer, goal or prefix invalidates
+that checkpoint. Final checks still read the request and proposed answer. What it reads of the conversation is what judging needs
 and nothing else: the working model's system prompt without the parts that are only for a model
 with tools (the instructions for writing a `code` program and tagged or plain skill lists).
 The reviewer retains project and team rules. Long tool arguments are redacted before retaining
@@ -464,9 +474,12 @@ The reviewer's tokens are counted apart from the working session,
 and an unreachable reviewer is reported as unavailable, never treated as a clearance. Settings → Models & agents → Review picks the reviewer provider/model and exposes two mutually
 exclusive active modes alongside `off` (default): `on_demand` (the working model may call the
 `review` tool for a structured `Requirements` / `Risks` / `Earlier advice` check starting with
-`NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`, one check before
-the final reply, and periodic checks every `review_every_steps` tool rounds only when the person set
-an interval — it is `0`, no periodic checks, by default). Legacy `review_mode: "auto"`
+`NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`). The `review` tool
+accepts optional `focus`, `question` and `targets` labels for matching existing evidence. Repeated
+identical requests with unchanged evidence reuse the last successful result within the turn. The
+advisor checks before delivery. With `review_every_steps` unset, edits and verification commands
+trigger background checks, coalesced while busy and spaced by at least three tool rounds after the
+first. Zero explicitly selects final only. A positive value sets a periodic interval. Legacy `review_mode: "auto"`
 remains accepted by the schema/API for backward compatibility, and is shown as proactive advisor in
 the settings UI. Plan-change safety (`reviewPlanChange`) runs unconditionally whenever a reviewer
 model is configured, independent of `review_mode`.
@@ -477,18 +490,19 @@ if called) even if a legacy config still carries `review_mode: "on_demand"`. App
 `auto`. The advisor prompt asks for `CLEAR` or `HIT: <category>` with one of six fixed categories
 (`ignored_constraint`, `going_in_circles`, `candidate_as_fact`, `ignored_advice`,
 `misled_by_tool_result`, `answer_mismatch`); parsing is deterministic, aliases map to the same ids,
-and `CLEAR` or unstructured answers stay completely silent with no step row. Only a structured hit
+and `CLEAR` stays silent. Empty, malformed, truncated or under-evidenced responses do not clear work.
+Unknown hit categories and legacy concerns remain silent. Only a structured hit
 with advice speaks: it passes an admission probe (about three characters per token against the
 remaining window), is appended to the transcript as a hidden `[nexon]` user advice message, records
 its review step row, and emits a `review_suggestion` event (`kind`, `hit`, `advice`) kept in the
 journal and drawn as one expandable localized line. A failure emits `review_suggestion` with one
-fixed cause and wording (`timeout`, `context_overflow`, `model_unavailable`, deduplicated per turn)
+fixed cause and wording (`timeout`, `context_overflow`, `model_unavailable` or `inconclusive`, deduplicated per turn)
 and the turn carries on; a stop while the review is pending or before injection leaves no advice,
 suggestion or review row. An advisor switched on without a reviewer model reports the same fixed
 `model_unavailable` wording instead of staying silent.
 
-A periodic advisor check does not hold the turn. It is started at the interval point and the turn waits
-for it at most a short grace (`ADVISOR_GRACE_MS`, 750 ms): a check that answers within it is applied
+Automatic milestone checks run without waiting. Explicit intervals allow a short grace
+(`ADVISOR_GRACE_MS`, 750 ms). A check that answers within it is applied
 right there, one that does not is applied at the next tool boundary or pre-call checkpoint where it has
 come back, and the turn goes on meanwhile. When the final reply arrives a periodic check still in
 flight is aborted before the final check runs, and a turn that ends or is stopped aborts what is in
@@ -507,10 +521,15 @@ status line.
 The reviewer has its own tuning, apart from the working model's effort: `review_effort` (its ladder is
 `""` for the model's own default, `off`, `low`, `medium`, `high`, `xhigh`, `max`; unset or invalid reads
 as `low`), `review_images` (off unless turned on; then up to four recent screenshots when the reviewer's
-model reads images) and `review_timeout_s` (10–300 seconds, default 45). Final, periodic and
-on-demand checks use this deadline. Expiry cancels the individual request and discards any late
-answer, even when a provider ignores cancellation. Approval auto-review keeps its own 20-second limit. The settings card shows the three rows only when the service's
-answer names the keys, so a control that could only fail to save is never offered.
+model reads images) and `review_timeout_s` (10–300 seconds, default 120). Both strategies use this
+hard deadline. `review_final_wait_s` also caps total waiting for final advisor checks per turn
+(5–300 seconds, default 30). Successful response headers start a 60-second first-content clock.
+Text or reasoning deltas reset a 30-second idle clock. Buffered protocols retain their original
+transport. Expiry cancels the request and discards late answers. Approval review keeps its own
+20-second limit. `review_check` includes the phase, observed response and first-delta timings,
+input estimates before and after selection, covered prefix length and requested output budget.
+On-demand checks use kind `tool`. Diagnostics distinguish concerns, invalid format and insufficient
+evidence. The settings card exposes controls only when the service reports the corresponding keys.
 
 ### Permission modes
 

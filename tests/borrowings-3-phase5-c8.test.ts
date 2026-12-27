@@ -160,14 +160,16 @@ test("advisor verdict parsing: CLEAR is silent, each of the six fixed hits parse
   assert.equal(verdict("NOTES: legacy note").hit, undefined);
 });
 
-test("advisor failure causes have three distinct fixed wordings", () => {
+test("advisor failure causes have distinct fixed wordings", () => {
   assert.equal(advisorFailureOf({ unavailable: "timeout", text: "" }), "timeout");
   assert.equal(advisorFailureOf({ unavailable: "model_unavailable", text: "maximum context length exceeded" }), "context_overflow");
   assert.equal(advisorFailureOf({ unavailable: "model_unavailable", text: "HTTP 503" }), "model_unavailable");
-  assert.equal(advisorFailureOf({ unavailable: "empty", text: "" }), "model_unavailable");
+  for (const unavailable of ["empty", "insufficient_evidence", "invalid_format"] as const) {
+    assert.equal(advisorFailureOf({ unavailable, text: "" }), "inconclusive");
+  }
   const texts = Object.values(ADVISOR_FAILURE_TEXT);
-  assert.equal(new Set(texts).size, 3, "each cause has its own wording");
-  for (const cause of ["timeout", "context_overflow", "model_unavailable"] as const) {
+  assert.equal(new Set(texts).size, 4, "each cause has its own wording");
+  for (const cause of ["timeout", "context_overflow", "model_unavailable", "inconclusive"] as const) {
     assert.equal(advisorFailureText(cause), ADVISOR_FAILURE_TEXT[cause]);
   }
 });

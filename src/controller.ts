@@ -2651,7 +2651,7 @@ export class SessionController {
         // One diagnostic record per advisor check: what it looked at, how long it took, what it
         // cost and how it ended. Kept in the journal; the page does not draw it.
         if (!isAdvisorOutcome(d.outcome)) break;
-        const kind = d.kind === "final" ? "final" : "periodic";
+        const kind = d.kind === "tool" ? "tool" : d.kind === "final" ? "final" : "periodic";
         const durationMs = typeof d.durationMs === "number" && Number.isFinite(d.durationMs) && d.durationMs >= 0
           ? Math.round(d.durationMs)
           : 0;
@@ -2675,6 +2675,9 @@ export class SessionController {
         };
         this.emit({
           type: "review_check", kind, outcome: d.outcome, durationMs,
+          ...(typeof d.phase === "string" && ["response", "first_token", "stream", "complete"].includes(d.phase) ? { phase: d.phase } : {}),
+          ...Object.fromEntries(["responseMs", "firstTokenMs", "originalTokens", "selectedTokens", "outputBudget", "coveredMessages"]
+            .filter(key => typeof d[key] === "number").map(key => [key, count(d[key])])),
           ...(usage ? { usage } : {}),
           inputChars: count(d.inputChars), images: count(d.images),
           model: sanitizeText(String(d.model ?? ""), 200),

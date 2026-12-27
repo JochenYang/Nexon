@@ -16,6 +16,7 @@ import {
   planRetryWait,
   recordRetryWait,
   resolveMaxRetries,
+  resolveOutputLimit,
   resolveReasoning,
   retryBudgetExceeded,
   toolArguments,
@@ -516,7 +517,8 @@ export class GoogleInteractionsProvider implements Provider {
       generation.thinking_level = level;
       generation.thinking_summaries = "auto";
     }
-    if (this.maxOutput !== undefined) generation.max_output_tokens = this.maxOutput;
+    const outputLimit = resolveOutputLimit(this.maxOutput, opts?.maxOutput, cfg.contextWindow);
+    if (outputLimit !== undefined) generation.max_output_tokens = outputLimit;
     if (Object.keys(generation).length) body.generation_config = generation;
     return body;
   }
@@ -625,6 +627,7 @@ export class GoogleInteractionsProvider implements Provider {
         throw err;
       }
       if (!res) throw new Error(`Gemini request failed for ${sanitizeUrl(url)}`);
+      opts?.onResponse?.();
       return await this.readStream(res, onEvent ?? (() => undefined), key, model, abort.touch,
         guards ?? createReplyLoopGuards({ enabled: cfg.loopGuard !== false }));
     } finally {

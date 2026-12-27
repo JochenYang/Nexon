@@ -43,7 +43,7 @@ const NOT_EVERYWHERE = new Set<string>(["xhigh", "max"]);
 /** The reviewer's levels: the same ladder without `minimal`, and an empty value for the model's own default. */
 const REVIEW_EFFORTS = ["", "off", "low", "medium", "high", "xhigh", "max"] as const;
 /** The reviewer's wait limit in seconds when none is saved, and the choices offered around it. */
-const REVIEW_TIMEOUT_DEFAULT = 45;
+const REVIEW_TIMEOUT_DEFAULT = 120;
 
 type ModelsTab = "default" | "providers" | "review";
 
@@ -556,13 +556,14 @@ function ReviewCard({ settings, change, session }: {
     ? [...offered, { id: providerId, name: providerId }]
     : offered;
   const savedSteps = settings.review_every_steps;
-  // Zero is the choice "no periodic checks", and what nothing saved reads as: the advisor checks
-  // once, before the final reply.
-  const steps = savedSteps === 0 ? 0
+  // Older services do not distinguish milestones from a disabled interval.
+  const milestones = "review_final_wait_s" in settings;
+  const steps = milestones && savedSteps == null ? "auto" : savedSteps === 0 ? 0
     : typeof savedSteps === "number" && Number.isInteger(savedSteps) && savedSteps >= 1 && savedSteps <= 1000
       ? savedSteps
       : 0;
-  const stepOptions = [...new Set([0, 5, 10, 15, 20, 30, steps])].sort((a, b) => a - b);
+  const stepOptions = [...new Set([0, 5, 10, 15, 20, 30, ...(typeof steps === "number" ? [steps] : [])])].sort((a, b) => a - b);
+  const finalWait = typeof settings.review_final_wait_s === "number" ? settings.review_final_wait_s : 30;
   // The reviewer's effort: nothing saved is the default level, a saved empty value the model's own
   // default, and anything else is the level itself.
   const savedEffort = settings.review_effort;
@@ -678,9 +679,10 @@ function ReviewCard({ settings, change, session }: {
             </Row>
             {strategy === "advisor" ? (
               <Row label={t("reviewEvery")} hint={t("reviewEveryHint")}>
-                <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", Number(value))}>
+                <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", value === "auto" ? null : Number(value))}>
                   <SelectTrigger compact className="w-44" aria-label={t("reviewEvery")} data-testid="review-every"><SelectValue /></SelectTrigger>
                   <SelectContent>
+                    {milestones ? <SelectItem value="auto">{t("reviewMilestones")}</SelectItem> : null}
                     {stepOptions.map((count) => (
                       <SelectItem key={count} value={String(count)}>
                         {count === 0 ? t("reviewEveryOff") : count}
@@ -722,6 +724,18 @@ function ReviewCard({ settings, change, session }: {
                   </Select>
                 </Row>
               </>
+            ) : null}
+            {milestones && strategy === "advisor" ? (
+              <Row label={t("reviewFinalWait")} hint={t("reviewFinalWaitHint")}>
+                <Select value={String(finalWait)} onValueChange={value => void change("review_final_wait_s", Number(value) === 30 ? null : Number(value))}>
+                  <SelectTrigger compact className="w-44" aria-label={t("reviewFinalWait")} data-testid="review-final-wait"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {[...new Set([5, 10, 15, 30, 45, 60, 90, 120, finalWait])].sort((a, b) => a - b).map(seconds => (
+                      <SelectItem key={seconds} value={String(seconds)}>{t("reviewTimeoutSeconds", { count: seconds })}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Row>
             ) : null}
             <Row label={t("reviewAutoApprove")} hint={t("reviewAutoApproveHint")}>
               <Switch

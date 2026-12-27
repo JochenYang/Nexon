@@ -2176,12 +2176,20 @@ export interface TaskCompleteEvent {
   at: number;
 }
 
-export function globalEvents(onEvent: (event: TaskCompleteEvent) => void): () => void {
+type SessionAttentionEvent = { type: "session_attention"; id: string; busy: boolean; pending_approvals: number; turn_outcome?: "done" | "error" };
+
+export function globalEvents(onEvent: (event: TaskCompleteEvent | SessionAttentionEvent) => void): () => void {
   const source = new EventSource("/api/events/global");
   source.onmessage = (message) => {
     try {
-      const event = JSON.parse(message.data) as { type?: string };
-      if (event.type === "task_complete") onEvent(event as TaskCompleteEvent);
+      const event = JSON.parse(message.data) as Partial<SessionAttentionEvent> | TaskCompleteEvent;
+      if (event.type === "task_complete") onEvent(event);
+      if (event.type === "session_attention" && typeof event.id === "string" && event.id
+        && typeof event.busy === "boolean" && typeof event.pending_approvals === "number"
+        && Number.isSafeInteger(event.pending_approvals) && event.pending_approvals >= 0
+        && (event.turn_outcome === undefined || event.turn_outcome === "done" || event.turn_outcome === "error")) {
+        onEvent(event as SessionAttentionEvent);
+      }
     } catch {
       // ignore malformed frame
     }
