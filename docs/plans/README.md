@@ -35,6 +35,7 @@
 | [builtin-prompts-audit.md](builtin-prompts-audit.md) | 内置系统提示词审计与三批修正 | in-review |
 | [builtin-websearch.md](builtin-websearch.md) | 内置网络搜索（默认免费额度 + 自备 key） | active |
 | [chromium-extension-bridge.md](chromium-extension-bridge.md) | Chrome / Edge 扩展桥接（默认不安装） | done |
+| [code-task-results.md](code-task-results.md) | CodeMode 后台任务、顾问复核预算与长会话缓存 | done |
 | [command-policy-reads.md](command-policy-reads.md) | 命令策略：重定向、只读的 git config、关键字后面的命令 | done |
 | [conversation-turns.md](conversation-turns.md) | 会话区按轮组装、显示真实推理、已归档会话的管理 | in-review |
 | [conversation-ui-polish.md](conversation-ui-polish.md) | 主会话展示与 UI 规范一致性打磨（两批） | done |

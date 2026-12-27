@@ -70,11 +70,11 @@ format lives in [plugins.md](plugins.md).
   last write, falling back to full sha1 comparison when metadata changes. Old oversized tool
   results outside the recent 24-item tail can be folded into artifact receipts that name a
   readable file, while `tool_result_fold` (Settings → Tools, on by default) is on. A pass
-  rewrites old messages and a provider's prefix cache ends at the first message that changed, so
-  the request after a pass is billed whole again: a pass runs only when the calibrated context
-  has reached 80% of the compaction threshold and the pass would take out at least
-  `max(16k, 10% of the threshold)` tokens. Planning only reads, so a pass that is not worth that
-  writes nothing and leaves history byte-stable. While the window is unknown the 64K-token growth
+  runs only when the calibrated context reaches 80% of the compaction threshold and the pass
+  can save at least `max(16k, 10% of the threshold)` tokens. Whole-request calibration can
+  discount local text savings but cannot inflate them. Planning scans eligible results newest
+  first and stops once the target is met, preserving the longest possible earlier prefix.
+  A pass below the target writes nothing and leaves history byte-stable. While the window is unknown the 64K-token growth
   step remains as the backstop, with the same 16k minimum. `read` and `grep` open a receipt's file
   by its absolute path (see `src/tools/` above); the path is written with `/` separators because
   the model pastes it into a string. The conversation line for a fold reads "Folded N earlier
@@ -523,9 +523,9 @@ The reviewer has its own tuning, apart from the working model's effort: `review_
 as `low`), `review_images` (off unless turned on; then up to four recent screenshots when the reviewer's
 model reads images) and `review_timeout_s` (10–300 seconds, default 120). Both strategies use this
 hard deadline. `review_final_wait_s` also caps total waiting for final advisor checks per turn
-(5–300 seconds, default 30). Successful response headers start a 60-second first-content clock.
-Text or reasoning deltas reset a 30-second idle clock. Buffered protocols retain their original
-transport. Expiry cancels the request and discards late answers. Approval review keeps its own
+(5–300 seconds, default 120). Each final advisor request gets the smaller of its per-check limit
+and the remaining per-turn budget. Explicit shorter settings still apply. Response and first-content
+timings are diagnostic only. A user stop or budget expiry cancels the request and discards late answers. Approval review keeps its own
 20-second limit. `review_check` includes the phase, observed response and first-delta timings,
 input estimates before and after selection, covered prefix length and requested output budget.
 On-demand checks use kind `tool`. Diagnostics distinguish concerns, invalid format and insufficient
@@ -895,7 +895,9 @@ token check; claim in plan mode is denied like sending.
 ### Background tasks
 
 `bash` takes `run_in_background: true` for long-running commands (dev servers, watchers). It starts
-the command in its own process group without a timeout and returns a task id (`bg-…`), a short
+the command in its own process group (inside a Windows Job Object owned by a small cached host
+compiled from `src/win-job-runner.ts` so forced stops terminate detached grandchildren as well,
+while normal exits keep `nohup ... &` jobs alive) without a timeout and returns a task id (`bg-…`), a short
 description, status and the log path under `<session>/log/tasks/<id>.log` (capped at 8 MB); the
 run is still subject to the same permission gate, hooks and environment filtering as a foreground
 command. A single `task` tool lists, reads/waits on and stops tasks of the same session; stopping
@@ -1008,7 +1010,10 @@ earlier messages keep their bytes so the request prefix stays cache-stable. A pr
 old message and a provider's prefix cache ends at the first message that changed, so every prune
 re-bills everything after the oldest picture it dropped; the deeper mark is what makes prunes
 rarer (at the default cap of 12, once per ten new pictures instead of once per seven), where a
-higher cap would not, since each prune would then re-bill a longer stretch. Before each model
+higher cap would not, since each prune would then re-bill a longer stretch. When a new tool
+image crosses the transcript byte cap, the agent reserves the latest person's images and the
+incoming payload first. It leaves history untouched if they cannot fit. Otherwise it retires old
+images in one batch toward a 75% byte high-water mark and the count low-water mark. Before each model
 round the agent also applies that same low-water
 prune to the transcript itself, so the hysteresis persists: the first over-cap boundary emits one
 `media_degraded` note (`images_per_request_exceeded`) with the omitted count, and later calls
@@ -1035,12 +1040,25 @@ never moves an earlier message; the Agent passes `cacheTail` (the actual number 
 messages added, 0 or 1, plus an optional final note) and a stable per-conversation `cacheKey` to
 the provider. Environment context is rebuilt before each model round, so files written by the
 previous round's tools are reflected in the next request's environment (git status included) while
-staying after the cache breakpoint. Anthropic Messages uses
-explicit `cache_control`: one breakpoint on the `system` block (caching tools and prompt) and one
-on the last stable history message before the tail; the tail never moves the breakpoint. Chat
-Completions and Responses rely on automatic prefix caching and the same stable layout; for the
-official OpenAI endpoint (`https://api.openai.com`) they also send `prompt_cache_key`, derived from
-the session and model, while OpenAI-compatible relays keep the field out. The Chat Completions
+staying after the cache breakpoint. Anthropic Messages marks the last client tool, the system
+block and the last stable history block with ephemeral `cache_control`, allowing at most four
+breakpoints including caller-supplied marks. A wholly dynamic tail gets no conversation mark.
+A relay that rejects the field can be retried without the unsupported marks before output begins.
+Protocol choice affects caching on multi-instance gateways: some relays keep a persistent prefix pool on
+`/responses` while routing `/chat/completions` across instances with independent caches. On one such
+relay, identical 17k-token conversations measured 98.4%–99.6% cached on Responses versus intermittent
+0% drops on Chat Completions. Responses `error: null` is treated as absence of error. Chat Completions
+and Responses derive `prompt_cache_key` from a per-conversation random key (sub-agents inherit
+the root conversation's key; CLI fixed session directories persist one per conversation, and
+`resetTranscript` mints a new one). Profiles accept `sessionAffinity` (`auto` by default, `on`, `off`):
+under `auto` OpenCode Go targets receive `x-opencode-session` and other relays receive none; `on`
+sends `x-session-id` to non-OpenCode relays; `off` disables them. Profiles also accept `promptCacheKey`
+(`auto` by default, `on`, `off`): Responses `auto` sends `prompt_cache_key` to any Responses endpoint
+(like Pi), Chat `auto` sends it to the official OpenAI endpoint or hosts listed in
+`NEXON_PROMPT_CACHE_KEY_HOSTS` (comma-separated exact hostnames or `*.example.com`; malformed entries
+are ignored). `on` always sends it on Chat and Responses, `off` never sends it. If a Responses
+endpoint answers 400/422 naming `prompt_cache_key`, the request is retried without it and later
+requests omit it. This requests affinity without guaranteeing a cache hit. The Chat Completions
 wire strips internal fields (`line`, `native`, `nativeModel`) so identical conversations send
 byte-identical bodies. Goal-budget wrap-up calls keep the tool definitions declared and send
 `tool_choice: "none"` instead of an empty tool list, keeping the tools prefix cache-compatible.
@@ -1077,7 +1095,12 @@ Inside a program the tools return working data rather than model-facing text: a 
 the whole file up to 3 MiB / 100,000 lines and other sub-call results up to the program's bridge
 budget before the usual artifact cut applies; `tools.<name>.safe(args)` resolves to
 `{ ok, text, facts }` on both success and failure, so one failing call in a loop does not discard
-the rest and the older throwing form stays available.
+the rest and the older throwing form stays available. Background `bash.json` returns `task_id`
+and `status`. `task.json` lists this session's tasks, reads output or stops a task. A successful
+lookup can return `failed` and a nonzero `exitCode`. `[code] done` reports only program completion,
+`[subcalls]` reports each tool invocation and the task ID survives a later program error. Only the
+model-facing summary omits `approval: "allowed"` and `truncated: false`. The program receives
+success facts through `.safe()` and can resume work by ID without parsing the text receipt.
 `store(key, value, desc?)` and `load(key)` keep JSON-serializable values across `code` calls in the
 same session (in memory, bounded per value and key count); a program's writes are committed when it
 reports its own result, including when it throws, and discarded when it is stopped or times out.
@@ -1096,7 +1119,10 @@ bounded reading; a result within the cap is unchanged. The tool row shows how ma
 already done. The system prompt carries a generated `tools:sdk` block (`src/code-sdk.ts`) listing
 the tools `code` can call in lexicographic order with one-line descriptions and TypeScript-style
 parameter/return signatures, so the model programs against the actual schema and the block stays
-byte-stable while the tool set is unchanged. `inspect(...values)` shows selected text/objects and
+byte-stable across lazy loads. `tool_search` and program `search` append new signatures as a
+`tool-sdk` context snapshot after all tool results. Compaction merges them into the rebuilt SDK.
+In `code_only` the direct declarations stay stable for inner tools. Standard mode still declares
+new direct tools immediately and records the resulting `tools` prefix change. `inspect(...values)` shows selected text/objects and
 inner images (`images` array) explicitly; once a program calls `inspect`, only the inspected
 images are attached to the outer result, while a program that never calls it keeps the automatic
 attachment. `tools.<name>.json(args)` resolves the structured value a tool returns (for example a
