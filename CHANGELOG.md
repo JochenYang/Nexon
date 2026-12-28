@@ -7,6 +7,18 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.6.4] - 2026-12-28
+
+### 中文
+
+#### Fixed
+- 降低长会话滚动时的渲染开销：消息导航轨改用缓存几何位置定位，预览轨道按需重绘；屏外回合使用 `content-visibility`，屏外流式回复暂停逐字解析，并合并重复的尺寸观察与滚动条状态写入。
+
+### English
+
+#### Fixed
+- Reduce long-conversation scroll cost: the message navigation rail now resolves from cached geometry and repaints on demand; offscreen turns use `content-visibility`, offscreen streaming replies pause reveal parsing, and duplicate resize observations and scrollbar style writes are removed.
+
 ## [2.6.3] - 2026-12-28
 
 ### 中文
@@ -949,7 +961,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.3...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.4...HEAD
+[2.6.4]: https://github.com/JochenYang/Nexon/compare/v2.6.3...v2.6.4
 [2.6.3]: https://github.com/JochenYang/Nexon/compare/v2.6.2...v2.6.3
 [2.6.2]: https://github.com/JochenYang/Nexon/compare/v2.6.1...v2.6.2
 [2.6.1]: https://github.com/JochenYang/Nexon/compare/v2.6.0...v2.6.1
