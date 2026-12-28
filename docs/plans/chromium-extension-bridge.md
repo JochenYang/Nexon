@@ -53,7 +53,7 @@ flowchart LR
 - `GET /api/extension/ping`：探测 Nexon 桥接是否在运行（返回 `app: "nexon", version: 1`，避免误连其他本机服务）。
 - `POST /api/extension/hello`：扩展报告浏览器类型、版本，换取本次运行的会话令牌。
 - `ws://127.0.0.1:<port>/api/extension`：扩展与桌面端的 WebSocket 连接（子协议携带扩展 ID），首帧 `hello` 提交令牌后，桌面端直接推送 `command` 帧，扩展回传 `result` 帧。使用 WebSocket 长连接避免 Service Worker 空闲挂起导致命令超时。
-- 桌面端把 `browser` 工具调用转发给扩展，动作与内置浏览器保持一致：`open/read/screenshot/click/type/scroll/press/wait/back/forward/reload/stop`。
+- 桌面端把 `browser` 工具调用转发给扩展，动作与内置浏览器保持一致：`open/read/screenshot/click/type/scroll/swipe/press/wait/back/forward/reload/stop`。`swipe` 发送触摸手势（扩展内为页面合成 TouchEvent，缺少 Touch 构造器时回退 PointerEvent，结果注明页面变化未确认；内置浏览器优先用 CDP 的真实触摸输入）。`press` 的 `PageDown`/`PageUp` 不会自动横向滑动，页面没有键盘滚动效果时由调用方先核对页面、再显式 `swipe`。启动时会同步扩展目录，但浏览器中已运行的旧 Service Worker 需要重新加载扩展才会使用新版本；桥接在收到不支持 `swipe` 的旧扩展时会提示重新加载。
 
 ### 工具路由
 

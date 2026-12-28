@@ -87,6 +87,24 @@ const BROWSERS = {
   edge: { id: "edge", name: "Edge" },
 };
 
+/** The extension version that first handles swipe correctly (0.3.0 was never shipped). */
+const MIN_TOUCH_VERSION = [0, 3, 1];
+
+function extensionVersion(version) {
+  const parts = String(version || "").split(".").map((part) => Number.parseInt(part, 10));
+  if (parts.length === 0 || parts.some((part) => !Number.isFinite(part))) return [0, 0, 0];
+  while (parts.length < 3) parts.push(0);
+  return parts.slice(0, 3);
+}
+
+function versionAtLeast(version, minimum) {
+  const have = extensionVersion(version);
+  for (let index = 0; index < minimum.length; index += 1) {
+    if (have[index] !== minimum[index]) return have[index] > minimum[index];
+  }
+  return true;
+}
+
 function extensionSourceDir() {
   const local = path.join(__dirname, "extension");
   if (fs.existsSync(path.join(local, "manifest.json"))) return local;
@@ -410,12 +428,21 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
   function request(action, target) {
     if (!server) return Promise.resolve({ ok: false, note: "the browser extension bridge is not running" });
     // A command targets a browser family or any active/connected extension.
-    if (!activeClient(target)) {
+    const client = activeClient(target);
+    if (!client) {
       return Promise.resolve({
         ok: false,
         note: target === "chrome" || target === "edge"
           ? `no ${target} extension is connected`
           : "no browser extension is connected",
+      });
+    }
+    // The copied extension folder is synced at start, but a browser keeps the old service worker
+    // until the person reloads the extension. Say so instead of sending a command it cannot handle.
+    if (action.action === "swipe" && !versionAtLeast(client.version, MIN_TOUCH_VERSION)) {
+      return Promise.resolve({
+        ok: false,
+        note: `the ${client.browser} extension is version ${client.version || "unknown"}; reload the unpacked extension on the browser's extensions page so swipe uses the current build`,
       });
     }
     const id = crypto.randomUUID();
@@ -550,4 +577,4 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
   };
 }
 
-module.exports = { createExtensionBridge, EXTENSION_ID, installedDir, extensionSourceDir, browserExecutable };
+module.exports = { createExtensionBridge, EXTENSION_ID, installedDir, extensionSourceDir, browserExecutable, versionAtLeast };

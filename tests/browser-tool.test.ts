@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { BROWSER_TOOL, MAX_PAGE_CHARS, runBrowser } from "../src/tools/browser.js";
+import { BrowserWriteLedger } from "../src/browser-write-ledger.js";
 import { BUILTIN_TOOL_DEFINITIONS, isBuiltinTool, runBuiltinTool } from "../src/tools/index.js";
 import {
   ApprovalLedger, approvalKey, approvalScope, browserOpenHeld, decideBuiltinTool,
@@ -39,7 +40,7 @@ test("browser: the tool definition names the action enum and requires only actio
     required: string[];
     additionalProperties: boolean;
   };
-  assert.deepEqual(params.properties.action.enum, ["open", "read", "screenshot", "click", "type", "scroll", "press", "wait", "back", "forward", "reload", "stop"]);
+  assert.deepEqual(params.properties.action.enum, ["open", "read", "screenshot", "click", "type", "scroll", "swipe", "press", "wait", "back", "forward", "reload", "stop"]);
   assert.deepEqual(params.required, ["action"]);
   assert.equal(params.additionalProperties, false);
 });
@@ -527,6 +528,23 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   const badDir = await runBrowser({ action: "scroll", direction: "sideways" }, { bridge, fetch: scrollFetch });
   assert.equal(badDir.ok, false);
 
+  const { fetch: swipeFetch, calls: swipeCalls } = fakeFetch(() => Response.json({
+    ok: true, url: "https://example.com/read", note: "(swiped left)",
+  }));
+  const swiped = await runBrowser({ action: "swipe" }, { bridge, fetch: swipeFetch });
+  assert.equal(swiped.ok, true, swiped.text);
+  assert.deepEqual(JSON.parse(String(swipeCalls[0].init.body)), { action: "swipe", direction: "left" });
+  assert.match(swiped.text, /\[browser\] swiped left/);
+  const swipedRight = await runBrowser({ action: "swipe", direction: "right" }, { bridge, fetch: swipeFetch });
+  assert.equal(swipedRight.ok, true, swipedRight.text);
+  assert.deepEqual(JSON.parse(String(swipeCalls[1].init.body)), { action: "swipe", direction: "right" });
+  const badSwipe = await runBrowser({ action: "swipe", direction: "top" }, { bridge, fetch: swipeFetch });
+  assert.equal(badSwipe.ok, false);
+  const swipeWithKey = await runBrowser({ action: "swipe", key: "Enter" }, { bridge, fetch: swipeFetch });
+  assert.equal(swipeWithKey.ok, false);
+  const scrollSwipeDir = await runBrowser({ action: "scroll", direction: "left" }, { bridge, fetch: swipeFetch });
+  assert.equal(scrollSwipeDir.ok, false);
+
   const { fetch: pressFetch, calls: pressCalls } = fakeFetch(() => Response.json({
     ok: true, url: "https://example.com/search",
   }));
@@ -542,6 +560,28 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   const badKey = await runBrowser({ action: "press", key: "Ctrl+Alt+Delete" }, { bridge, fetch: pressFetch });
   assert.equal(badKey.ok, false);
 
+  const pageDown = await runBrowser({ action: "press", key: "PageDown" }, { bridge, fetch: pressFetch });
+  assert.equal(pageDown.ok, true, pageDown.text);
+  assert.match(pageDown.text, /page change not confirmed/);
+
+  // A backend that says the gesture may have taken effect is recorded as an uncertain write,
+  // so a blind retry is blocked while the opposite direction still goes through.
+  const ledger = new BrowserWriteLedger({ now: () => 1000 });
+  const uncertainFetch = fakeFetch(() => Response.json({
+    ok: false,
+    uncertain: true,
+    note: "the page changed while the touch gesture was in progress; check the page before retrying",
+  }));
+  const uncertainSwipe = await runBrowser({ action: "swipe", direction: "left" }, { bridge, fetch: uncertainFetch.fetch, writeLedger: ledger });
+  assert.equal(uncertainSwipe.ok, false);
+  assert.equal(ledger.entries()[0]?.outcome, "uncertain");
+  const retried = await runBrowser({ action: "swipe", direction: "left" }, { bridge, fetch: swipeFetch, writeLedger: ledger });
+  assert.equal(retried.ok, false);
+  assert.match(retried.text, /may already have happened/);
+  assert.equal(swipeCalls.length, 2, "the blocked retry did not reach the backend");
+  const opposite = await runBrowser({ action: "swipe", direction: "right" }, { bridge, fetch: swipeFetch, writeLedger: ledger });
+  assert.equal(opposite.ok, true, opposite.text);
+
   const { fetch: readFetch, calls: readCalls } = fakeFetch(() => Response.json({
     ok: true, url: "https://example.com/long", title: "Long", text: "NEXT_SLICE", total: 25_000,
   }));
@@ -551,8 +591,26 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   assert.match(slice.text, /12000-12010 of 25000/);
 
   assert.deepEqual(decideBuiltinTool("browser", { action: "scroll", direction: "down" }, "plan"), { action: "allow" });
+  assert.deepEqual(decideBuiltinTool("browser", { action: "swipe", direction: "left" }, "plan"), { action: "deny", reason: "plan" });
+  assert.deepEqual(decideBuiltinTool("browser", { action: "swipe", direction: "left" }, "confirm"), { action: "ask", reason: "confirm" });
   assert.deepEqual(decideBuiltinTool("browser", { action: "press", key: "Enter" }, "plan"), { action: "deny", reason: "plan" });
   assert.deepEqual(decideBuiltinTool("browser", { action: "press", key: "Enter" }, "confirm"), { action: "ask", reason: "confirm" });
+});
+
+test("browser backends support explicit touch swipe and report unconfirmed page changes", () => {
+  const main = fs.readFileSync(path.join(process.cwd(), "desktop/app-main.js"), "utf8");
+  const touch = fs.readFileSync(path.join(process.cwd(), "desktop/browser-touch.js"), "utf8");
+  assert.match(main, /browserTouch\.swipe/, "built-in browser handles the swipe action through the touch helper");
+  assert.match(touch, /Input\.dispatchTouchEvent/, "built-in browser sends real touch events through CDP");
+  assert.match(touch, /touchCancel/, "a gesture that started and failed is cancelled instead of replayed");
+  assert.match(touch, /attachedByUs/, "only a debugger the helper attached is detached");
+  assert.doesNotMatch(main, /no keyboard scroll; swiped/, "PageDown/PageUp no longer auto-swipe on their own");
+  const extension = fs.readFileSync(path.join(process.cwd(), "desktop/extension/background.js"), "utf8");
+  const extensionTouch = fs.readFileSync(path.join(process.cwd(), "desktop/extension/touch.js"), "utf8");
+  assert.match(extension, /importScripts\("touch\.js"\)/, "extension loads its page helpers from the shared script");
+  assert.match(extensionTouch, /const swipePage = \(direction\)/, "extension implements the touch swipe");
+  assert.match(extension, /action === "swipe"/, "extension handles the swipe action");
+  assert.doesNotMatch(extension, /no keyboard scroll; swiped/, "extension press no longer auto-swipes on its own");
 });
 
 test("browser: screenshot, wait, and read controls validate cleanly", async () => {

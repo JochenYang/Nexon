@@ -298,38 +298,11 @@ const scrollPage = (direction) => {
   return { y: Math.round(window.scrollY), max: Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight)) };
 };
 
-const pressPage = (key) => {
-  const target = document.activeElement || document.body;
-  if (key === "Ctrl+A") {
-    if (typeof target.select === "function") {
-      target.select();
-      return { ok: true };
-    }
-    const sel = window.getSelection();
-    if (sel) {
-      const range = document.createRange();
-      range.selectNodeContents(target.isContentEditable ? target : document.body);
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-    return { ok: true };
-  }
-  const init = { key, bubbles: true, cancelable: true };
-  target.dispatchEvent(new KeyboardEvent("keydown", init));
-  if (key === "Enter" && target.tagName === "INPUT") {
-    const form = target.form;
-    if (form) {
-      form.requestSubmit ? form.requestSubmit() : form.submit();
-      return { ok: true };
-    }
-  }
-  if (key === "Enter" && (target.tagName === "BUTTON" || target.getAttribute("role") === "button")) {
-    target.click();
-  }
-  target.dispatchEvent(new KeyboardEvent("keypress", init));
-  target.dispatchEvent(new KeyboardEvent("keyup", init));
-  return { ok: true };
-};
+// Page-side keyboard and touch helpers live in touch.js so they can be tested directly; the
+// injected functions are serialized from their source by chrome.scripting.executeScript.
+importScripts("touch.js");
+const pressPage = NexonTouch.pressPage;
+const swipePage = NexonTouch.swipePage;
 
 function actionUrl(tab, fallback) {
   return String((tab && tab.url) || fallback || "").slice(0, 300);
@@ -456,8 +429,33 @@ async function execute(command) {
     const note = pos && typeof pos.y === "number" ? `(scroll ${pos.y}/${pos.max}px)` : "";
     return { ok: true, url: actionUrl(tab), note };
   }
+  if (action === "swipe") {
+    const direction = ["left", "right", "up", "down"].includes(String(args.direction))
+      ? String(args.direction)
+      : "left";
+    const result = await runInTab(tab.id, swipePage, [direction]).catch((error) => ({ ok: false, note: errorText(error) }));
+    if (!result || typeof result !== "object" || result.ok !== true) {
+      return {
+        ok: false,
+        ...(result && result.uncertain === true ? { uncertain: true } : {}),
+        note: String((result && result.note) || "the touch swipe could not be sent"),
+      };
+    }
+    await wait(350);
+    const current = await waitForTab(tab.id, 2000).catch(() => tab);
+    const mode = result.mode === "pointer" ? "synthetic pointer events" : "synthetic touch events";
+    return {
+      ok: true,
+      url: actionUrl(current, tab.url),
+      note: `(swiped ${direction}; ${mode} - page change not confirmed)`,
+    };
+  }
   if (action === "press") {
-    await runInTab(tab.id, pressPage, [String(args.key || "Enter")]);
+    const key = String(args.key || "Enter");
+    const result = await runInTab(tab.id, pressPage, [key]);
+    if (!result || typeof result !== "object" || result.ok !== true) {
+      return { ok: false, note: String((result && result.note) || "the key could not be sent") };
+    }
     await wait(250);
     const current = await waitForTab(tab.id, 2000).catch(() => tab);
     return { ok: true, url: actionUrl(current, tab.url) };

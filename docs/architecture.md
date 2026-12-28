@@ -165,7 +165,7 @@ Nexon applies its DACL before writing the token. Reads do not run PowerShell or 
 those restrictions are applied on write.
 
 The shell keeps its own modules on the startup chain (`main.js` → `app-main.js` → `preload.js`,
-browser bridge/guard, code cache, recovery, notices); `scripts/startup-chain.cjs` lists them and
+browser bridge/guard/touch, code cache, recovery, notices); `scripts/startup-chain.cjs` lists them and
 `scripts/release-check.cjs` fails the build if any is missing from `app.asar`. The packaging file
 list in `electron-builder.yml` is a per-file whitelist — a new desktop module must be added there.
 

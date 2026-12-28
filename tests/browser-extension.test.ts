@@ -8,7 +8,7 @@ import { test } from "node:test";
 
 const EXT_PORT = 47911;
 process.env.NEXON_EXTENSION_PORT = String(EXT_PORT);
-const { createExtensionBridge, EXTENSION_ID } = await import("../desktop/browser-extension.js");
+const { createExtensionBridge, EXTENSION_ID, versionAtLeast } = await import("../desktop/browser-extension.js");
 const { runBrowser } = await import("../src/tools/browser.js");
 
 interface BridgeStatus {
@@ -205,6 +205,60 @@ test("extension bridge: starts off clean, requires the extension header, and rou
   }
 });
 
+test("extension bridge: an old extension that predates swipe is told to reload", async () => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-extension-old-"));
+  const bridge = createExtensionBridge({ userData });
+  try {
+    assert.equal(await bridge.start(), true);
+    const base = `http://127.0.0.1:${EXT_PORT}`;
+    const reg = await fetch(`${base}/api/extension/hello`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Nexon-Extension": EXTENSION_ID },
+      body: JSON.stringify({ browser: "chrome", version: "0.2.9" }),
+    });
+    const { token } = await reg.json() as { token: string };
+    await new Promise<void>((resolve, reject) => {
+      const wsKey = crypto.randomBytes(16).toString("base64");
+      const socket = net.connect(EXT_PORT, "127.0.0.1");
+      let shook = false;
+      let buffer = Buffer.alloc(0);
+      const finish = () => { try { socket.destroy(); } catch { /* closed */ } };
+      socket.on("data", (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        if (!shook && buffer.includes("\r\n\r\n")) {
+          shook = true;
+          buffer = buffer.subarray(buffer.indexOf("\r\n\r\n") + 4);
+          const payload = Buffer.from(JSON.stringify({ type: "hello", token }));
+          const mask = crypto.randomBytes(4);
+          const masked = Buffer.from(payload);
+          for (let i = 0; i < masked.length; i += 1) masked[i] ^= mask[i % 4];
+          socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
+        }
+        if (buffer.includes("hello_ack")) {
+          finish();
+          resolve();
+        }
+      });
+      socket.on("error", reject);
+      socket.write(
+        `GET /api/extension HTTP/1.1\r\nHost: 127.0.0.1:${EXT_PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+        + `Sec-WebSocket-Key: ${wsKey}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: nexon-${EXTENSION_ID}\r\n\r\n`,
+      );
+      setTimeout(() => { finish(); reject(new Error("hello_ack timeout")); }, 3000).unref();
+    });
+    assert.equal(versionAtLeast("0.2.9", [0, 3, 1]), false);
+    assert.equal(versionAtLeast("0.3.0", [0, 3, 1]), false, "0.3.0 never shipped the fixed swipe");
+    assert.equal(versionAtLeast("0.3.1", [0, 3, 1]), true);
+    assert.equal(versionAtLeast("1.0.0", [0, 3, 1]), true);
+    const refusal = await bridge.request({ action: "swipe", direction: "left" }, "chrome");
+    assert.equal(refusal.ok, false);
+    assert.match(String(refusal.note), /version 0\.2\.9.*reload the unpacked extension/);
+  } finally {
+    bridge.stop();
+    fs.rmSync(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("browser tool: target selects the extension and rejects unknown names", async () => {
   let seen: Record<string, unknown> | null = null;
   const fakeFetch = (async (_url: string, init?: RequestInit) => {
@@ -242,7 +296,7 @@ test("extension package: keeps fixed key, enables browser i18n across 6 locales,
   assert.ok(manifest.key && manifest.key.length > 100, "extension public key must remain set so EXTENSION_ID stays stable");
   assert.equal(manifest.description, "__MSG_extDescription__");
   assert.equal(manifest.action?.default_title, "__MSG_extTitle__");
-  assert.equal(manifest.version, "0.2.9");
+  assert.equal(manifest.version, "0.3.1");
 
   const locales = ["en", "zh_CN", "ja", "ko", "fr", "es"];
   const readMessages = (locale: string) =>

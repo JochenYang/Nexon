@@ -153,9 +153,19 @@ test("browser write ledger: classifies certain and uncertain writes and decides 
   assert.equal(isBrowserWriteAction("click"), true);
   assert.equal(isBrowserWriteAction("type"), true);
   assert.equal(isBrowserWriteAction("press"), true);
+  assert.equal(isBrowserWriteAction("swipe"), true);
   assert.equal(isBrowserWriteAction("stop"), true);
   assert.equal(isBrowserWriteAction("read"), false);
   assert.equal(isBrowserWriteAction("scroll"), false);
+
+  // A swipe interrupted after its touch started is uncertain, not a safe refusal.
+  const interrupted = classifyWriteOutcome({
+    sent: true,
+    ok: false,
+    note: "the touch gesture was interrupted after it started; the page may have changed - check with read or screenshot before retrying",
+  });
+  assert.equal(interrupted.outcome, "uncertain");
+  assert.equal(interrupted.retryable, false);
 
   assert.equal(nextRetryDecision(undefined).decision, "retry");
   assert.equal(nextRetryDecision({ key: "k", action: "click", outcome: "refused", attempts: 1, at: 1 }).decision, "retry");

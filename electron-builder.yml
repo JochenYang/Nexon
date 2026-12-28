@@ -23,6 +23,7 @@ files:
   - desktop/app-main.js
   - desktop/browser-guard.js      # where the built-in browser's page may go; tests/packaging.test.ts checks the list
   - desktop/browser-extension.js  # optional Chrome / Edge extension bridge
+  - desktop/browser-touch.js      # touch swipe input for the built-in browser
   - desktop/browser-import.js     # copies and decrypts the system browsers' sign-in state into the built-in browser
   - desktop/code-cache.js
   - desktop/diagnostics.js

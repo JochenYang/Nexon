@@ -5,7 +5,7 @@
  */
 
 /** Browser actions with a side effect; `scroll` is a viewport read and stays out. */
-export const BROWSER_WRITE_ACTIONS = ["click", "type", "press", "stop"] as const;
+export const BROWSER_WRITE_ACTIONS = ["click", "type", "press", "swipe", "stop"] as const;
 export type BrowserWriteAction = typeof BROWSER_WRITE_ACTIONS[number];
 
 export function isBrowserWriteAction(action: string): action is BrowserWriteAction {
@@ -43,7 +43,7 @@ export interface WriteClassification {
  * have been delivered before the answer went missing. Kept narrow so an ordinary refusal stays
  * a certain failure.
  */
-const LOST_ANSWER_NOTE = /did not answer|timed out|timeout|connection (?:lost|closed|reset|refused)|disconnected|closed while|response (?:was )?lost|not json/i;
+const LOST_ANSWER_NOTE = /did not answer|timed out|timeout|connection (?:lost|closed|reset|refused)|disconnected|closed while|response (?:was )?lost|not json|may have changed|interrupted after/i;
 
 const FAILURE_REASON: Record<WriteFailureKind, string> = {
   timeout: "the browser did not answer in time, so the write may have happened",

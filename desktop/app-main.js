@@ -17,6 +17,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const diagnostics = require("./diagnostics");
 const { createExtensionBridge } = require("./browser-extension");
+const browserTouch = require("./browser-touch");
 const { decideCloseAction, normalizeCloseAction, createTrayController } = require("./tray");
 const { createTaskbarBadge } = require("./taskbar-badge");
 const { preStartBackground } = require("./window-paint");
@@ -1325,12 +1326,40 @@ async function runBrowserAction(action, args) {
     return { ok: true, url: contents.getURL(), note };
   }
 
+  if (action === "swipe") {
+    const current = contents.getURL();
+    if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
+    const direction = ["left", "right", "up", "down"].includes(String(args.direction))
+      ? String(args.direction)
+      : "left";
+    const before = contents.getURL();
+    const heldBefore = holdsOn(contents);
+    const swiped = await browserTouch.swipe(contents, direction);
+    if (!swiped.ok) {
+      const outcome = historyStepOutcome({ before, after: contents.isDestroyed() ? "" : contents.getURL(), held: holdsOn(contents) - heldBefore });
+      if (outcome.ok !== true) {
+        if (!contents.isDestroyed()) contents.stop();
+        return { ...outcome, ...(swiped.uncertain ? { uncertain: true } : {}), note: outcome.note || swiped.note };
+      }
+      return { ok: false, ...(swiped.uncertain ? { uncertain: true } : {}), note: swiped.note || "the touch swipe could not be sent" };
+    }
+    await delay(180);
+    if (contents.isDestroyed()) return { ok: false, note: "the browser closed while swiping" };
+    const outcome = historyStepOutcome({ before, after: contents.getURL(), held: holdsOn(contents) - heldBefore });
+    if (outcome.ok !== true) {
+      contents.stop();
+      return outcome;
+    }
+    return { ...outcome, note: swiped.note };
+  }
+
   if (action === "press") {
     const current = contents.getURL();
     if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
     const rawKey = String(args.key ?? "");
     const before = contents.getURL();
     const heldBefore = holdsOn(contents);
+    try { contents.focus(); } catch { /* focus is best effort */ }
     if (rawKey === "Ctrl+A") {
       const modifiers = [process.platform === "darwin" ? "meta" : "control"];
       contents.sendInputEvent({ type: "keyDown", keyCode: "A", modifiers });
