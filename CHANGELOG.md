@@ -7,6 +7,32 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.6.5] - 2026-12-28
+
+### 中文
+
+#### Added
+- `browser` 工具新增 `swipe` 动作，可向左/右/上/下发送触摸手势，用于只响应触摸滑动的 H5 阅读器与触控轮播。
+- 给 `browser` 增加触摸手势支持：内置浏览器通过 CDP 发送真实触摸事件，Chrome/Edge 扩展发送页面合成触摸事件（缺少 Touch 构造器时回退 PointerEvent），并在结果中注明页面变化未确认。
+
+#### Fixed
+- 修复 H5 阅读器里 `press` PageDown/PageUp 无法翻页且结果没有提示的问题：按键结果注明页面变化未确认，并在 `press` 未滚动页面时提示核对页面后显式调用 `swipe`（不再自动横向滑动，避免一次操作翻两页）。
+- 改进嵌套滚动阅读区的键盘滚动：一次按键只滚动最近一个还能在该方向移动的容器，并按容器自身高度计算步长；方向键保持固定 60px 步长，平滑滚动时不会同时移动内外容器。
+- 将 `swipe` 纳入浏览器写操作权限与写账本分类（plan 拒绝、confirm 询问，扩展写操作键包含方向）；触摸手势中途失败或页面切换时取消触点，不再重放已开始的手势，结果不确定时不自动重试。
+- Chrome/Edge 扩展升至 0.3.1，桥接在收到不支持 `swipe` 的旧扩展时提示重新加载。
+
+### English
+
+#### Added
+- Add a `swipe` action to the `browser` tool for left/right/up/down touch gestures, for H5 readers and touch carousels that only respond to touch swipes.
+- Add touch gesture support for `browser`: the built-in browser sends real touch events through CDP, the Chrome/Edge extension sends synthetic touch events (falling back to PointerEvent when Touch is unavailable), and the result states that the page change is unconfirmed.
+
+#### Fixed
+- Fix `press` PageDown/PageUp on H5 readers silently doing nothing: the result now states that the key was sent and the page change is unconfirmed, and points to verifying the page then calling `swipe` explicitly (automatic horizontal fallback is removed so one key never turns two pages).
+- Improve keyboard scrolling in nested reader areas: one key press scrolls only the nearest container that can still move in that direction, using that container's own visible height; arrow keys keep their fixed 60px step, and smooth scrolling no longer moves inner and outer containers together.
+- Treat `swipe` as a browser write for policy and the write ledger (plan denies, confirm asks, extension write keys include the direction); a touch gesture that fails mid-way or crosses a page change cancels its touch instead of replaying it, and uncertain results are not retried automatically.
+- Bump the Chrome/Edge extension to 0.3.1; the bridge tells the person to reload an older extension that predates `swipe`.
+
 ## [2.6.4] - 2026-12-28
 
 ### 中文
@@ -961,7 +987,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.4...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.5...HEAD
+[2.6.5]: https://github.com/JochenYang/Nexon/compare/v2.6.4...v2.6.5
 [2.6.4]: https://github.com/JochenYang/Nexon/compare/v2.6.3...v2.6.4
 [2.6.3]: https://github.com/JochenYang/Nexon/compare/v2.6.2...v2.6.3
 [2.6.2]: https://github.com/JochenYang/Nexon/compare/v2.6.1...v2.6.2
