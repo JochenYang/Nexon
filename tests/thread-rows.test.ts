@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { stepRuns, threadTurns, turnProcessFold, turnProcessFolds } from "../desktop/renderer/src/lib/thread-rows.js";
+import { forkHostIndexes, stepRuns, threadTurns, turnProcessFold, turnProcessFolds } from "../desktop/renderer/src/lib/thread-rows.js";
 
-type Row = { kind: string; name: string };
-const row = (kind: string, name: string): Row => ({ kind, name });
+type Row = { kind: string; name: string; note?: string };
+const row = (kind: string, name: string, note?: string): Row => (note ? { kind, name, note } : { kind, name });
 const names = (rows: Row[]) => rows.map((item) => item.name).join(" ");
 
 // A turn shows what happened in the order it happened; nothing is moved to the end of the turn.
@@ -160,4 +160,127 @@ test("turnProcessFolds keeps steered user messages visible on the main timeline"
   const list = turnProcessFolds(plain, true);
   assert.equal(list.length, 1);
   assert.deepEqual(list[0].rows, single?.rows);
+});
+
+test("a background task notice starts a new turn without folding the previous final reply", () => {
+  const rows = [
+    row("user", "u1"), row("tool", "t1"), row("assistant", "final-1"),
+    row("note", "task", "task-finished"), row("assistant", "notice-reply"),
+  ];
+  const turns = threadTurns(rows);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].user?.name, "u1");
+  assert.equal(names(turns[0].rows), "t1 final-1");
+  assert.equal(turns[1].user, null);
+  assert.equal(names(turns[1].rows), "task notice-reply");
+
+  const folds = turnProcessFolds(turns[0].rows, true);
+  assert.deepEqual(folds.map((fold) => fold.rows.map((held) => held.item.name)), [["t1"]]);
+  assert.equal(folds.some((fold) => fold.rows.some((held) => held.item.name === "final-1")), false,
+    "the previous final reply stays outside the process fold");
+});
+
+test("a sub-agent report notice starts a new turn too", () => {
+  const rows = [
+    row("user", "u1"), row("tool", "t1"), row("assistant", "final-1"),
+    row("note", "report", "subagent-finished"), row("assistant", "report-reply"),
+  ];
+  const turns = threadTurns(rows);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1].user, null);
+  assert.equal(names(turns[1].rows), "report report-reply");
+  assert.equal(turns[0].rows.some((item) => item.name === "report"), false);
+});
+
+test("consecutive task notices each open their own turn", () => {
+  const rows = [
+    row("user", "u1"), row("assistant", "final-1"),
+    row("note", "n1", "task-finished"), row("assistant", "reply-1"),
+    row("note", "n2", "task-finished"), row("assistant", "reply-2"),
+  ];
+  const turns = threadTurns(rows);
+  assert.deepEqual(turns.map((turn) => names(turn.rows)), [
+    "final-1", "n1 reply-1", "n2 reply-2",
+  ]);
+  assert.equal(turns[0].rows.some((item) => item.name === "reply-1"), false);
+});
+
+test("previous turns are reused when a notice turn grows", () => {
+  const user = row("user", "u1");
+  const tool = row("tool", "t1");
+  const final = row("assistant", "final-1");
+  const n1 = row("note", "n1", "task-finished");
+  const reply1 = row("assistant", "reply-1");
+  const n2 = row("note", "n2", "task-finished");
+  const reply2 = row("assistant", "reply-2");
+  const first = threadTurns([user, tool, final, n1, reply1]);
+  const second = threadTurns([user, tool, final, n1, reply1, n2, reply2], first);
+  assert.equal(second[0], first[0]);
+  assert.equal(second[1], first[1]);
+  assert.equal(names(second[2].rows), "n2 reply-2");
+});
+
+test("adjacent task notices keep separate turns even when only the last has a reply", () => {
+  const turns = threadTurns([
+    row("user", "u1"), row("assistant", "final-1"),
+    row("note", "n1", "task-finished"), row("note", "n2", "task-finished"),
+    row("assistant", "reply-2"),
+  ]);
+  assert.deepEqual(turns.map((turn) => names(turn.rows)), ["final-1", "n1", "n2 reply-2"]);
+  assert.equal(turns[1].user, null);
+  assert.equal(turns[1].rows.some((item) => item.name === "final-1"), false);
+});
+
+test("a notice turn folds only its own work before its final reply", () => {
+  const turns = threadTurns([
+    row("user", "u1"), row("assistant", "final-1"),
+    row("note", "n1", "task-finished"), row("tool", "t1"),
+    row("assistant", "mid"), row("assistant", "reply"),
+  ]);
+  assert.equal(turns.length, 2);
+  const folds = turnProcessFolds(turns[1].rows, true);
+  assert.deepEqual(folds.map((fold) => fold.rows.map((held) => held.item.name)), [["t1", "mid"]]);
+  assert.equal(folds.some((fold) => fold.rows.some((held) => held.item.name === "final-1")), false);
+});
+
+test("a notice turn that grows is a new object while the turn before it is reused", () => {
+  const user = row("user", "u1");
+  const final = row("assistant", "final-1");
+  const note = row("note", "n1", "task-finished");
+  const reply = row("assistant", "reply-1");
+  const first = threadTurns([user, final, note]);
+  const second = threadTurns([user, final, note, reply], first);
+  assert.equal(second[0], first[0]);
+  assert.notEqual(second[1], first[1]);
+  assert.equal(names(second[1].rows), "n1 reply-1");
+});
+
+test("fork action moves to the last reply of a user message's notice sequence", () => {
+  const turns = threadTurns([
+    { ...row("user", "u1"), n: 1 }, row("assistant", "final-1"),
+    row("note", "n1", "task-finished"), row("assistant", "reply-1"),
+    row("note", "n2", "task-finished"), row("assistant", "reply-2"),
+    { ...row("user", "u2"), n: 2 }, row("assistant", "final-2"),
+  ]);
+  const hosts = forkHostIndexes(turns);
+  assert.deepEqual([...hosts.entries()], [[2, 1], [3, 2]]);
+
+  const noReply = forkHostIndexes(threadTurns([
+    { ...row("user", "u1"), n: 1 }, row("assistant", "final-1"),
+    row("note", "n1", "task-finished"), row("note", "n2", "task-finished"),
+  ]));
+  assert.equal(noReply.get(0), 1);
+
+  const team = forkHostIndexes(threadTurns([
+    { ...row("user", "u1"), n: 1 }, row("assistant", "A"),
+    { ...row("user", "team"), from: "worker" }, row("assistant", "B"),
+    row("note", "n1", "task-finished"), row("assistant", "C"),
+    { ...row("user", "u2"), n: 2 }, row("assistant", "D"),
+  ]));
+  assert.deepEqual([...team.entries()], [[0, 1], [3, 2]]);
+
+  const replyless = forkHostIndexes(threadTurns([
+    { ...row("user", "u1"), n: 1 }, row("note", "n1", "task-finished"),
+  ]));
+  assert.equal(replyless.size, 0);
 });

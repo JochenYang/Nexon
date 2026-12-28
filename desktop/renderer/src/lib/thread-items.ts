@@ -14,6 +14,7 @@ import { endsThought, liveAssistantIndex, openReasoningIndex, settleLiveAssistan
 import { toolRowIndex } from "./conversation/tool-rows";
 import { foldSubagentStart, subagentEnded, type SubagentRow } from "./subagents";
 import { sourcesOf, type TurnSource } from "./turn-sources";
+import { opensNoticeTurn } from "./thread-rows";
 import { generationRate } from "./rate";
 
 export type ToolStatus = "running" | "success" | "concerns" | "error" | "denied" | "stopped";
@@ -318,13 +319,14 @@ export function planOf(raw: unknown): { planId: string; title: string; summary?:
 }
 
 /**
- * The line of the message that opened the current turn, or -1. A message steered into a running
- * turn is a row inside it, so it does not move the turn's start.
+ * The line that opened the current turn, or -1. A message steered into a running turn is a row
+ * inside it, so it does not move the turn's start. A task or sub-agent notice opens a turn too,
+ * so its usage stays with that notice's reply rather than growing the previous turn's stats.
  */
 export function lastTurnStart(items: Item[]): number {
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
-    if (item.kind === "user" && item.steer !== true) return index;
+    if ((item.kind === "user" && item.steer !== true) || opensNoticeTurn(item)) return index;
   }
   return -1;
 }
@@ -938,11 +940,11 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "subagent_notice":
       // A background sub-agent finished and its report is being carried into the conversation as
       // a turn of the model's own: a line says so where the turn it belongs to begins.
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "subagent-finished" }];
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "subagent-finished", at }];
     case "task_notice":
       // A background command's result is carried in the same way. It is not a sub-agent, so it
       // says what it is: the turn that follows reads as the task's result, not an agent's report.
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "task-finished" }];
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "task-finished", at }];
     case "goal_notice":
       // The goal's own continuation is the harness picking the work back up. Nothing new arrived,
       // so the turn that follows needs no line of its own.

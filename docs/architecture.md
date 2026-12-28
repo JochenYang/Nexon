@@ -353,7 +353,10 @@ generic tool calls are counted only when the stretch did nothing else concrete, 
 shown only while the stretch is still working. Thinking rows keep their own line and duration.
 While a turn runs its steps stay visible as live groups; once it ends with a final reply, every row
 before that reply — calls, thoughts, intermediate replies, notes and steered messages — folds into
-one summary line. Opening that line restores the full work in order, while the closed turn shows
+one summary line. A line naming a finished background task or sub-agent report opens a new turn of
+its own, so the previous turn's final reply is never folded into the notice turn; each notice turn
+keeps its own stats and the fork action sits at the end of the user message's notice sequence.
+Opening that line restores the full work in order, while the closed turn shows
 only the summary line, final reply, later rows (sources, changes) and turn footer. Opening a call
 shows its command and output inside a rounded, softly filled scroll panel; output is
 treated as text (JSON-shaped output gets JSON colouring), plain or very long output renders as one

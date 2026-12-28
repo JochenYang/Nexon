@@ -86,7 +86,7 @@ import { openFileWithOpener } from "@/lib/file-opener";
 import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { createMarkdownComponents } from "@/lib/markdown";
 import { collectSessionImages } from "@/lib/session-images";
-import { stepRuns, threadTurns, turnProcessFolds, type ThreadTurn } from "@/lib/thread-rows";
+import { forkHostIndexes, opensNoticeTurn, stepRuns, threadTurns, turnProcessFolds, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
   subagentStatusKey,
@@ -3215,6 +3215,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     previousTurns.current = next;
     return next;
   }, [items]);
+  const forkHosts = useMemo(() => forkHostIndexes(turns), [turns]);
   const THREAD_WINDOW_THRESHOLD = 18;
   const INITIAL_VISIBLE_TURNS = 12;
   const EARLIER_TURNS_STEP = 16;
@@ -4054,6 +4055,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                   onRetract={askRetract}
                   onFork={forkSession}
                   lastUserMessage={lastUserMessage}
+                  forkMessage={forkHosts.get(turnIndex)}
                   showThinking={settings.show_thinking === true}
                   planLocked={planLocked}
                 />
@@ -6067,7 +6069,7 @@ const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId
  * It is memoized on its own props, and `threadTurns` hands back the same turn while nothing in it
  * changed: a long conversation is not redrawn from the top because its last reply grew.
  */
-const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, attachments, onApprove, onRetract, onFork, lastUserMessage, showThinking, planLocked = false }: {
+const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, attachments, onApprove, onRetract, onFork, lastUserMessage, forkMessage, showThinking, planLocked = false }: {
   turn: ThreadTurn<Item>;
   sessionId: string | null;
   /** Whether the conversation is running a turn. */
@@ -6083,6 +6085,8 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   onFork?: (before?: number) => Promise<string | null>;
   /** The number of the last message the person sent, for what the end of a turn leaves out. */
   lastUserMessage: number;
+  /** The user message whose fork boundary ends with this turn; set only on that sequence's host turn. */
+  forkMessage?: number;
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking: boolean;
   /** Plan mode refuses retract and message editing. */
@@ -6099,7 +6103,8 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   // reply is not the end of it, and a row of actions under it would stand between that message and
   // whatever the turn does next.
   const turnOver = !(busy && current);
-  const startedAt = user?.kind === "user" ? user.at : undefined;
+  const noticeRow = shown.find((row): row is Extract<Item, { kind: "note" }> => opensNoticeTurn(row));
+  const startedAt = user?.kind === "user" ? user.at : noticeRow?.at;
   const hasChanges = shown.some((row) => row.kind === "changes" && row.files.length > 0);
   const lastReplyItem = lastReply >= 0 ? shown[lastReply] : undefined;
   const sources = useMemo(() => collectTurnSources(shown), [shown]);
@@ -6130,9 +6135,9 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   }, [shown]);
   const showTurnActions = turnOver && lastReplyItem?.kind === "assistant";
   const showTurnStats = Boolean(stats && stats.endedAt !== undefined);
-  const endFork = onFork && turnOver && user?.kind === "user" && typeof user.n === "number"
+  const endFork = onFork && turnOver && typeof forkMessage === "number"
     ? {
-        before: user.n < lastUserMessage ? user.n + 1 : undefined,
+        before: forkMessage < lastUserMessage ? forkMessage + 1 : undefined,
         disabled: busy,
         onFork,
       }

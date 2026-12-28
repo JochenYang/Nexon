@@ -10,6 +10,12 @@ export interface ThreadTurn<T> {
   rows: T[];
 }
 
+/** The line that opens a turn started by a finished background task or sub-agent report. */
+export function opensNoticeTurn(row: { kind: string; note?: string }): boolean {
+  return row.kind === "note"
+    && (row.note === "task-finished" || row.note === "subagent-finished");
+}
+
 /**
  * The conversation cut into turns. Each turn is one message of the person's followed by the rows
  * the agent produced after it, in the order they happened: no row is moved to the end of its turn,
@@ -20,15 +26,23 @@ export interface ThreadTurn<T> {
  * another: it stays a row where it was sent, the same way the service records it. Only a message
  * sent outside a running turn opens a new turn.
  *
+ * A line naming a finished background task or sub-agent report also opens a turn of its own: the
+ * reply that follows answers that notice, so the previous turn's final reply must stay its final
+ * reply instead of being folded into a later notice turn's process history.
+ *
  * `previous` is the cut this replaces. A turn whose message and rows are the same objects as
  * before is handed back as the same turn, so a turn that did not change is not drawn again when
  * the one after it grows.
  */
-export function threadTurns<T extends { kind: string; steer?: boolean }>(items: T[], previous?: ThreadTurn<T>[]): ThreadTurn<T>[] {
+export function threadTurns<T extends { kind: string; steer?: boolean; note?: string }>(items: T[], previous?: ThreadTurn<T>[]): ThreadTurn<T>[] {
   const turns: ThreadTurn<T>[] = [];
   for (const item of items) {
-    if (item.kind === "user" && item.steer !== true) {
-      turns.push({ user: item, rows: [] });
+    const noticeStartsTurn = opensNoticeTurn(item);
+    if ((item.kind === "user" && item.steer !== true) || noticeStartsTurn) {
+      turns.push({
+        user: item.kind === "user" ? item : null,
+        rows: item.kind === "note" ? [item] : [],
+      });
       continue;
     }
     if (turns.length === 0) turns.push({ user: null, rows: [] });
@@ -42,6 +56,41 @@ export function threadTurns<T extends { kind: string; steer?: boolean }>(items: 
     if (before.rows.every((row, index) => row === now.rows[index])) turns[at] = before;
   }
   return turns;
+}
+
+/**
+ * Where the fork action belongs for each user message's sequence of turns. A notice turn has no
+ * user message of its own, so its reply is still part of the preceding message's fork boundary:
+ * put the action on the last turn in that sequence that has a reply.
+ */
+export function forkHostIndexes<T extends { kind: string }>(turns: ThreadTurn<T>[]): Map<number, number> {
+  const hosts = new Map<number, number>();
+  let groupUser: number | undefined;
+  let groupStart = -1;
+  const flush = (end: number) => {
+    if (groupUser === undefined) return;
+    let host = -1;
+    for (let index = end; index >= groupStart; index -= 1) {
+      if (turns[index].rows.some((row) => row.kind === "assistant")) {
+        host = index;
+        break;
+      }
+    }
+    if (host >= 0) hosts.set(host, groupUser);
+  };
+  for (let index = 0; index < turns.length; index += 1) {
+    const user = turns[index].user;
+    if (!user || user.kind !== "user") continue;
+    if (groupUser !== undefined) flush(index - 1);
+    groupUser = undefined;
+    groupStart = -1;
+    const n = (user as { n?: unknown }).n;
+    if (typeof n !== "number") continue;
+    groupUser = n;
+    groupStart = index;
+  }
+  if (groupUser !== undefined) flush(turns.length - 1);
+  return hosts;
 }
 
 /** One stretch of work: the tools a turn ran without an answer between them, and the thoughts they had. */
@@ -84,8 +133,7 @@ export function turnProcessFold<T extends { kind: string }>(rows: T[], turnOver:
  * the turn.
  */
 function staysOnTimeline(row: { kind: string; note?: string }): boolean {
-  return row.kind === "user" || row.kind === "subagent"
-    || (row.kind === "note" && (row.note === "subagent-finished" || row.note === "task-finished"));
+  return row.kind === "user" || row.kind === "subagent" || opensNoticeTurn(row);
 }
 
 /**

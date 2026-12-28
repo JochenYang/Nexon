@@ -38,6 +38,24 @@ test("a background task's result line stays too, while other notes still fold", 
   assert.deepEqual(folds.map((fold) => names(fold.rows.map((held) => held.item))), ["t1", "goal"]);
 });
 
+test("a task notice turn keeps its own stats apart from the previous turn", () => {
+  let items: Item[] = [];
+  items = reduceEvent(items, ev({ type: "user", text: "ask", n: 1, at: 1 }), false);
+  items = reduceEvent(items, ev({ type: "model_call", usage: { promptTokens: 10, completionTokens: 2 }, durationMs: 100, at: 2 }), false);
+  items = reduceEvent(items, ev({ type: "text", delta: "first", at: 3 }), false);
+  items = reduceEvent(items, ev({ type: "turn_end", status: "done", at: 4 }), false);
+  items = reduceEvent(items, ev({ type: "task_notice", taskId: "bg-1", at: 5 }), false);
+  items = reduceEvent(items, ev({ type: "model_call", usage: { promptTokens: 20, completionTokens: 3 }, durationMs: 200, at: 6 }), false);
+  items = reduceEvent(items, ev({ type: "text", delta: "notice", at: 7 }), false);
+  items = reduceEvent(items, ev({ type: "turn_end", status: "done", at: 8 }), false);
+  const stats = items.filter((item): item is Extract<Item, { kind: "stats" }> => item.kind === "stats");
+  assert.equal(stats.length, 2);
+  assert.equal(stats[0].inputTokens, 10);
+  assert.equal(stats[0].endedAt, 4);
+  assert.equal(stats[1].inputTokens, 20);
+  assert.equal(stats[1].endedAt, 8);
+});
+
 test("the advisor's working line stands while a check runs and goes when the check ends", () => {
   const started = reduceEvent([], ev({ type: "advisor_check_start", kind: "final", at: 10 }));
   const first = advising(started)[0];
