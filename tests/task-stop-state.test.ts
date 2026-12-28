@@ -7,9 +7,12 @@ import { BackgroundTaskManager } from "../src/tasks.js";
 
 function managerFor(t: TestContext): BackgroundTaskManager {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-task-stop-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 }));
   const manager = new BackgroundTaskManager({ sessionId: "s", sessionDir: root, workdir: root });
-  t.after(() => manager.shutdown());
+  t.after(() => {
+    // A failed assertion can leave the child holding its log open on Windows.
+    manager.shutdown();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
+  });
   return manager;
 }
 
@@ -82,6 +85,72 @@ test("stop rejects gracefully when the task id does not exist", async t => {
   const result = await manager.stop("bg-missing00", "model");
   assert.equal(result.ok, false);
   assert.match(result.text, /no task with ID/);
+});
+
+test("a stop whose kill fails synchronously can be retried and sends a fresh signal", async t => {
+  const manager = managerFor(t);
+  const started = manager.start("node -e \"setInterval(()=>{},1000)\"", "retry stop", process.env);
+  assert.ok(started.task);
+  const id = started.task.id;
+  await new Promise(resolve => setTimeout(resolve, 350));
+  const internals = manager as unknown as {
+    tasks: Map<string, { waiters: unknown[]; stopping?: unknown }>;
+    kill: (live: unknown) => boolean;
+  };
+  const realKill = internals.kill.bind(manager);
+  let killCalls = 0;
+  internals.kill = () => {
+    killCalls += 1;
+    return false;
+  };
+  const first = await manager.stop(id, "model");
+  assert.equal(first.ok, false);
+  assert.equal(killCalls, 1, "the first stop attempted one signal");
+  assert.equal(manager.get(id)?.status, "running");
+  const live = internals.tasks.get(id)!;
+  assert.equal(live.stopping, undefined, "a failed stop must not leave a settled promise latched");
+  assert.equal(live.waiters.length, 0, "a failed stop must not leave its waiter behind");
+
+  internals.kill = () => {
+    killCalls += 1;
+    return realKill(internals.tasks.get(id));
+  };
+  const second = await manager.stop(id, "user");
+  assert.equal(killCalls, 2, "the retry must send a signal again");
+  assert.equal(second.ok, true);
+  assert.equal(second.task?.status, "stopped");
+  assert.equal(second.task?.stopReason, "stopped_by_user");
+  assert.equal(manager.get(id)?.status, "stopped");
+});
+
+test("the 10s stop backstop clears its waiter and allows a later retry", async t => {
+  const manager = managerFor(t);
+  const started = manager.start("node -e \"setInterval(()=>{},1000)\"", "backstop stop", process.env);
+  assert.ok(started.task);
+  const id = started.task.id;
+  await new Promise(resolve => setTimeout(resolve, 350));
+  const internals = manager as unknown as {
+    tasks: Map<string, { waiters: unknown[]; stopping?: unknown }>;
+    kill: (live: unknown) => boolean;
+  };
+  const realKill = internals.kill.bind(manager);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Pretend the signal was sent but the process ignored it; the exit never arrives.
+  internals.kill = () => true;
+  const pending = manager.stop(id, "model");
+  t.mock.timers.tick(10_000);
+  const timedOut = await pending;
+  assert.equal(timedOut.ok, false);
+  assert.equal(manager.get(id)?.status, "running");
+  const live = internals.tasks.get(id)!;
+  assert.equal(live.waiters.length, 0, "the 10s backstop must not leave a waiter behind");
+  assert.equal(live.stopping, undefined, "the 10s backstop must clear the shared stop state for retry");
+
+  t.mock.timers.reset();
+  internals.kill = () => realKill(internals.tasks.get(id));
+  const retried = await manager.stop(id, "user");
+  assert.equal(retried.ok, true);
+  assert.equal(retried.task?.status, "stopped");
 });
 
 test("if termination cannot stop the process, stop reports failure instead of a fake terminal state", async t => {

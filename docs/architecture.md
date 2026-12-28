@@ -910,7 +910,9 @@ command. A single `task` tool lists, reads/waits on and stops tasks of the same 
 only acts on the runtime handle, never on a PID read from disk. Stopping marks the task `stopped`
 after the process exits. An unknown exit code is omitted rather than filled with `-1`. If the
 process cannot be signalled or still runs after the stop deadline, `stop` returns failure and the
-task stays `running` rather than reporting a fake terminal state. The cached Windows host binary
+task stays `running`. Concurrent stops share one attempt. A failed attempt releases its waiter and
+allows a fresh stop. For foreground commands, the execution timeout and cancellation listener end
+at process exit, before the brief wait for trailing output. The cached Windows host binary
 is verified against its SHA-256 manifest and PE header in a user-only cache directory before use. On exit a task emits one
 `background_task_end` event (reason `exited`, `stopped_by_model`, `stopped_by_user` or
 `interrupted`); when the session is idle the event opens a turn in the same way a sub-agent
@@ -1069,8 +1071,10 @@ provides a routing hint. Cache hit rates depend on the endpoint and workload.
 - If an endpoint explicitly rejects `prompt_cache_key` on Responses or `cache_control` on Messages,
   each affected request can retry once without the field before emitting output. Later calls on
   that provider instance omit the unsupported field only when the error explicitly reports an
-  unknown/unrecognized field. Invalid values or placement alone retry once for that request and
-  do not disable caching. Responses treats `error: null` as absence of error.
+  unknown/unrecognized field by its complete name. Invalid values or placement alone retry once
+  for that request and do not disable caching. Messages checks tools, system and message blocks.
+  Cache and media retries preserve earlier omissions in either order, including history images
+  trimmed to meet the request budget. Responses treats `error: null` as absence of error.
 
 The Chat Completions
 wire strips internal fields (`line`, `native`, `nativeModel`) so identical conversations send

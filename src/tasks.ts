@@ -367,40 +367,34 @@ export class BackgroundTaskManager {
     if (live.record.status !== "running") {
       return { ok: true, task: { ...live.record }, text: `[task] ${id} is not running (${live.record.status}).` };
     }
-    if (!live.stopping) {
+    let stopping = live.stopping;
+    if (!stopping) {
       live.record.stopReason = by === "model" ? "stopped_by_model" : "stopped_by_user";
       this.persist();
-      live.stopping = new Promise<BackgroundTaskRecord | null>((resolve) => {
-        let settled = false;
+      let settled = false;
+      stopping = new Promise<BackgroundTaskRecord | null>((resolve) => {
         const settle = (record: BackgroundTaskRecord | null) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          resolve(record);
-        };
-        // Backstop: a process that still has not exited after escalation is reported as a failed stop.
-        const timer = setTimeout(() => {
           live.stopping = undefined;
-          live.record.stopReason = undefined;
-          this.persist();
-          settle(null);
-        }, 10_000);
-        timer.unref?.();
-        const onEnded = (record: BackgroundTaskRecord) => settle(record);
-        live.waiters.push(onEnded);
-        if (!this.kill(live)) {
-          // Nothing could be signalled (or the process already exited). Drop the pending state now.
-          live.waiters = live.waiters.filter((entry) => entry !== onEnded);
-          live.stopping = undefined;
-          if (live.record.status === "running") {
+          if (!record) {
+            live.waiters = live.waiters.filter((entry) => entry !== settle);
+            if (live.stopTimer) { clearTimeout(live.stopTimer); live.stopTimer = undefined; }
             live.record.stopReason = undefined;
             this.persist();
           }
-          settle(null);
-        }
+          resolve(record);
+        };
+        const timer = setTimeout(() => settle(null), 10_000);
+        timer.unref?.();
+        live.waiters.push(settle);
+        if (!this.kill(live)) settle(null);
       });
+      // A failed signal can settle synchronously. Only share an attempt still waiting for exit.
+      if (!settled) live.stopping = stopping;
     }
-    const task = await live.stopping;
+    const task = await stopping;
     if (!task || task.status === "running") {
       return { ok: false, task: { ...live.record }, text: `[task] failed to stop ${id}: it is still running.` };
     }

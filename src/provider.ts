@@ -140,8 +140,9 @@ export function supportsPromptCacheKey(
 /** Upper bound on configurable per-call model retries. */
 export const MAX_MODEL_RETRIES = 999;
 
-function fieldMentioned(bodyText: string, field: string): boolean {
-  return bodyText.slice(0, 8192).toLowerCase().includes(field.toLowerCase());
+function requestFieldPattern(field: string): string {
+  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").toLowerCase();
+  return `(?<![\\w-])${escaped}(?![\\w-])`;
 }
 
 /**
@@ -149,7 +150,7 @@ function fieldMentioned(bodyText: string, field: string): boolean {
  * The caller still decides whether the request actually carried the field before retrying.
  */
 export function refusesRequestField(status: number, bodyText: string, field: string): boolean {
-  return (status === 400 || status === 422) && fieldMentioned(bodyText, field);
+  return (status === 400 || status === 422) && new RegExp(requestFieldPattern(field), "i").test(bodyText.slice(0, 8192));
 }
 
 /**
@@ -159,8 +160,8 @@ export function refusesRequestField(status: number, bodyText: string, field: str
  */
 export function refusesUnknownField(status: number, bodyText: string, field: string): boolean {
   if (!refusesRequestField(status, bodyText, field)) return false;
-  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").toLowerCase();
-  const f = `(?:[a-z0-9_.\\[\\]]*\\.)?${escaped}(?:\\b|["'\`]?)`;
+  const name = requestFieldPattern(field);
+  const f = `(?:[a-z0-9_.\\[\\]]*\\.)?${name}["'\`]?`;
   const text = bodyText.slice(0, 8192).toLowerCase();
   const patterns = [
     new RegExp(`unrecognized\\s+request\\s+argument[^:]*:\\s*${f}`),
@@ -170,7 +171,7 @@ export function refusesUnknownField(status: number, bodyText: string, field: str
     new RegExp(`${f}\\s*:?\\s*extra\\s+inputs?\\s+are\\s+not\\s+permitted`),
     new RegExp(`extra\\s+inputs?\\s+are\\s+not\\s+permitted[^\\n]{0,60}${f}`),
     new RegExp(`${f}\\s*:?\\s*extra\\s+fields?\\s+(?:not\\s+permitted|forbidden)`),
-    new RegExp(`additional\\s+propert(?:y|ies)\\s+['"\`]?${escaped}['"\`]?\\s+(?:not\\s+allowed|is\\s+not\\s+allowed)`),
+    new RegExp(`additional\\s+propert(?:y|ies)\\s+['"\`]?${name}['"\`]?\\s+(?:not\\s+allowed|is\\s+not\\s+allowed)`),
   ];
   return patterns.some((pattern) => pattern.test(text));
 }

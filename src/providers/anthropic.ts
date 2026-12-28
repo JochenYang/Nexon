@@ -647,15 +647,11 @@ function withoutCacheControl(blocks: readonly Block[]): Block[] {
   });
 }
 
-/** Check only real breakpoint carriers: top-level tools and message content blocks, never nested schemas or inputs. */
+/** Only wire-level breakpoints count, never fields inside tool schemas or inputs. */
 function bodyHasCacheBreakpoints(body: Block): boolean {
-  const tools = Array.isArray(body.tools) ? body.tools : [];
-  if (tools.some(tool => asRecord(tool) !== null && hasCacheControl(asRecord(tool)!))) return true;
-  const messages = Array.isArray(body.messages) ? body.messages : [];
-  return messages.some((message) => {
-    const content = asRecord(message)?.content;
-    return Array.isArray(content) && content.some(block => asRecord(block) !== null && hasCacheControl(asRecord(block)!));
-  });
+  const marked = (blocks: unknown) => Array.isArray(blocks) && blocks.some(hasCacheControl);
+  return marked(body.tools) || marked(body.system)
+    || (Array.isArray(body.messages) && body.messages.some(message => marked(asRecord(message)?.content)));
 }
 
 /**
@@ -809,9 +805,9 @@ export class AnthropicProvider implements Provider {
     const stream = Boolean(onEvent) && !opts?.observeOnly;
     const model = this.resolvedModel(cfg);
     const limits = resolveRequestMediaLimits(opts);
-    let stripCacheControlForRequest = false;
+    let cacheRetryUsed = false;
     const buildBody = (wireMessages: ChatMessage[]) =>
-      this.buildBody(wireMessages, tools, cfg, opts, stream, stripCacheControlForRequest);
+      this.buildBody(wireMessages, tools, cfg, opts, stream, cacheRetryUsed);
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
     assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
@@ -831,12 +827,6 @@ export class AnthropicProvider implements Provider {
     try {
       let res: Response | null = null;
       let mediaRetryUsed = false;
-      let cacheRetryUsed = false;
-      const buildPreparedWithoutCacheControl = () => {
-        stripCacheControlForRequest = true;
-        const body = this.buildBody(messages, tools, cfg, opts, stream, true);
-        return { ...prepared, body, serialized: JSON.stringify(body) };
-      };
       for (;;) {
         try {
           res = await fetch(url, {
@@ -872,7 +862,9 @@ export class AnthropicProvider implements Provider {
           // invalid values and breakpoint-budget errors must not permanently disable caching.
           if (refusesUnknownField(res.status, text, "cache_control")) this.cacheRejected = true;
           cacheRetryUsed = true;
-          prepared = buildPreparedWithoutCacheControl();
+          // Keep the chosen history even if an earlier 413 already removed all old images.
+          prepared = prepareBoundedRequest(prepared.messages, limits, buildBody);
+          assertBoundedRequest(prepared, limits);
           continue;
         }
         if (!mediaRetryUsed && isRequestTooLargeError(hinted)) {

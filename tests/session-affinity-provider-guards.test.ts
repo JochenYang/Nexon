@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { refusesRequestField, refusesUnknownField } from "../src/provider.ts";
 import { providerForResolved } from "../src/providers/factory.ts";
 import { setOAuthCredential } from "../src/providers/store.ts";
 import { AnthropicProvider } from "../src/providers/anthropic.ts";
@@ -333,6 +334,83 @@ test("Anthropic cache_control retry strips only breakpoints, never tool schema o
   const msgs = bodies[1].messages as Array<{ content: Array<Record<string, unknown>> }>;
   const toolUse = msgs.flatMap(m => m.content ?? []).find(block => block.type === "tool_use")!;
   assert.deepEqual(toolUse.input, { cache_control: "user-value", keep: "yes" });
+});
+
+const picture = { type: "image_url" as const, image_url: { url: `data:image/png;base64,${"AAAA".repeat(2048)}` } };
+const withHistory: ChatMessage[] = [
+  { role: "user", content: [picture, picture] },
+  { role: "assistant", content: "ready" },
+  { role: "user", content: "continue" },
+];
+
+test("Anthropic cache retry preserves the image count and byte budget", async (t) => {
+  const bodies: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    bodies.push(String(init.body));
+    return bodies.length === 1 ? jsonError(400, "unknown field: cache_control") : anthropicOk();
+  });
+  const provider = new AnthropicProvider({ apiKey: null, baseUrl: "https://relay.example.test/v1" });
+  const mediaLimits = { maxImagesPerRequest: 1, maxRequestBodyBytes: 10_000, maxImageBytes: 10_000 };
+  await provider.chat(withHistory, [], cfg, undefined, { mediaLimits });
+  assert.deepEqual(bodies.map(body => body.includes("cache_control")), [true, false]);
+  assert.deepEqual(bodies.map(body => body.split('"type":"image"').length - 1), [1, 1]);
+  assert.ok(bodies.every(body => Buffer.byteLength(body) <= mediaLimits.maxRequestBodyBytes));
+});
+
+test("Anthropic cache retry keeps history removed after a 413", async (t) => {
+  const bodies: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    bodies.push(String(init.body));
+    if (bodies.length === 1) return jsonError(413, "Request too large");
+    if (bodies.length === 2) return jsonError(422, "cache_control: maximum 4 breakpoints exceeded");
+    return anthropicOk();
+  });
+  const provider = new AnthropicProvider({ apiKey: null, baseUrl: "https://relay.example.test/v1" });
+  await provider.chat(withHistory, [], cfg);
+  assert.deepEqual(bodies.map(body => body.includes('"type":"image"')), [true, false, false]);
+  assert.deepEqual(bodies.map(body => body.includes("cache_control")), [true, true, false]);
+});
+
+test("Anthropic retries a system-only cache breakpoint rejection", async (t) => {
+  const bodies: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    bodies.push(JSON.parse(String(init.body)));
+    return bodies.length === 1 ? jsonError(400, "unknown field: cache_control") : anthropicOk();
+  });
+  const provider = new AnthropicProvider({ apiKey: null, baseUrl: "https://relay.example.test/v1" });
+  await provider.chat([{ role: "system", content: "keep me" }, ...messages], [], cfg, undefined, { cacheTail: 1 });
+  assert.equal(countCacheControl(bodies[0].system), 1);
+  assert.equal(countCacheControl(bodies[0].messages), 0);
+  assert.deepEqual(bodies.map(countCacheControl), [1, 0]);
+  assert.deepEqual(bodies[1].system, [{ type: "text", text: "keep me" }]);
+});
+
+test("Responses keeps a refused cache key out of a 413 retry but sends it on a new request", async (t) => {
+  const bodies: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    bodies.push(JSON.parse(String(init.body)));
+    if (bodies.length === 1) return jsonError(400, "Invalid value for prompt_cache_key");
+    if (bodies.length === 2) return jsonError(413, "Request too large");
+    return responsesOk();
+  });
+  const provider = new OpenAIResponsesProvider({ apiKey: null, baseUrl: "https://relay.example.test/v1" });
+  await provider.chat(withHistory, [], cfg, undefined, { cacheKey: "first" });
+  await provider.chat(messages, [], cfg, undefined, { cacheKey: "next" });
+  assert.deepEqual(bodies.map(body => body.prompt_cache_key), ["first", undefined, undefined, "next"]);
+  assert.deepEqual(bodies.map(body => JSON.stringify(body.input).includes('"input_image"')), [true, true, false, false]);
+});
+
+test("only a whole cache field name can trigger retry or be remembered as unsupported", () => {
+  for (const field of ["prompt_cache_key", "cache_control"]) {
+    for (const other of [`${field}_ttl`, `${field}_salt`, `old_${field}`, `${field}-mode`]) {
+      const error = `unknown field: ${other}`;
+      assert.equal(refusesUnknownField(400, error, field), false, other);
+      assert.equal(refusesRequestField(400, error, field), false, other);
+      assert.equal(refusesUnknownField(400, `${error}. Invalid value for ${field}`, field), false, other);
+    }
+    assert.equal(refusesUnknownField(400, `unknown field: '${field}'`, field), true);
+    assert.equal(refusesUnknownField(422, `tools.0.${field}: Extra inputs are not permitted`, field), true);
+  }
 });
 
 test("a placement or type error mentioning 'unknown' does not permanently disable caching", async (t) => {

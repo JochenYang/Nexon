@@ -838,13 +838,14 @@ export class OpenAIResponsesProvider implements Provider {
     const url = `${base}/responses`;
     const stream = (Boolean(onEvent) && !opts?.observeOnly) || this.codex;
     const limits = resolveRequestMediaLimits(opts);
-    const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
-    let prepared = prepareBoundedRequest(messages, limits, buildBody);
-    const buildPreparedWithoutPromptKey = () => {
-      const cloned = { ...(prepared.body as Block) };
-      delete cloned.prompt_cache_key;
-      return { ...prepared, body: cloned, serialized: JSON.stringify(cloned) };
+    // A later media retry must keep this request's cache fallback, even for a value-only error.
+    let promptKeyRetryUsed = false;
+    const buildBody = (wireMessages: ChatMessage[]) => {
+      const body = this.buildBody(wireMessages, tools, cfg, opts, stream);
+      if (promptKeyRetryUsed) delete body.prompt_cache_key;
+      return body;
     };
+    let prepared = prepareBoundedRequest(messages, limits, buildBody);
     assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
     const key = this.credential(cfg);
@@ -857,9 +858,8 @@ export class OpenAIResponsesProvider implements Provider {
     try {
       let res: Response | null = null;
       let mediaRetryUsed = false;
-      let promptKeyRetryUsed = false;
       const carriesPromptCacheKey = (): boolean =>
-        Object.prototype.hasOwnProperty.call(prepared.body as Block, "prompt_cache_key");
+        Object.prototype.hasOwnProperty.call(prepared.body, "prompt_cache_key");
       for (;;) {
         try {
           res = await fetch(url, {
@@ -886,7 +886,8 @@ export class OpenAIResponsesProvider implements Provider {
           // refusal (unknown field), never an invalid value or a transient validation error.
           if (refusesUnknownField(res.status, text, "prompt_cache_key")) this.promptCacheKeyRejected = true;
           promptKeyRetryUsed = true;
-          prepared = buildPreparedWithoutPromptKey();
+          prepared = prepareBoundedRequest(prepared.messages, limits, buildBody);
+          assertBoundedRequest(prepared, limits);
           continue;
         }
         if (!mediaRetryUsed && isRequestTooLargeError(hinted)) {

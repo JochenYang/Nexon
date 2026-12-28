@@ -223,8 +223,6 @@ export function runBash(
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
       // Detach from local stdio pipes without killing surviving `nohup ... &` jobs: a background
       // child that keeps stdout open must not keep appending to `out` or firing `onOutput` here.
       child.stdout?.off("data", onStdout);
@@ -247,6 +245,10 @@ export function runBash(
     // `exit` fires when the main bash process ends; `close` waits for all piped
     // stdio to close, which a surviving background child would keep open.
     child.on("exit", (code) => {
+      // The command is over the moment its shell ends: the drain below belongs to a finished run,
+      // so a deadline or a stop that lands during it must not relabel or kill anything.
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       setTimeout(() => finish(code), 150); // brief drain for late stdout/stderr
     });
     child.on("error", (err) => {
