@@ -7,6 +7,18 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.6.3] - 2026-12-28
+
+### 中文
+
+#### Fixed
+- 修复后台任务或子代理通知回合被并入上一回合，导致上一回合最终回复被折叠进过程摘要的问题；通知现在开启独立回合，并保留各自的统计与分叉边界。
+
+### English
+
+#### Fixed
+- Fix background task and sub-agent notice turns merging into the preceding turn and folding its final reply into the process summary; notices now start their own turn with separate stats and fork boundaries.
+
 ## [2.6.2] - 2026-12-28
 
 ### 中文
@@ -937,7 +949,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.2...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.3...HEAD
+[2.6.3]: https://github.com/JochenYang/Nexon/compare/v2.6.2...v2.6.3
 [2.6.2]: https://github.com/JochenYang/Nexon/compare/v2.6.1...v2.6.2
 [2.6.1]: https://github.com/JochenYang/Nexon/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/JochenYang/Nexon/compare/v2.5.0...v2.6.0
