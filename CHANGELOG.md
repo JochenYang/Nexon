@@ -7,6 +7,22 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.6.2] - 2026-12-28
+
+### 中文
+
+#### Fixed
+- 后台任务停止失败或等待退出超时后，可以再次停止。Bash 命令正常退出后，收集剩余输出期间的超时或取消信号不会再把成功结果改为失败。
+- 修复 Anthropic Messages 重试时重新发送已裁剪的历史图片，以及仅系统提示含缓存断点时无法重试的问题。Responses 遇到请求体过大时也会保留已移除缓存键的状态。
+- 修复相似字段名导致后续请求误停用提示词缓存的问题。
+
+### English
+
+#### Fixed
+- Allow another stop attempt when a background task cannot be signalled or does not exit in time. A timeout or cancellation during output collection no longer turns a successful Bash exit into a failure.
+- Keep trimmed images out of Anthropic Messages retries and handle rejected system-only cache breakpoints. Responses now keeps a rejected cache key out of subsequent retries for oversized requests.
+- Prevent errors about similarly named fields from disabling prompt caching on later requests.
+
 ## [2.6.1] - 2026-12-27
 
 ### 中文
@@ -921,7 +937,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.1...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.2...HEAD
+[2.6.2]: https://github.com/JochenYang/Nexon/compare/v2.6.1...v2.6.2
 [2.6.1]: https://github.com/JochenYang/Nexon/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/JochenYang/Nexon/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/JochenYang/Nexon/compare/v2.4.3...v2.5.0
