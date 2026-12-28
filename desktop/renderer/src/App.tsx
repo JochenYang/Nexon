@@ -6165,7 +6165,7 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   return (
     <div
       className="flex flex-col gap-3"
-      style={current ? undefined : { contentVisibility: "auto", containIntrinsicSize: "auto 260px" }}
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 320px" }}
     >
       {user?.kind === "user" ? (
         user.from
@@ -6743,14 +6743,21 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
  * `live` only decides where the text starts: a reply that is being written starts empty and is
  * filled in from its first character, while one read back from a conversation is shown whole.
  */
-function useRevealed(text: string, live: boolean): string {
+function useRevealed(text: string, live: boolean, visible = true, pageHidden = false): string {
   const reduce = useReducedMotion() ?? false;
   const [shown, setShown] = useState(live ? "" : text);
   const revealRef = useRef(startReveal(live ? 0 : text.length));
   const lastEmitRef = useRef(0);
   useEffect(() => {
     const whole = () => { revealRef.current = startReveal(text.length); setShown(text); };
-    if (reduce || document.hidden || text.length <= revealRef.current.shown) { whole(); return; }
+    if (reduce || pageHidden) { whole(); return; }
+    if (!visible) {
+      // An offscreen streaming reply must not keep parsing Markdown and growing layout while the
+      // reader scrolls elsewhere. Keep its rendered text frozen; a finished reply is already final.
+      if (!live) whole();
+      return;
+    }
+    if (text.length <= revealRef.current.shown) { whole(); return; }
     let frame = 0;
     const tick = (now: number) => {
       const next = nextReveal(revealRef.current, text.length, now);
@@ -6765,7 +6772,7 @@ function useRevealed(text: string, live: boolean): string {
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [text, reduce]);
+  }, [text, reduce, visible, live, pageHidden]);
   return shown;
 }
 
@@ -6839,7 +6846,31 @@ const StableMarkdownBlock = memo(function StableMarkdownBlock({ text }: { text: 
 function ReplyRow({ item }: {
   item: Extract<Item, { kind: "assistant" }>;
 }) {
-  const text = useRevealed(item.text, item.live === true);
+  const replyRef = useRef<HTMLDivElement | null>(null);
+  const live = item.live === true;
+  const [inView, setInView] = useState(true);
+  const [pageHidden, setPageHidden] = useState(() => typeof document !== "undefined" && document.hidden);
+  useEffect(() => {
+    if (!live) return;
+    const onVisibility = () => setPageHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [live]);
+  useEffect(() => {
+    const node = replyRef.current;
+    if (!live || !node || typeof IntersectionObserver === "undefined") return;
+    const root = node.closest('[data-slot="message-scroller"]')?.querySelector<HTMLElement>("section") ?? null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (entry) setInView(entry.isIntersecting);
+      },
+      { root, rootMargin: "240px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [live]);
+  const text = useRevealed(item.text, live, inView, pageHidden);
   const { plain, citations } = useMemo(
     () => ({ plain: withoutPlanFence(text, item.live === true), citations: answerCitations(text) }),
     [text, item.live],
@@ -6870,7 +6901,7 @@ function ReplyRow({ item }: {
     );
   }, [plain, item.live]);
   return (
-    <div className="w-full" data-testid="reply-row">
+    <div ref={replyRef} className="w-full" data-testid="reply-row">
       {/* Turn-level copy and fork actions live in `TurnBottomBar` at the end of the turn status row;
           here `StreamingResponse` only shows a footer row when citations exist. */}
       <StreamingResponse

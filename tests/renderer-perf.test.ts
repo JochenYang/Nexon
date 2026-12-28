@@ -81,6 +81,31 @@ test("renderer perf: sidebar project sessions fold with the library submenu moti
   assert.match(source, /<div key=\{id\} className="relative flex min-w-0 flex-col">/, "project group wrapper is positioned so popLayout exits stay anchored");
 });
 
+test("renderer perf: conversation avoids per-frame rail scans and offscreen work", () => {
+  const app = read("App.tsx");
+  assert.match(app, /style=\{\{ contentVisibility: "auto", containIntrinsicSize: "auto 320px" \}\}/,
+    "every turn uses content-visibility, including the current one when scrolled away");
+  assert.doesNotMatch(app, /current \? undefined : \{ contentVisibility/);
+  assert.match(app, /useRevealed\(item\.text, live, inView, pageHidden\)/, "streaming replies know whether they are visible");
+  assert.match(app, /if \(!visible\)/, "reveal pauses while the reply is offscreen");
+  assert.match(app, /entries\[entries\.length - 1\]/, "IntersectionObserver uses the latest record in a batch");
+  assert.match(app, /IntersectionObserver\(/, "reply visibility uses IntersectionObserver");
+  const scroller = read("components/agents/message-scroller.tsx");
+  assert.match(scroller, /pickRailId\(geometry,/, "rail scroll resolves from cached geometry");
+  assert.doesNotMatch(scroller, /const targets = \[\.\.\.railTargetsRef\.current\.entries\(\)\];/,
+    "rail scroll no longer walks every target");
+  assert.equal((scroller.match(/new ResizeObserver/g) ?? []).length, 1,
+    "rail geometry reuses the scroller's resize observer");
+  assert.match(scroller, /railPreviewDirtyRef/, "rail previews are cached when content is unchanged");
+  assert.match(scroller, /characterData: !busy/, "idle reveal text mutations refresh the preview cache");
+  assert.match(scroller, /content\.contains\(target\)/, "rail clicks reject targets detached by a session switch");
+  const rail = read("components/motion/preview-rail.tsx");
+  assert.match(rail, /const RailTick = memo\(function RailTick/, "rail ticks are memoized");
+  assert.match(rail, /previewOffset/, "the rail positions one preview card by offset");
+  const scrollbar = read("components/overlay-scrollbar.tsx");
+  assert.match(scrollbar, /thumbSizeRef/, "overlay scrollbar only writes changed thumb styles");
+});
+
 test("renderer perf: motion guards, non-ASCII citation IDs, and hidden-tab polling pauses", () => {
   const citations = read("components/agents/citations.tsx");
   assert.match(citations, /<AnimatePresence mode="popLayout" initial=\{false\}>/, "CitationList skips entrance jump on mount");

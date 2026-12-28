@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { cn } from "@/lib/utils";
 
 const HIDE_DELAY_MS = 900;
@@ -30,6 +30,20 @@ export function OverlayScrollbar({
   const draggingRef = useRef<{ startY: number; startScrollTop: number; maxScroll: number; maxThumbTop: number } | null>(null);
   const [visible, setVisible] = useState(false);
   const [scrollable, setScrollable] = useState(false);
+  const visibleRef = useRef(false);
+  const scrollableRef = useRef(false);
+  const thumbSizeRef = useRef({ height: 0, top: 0 });
+
+  const show = useCallback(() => {
+    if (visibleRef.current) return;
+    visibleRef.current = true;
+    setVisible(true);
+  }, []);
+  const hide = useCallback(() => {
+    if (!visibleRef.current) return;
+    visibleRef.current = false;
+    setVisible(false);
+  }, []);
 
   useEffect(() => {
     const el = targetRef.current;
@@ -47,7 +61,7 @@ export function OverlayScrollbar({
       if (hoveringRef.current || draggingRef.current) return;
       hideTimerRef.current = window.setTimeout(() => {
         hideTimerRef.current = null;
-        if (!hoveringRef.current && !draggingRef.current) setVisible(false);
+        if (!hoveringRef.current && !draggingRef.current) hide();
       }, HIDE_DELAY_MS);
     };
 
@@ -58,9 +72,12 @@ export function OverlayScrollbar({
       if (!node) return;
       const { scrollTop, scrollHeight, clientHeight } = node;
       const canScroll = scrollHeight > clientHeight + 1;
-      setScrollable((prev) => (prev === canScroll ? prev : canScroll));
+      if (scrollableRef.current !== canScroll) {
+        scrollableRef.current = canScroll;
+        setScrollable(canScroll);
+      }
       if (!canScroll) {
-        setVisible(false);
+        hide();
         return;
       }
       if (!thumb) return;
@@ -70,8 +87,14 @@ export function OverlayScrollbar({
       const maxScroll = Math.max(1, scrollHeight - clientHeight);
       const maxThumbTop = Math.max(0, trackHeight - thumbHeight);
       const top = Math.round((scrollTop / maxScroll) * maxThumbTop);
-      thumb.style.height = `${thumbHeight}px`;
-      thumb.style.transform = `translate3d(0, ${top}px, 0)`;
+      if (thumbSizeRef.current.height !== thumbHeight) {
+        thumbSizeRef.current.height = thumbHeight;
+        thumb.style.height = `${thumbHeight}px`;
+      }
+      if (thumbSizeRef.current.top !== top) {
+        thumbSizeRef.current.top = top;
+        thumb.style.transform = `translate3d(0, ${top}px, 0)`;
+      }
     };
 
     const requestSync = () => {
@@ -81,7 +104,7 @@ export function OverlayScrollbar({
 
     const onScroll = () => {
       requestSync();
-      setVisible(true);
+      show();
       scheduleHide();
     };
 
@@ -89,7 +112,7 @@ export function OverlayScrollbar({
       hoveringRef.current = true;
       clearHide();
       requestSync();
-      if (el.scrollHeight > el.clientHeight + 1) setVisible(true);
+      if (el.scrollHeight > el.clientHeight + 1) show();
     };
 
     const onLeave = () => {
@@ -115,7 +138,7 @@ export function OverlayScrollbar({
       el.removeEventListener("pointerleave", onLeave);
       resizeObserver?.disconnect();
     };
-  }, [targetRef]);
+  }, [targetRef, show, hide]);
 
   const onThumbPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     const el = targetRef.current;
@@ -131,7 +154,7 @@ export function OverlayScrollbar({
     const maxThumbTop = Math.max(1, trackHeight - thumbHeight);
     draggingRef.current = { startY: event.clientY, startScrollTop: scrollTop, maxScroll, maxThumbTop };
     thumb.setPointerCapture(event.pointerId);
-    setVisible(true);
+    show();
   };
 
   const onThumbPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -153,7 +176,7 @@ export function OverlayScrollbar({
       if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
       hideTimerRef.current = window.setTimeout(() => {
         hideTimerRef.current = null;
-        if (!hoveringRef.current && !draggingRef.current) setVisible(false);
+        if (!hoveringRef.current && !draggingRef.current) hide();
       }, HIDE_DELAY_MS);
     }
   };
@@ -184,7 +207,7 @@ export function OverlayScrollbar({
           window.clearTimeout(hideTimerRef.current);
           hideTimerRef.current = null;
         }
-        if (scrollable) setVisible(true);
+        if (scrollable) show();
       }}
       onPointerLeave={() => {
         hoveringRef.current = false;
@@ -192,7 +215,7 @@ export function OverlayScrollbar({
           if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
           hideTimerRef.current = window.setTimeout(() => {
             hideTimerRef.current = null;
-            if (!hoveringRef.current && !draggingRef.current) setVisible(false);
+            if (!hoveringRef.current && !draggingRef.current) hide();
           }, HIDE_DELAY_MS);
         }
       }}

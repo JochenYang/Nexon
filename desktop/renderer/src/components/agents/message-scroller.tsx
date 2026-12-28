@@ -19,6 +19,7 @@ import {
 import { Tooltip } from "@/components/motion/tooltip";
 import { EASE_OUT } from "@/lib/ease";
 import { useMessages } from "@/lib/i18n";
+import { buildRailGeometry, pickRailId, type RailGeometryIndex } from "@/lib/rail-geometry";
 import { cn } from "@/lib/utils";
 import { OverlayScrollbar } from "@/components/overlay-scrollbar";
 
@@ -210,7 +211,9 @@ export function MessageScroller({
   const railIdRef = useRef(new WeakMap<HTMLElement, string>());
   const railIdCounterRef = useRef(0);
   const railTargetsRef = useRef(new Map<string, HTMLElement>());
+  const railGeometryRef = useRef<RailGeometryIndex | null>(null);
   const railPreviewRef = useRef(new WeakMap<HTMLElement, { label: string; description?: string }>());
+  const railPreviewDirtyRef = useRef(true);
   const [railItems, setRailItems] = useState<PreviewRailItem[]>([]);
   const [activeRailId, setActiveRailId] = useState("");
   const [railOverflowing, setRailOverflowing] = useState(false);
@@ -250,38 +253,15 @@ export function MessageScroller({
   const updateActiveRailItem = useCallback(() => {
     if (navigation !== "rail") return;
     const viewport = viewportRef.current;
-    const targets = [...railTargetsRef.current.entries()];
-    if (!viewport || targets.length === 0) return;
+    const geometry = railGeometryRef.current;
+    if (!viewport || !geometry || geometry.byTop.length === 0) return;
 
-    const viewportRect = viewport.getBoundingClientRect();
-    if (viewport.scrollTop <= followThreshold) {
-      const firstId = targets[0]?.[0] ?? "";
-      setActiveRailId((current) => (current === firstId ? current : firstId));
-      return;
-    }
-
-    const distanceFromEnd =
-      viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
-    if (distanceFromEnd <= followThreshold) {
-      const lastId = targets.at(-1)?.[0] ?? "";
-      setActiveRailId((current) => (current === lastId ? current : lastId));
-      return;
-    }
-
-    const viewportCenter = viewportRect.top + viewportRect.height / 2;
-    let nearestId = targets[0]?.[0] ?? "";
-    let nearestDistance = Number.POSITIVE_INFINITY;
-
-    for (const [id, element] of targets) {
-      const rect = element.getBoundingClientRect();
-      const messageCenter = rect.top + rect.height / 2;
-      const distance = Math.abs(messageCenter - viewportCenter);
-      if (distance < nearestDistance) {
-        nearestDistance = distance;
-        nearestId = id;
-      }
-    }
-
+    const nearestId = pickRailId(geometry, {
+      top: viewport.scrollTop,
+      height: viewport.clientHeight,
+      scrollHeight: viewport.scrollHeight,
+      threshold: followThreshold,
+    });
     setActiveRailId((current) =>
       current === nearestId ? current : nearestId,
     );
@@ -314,6 +294,7 @@ export function MessageScroller({
       ? all.filter((message) => message.dataset.from === "user")
       : all;
     const targets = new Map<string, HTMLElement>();
+    const refreshPreviews = !busy && railPreviewDirtyRef.current;
     const nextItems = messages.map((message, index) => {
       let id = railIdRef.current.get(message);
       if (!id) {
@@ -326,7 +307,8 @@ export function MessageScroller({
       const assistantResponse = sender === "user" ? nextAssistant.get(message) : undefined;
       // While a reply streams, assistant text mutates on every frame. Reuse the last preview
       // until the turn settles instead of reading textContent for every message on each resize.
-      const cachedPreview = busy ? railPreviewRef.current.get(message) : undefined;
+      // When idle, textContent is only read again after a structural, label or turn-end change.
+      const cachedPreview = (busy || !refreshPreviews) ? railPreviewRef.current.get(message) : undefined;
       const preview = cachedPreview ?? getMessagePreview(
         message,
         tRef.current("preview"),
@@ -350,6 +332,14 @@ export function MessageScroller({
     });
 
     railTargetsRef.current = targets;
+    const viewportRect = viewport.getBoundingClientRect();
+    const scrollTop = viewport.scrollTop;
+    railGeometryRef.current = buildRailGeometry(
+      [...targets].map(([id, element]) => {
+        const rect = element.getBoundingClientRect();
+        return { id, top: rect.top - viewportRect.top + scrollTop, height: rect.height };
+      }),
+    );
     setRailItems((current) => {
       const unchanged =
         current.length === nextItems.length &&
@@ -365,6 +355,7 @@ export function MessageScroller({
     setRailOverflowing(
       viewport.scrollHeight > viewport.clientHeight + 1 && messages.length > 1,
     );
+    if (refreshPreviews) railPreviewDirtyRef.current = false;
   }, [navigation, railMessages, busy]);
 
   const scheduleActiveRailUpdate = useCallback(() => {
@@ -375,23 +366,41 @@ export function MessageScroller({
     });
   }, [navigation, updateActiveRailItem]);
 
+  const syncRailItemsRef = useRef(syncRailItems);
+  syncRailItemsRef.current = syncRailItems;
+  const updateActiveRailItemRef = useRef(updateActiveRailItem);
+  updateActiveRailItemRef.current = updateActiveRailItem;
   const scheduleRailSync = useCallback(() => {
     if (navigation !== "rail") return;
     if (railTimerRef.current !== undefined) return;
     // Coalesce burst mutations during streaming so the rail does not force layout every frame;
-    // a running turn also settles less often than an idle edit.
+    // a running turn also settles less often than an idle edit. The timer reads the latest
+    // callbacks so a busy -> idle change cannot run a stale sync.
     railTimerRef.current = window.setTimeout(() => {
       railTimerRef.current = undefined;
-      if (railFrameRef.current) cancelAnimationFrame(railFrameRef.current);
+      if (railFrameRef.current !== undefined) {
+        cancelAnimationFrame(railFrameRef.current);
+        railFrameRef.current = undefined;
+      }
       railFrameRef.current = requestAnimationFrame(() => {
-        syncRailItems();
-        updateActiveRailItem();
+        railFrameRef.current = undefined;
+        syncRailItemsRef.current();
+        updateActiveRailItemRef.current();
       });
     }, busy ? 360 : 180);
-  }, [navigation, syncRailItems, updateActiveRailItem, busy]);
+  }, [navigation, busy]);
 
   useLayoutEffect(() => {
     tRef.current = t;
+    railPreviewDirtyRef.current = true;
+    if (railTimerRef.current !== undefined) {
+      window.clearTimeout(railTimerRef.current);
+      railTimerRef.current = undefined;
+    }
+    if (railFrameRef.current !== undefined) {
+      cancelAnimationFrame(railFrameRef.current);
+      railFrameRef.current = undefined;
+    }
     scheduleRailSync();
   }, [t, scheduleRailSync]);
 
@@ -522,6 +531,9 @@ export function MessageScroller({
   // sync would drop this; it is why the block is written out here.
   useLayoutEffect(() => {
     if (placementKey === undefined) return;
+    railTargetsRef.current.clear();
+    railGeometryRef.current = null;
+    setActiveRailId("");
     followingRef.current = true;
     placingRef.current = true;
     setAtLiveEdge(true);
@@ -660,6 +672,8 @@ export function MessageScroller({
   useEffect(() => {
     if (navigation !== "rail") {
       railTargetsRef.current.clear();
+      railGeometryRef.current = null;
+      setActiveRailId("");
       setRailItems([]);
       setRailOverflowing(false);
       return;
@@ -669,29 +683,30 @@ export function MessageScroller({
     const viewport = viewportRef.current;
     if (!content || !viewport) return;
 
+    railPreviewDirtyRef.current = true;
     scheduleRailSync();
     const mutationObserver =
       typeof MutationObserver === "undefined"
         ? null
-        : new MutationObserver(scheduleRailSync);
+        : new MutationObserver((mutations) => {
+            if (mutations.some((mutation) => mutation.type === "childList")) {
+              railGeometryRef.current = null;
+            }
+            railPreviewDirtyRef.current = true;
+            scheduleRailSync();
+          });
     mutationObserver?.observe(content, {
       childList: true,
-      characterData: railMessages !== "user",
+      // Idle text mutations are the reveal tail after busy ends; while busy, previews are cached
+      // and the turn-end layout effect refreshes them once.
+      characterData: !busy,
       subtree: true,
     });
 
-    const resizeObserver =
-      typeof ResizeObserver === "undefined"
-        ? null
-        : new ResizeObserver(scheduleRailSync);
-    resizeObserver?.observe(content);
-    resizeObserver?.observe(viewport);
-
     return () => {
       mutationObserver?.disconnect();
-      resizeObserver?.disconnect();
     };
-  }, [navigation, scheduleRailSync]);
+  }, [navigation, railMessages, scheduleRailSync, busy]);
 
   useEffect(
     () => () => {
@@ -708,8 +723,9 @@ export function MessageScroller({
   const scrollToRailItem = useCallback(
     (item: PreviewRailItem) => {
       const viewport = viewportRef.current;
+      const content = contentRef.current;
       const target = railTargetsRef.current.get(item.id);
-      if (!viewport || !target) return;
+      if (!viewport || !content || !target || !content.contains(target)) return;
 
       // A rail click is the reader choosing a position: the hold that keeps a freshly placed
       // conversation at its end must end here, or the next content resize would pull the view
