@@ -95,6 +95,7 @@ import type { BrowserBridge } from "./tools/browser.js";
 import { BrowserWriteLedger } from "./browser-write-ledger.js";
 import { readPageState, pageBlockedReasons, type BrowserPageProbe } from "./browser-core.js";
 import { isReadOnlyToolCall } from "./policy.js";
+import { codeIndexAccess, type CodeIndexSessionAccess } from "./code-index/view.js";
 import {
   isReadOnlyShellCommand, bashTouchesGitRefs,
   TOOL_RESULT_FOLD_STEP_TOKENS, foldOldToolResults,
@@ -650,9 +651,9 @@ const PROGRESS_MIN_BYTES = 256;
  * tools and `memory` stay in every first request; `memory` is read during the work and its index
  * is already in the prompt.
  */
-const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "session_search", "schedule"]);
+const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "session_search", "schedule", "code_index_status"]);
 /** Assistant sessions keep fetch and websearch on the first request so lookups do not fall back to shell scripts. */
-const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["session_search", "schedule"]);
+const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["session_search", "schedule", "code_index_status"]);
 
 /**
  * The tools that stay directly declared to the model in code-only mode: the program runner plus
@@ -1893,6 +1894,52 @@ export class Agent {
     }
   }
 
+  /** Whether the code index may be offered and run for this session right now. */
+  private codeIndexAccess(): CodeIndexSessionAccess {
+    return codeIndexAccess(this.home, this.cfg.workdir, this.sshTarget() !== null);
+  }
+
+  /** The last code-index state note this session was told, so a turn does not repeat it. */
+  private codeIndexAnnounced = "";
+
+  /**
+   * One short note for the trailing context when the project's code index changed state (became
+   * ready, or started building): at most ~120 tokens, once per state. A slow or missing worker
+   * answers nothing rather than holding the turn.
+   */
+  private async codeIndexTurnNote(): Promise<string> {
+    const access = this.codeIndexAccess();
+    if (!access.usable) return "";
+    // Start or catch up the project's index without waiting for it: a session that was opened
+    // before the code index was switched on (or whose files changed outside the tools) builds now.
+    void access.manager.ensureFresh(access.root, { maxWaitMs: 1 }).catch(() => undefined);
+    let view: Awaited<ReturnType<CodeIndexSessionAccess["manager"]["projectView"]>> | null;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      view = await Promise.race([
+        access.manager.projectView(access.root),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 400); }),
+      ]);
+    } catch {
+      return "";
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!view || view.status === null) return "";
+    const state = view.status.state;
+    if (state !== "ready" && state !== "building") return "";
+    if (state === "building") {
+      const signature = `building:${view.status.filesTotal ?? 0}:${view.status.filesDone ?? 0}`;
+      if (this.codeIndexAnnounced.startsWith("building:")) return "";
+      this.codeIndexAnnounced = signature;
+      return `[nexon] code index is building for this project (${view.status.filesDone ?? 0} of ${view.status.filesTotal ?? 0} files); partial results are available now.`;
+    }
+    const signature = `ready:${view.status.filesTotal}:${view.status.symbols}`;
+    if (this.codeIndexAnnounced === signature) return "";
+    this.codeIndexAnnounced = signature;
+    return `[nexon] code index ready for this project: ${view.status.filesTotal} files, ${view.status.symbols} symbols. For definitions, callers, impact or a repository map use code_index_lookup / code_index_map, then read only the ranges they name; plain text search still belongs to grep.`;
+  }
+
   /** The built-in definitions this session could offer, with the session's flags applied. */
   private builtinDefinitions(): unknown[] {
     const tools = this.toolSettings();
@@ -1915,6 +1962,9 @@ export class Agent {
       // The assistant's configuration tool: only the assistant has the service API behind it, and
       // only the assistant may read or change the person's Nexon configuration.
       nexonConfig: this.sessionKind === "assistant" && this.nexonConfig !== undefined,
+      // Code index: off in settings by default; offered only for a trusted local folder whose
+      // files this session reads (an SSH workspace has no local index) and a runtime that can run it.
+      codeIndex: this.codeIndexAccess().usable,
     });
   }
 
@@ -2243,8 +2293,8 @@ export class Agent {
     if (!this.loadingOn()) return [];
     const loadable = this.loadableToolNames();
     const order = this.sessionKind === "assistant"
-      ? ["session_search", "schedule"]
-      : ["fetch", "websearch", "session_search"];
+      ? ["session_search", "schedule", "code_index_status"]
+      : ["fetch", "websearch", "session_search", "code_index_status"];
     return order
       .filter((name) => loadable.has(name) && !(this.denySessionSearch && name === "session_search"));
   }
@@ -2258,6 +2308,7 @@ export class Agent {
     const order = [
       "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "computer", "browser", "bash", "code", "read", "write", "edit",
       "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin", "nexon_config", "update_steps",
+      "code_index_lookup", "code_index_map", "code_index_status",
       "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
       "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
       "review", "tool_search",
@@ -3855,6 +3906,9 @@ export class Agent {
             },
             ...(this.askHandler ? { ask: this.askHandler } : {}),
             renderWidget: this.renderWidgetEnabled,
+            ...(this.codeIndexAccess().usable
+              ? { codeIndex: { manager: this.codeIndexAccess().manager, root: this.codeIndexAccess().root } }
+              : {}),
             ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
             ...(this.sshTargetsNow().length > 0 ? { sshTargets: this.sshTargetsNow() } : {}),
           }),
@@ -3880,6 +3934,12 @@ export class Agent {
           fileTarget.absolute,
           tc.name === "read" && this.readWasPartial(args, result.text) ? { partial: true } : {},
         );
+      }
+      // A changed file is a dirty path in the project's index: marking it lets the next lookup
+      // sync just that file instead of waiting for the mtime scan.
+      if ((tc.name === "write" || tc.name === "edit") && fileTarget) {
+        const access = this.codeIndexAccess();
+        if (access.usable) access.manager.markDirty(access.root, [fileTarget.absolute]);
       }
     }
     // bash cuts its own output; every other tool's result is cut the same way here, with the whole
@@ -7854,6 +7914,9 @@ export class Agent {
     // Tool settings are read once per turn, like the other per-turn settings.
     this.toolSettingsCache = null;
     this.toolsCache = null;
+    // A short code-index state note (ready / building) rides the trailing context once per state.
+    const codeIndexNote = await this.codeIndexTurnNote();
+    if (codeIndexNote) this.addHookContext(codeIndexNote, { event: "code_index" });
     // What this turn injects is decided once, before the system prompt is built: the team block
     // is part of that decision.
     this.turnInjection = this.injectionPlan();

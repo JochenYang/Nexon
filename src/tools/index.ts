@@ -50,6 +50,9 @@ import {
   type RemoteFileTarget,
 } from "./remote-fs.js";
 import { SSH_TOOL_NAMES, runSshTool } from "./ssh.js";
+import {
+  CODE_INDEX_TOOL_DEFINITIONS, CODE_INDEX_TOOL_NAMES, isCodeIndexTool, runCodeIndexTool, type CodeIndexToolOptions,
+} from "./code-index.js";
 import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
@@ -90,6 +93,8 @@ export {
 } from "./nexon-config.js";
 export type { NexonConfigBridge, NexonConfigOutcome } from "./nexon-config.js";
 export { UPDATE_STEPS_TOOL, runUpdateSteps, isUpdateStepsAppliedText, TODO_STATUSES, TODO_MAX_ITEMS, TODO_TITLE_MAX, UPDATE_STEPS_MAX_ITEMS } from "./steps.js";
+export { CODE_INDEX_LOOKUP_TOOL, CODE_INDEX_MAP_TOOL, CODE_INDEX_STATUS_TOOL, CODE_INDEX_TOOL_DEFINITIONS, CODE_INDEX_TOOL_NAMES, isCodeIndexTool, runCodeIndexTool } from "./code-index.js";
+export type { CodeIndexToolOptions } from "./code-index.js";
 export type { TodoItem, TodoStatus, UpdateStepsOutcome } from "./steps.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
@@ -128,6 +133,9 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   PRESENT_PLAN_TOOL,
   PLUGIN_TOOL,
   UPDATE_STEPS_TOOL,
+  // Offered only when the code index is turned on and the session's folder can be indexed; the
+  // filter below decides per session, like websearch and memory.
+  ...CODE_INDEX_TOOL_DEFINITIONS,
 ];
 
 /**
@@ -153,6 +161,8 @@ export function builtinToolDefinitions(opts: {
   renderWidget?: boolean;
   /** The assistant's configuration tool; it is not part of the ordinary built-in list. */
   nexonConfig?: boolean;
+  /** The code index is on and this session's folder is a local, trusted project. */
+  codeIndex?: boolean;
 } = {}): unknown[] {
   const base = BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
@@ -164,6 +174,7 @@ export function builtinToolDefinitions(opts: {
     if (fn?.name === "schedule") return opts.schedule === true;
     if (fn?.name === "browser") return opts.browser !== false;
     if (fn?.name === "computer") return opts.computer !== false;
+    if (typeof fn?.name === "string" && CODE_INDEX_TOOL_NAMES.has(fn.name)) return opts.codeIndex === true;
     if (fn?.name === "ask") return opts.ask === true;
     if (fn?.name === "render_widget") return opts.renderWidget === true;
     if (fn?.name === "present_plan") return opts.renderWidget === true;
@@ -185,6 +196,7 @@ export function isBuiltinTool(name: string): boolean {
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
     || name === "ask" || name === "render_widget" || name === "present_plan"
     || name === "plugin" || name === "update_steps" || name === "nexon_config"
+    || isCodeIndexTool(name)
     || SSH_TOOL_NAMES.has(name) || SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
 
@@ -560,6 +572,8 @@ export interface BuiltinToolOptions {
    * `nexon_config` cannot run; present, every action still goes through a whitelist.
    */
   nexonConfig?: NexonConfigBridge;
+  /** The code index manager and this session's folder; absent means the code-index tools are off. */
+  codeIndex?: CodeIndexToolOptions;
 }
 
 /** One external page a tool read, for the conversation's per-turn citation list. */
@@ -626,6 +640,17 @@ export async function runBuiltinTool(
       return { ok: false, text: `[${name}] spaces are only available in the assistant conversation.` };
     }
     const outcome = runSpaceTool(name, args, options.space);
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (isCodeIndexTool(name)) {
+    if (!options.codeIndex) {
+      return { ok: false, text: `[${name}] the code index is turned off in Settings or unavailable for this session.` };
+    }
+    const outcome = await runCodeIndexTool(
+      name as "code_index_status" | "code_index_lookup" | "code_index_map",
+      args,
+      { ...options.codeIndex, signal: options.codeIndex.signal ?? signal },
+    );
     return { ok: outcome.ok, text: outcome.text };
   }
   if (COORDINATOR_TASK_TOOL_NAMES.has(name)) {

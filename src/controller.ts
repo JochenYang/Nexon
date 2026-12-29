@@ -33,6 +33,7 @@ import type { TodoItem } from "./tools/steps.js";
 import { listSkills, skillPrompt, skillListPayload, expandSkill, searchSkills, type Skill, type SkillListPayload } from "./skills.js";
 import { SkillCatalogWindow, type SkillCatalogWindowReason } from "./skill-catalog-window.js";
 import { listSubagents } from "./subagents.js";
+import { codeIndexAccess } from "./code-index/view.js";
 import { formatMentionedFilesHint, stripMentionedFilesHint } from "./mentions.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookEvent, type HookLogEvent, type HookResult, type HookSpec } from "./hooks.js";
@@ -1296,6 +1297,18 @@ export class SessionController {
     this.agent.meta.turn = record?.turns ?? 0;
     this.adoptJournalUsage(openScan.usage);
     this.reconcileSubagentsOnOpen(openScan.subagents);
+    // A session on a trusted local project starts its index in the background when the code
+    // index is on; the model is never asked to trigger the first build.
+    queueMicrotask(() => { if (!this.closed) this.primeCodeIndex(); });
+  }
+
+  /** Start (or catch up) this project's code index without waiting for it; no-op when off. */
+  private primeCodeIndex(): void {
+    // The controller's file tools always read this computer (SSH bindings are extra remote
+    // tools, not a remote workspace here), so the index follows this folder.
+    const access = codeIndexAccess(this.store.home, this.cwd);
+    if (!access.usable) return;
+    void access.manager.ensureFresh(access.root, { maxWaitMs: 1 }).catch(() => undefined);
   }
 
   /**

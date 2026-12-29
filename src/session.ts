@@ -1720,6 +1720,18 @@ export interface Settings {
    * `websearch` from the model-visible tool list rather than failing the call later.
    */
   websearch_enabled?: boolean | null;
+  /** Whether the code index is on; absent or false means off (the three code_index_* tools are not offered). */
+  code_index_enabled?: boolean | null;
+  /** Whether an authorised project is indexed in the background when a session opens; absent or true means on. */
+  code_index_auto_index?: boolean | null;
+  /** Supported-language file count below which a project is not auto-indexed; default 30. */
+  code_index_min_files?: number | null;
+  /** Project file count above which a project is not auto-indexed; default 30000. */
+  code_index_max_files?: number | null;
+  /** Indexes unused for more days than this are removed by cleanup; 0 keeps them; default 90. */
+  code_index_max_idle_days?: number | null;
+  /** Total size limit of all indexes in MB, oldest removed first; 0 is no limit. */
+  code_index_max_total_mb?: number | null;
   /**
    * Tool names the model must not be offered or run: a built-in name, or an MCP tool's
    * `mcp__<server>__<tool>`. Persisted so one choice survives a restart.

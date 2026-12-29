@@ -146,7 +146,7 @@ export const SUBAGENT_ALL_TOOLS: readonly string[] = [
   "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "update_steps",
   "computer", "browser", "bash", "code", "read", "write", "edit", "grep", "find",
   "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin",
-  "review", "tool_search",
+  "review", "tool_search", "code_index_status", "code_index_lookup", "code_index_map",
 ];
 
 /** Every built-in tool name, for recognizing a directory file that names this host's own tools. */

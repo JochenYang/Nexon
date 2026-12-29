@@ -7,6 +7,16 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 内置代码索引（默认关闭，设置 → 能力 → 代码索引手动开启）：后台按项目建立符号/引用/调用/导入图谱，新增三个只读内置工具 `code_index_lookup`（search/symbol/callers/callees/impact/outline/cycles/affected）、`code_index_map` 与 `code_index_status`；会话打开已信任项目时后台预热，写入/编辑成功后标脏增量同步；输入框状态位显示构建进度或文件数；设置页提供开关、当前项目状态、刷新/重建、索引存储列表、清理策略与两步确认删除。索引存放在 Nexon 数据目录的 `code-index/indexes/`，仅由本机受信任文件夹建立，凭据文件不入库，SSH 远程会话不提供。
+
+### English
+
+#### Added
+- Built-in code index (off by default; Settings → Capabilities → Code index): builds a per-project symbol/reference/call/import graph in the background and adds three read-only built-in tools, `code_index_lookup` (search/symbol/callers/callees/impact/outline/cycles/affected), `code_index_map` and `code_index_status`; a session on a trusted project primes its index at open and successful writes/edits mark the file dirty for incremental sync; a composer status chip shows build progress or the file count; the settings page carries the switch, current-project state, refresh/rebuild, stored index list, cleanup policy and two-step removal. Indexes live under the Nexon data folder's `code-index/indexes/`, are built only for trusted local folders, never ingest credential files, and are not offered on SSH sessions.
+
 ## [2.8.0] - 2026-12-29
 
 ### 中文

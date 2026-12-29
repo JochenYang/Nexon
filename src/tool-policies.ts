@@ -22,6 +22,7 @@ export const NO_POLICY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read", "grep", "find", "memory", "session_search", "skill_search",
   "ask", "render_widget", "present_plan", "update_steps",
   "space_list", "space_get", "space_context_read", "list_workers", "read_lead", "ssh_read",
+  "code_index_status", "code_index_lookup", "code_index_map",
 ]);
 const MAX_POLICIES = 500;
 const MAX_NAME_LENGTH = 200;
