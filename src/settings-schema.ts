@@ -37,7 +37,7 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   next_question: { kind: "boolean", default: false, project: true },
   prompt_prediction: { kind: "boolean", default: false, project: true },
   auto_compact: { kind: "boolean", default: true, project: true },
-  auto_compact_threshold: { kind: "number", integer: true, min: 50, max: 99, default: 90, project: true },
+  auto_compact_threshold: { kind: "number", integer: true, min: 50, max: 99, default: 85, project: true },
   compact_model: { kind: "string", project: true },
   token_budget: { kind: "number", integer: true, min: 1, max: 1_000_000_000 },
   model_max_retries: { kind: "number", integer: true, min: 0, max: 999, project: true },

@@ -63,8 +63,8 @@ export function bashTouchesGitRefs(command: string): boolean {
 export const TOOL_RESULT_FOLD_STEP_TOKENS = 64_000;
 
 /**
- * Where the step fold starts with a known window: this share of the compaction threshold, so 72%
- * of the window at the default 90%. A pass rewrites old messages, and a provider's prefix cache
+ * Where the step fold starts with a known window: this share of the compaction threshold, so 68%
+ * of the window at the default 85%. A pass rewrites old messages, and a provider's prefix cache
  * ends at the first message that changed, so the request after a pass is billed whole again. That
  * price is worth paying only to keep a nearly full conversation away from a summarizing
  * compaction; lower down, nothing is rewritten and the cache keeps hitting.

@@ -304,6 +304,21 @@ const HISTORY_TYPES = new Set([
 ]);
 
 /**
+ * Streaming deltas are coalesced on the way to the page: the first piece of a burst is sent at
+ * once, later pieces within the window are joined and sent as one event. The sequence number is
+ * assigned when an event is actually sent, so coalescing never opens a gap in it.
+ */
+const DELTA_FLUSH_MS = 60;
+const DELTA_TYPES = new Set(["text", "reasoning_delta", "tool_output"]);
+/** Journal events whose line must be on disk the moment they are sent (turn boundaries, unread marks). */
+const JOURNAL_FLUSH_TYPES = new Set([
+  "turn_end", "finish", "interrupt", "background_unread", "background_read", "compaction", "retract",
+  "loop_detected", "approval_request", "ask_request",
+]);
+/** Journal lines are written in batches: one append per window instead of one per event. */
+const JOURNAL_BATCH_MS = 80;
+
+/**
  * Tools whose completion cannot have changed the working folder. Anything else — bash, write, edit,
  * a schedule run, or an MCP tool this build does not know — invalidates the cached approval
  * fingerprints, so a later check sees what that call did.
@@ -814,6 +829,20 @@ export class SessionController {
   private extracting: Promise<void> | null = null;
   private extractionPending: ChatMessage[] | null = null;
   private seq = 0;
+  /** Streaming deltas held for the next coalesced send, and the timer that will send them. */
+  private deltaBuffer: UiEvent | null = null;
+  private deltaTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Events queued by a listener that emitted while being notified; delivered after the current one. */
+  private notifyQueue: UiEvent[] | null = null;
+  /** True when the next delta of a burst is sent at once instead of waiting for the window. */
+  private deltaImmediate = true;
+  /** The kind of the last delta seen, so a new kind (thought to reply) starts a new burst at once. */
+  private lastDeltaType = "";
+  /** When the last delta arrived, so a stream that went quiet starts its next piece at once. */
+  private deltaReceivedAt = 0;
+  /** Journal lines waiting for their batch write; `journalLines` counts only lines already on disk. */
+  private journalPending: string[] = [];
+  private journalTimer: ReturnType<typeof setTimeout> | null = null;
   private asked = 0;
   private liveText = "";
   /** What the model has thought so far in the answer being made; kept whole for a reload when the answer is over. */
@@ -1040,6 +1069,7 @@ export class SessionController {
       this.seq += 1;
       this.write({ type: "ask_result", id, answers: [], cancelled: true, seq: this.seq, at: Date.now() / 1000 });
     }
+    this.flushJournal();
     // The window the session will request with, so the skill block is sized to it even before the
     // agent resolves a model: the selection's window sits in the override, the configured default
     // arrives separately. 0 means "not known", and the block falls back to its fixed cap.
@@ -1381,6 +1411,7 @@ export class SessionController {
     outputTokens: number;
     last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number; localTotal?: number } | null;
   } {
+    this.flushJournal();
     let inputTokens = 0;
     let cachedTokens = 0;
     let outputTokens = 0;
@@ -1755,12 +1786,60 @@ export class SessionController {
   }
 
   private write(entry: UiEvent): void {
-    try {
-      fs.appendFileSync(this.journal, JSON.stringify(entry) + "\n", "utf8");
-      if (this.journalLines >= 0) this.journalLines += 1;
-    } catch {
-      // The journal is a convenience for reloads; the transcript is the record.
+    this.journalPending.push(JSON.stringify(entry) + "\n");
+    // After close there is no timer to rely on: a late hook or extraction line goes straight in.
+    if (this.closed) {
+      this.flushJournal();
+      return;
     }
+    if (this.journalTimer === null) {
+      this.journalTimer = setTimeout(() => {
+        this.journalTimer = null;
+        this.flushJournal();
+      }, JOURNAL_BATCH_MS);
+      this.journalTimer.unref?.();
+    }
+  }
+
+  /**
+   * Write every journal line held for the batch now; readers and boundaries call this first. Lines
+   * are counted only once they are on disk, so a failed append leaves the line count invalidated
+   * rather than permanently ahead of the file.
+   */
+  private flushJournal(): void {
+    if (this.journalTimer !== null) {
+      clearTimeout(this.journalTimer);
+      this.journalTimer = null;
+    }
+    if (this.journalPending.length === 0) return;
+    const lines = this.journalPending.length;
+    const batch = this.journalPending.join("");
+    this.journalPending = [];
+    try {
+      fs.appendFileSync(this.journal, batch, "utf8");
+      if (this.journalLines >= 0) this.journalLines += lines;
+    } catch {
+      // The journal is a convenience for reloads; the transcript is the record. The next line
+      // count reads the file again instead of trusting a count the file never received.
+      this.journalLines = -1;
+    }
+  }
+
+  /**
+   * Write any journal line still held for a batch now. A reader outside the controller (a fork or
+   * a team's read-lead snapshot) calls this before reading the file so it copies the whole record.
+   */
+  syncJournal(): void {
+    this.flushJournal();
+  }
+
+  /** Drop journal lines not yet written, for a rewrite of the journal that replaces them. */
+  private discardJournalPending(): void {
+    if (this.journalTimer !== null) {
+      clearTimeout(this.journalTimer);
+      this.journalTimer = null;
+    }
+    this.journalPending = [];
   }
 
   /**
@@ -1816,6 +1895,7 @@ export class SessionController {
   /** Journal lines written so far, counting an existing file once; the line an event was written as. */
   private journalLines = -1;
   private journalLineCount(): number {
+    this.flushJournal();
     if (this.journalLines < 0) {
       let count = 0;
       try {
@@ -1979,11 +2059,7 @@ export class SessionController {
       }
     } finally {
       clearTimeout(timer);
-      try {
-        fs.appendFileSync(this.journal, `${JSON.stringify({ type: "memory_extraction", saved, removed, at: Date.now() / 1000 })}\n`, "utf8");
-      } catch {
-        // The journal is a convenience; what was kept is on disk in the memory folder.
-      }
+      this.write({ type: "memory_extraction", saved, removed, at: Date.now() / 1000 });
     }
   }
 
@@ -2088,13 +2164,8 @@ export class SessionController {
       }
     } finally {
       clearTimeout(timer);
-      try {
-        fs.appendFileSync(this.journal, JSON.stringify({
-          type: "memory_extraction", ledger: true, saved, removed, at: Date.now() / 1000,
-        }) + "\n", "utf8");
-      } catch {
-        // The journal is a convenience; the ledger itself is on disk.
-      }
+      // The journal is a convenience; the ledger itself is on disk.
+      this.write({ type: "memory_extraction", ledger: true, saved, removed, at: Date.now() / 1000 });
     }
   }
 
@@ -2124,6 +2195,13 @@ export class SessionController {
    * actually executed and recorded must stay as written.
    */
   private emit(event: UiEvent, wire?: UiEvent): void {
+    // Nothing may overtake a held delta: send it first so the page sees events in time order and
+    // the sequence numbers stay consecutive.
+    this.flushDelta();
+    this.emitNow(event, wire, JOURNAL_FLUSH_TYPES.has(event.type));
+  }
+
+  private emitNow(event: UiEvent, wire?: UiEvent, flushJournal = false): void {
     this.seq += 1;
     event.seq = this.seq;
     if (wire) wire.seq = this.seq;
@@ -2138,8 +2216,76 @@ export class SessionController {
         this.write(event);
       }
     }
+    // A boundary line is on disk before any listener is told about it: a listener that reads the
+    // record on the event itself finds the line it was told about.
+    if (flushJournal) this.flushJournal();
     const outgoing = wire ?? event;
     this.notify(outgoing);
+  }
+
+  /**
+   * Send a streaming delta, joining a burst into one event per window: the first piece after a
+   * quiet moment is sent at once, and the pieces that follow within the window are merged.
+   */
+  private emitDelta(event: UiEvent): void {
+    if (!DELTA_TYPES.has(event.type)) {
+      this.emit(event);
+      return;
+    }
+    if (this.deltaBuffer && this.deltaBuffer.type !== event.type) this.flushDelta();
+    const now = Date.now();
+    const quiet = now - this.deltaReceivedAt >= DELTA_FLUSH_MS;
+    this.deltaReceivedAt = now;
+    const newBurst = this.deltaBuffer === null
+      && (this.deltaImmediate || event.type !== this.lastDeltaType || quiet);
+    if (newBurst) {
+      // A new burst (or a new kind of delta) starts its window now, not where an old one began.
+      if (this.deltaTimer !== null) {
+        clearTimeout(this.deltaTimer);
+        this.deltaTimer = null;
+      }
+      this.lastDeltaType = event.type;
+      this.deltaImmediate = false;
+      this.emitNow(event);
+    } else if (this.deltaBuffer) {
+      this.deltaBuffer.delta = `${String(this.deltaBuffer.delta ?? "")}${String(event.delta ?? "")}`;
+      return;
+    } else {
+      this.lastDeltaType = event.type;
+      this.deltaBuffer = { ...event };
+    }
+    if (this.deltaTimer === null) {
+      this.deltaTimer = setTimeout(() => {
+        this.deltaTimer = null;
+        // A burst keeps batching after the window; a lone piece leaves the next one immediate.
+        if (this.deltaBuffer) this.flushDelta(false);
+        else this.deltaImmediate = true;
+      }, DELTA_FLUSH_MS);
+    }
+  }
+
+  /** Drop a held delta and its timer, for a reset that replaces what the page holds. */
+  private discardDelta(): void {
+    if (this.deltaTimer !== null) {
+      clearTimeout(this.deltaTimer);
+      this.deltaTimer = null;
+    }
+    this.deltaBuffer = null;
+    this.deltaImmediate = true;
+    this.lastDeltaType = "";
+    this.deltaReceivedAt = 0;
+  }
+
+  /** Send a held delta now, before an event or a read that must not miss it. */
+  private flushDelta(nextImmediate = true): void {
+    if (this.deltaTimer !== null) {
+      clearTimeout(this.deltaTimer);
+      this.deltaTimer = null;
+    }
+    const buffered = this.deltaBuffer;
+    this.deltaBuffer = null;
+    if (buffered) this.emitNow(buffered);
+    this.deltaImmediate = nextImmediate;
   }
 
   subscribe(listener: (ev: UiEvent) => void): () => void {
@@ -2185,7 +2331,7 @@ export class SessionController {
         // The reply's first word is where the thought ends.
         if (this.liveReasoning && !this.liveReasoningEnded) this.liveReasoningEnded = Date.now() / 1000;
         this.liveText += String(d.delta ?? "");
-        this.emit({ type: "text", delta: String(d.delta ?? "") });
+        this.emitDelta({ type: "text", delta: String(d.delta ?? "") });
         break;
       case "reasoning":
         // What the model thought before this answer, shown as it arrives; the journal keeps the
@@ -2193,7 +2339,7 @@ export class SessionController {
         // began, so the thought it shows counts from the same moment as the one kept for a reload.
         if (!this.liveReasoningStarted) this.liveReasoningStarted = Date.now() / 1000;
         this.liveReasoning += String(d.delta ?? "");
-        this.emit({ type: "reasoning_delta", delta: String(d.delta ?? ""), at: this.liveReasoningStarted });
+        this.emitDelta({ type: "reasoning_delta", delta: String(d.delta ?? ""), at: this.liveReasoningStarted });
         break;
       case "model_call": {
         this.keepAnswer();
@@ -2327,7 +2473,7 @@ export class SessionController {
       case "tool_output":
         // The live card only: the journal keeps the whole output in `tool_end`, so a reload shows
         // the finished text once rather than its pieces.
-        this.emit({ type: "tool_output", delta: String(d.delta ?? "") });
+        this.emitDelta({ type: "tool_output", delta: String(d.delta ?? "") });
         break;
       case "tool_end": {
         const args = (d.args ?? {}) as Record<string, unknown>;
@@ -3249,6 +3395,7 @@ export class SessionController {
 
   /** The conversation so far, from the journal. */
   history(): UiEvent[] {
+    this.flushJournal();
     if (this.openHistoryCache !== null) {
       let currentBytes = -1;
       try { currentBytes = fs.statSync(this.journal).size; } catch { currentBytes = -1; }
@@ -3328,6 +3475,8 @@ export class SessionController {
    * Everything is read in one synchronous step, so no event can fall between the parts.
    */
   conversation(): { events: UiEvent[]; seq: number } {
+    this.flushDelta();
+    this.flushJournal();
     const events = this.history();
     const at = Date.now() / 1000;
     if (this.liveTool) {
@@ -4315,6 +4464,7 @@ export class SessionController {
     sshRemote: boolean;
     disabledReason: string | null;
   } {
+    this.flushJournal();
     const raw = this.snapshotList();
     const userByN = new Map<number, { text: string; steer: boolean; foldedAfter: boolean }>();
     try {
@@ -4632,6 +4782,7 @@ export class SessionController {
     }
     // Nothing may touch a folder that overlaps Nexon's home, a restore included.
     if (this.overlapsHome()) return { ok: false, code: "retract-overlap", error: this.overlapReason() };
+    this.flushJournal();
     let raw = "";
     try {
       raw = fs.readFileSync(this.journal, "utf8");
@@ -4820,6 +4971,7 @@ export class SessionController {
 
     // The record is rewritten last, so a failure before that changes nothing. Its new content is
     // written beside it first, under a name nothing else can guess and that must not exist yet.
+    const keptLines = lines.slice(0, at).filter((line) => line.trim()).length;
     const head = lines.slice(0, at).filter((line) => line.trim()).join("\n");
     const tmp = `${this.journal}.${crypto.randomBytes(6).toString("hex")}.tmp`;
     try {
@@ -4886,6 +5038,11 @@ export class SessionController {
       // A message was taken back: what was injected into the history that is gone is sent again.
       this.agent.clearInjectionBaseline();
       fs.renameSync(tmp, this.journal);
+      // The record is shorter now: lines written while it was being rewritten belong to the old
+      // file, and line numbers start again from what was kept.
+      this.discardJournalPending();
+      this.journalLines = keptLines;
+      this.openHistoryCache = null;
     } catch (failure) {
       // Put back what was changed: the conversation's own record first, then the folder. What
       // could not be put back is in the reason.
@@ -5870,6 +6027,9 @@ export class SessionController {
         error: `failed to clear conversation journal: ${detail}`,
       };
     }
+    // Lines still held for a batch belong to the conversation that was just cleared.
+    this.discardDelta();
+    this.discardJournalPending();
     clearGoal(this.agent.sessionDir);
     this.patch({ todos: undefined });
     this.agent.resetTranscript();
@@ -6127,6 +6287,7 @@ export class SessionController {
     // and clearing it lets the next message name the session again. A sub-agent's report and a
     // team message are not messages that name anything.
     if (counted && info && !info.title && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
+    let userLine: number | undefined;
     if (notice) {
       // Each kind of notice keeps its own event: only a sub-agent's report reads as a sub-agent
       // finishing; a background task and a goal continuation say what they are.
@@ -6143,6 +6304,14 @@ export class SessionController {
         this.emit({ type: "subagent_notice", at: this.since, state: this.state() });
       }
     } else {
+    // The line this message is about to take is its identity (the record counts lines from zero,
+    // the way `locateRetract` reads them): the same words may be sent again, and taking one back
+    // must name the one the person pointed at. It is fixed before listeners run, since a listener
+    // may write lines of its own. External messages stay out of that set.
+    if (counted) {
+      this.flushJournal();
+      userLine = this.journalLineCount();
+    }
     this.emit({
       type: "user", text,
       ...(counted ? { n: this.asked } : {}),
@@ -6158,10 +6327,6 @@ export class SessionController {
       state: this.state(),
     });
     }
-    // The line the journal just took for this message is its identity (the record counts lines
-    // from zero, the way `locateRetract` reads them): the same words may be sent again, and taking
-    // one back must name the one the person pointed at. External messages stay out of that set.
-    const userLine = counted ? this.journalLineCount() - 1 : undefined;
     this.emit({ type: "title", title: this.info()?.title ?? "" });
     if (counted) {
       // Every prompt the person submits, before the model is asked. Non-blocking like SessionStart:
@@ -6292,6 +6457,8 @@ export class SessionController {
       this.patch({ turns: this.agent.meta.turn });
       // A trust granted during the turn could not touch the transcript; it can now.
       this.flushSkillBlock();
+      // The turn's lines are on disk before the page is told it is over.
+      this.flushJournal();
       this.emit({ type: "idle", state: this.state() });
       // TurnEnd runs once the page knows the turn is over, before the next queued turn.
       const turnEndHooks = await runHooks("TurnEnd", { session: this.id, status },
@@ -6448,6 +6615,7 @@ export class SessionController {
 
   /** Which runs the record says were started and, of those, which it says have ended. */
   private recordedSubagents(): { starts: Set<string>; ends: Set<string> } {
+    this.flushJournal();
     const starts = new Set<string>();
     const ends = new Set<string>();
     try {
@@ -6638,6 +6806,7 @@ export class SessionController {
 
   /** A start is sent live at once; its record entry waits for the bash line it would overtake. */
   private emitSubagentStart(event: UiEvent): void {
+    this.flushDelta();
     this.seq += 1;
     event.seq = this.seq;
     if (this.liveTool?.name === "bash" || this.liveTool?.name === "agent" || this.liveTool?.name === "send_message") {
@@ -6648,6 +6817,7 @@ export class SessionController {
 
   /** An end follows its start into the record even when that start is still held. */
   private emitSubagentEnd(event: UiEvent): void {
+    this.flushDelta();
     this.seq += 1;
     event.seq = this.seq;
     const held = this.deferredSubagentJournal.some(
@@ -6658,13 +6828,30 @@ export class SessionController {
     this.notify(event);
   }
 
+  /**
+   * Deliver one event to every listener in order. A listener that emits as it handles an event
+   * (a team's change notice does) queues the new event instead of delivering it mid-loop, so every
+   * listener still receives events in the order their sequence numbers name.
+   */
   private notify(event: UiEvent): void {
-    for (const listener of [...this.listeners]) {
-      try {
-        listener(event);
-      } catch {
-        // An interface that went away must not stop the turn.
+    if (this.notifyQueue !== null) {
+      this.notifyQueue.push(event);
+      return;
+    }
+    const queue: UiEvent[] = [event];
+    this.notifyQueue = queue;
+    try {
+      for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+        for (const listener of [...this.listeners]) {
+          try {
+            listener(next);
+          } catch {
+            // An interface that went away must not stop the turn.
+          }
+        }
       }
+    } finally {
+      this.notifyQueue = null;
     }
   }
 
@@ -6943,6 +7130,9 @@ export class SessionController {
     }
     this.retractedCleanupPending.clear();
     this.flushDeferredSubagentJournal();
+    // A listener still attached gets the last held piece; then every line goes to disk.
+    this.flushDelta();
+    this.flushJournal();
     for (const [id, pending] of this.approvals) {
       this.approvals.delete(id);
       pending.resolve("no-answer");

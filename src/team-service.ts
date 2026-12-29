@@ -582,6 +582,8 @@ export class TeamService {
         const limit = Math.max(1, Math.min(30, rawLimit));
         const history: Array<{ role: string; text: string; at?: number; from?: string; sender?: unknown }> = [];
         const controller = this.deps.peekController?.(lead.id) ?? null;
+        // The Lead's held journal lines go to disk first: the Worker reads the file below.
+        controller?.syncJournal();
         try {
           const journal = path.join(this.deps.store.dir(lead.id), "log", "journal.jsonl");
           // Read only the tail of a possibly large journal: the bounded result must not cost a

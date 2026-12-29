@@ -337,6 +337,20 @@ the notes that are not messages: a changed tool window, a compaction with the co
 ends it kept, and a tool result too large for the history, which keeps a receipt and can be read
 back in bounded pieces from the conversation.
 
+**Event delivery and the journal.** Streaming deltas (`text`, `reasoning_delta`, `tool_output`) are
+coalesced on the way from the controller to the page: the first piece of a burst is sent at once,
+pieces arriving within a 60 ms window are joined into one event, a burst that went quiet starts
+its next piece at once again, and any non-delta event or `conversation()` read sends a held delta
+first. The sequence number is assigned when an event is actually sent, so coalescing never leaves
+a gap in it; an event a listener emits while handling another is queued and delivered after the
+current one, so every listener sees sequence numbers in order. Journal lines are written in
+batches (80 ms, or at once on turn boundaries, unread marks, approvals, compaction and retract),
+and the controller's own readers (`history()`, `conversation()`, retract, snapshot overview,
+sub-agent reconciliation and `close()`) flush held lines first; a fork, a side branch and a team's
+lead read flush the open session's lines through `syncJournal()` before copying the file. A line
+is counted only once it is on disk, and a cleared conversation drops its held lines only after the
+journal was truncated.
+
 Pictures are opened by where they belong. A picture that is part of a message (an upload or a
 Markdown image in a reply) opens in the centred lightbox over the conversation; a picture a tool
 returned is a working artifact and opens in the right-side image panel, which shows its name and
@@ -989,7 +1003,7 @@ the two cases happened.
 **Context compaction.** On a context-overflow API error, the harness compacts the transcript
 and retries the model call (up to `compactionMaxAttempts`, default 2). Automatic compaction also
 runs when a successful call reaches the configured share of the window: `auto_compact_threshold`
-defaults to 90% and settings offer 80% / 85% / 90% / 95% as alternatives; only a whole number of
+defaults to 85% and settings offer 80% / 85% / 90% / 95% as alternatives; only a whole number of
 percent is a threshold, and anything else reads as the default. The check is also made before a
 call once the session already holds a history long enough to fold (a first message on its own is
 never folded before its first call). The isolated summary request, made when the summary cannot
@@ -999,10 +1013,22 @@ system message and the last `compactionKeepRecent` (default 12) items intact, se
 messages into one summary user message, and never splits an assistant tool-call from its tool
 result. A `summarizer` hook may write a model summary (the controller supplies one); the
 deterministic mechanical summary is the fallback, and `/compact` uses the transcript-level fold
-with the same restoration rules. `compactionEnabled: false` turns automatic folds off. While a
-fold runs the message area note and the bottom-left status both read 「正在压缩上下文」 and the
-fold text uses the body size; the `compaction_start` event carries the start time so the status
-counts from when the fold began.
+with the same restoration rules. `compactionEnabled: false` turns overflow recovery off; the
+automatic fold is governed by `auto_compact`.
+
+When the context is within a lead of the automatic threshold (12% of the threshold, between 8K
+and 60K tokens, capped at a quarter of the threshold), the agent writes the next fold's summary
+in the background on the same shared prefix, instead of waiting until the threshold is crossed.
+The answer is held, not applied: swapping it in early would rewrite the cached prefix. When the
+fold becomes due it uses the held text only if the transcript prefix before its cut is unchanged,
+the cut is still the plain `compactionKeepRecent` cut (not moved by the tail token budget or a
+split turn), and the tail has not outgrown the retention budget; otherwise the fold writes its own
+summary as before. The background call is a paid model call (counted in the session totals and
+cost, with `fold_call` carrying `background: true`), is not started once the turn's cost, token or
+goal budget is spent, is bounded to two failed attempts per cycle, and is cancelled on stop, reset
+or close. While a fold runs the message area note and the bottom-left status both read
+「正在压缩上下文」 and the fold text uses the body size; the `compaction_start` event carries the
+start time so the status counts from when the fold began.
 
 **Image input.** `ChatMessage.content` accepts OpenAI-style parts arrays, so the model can add
 `{"type":"image_url","image_url":{"url":"data:... or http..."}}` to its transcript and see the

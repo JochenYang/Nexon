@@ -1117,6 +1117,11 @@ export class WebHub {
     return this.controllers.get(id)?.busy === true;
   }
 
+  /** Put an open session's held journal lines on disk before a file copy reads them. */
+  syncJournal(id: string): void {
+    this.controllers.get(id)?.syncJournal();
+  }
+
   /** The effort an open session uses; absent when it never picked one beyond the saved setting. */
   reasoningEffort(id: string): string | undefined {
     const value = this.controllers.get(id)?.agent.cfg.reasoningEffort;
@@ -5071,6 +5076,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { ok: false, code: "assistant-immutable", error: "The assistant session cannot be forked." });
       }
       try {
+        hub.syncJournal(parts[2]);
         const forked = forkSession(hub.store, parts[2], data.beforeUserMessage, hub.reasoningEffort(parts[2]));
         hub.invalidateSessionFolders();
         return json(res, 200, forked);
@@ -5107,6 +5113,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, { id: existing, parent: { id: parts[2], busy: hub.isBusy(parts[2]) } });
       }
       try {
+        hub.syncJournal(parts[2]);
         const created = createSideSession(hub.store, parts[2], data.before);
         hub.invalidateSessionFolders();
         const side = hub.controller(created.id);

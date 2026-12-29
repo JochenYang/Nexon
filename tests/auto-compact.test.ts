@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Agent, autoCompactThreshold } from "../src/agent.js";
-import { SUM_PREFIX } from "../src/compact.js";
+import { compactTranscript, foldCutIndex, foldPrefixKey, SUM_PREFIX } from "../src/compact.js";
+import { readGoal, writeGoal } from "../src/goal.js";
 import { startServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
@@ -343,13 +344,626 @@ test("controller: an automatic fold reaches the page with automatic, usage and w
   }
 });
 
-test("autoCompactThreshold: the default is a fixed 90% of the window", () => {
+test("autoCompactThreshold: the default is a fixed 85% of the window", () => {
   assert.equal(autoCompactThreshold(0), 0, "an unknown window never folds");
-  assert.equal(autoCompactThreshold(200_000), 180_000, "default is 90% of the window");
-  assert.equal(autoCompactThreshold(128_000), 115_200);
-  assert.equal(autoCompactThreshold(200_000, 8_000), 180_000, "the default ignores the old reserve formula");
-  assert.equal(autoCompactThreshold(1_000_000), 900_000, "default 90% on a large window");
-  assert.equal(autoCompactThreshold(20_000), 18_000, "a small known window still folds at 90%");
+  assert.equal(autoCompactThreshold(200_000), 170_000, "default is 85% of the window");
+  assert.equal(autoCompactThreshold(128_000), 108_800);
+  assert.equal(autoCompactThreshold(200_000, 8_000), 170_000, "the default ignores the old reserve formula");
+  assert.equal(autoCompactThreshold(1_000_000), 850_000, "default 85% on a large window");
+  assert.equal(autoCompactThreshold(20_000), 17_000, "a small known window still folds at 85%");
+});
+
+test("compactTranscript: a precomputed summary for the same cut is used without a model call", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 20; i += 1) items.push({ role: i % 2 ? "assistant" : "user", content: `m${i}` });
+  const estimate = (list: ChatMessage[]) => list.reduce((sum, item) => sum + String(item.content ?? "").length, 0) / 4;
+  const cut = foldCutIndex(items, 4, undefined, estimate);
+  const key = foldPrefixKey(items, cut);
+  let summarizerCalls = 0;
+  let prefixCalls = 0;
+  const r = await compactTranscript(
+    items, 4,
+    async () => { summarizerCalls += 1; return "stand-alone should not be asked"; },
+    async () => { prefixCalls += 1; return "shared-prefix should not be asked"; },
+    { precomputed: { prefixKey: key, cut, text: "PRECOMPUTED summary: the plan and the work so far.", prefixReused: true } },
+  );
+  assert.ok(r, "compaction happened");
+  assert.equal(r!.source, "precomputed");
+  assert.equal(r!.prefixReused, true, "a summary written on the shared prefix reports its cache reuse");
+  assert.equal(summarizerCalls, 0, "no model summary call at fold time");
+  assert.equal(prefixCalls, 0, "no shared-prefix summary call at fold time");
+  assert.ok(String(r!.items[1]?.content).includes("PRECOMPUTED summary"));
+
+  // A different prefix key (the conversation before the cut changed) makes the held summary stale.
+  let asked = 0;
+  const stale = await compactTranscript(
+    items, 4,
+    async () => { asked += 1; return "FOLD-TIME summary: the conversation had changed."; },
+    undefined,
+    { precomputed: { prefixKey: "not-the-same-key", cut, text: "STALE precomputed summary that must not be used." } },
+  );
+  assert.ok(stale);
+  assert.equal(stale!.source, "summarizer", "a stale precomputed text is ignored");
+  assert.equal(asked, 1);
+  assert.ok(!String(stale!.items[1]?.content).includes("STALE precomputed"));
+
+  // Appending after the cut keeps the held summary valid: the committed prefix did not change.
+  const grown: ChatMessage[] = [...items, { role: "user", content: "later message" }, { role: "assistant", content: "later answer" }];
+  const appended = await compactTranscript(
+    grown, 4,
+    async () => "stand-alone should not be asked",
+    undefined,
+    { precomputed: { prefixKey: key, cut, text: "PRECOMPUTED summary: still valid after appends." } },
+  );
+  assert.ok(appended);
+  assert.equal(appended!.source, "precomputed", "an appended tail does not stale the held summary");
+
+  // Editing a message before the cut changes the prefix key and must refuse the held summary.
+  const edited = items.map((item, index) => (index === 2 ? { ...item, content: "changed earlier" } : item));
+  let editedAsked = 0;
+  const rejected = await compactTranscript(
+    edited, 4,
+    async () => { editedAsked += 1; return "FOLD-TIME summary after the edit."; },
+    undefined,
+    { precomputed: { prefixKey: key, cut, text: "STALE summary for the edited conversation." } },
+  );
+  assert.ok(rejected);
+  assert.equal(rejected!.source, "summarizer", "an edited prefix refuses the held summary");
+  assert.equal(editedAsked, 1);
+  assert.ok(!String(rejected!.items[1]?.content).includes("STALE summary"));
+});
+
+test("compactTranscript: a precomputed tail past the retention budget is refused", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 20; i += 1) items.push({ role: i % 2 ? "assistant" : "user", content: `m${i}` });
+  const cut = foldCutIndex(items, 4, undefined);
+  const key = foldPrefixKey(items, cut);
+  // A limit below the tail's actual weight refuses the held text even without keepRecentTokens.
+  let asked = 0;
+  const refused = await compactTranscript(
+    items, 4,
+    async () => { asked += 1; return "FOLD-TIME summary after the tail outgrew the limit."; },
+    undefined,
+    { precomputed: { prefixKey: key, cut, text: "PRECOMPUTED summary: too old to keep.", tailLimitTokens: 1 } },
+  );
+  assert.ok(refused);
+  assert.equal(refused!.source, "summarizer", "a tail over its limit refuses the precomputed text");
+  assert.equal(asked, 1);
+
+  // With a token budget, the tail is measured against the current budget too.
+  let askedBudget = 0;
+  const budgeted = await compactTranscript(
+    items, 4,
+    async () => { askedBudget += 1; return "FOLD-TIME summary under a tighter budget."; },
+    undefined,
+    {
+      keepRecentTokens: 2,
+      estimateTokens: (list) => list.reduce((sum, item) => sum + String(item.content ?? "").length, 0) / 4,
+      precomputed: { prefixKey: key, cut, text: "PRECOMPUTED summary: the old tail is over budget." },
+    },
+  );
+  assert.ok(budgeted);
+  assert.notEqual(budgeted!.source, "precomputed", "a tail over the current budget refuses the precomputed text");
+  assert.ok(askedBudget >= 1, "the fold wrote its own summary instead");
+});
+
+test("agent: a background summary written before the threshold replaces the fold's own call", async () => {
+  const home = freshHome();
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  let calls = 0;
+  let providerCalls = 0;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      providerCalls += 1;
+      // The background summary shares the main prefix and ends with the fold instruction.
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        return {
+          content: "BACKGROUND summary: the work so far, long enough to be accepted as a summary.",
+          toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 },
+        };
+      }
+      calls += 1;
+      // The first call sits within the lead of the 85% threshold (170K of 200K): below it, but
+      // close enough that the next prompt is expected to cross it. The second call crosses it.
+      const promptTokens = calls === 1 ? 165_000 : 185_000;
+      return {
+        content: "more work",
+        toolCalls: calls === 2 ? [] : [{ id: `c${calls}`, name: "probe_tool", arguments: {} }],
+        usage: { promptTokens, completionTokens: 5, cachedPromptTokens: 0 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    callTool: async () => ({ ok: true, text: "ok" }),
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(result.meta.compactions, 1, "the fold happened on the call past the threshold");
+  const compaction = events.find((e) => e.kind === "compaction");
+  assert.ok(compaction, "the fold is reported");
+  assert.equal(compaction!.data.source, "precomputed", "the background summary was swapped in");
+  assert.ok(String(compaction!.data.summary).includes("BACKGROUND summary"),
+    "the summary text is the one written in the background");
+  const backgroundCalls = events.filter((e) => e.kind === "fold_call" && e.data.background === true);
+  assert.equal(backgroundCalls.length, 1, "the background summary is observable on its own");
+
+  // The fold did not write a second summary synchronously: one background call, no fold-time call.
+  const foldTimeCalls = events.filter((e) => e.kind === "fold_call" && e.data.background !== true);
+  assert.equal(foldTimeCalls.length, 0, "the fold used the precomputed summary instead of asking again");
+  // Real provider calls: two main calls, one background summary, no fold-time summary call.
+  assert.equal(providerCalls, 3, "exactly one summary provider call");
+  assert.equal(result.meta.modelCalls, 3, "the summary call is counted once in the totals");
+  assert.equal(compaction!.data.prefixReused, true, "a shared-prefix background summary reports prefix reuse");
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: a background summary still in flight is awaited instead of a second summary call", async () => {
+  const home = freshHome();
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  let releaseSummary: (() => void) | null = null;
+  let summaryStarted: (() => void) | null = null;
+  const started = new Promise<void>((resolve) => { summaryStarted = resolve; });
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        summaryStarted?.();
+        await new Promise<void>((resolve) => { releaseSummary = resolve; });
+        return {
+          content: "BACKGROUND summary: a slow answer long enough to be a valid summary.",
+          toolCalls: [], usage: { promptTokens: 2, completionTokens: 3, cachedPromptTokens: 0 },
+        };
+      }
+      mainCalls += 1;
+      const promptTokens = mainCalls === 1 ? 165_000 : 185_000;
+      return {
+        content: "more work",
+        toolCalls: mainCalls === 2 ? [] : [{ id: `c${mainCalls}`, name: "probe_tool", arguments: {} }],
+        usage: { promptTokens, completionTokens: 5, cachedPromptTokens: 0 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    callTool: async () => ({ ok: true, text: "ok" }),
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const run = agent.run();
+  await started;
+  // Wait until the fold actually begins: that is the point where it waits on the held summary.
+  for (let wait = 0; wait < 200 && !events.some((e) => e.kind === "compaction_start"); wait += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(events.some((e) => e.kind === "compaction_start"), "the fold reached its wait point");
+  assert.equal(summaryCalls, 1, "the background request is still the only summary request");
+  releaseSummary?.();
+  const result = await run;
+  assert.equal(result.status, "done");
+  assert.equal(summaryCalls, 1, "only the background summary was requested");
+  assert.equal(mainCalls, 2, "two main calls");
+  assert.equal(result.meta.compactions, 1);
+  const compaction = events.find((e) => e.kind === "compaction");
+  assert.ok(compaction);
+  assert.equal(compaction!.data.source, "precomputed", "the awaited background answer was swapped in");
+  assert.ok(String(compaction!.data.summary).includes("BACKGROUND summary"));
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: stopping the turn while awaiting a background summary ends without a second summary call", async () => {
+  const home = freshHome();
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  let releaseSummary: (() => void) | null = null;
+  let summaryStarted: (() => void) | null = null;
+  const started = new Promise<void>((resolve) => { summaryStarted = resolve; });
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        summaryStarted?.();
+        await new Promise<void>((resolve) => { releaseSummary = resolve; });
+        return { content: "BACKGROUND summary: late answer that should not be used.", toolCalls: [], usage: { promptTokens: 2, completionTokens: 3 } };
+      }
+      mainCalls += 1;
+      return {
+        content: "more work",
+        toolCalls: mainCalls === 2 ? [{ id: "never", name: "probe_tool", arguments: {} }] : [{ id: `c${mainCalls}`, name: "probe_tool", arguments: {} }],
+        usage: { promptTokens: mainCalls === 1 ? 165_000 : 185_000, completionTokens: 5 },
+      };
+    },
+  };
+  let toolRuns = 0;
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    callTool: async () => { toolRuns += 1; return { ok: true, text: "ok" }; },
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const run = agent.run();
+  await started;
+  for (let wait = 0; wait < 200 && !events.some((e) => e.kind === "compaction_start"); wait += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(events.some((e) => e.kind === "compaction_start"), "the fold reached its wait point");
+  agent.interrupt();
+  // The background promise is deliberately left pending: the turn must end on its own.
+  const result = await Promise.race([
+    run,
+    new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("turn did not end while the background summary hung")), 500)),
+  ]);
+  assert.equal(result.status, "interrupted");
+  assert.equal(summaryCalls, 1, "the background request was not repeated after the stop");
+  assert.equal(toolRuns, 1, "only the first round's tool ran; the stopped turn ran nothing after the summary wait");
+  assert.equal(events.filter((e) => e.kind === "compaction_start").length, 1, "one fold start");
+  assert.equal(events.filter((e) => e.kind === "compaction_skipped").length, 1, "the pending compaction line is closed");
+  assert.equal(events.filter((e) => e.kind === "interrupted").length, 1, "the interruption is reported once");
+  releaseSummary?.();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(events.filter((e) => e.kind === "compaction").length, 0, "the late answer is not applied");
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: a spent cost budget refuses the background pre-summary after the main call", async () => {
+  const home = freshHome();
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        return { content: "BACKGROUND summary: should not have been requested.", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+      }
+      mainCalls += 1;
+      return {
+        content: "more work",
+        toolCalls: mainCalls === 1 ? [{ id: "c1", name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls === 1 ? 165_000 : 10, completionTokens: 5 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    // The first main call alone costs 165 USD at this pricing, past the 1 USD cap.
+    configOverride: { ...baseCfg, maxCostUsd: 1, pricing: { input: 1000, output: 1000, cachedInput: 0 } },
+    callTool: async () => ({ ok: true, text: "ok" }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "max_cost");
+  assert.equal(mainCalls, 1, "the main call ran before the cap stopped the turn");
+  assert.equal(summaryCalls, 0, "no paid background summary starts once the turn's cost budget is spent");
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: a spent token budget refuses the background pre-summary after the main call", async () => {
+  const home = freshHome({ token_budget: 165_000 });
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        return { content: "BACKGROUND summary: should not have been requested.", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+      }
+      mainCalls += 1;
+      return {
+        content: "more work",
+        toolCalls: mainCalls === 1 ? [{ id: "c1", name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls === 1 ? 165_000 : 10, completionTokens: 5 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    callTool: async () => ({ ok: true, text: "ok" }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "token_budget");
+  assert.equal(mainCalls, 1, "the main call ran before the token budget stopped the turn");
+  assert.equal(summaryCalls, 0, "no paid background summary starts once the token budget is spent");
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: a background summary that ignores abort is bounded by its timeout and retry cap", async () => {
+  const home = freshHome();
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  let release: (() => void) | null = null;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        // Ignores the abort signal entirely and never resolves on its own.
+        await new Promise<void>((resolve) => { release = resolve; });
+        return { content: "LATE summary that should never be used.", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+      }
+      mainCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 8));
+      return {
+        content: "more work",
+        toolCalls: mainCalls < 5 ? [{ id: `c${mainCalls}`, name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls < 5 ? 165_000 : 10, completionTokens: 5 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    // A short timeout so the test does not wait the production 60 seconds.
+    precomputeTimeoutMs: 5,
+    callTool: async () => ({ ok: true, text: "ok" }),
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(summaryCalls, 2, "two timed-out attempts at most");
+  const timedOut = events.filter((e) => e.kind === "fold_call" && e.data.timedOut === true);
+  assert.equal(timedOut.length, 2, "each timeout is reported and counted as a failure");
+  release?.();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: cancelling a hanging background summary does not later count as a timeout or charge the goal", async () => {
+  const home = freshHome();
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  let release: (() => void) | null = null;
+  let summaryStarted: (() => void) | null = null;
+  const started = new Promise<void>((resolve) => { summaryStarted = resolve; });
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        summaryStarted?.();
+        await new Promise<void>((resolve) => { release = resolve; });
+        return { content: "LATE summary.", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+      }
+      mainCalls += 1;
+      return {
+        content: "work",
+        toolCalls: mainCalls === 1 ? [{ id: "c1", name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls === 1 ? 165_000 : 10, completionTokens: 1 },
+      };
+    },
+  };
+  const sessionDir = path.join(home, "session");
+  writeGoal(sessionDir, {
+    objective: "finish the task", status: "active",
+    limits: { tokens: 1_000_000 }, usage: { seconds: 0, tokens: 0, requests: 0 },
+    createdAt: 1, updatedAt: 1,
+  });
+  const agent = new Agent({
+    sessionDir,
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    precomputeTimeoutMs: 15,
+    callTool: async () => ({ ok: true, text: "ok" }),
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  await started;
+  const goalBefore = readGoal(sessionDir);
+  const requestsBefore = goalBefore?.usage.requests ?? 0;
+  agent.resetTranscript();
+  // Wait past the background timeout: the cancelled task must not be reclassified as a timeout.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const aborted = events.filter((e) => e.kind === "fold_call" && e.data.aborted === true);
+  const timedOut = events.filter((e) => e.kind === "fold_call" && e.data.timedOut === true);
+  assert.equal(summaryCalls, 1);
+  assert.equal(aborted.length, 1, "the cancelled background request is reported as cancelled");
+  assert.equal(timedOut.length, 0, "a cancelled request is not counted as a timeout");
+  const goalAfter = readGoal(sessionDir);
+  assert.equal(goalAfter?.usage.requests ?? 0, requestsBefore, "a cancelled request does not charge the goal");
+  release?.();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: a goal with a request cap never starts a concurrent background summary", async () => {
+  const home = freshHome();
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        return { content: "SUMMARY should not be requested.", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+      }
+      mainCalls += 1;
+      return {
+        content: "more work",
+        toolCalls: mainCalls === 1 ? [{ id: "c1", name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls === 1 ? 165_000 : 10, completionTokens: 5 },
+      };
+    },
+  };
+  const sessionDir = path.join(home, "session");
+  writeGoal(sessionDir, {
+    objective: "finish the task", status: "active",
+    limits: { requests: 4 }, usage: { seconds: 0, tokens: 0, requests: 0 },
+    createdAt: 1, updatedAt: 1,
+  });
+  const agent = new Agent({
+    sessionDir,
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    callTool: async () => ({ ok: true, text: "ok" }),
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(summaryCalls, 0, "no concurrent summary is started under a request-capped goal");
+  assert.equal(events.filter((e) => e.kind === "fold_call" && e.data.background === true).length, 0);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: a token-budget cut skips the background pre-summary and lets the normal fold run", async () => {
+  const home = freshHome();
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        return {
+          content: "FOLD-TIME summary: written by the fold itself, long enough to be used.",
+          toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      }
+      mainCalls += 1;
+      return {
+        content: "more work",
+        toolCalls: mainCalls === 1 ? [{ id: "c1", name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls === 1 ? 165_000 : 185_000, completionTokens: 5 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    // A token budget far below the tail's weight moves the cut off the message-count cut.
+    compactionKeepRecentTokens: 1,
+    callTool: async () => ({ ok: true, text: "ok" }),
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(result.meta.compactions, 1, "the fold still ran at the threshold");
+  assert.equal(events.filter((e) => e.kind === "fold_call" && e.data.background === true).length, 0,
+    "no background summary when the token budget picks a different cut");
+  const compaction = events.find((e) => e.kind === "compaction");
+  assert.ok(compaction && compaction.data.source !== "precomputed", "the normal fold path produced the summary");
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: resetting the conversation cancels an in-flight background summary and drops its late result", async () => {
+  const home = freshHome();
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  let releaseSummary: (() => void) | null = null;
+  let summaryStarted: (() => void) | null = null;
+  const started = new Promise<void>((resolve) => { summaryStarted = resolve; });
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        summaryStarted?.();
+        await new Promise<void>((resolve) => { releaseSummary = resolve; });
+        return {
+          content: "LATE background summary: must not be charged or kept after a reset.",
+          toolCalls: [], usage: { promptTokens: 999, completionTokens: 999 },
+        };
+      }
+      mainCalls += 1;
+      return {
+        content: "work",
+        toolCalls: mainCalls === 1 ? [{ id: "c1", name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls === 1 ? 165_000 : 10, completionTokens: 1 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    callTool: async () => ({ ok: true, text: "ok" }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(summaryCalls, 1);
+  // The background request is still in flight when the conversation is reset.
+  agent.resetTranscript();
+  releaseSummary?.();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(agent.meta.modelCalls, 0, "the late background result is not counted after reset");
+  assert.equal(agent.meta.inputTokens, 0, "the late background tokens are not charged");
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("agent: repeated unusable background summaries are bounded", async () => {
+  const home = freshHome();
+  const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) {
+        summaryCalls += 1;
+        // Too short to be a usable summary: the background attempt fails and may retry.
+        return { content: "no", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+      }
+      mainCalls += 1;
+      return {
+        content: "more work",
+        toolCalls: mainCalls < 5 ? [{ id: `c${mainCalls}`, name: "probe_tool", arguments: {} }] : [],
+        usage: { promptTokens: mainCalls < 5 ? 165_000 : 10, completionTokens: 5 },
+      };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg },
+    callTool: async () => ({ ok: true, text: "ok" }),
+    onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+  });
+  agent.transcript.replaceAll(historyItems(20));
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(summaryCalls, 2, "at most two background attempts in one cycle");
+  const background = events.filter((e) => e.kind === "fold_call" && e.data.background === true);
+  assert.equal(background.length, 2, "each failed attempt is observable");
+  fs.rmSync(home, { recursive: true, force: true });
 });
 
 test("agent: the page is told when a fold starts and how it ended", async () => {
@@ -586,7 +1200,7 @@ test("agent: pre-call auto-compaction folds oversized tool growth before sending
     configOverride: { ...baseCfg, contextWindow: 7_000, compactionKeepRecent: 2 },
     callTool: async () => ({ ok: true, text: "z".repeat(6_000) }),
   });
-  // ~18K chars (~4.5K tokens) initially, below the 6.3K threshold; the 6K tool output crosses it before Call 2.
+  // ~18K chars (~4.5K tokens) initially, below the 5.95K threshold; the 6K tool output crosses it before Call 2.
   const seed: ChatMessage[] = [sys];
   for (let i = 0; i < 6; i += 1) {
     seed.push({ role: i % 2 ? "assistant" : "user", content: `turn ${i} ${"w".repeat(3_000)}` });
@@ -600,14 +1214,14 @@ test("agent: pre-call auto-compaction folds oversized tool growth before sending
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
-test("autoCompactThreshold and settings: explicit percent overrides the 90% default and validates via API", async () => {
+test("autoCompactThreshold and settings: explicit percent overrides the 85% default and validates via API", async () => {
   assert.equal(autoCompactThreshold(200_000, undefined, 80), 160_000);
   assert.equal(autoCompactThreshold(200_000, undefined, 85), 170_000);
   assert.equal(autoCompactThreshold(200_000, undefined, 90), 180_000);
   assert.equal(autoCompactThreshold(200_000, undefined, 95), 190_000);
-  assert.equal(autoCompactThreshold(200_000, undefined, null), 180_000, "absent setting uses 90%");
+  assert.equal(autoCompactThreshold(200_000, undefined, null), 170_000, "absent setting uses 85%");
 
-  // At 80% on 200K (160K), 162K triggers compaction even though the default 90% threshold (180K) would not.
+  // At 80% on 200K (160K), 162K triggers compaction even though the default 85% threshold (170K) would not.
   const home80 = freshHome({ auto_compact_threshold: 80 });
   const h80 = makeAgent({ reply: usageReply(162_000), items: historyItems(20), home: home80 });
   const r80 = await h80.agent.run();
@@ -640,7 +1254,7 @@ test("autoCompactThreshold and settings: explicit percent overrides the 90% defa
       method: "POST", headers, body: JSON.stringify({ key: "auto_compact_threshold", value: null }),
     });
     assert.equal(reset.status, 200);
-    assert.equal((await reset.json() as { values?: { auto_compact_threshold?: unknown } }).values?.auto_compact_threshold, 90);
+    assert.equal((await reset.json() as { values?: { auto_compact_threshold?: unknown } }).values?.auto_compact_threshold, 85);
 
     // model_max_retries validation & persistence
     const setRetries = await fetch(`${url.origin}/api/settings`, {

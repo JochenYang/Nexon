@@ -251,11 +251,11 @@ test("W3: a reopened usage anchor carries localTotal and the estimate grows by t
 // ---------------------------------------------------------------------------
 
 test("W4a: a non-integer auto-compact threshold falls back to the default", () => {
-  assert.equal(autoCompactThreshold(200_000, undefined, 90.5), 180_000, "non-integer percent falls back to 90%");
-  assert.equal(autoCompactThreshold(200_000, undefined, 80.2), 180_000, "any non-integer falls back");
+  assert.equal(autoCompactThreshold(200_000, undefined, 90.5), 170_000, "non-integer percent falls back to 85%");
+  assert.equal(autoCompactThreshold(200_000, undefined, 80.2), 170_000, "any non-integer falls back");
   assert.equal(autoCompactThreshold(200_000, undefined, 80), 160_000, "an integer percent is honoured");
   assert.equal(autoCompactThreshold(200_000, undefined, 50), 100_000);
-  assert.equal(autoCompactThreshold(200_000, undefined, 40), 180_000, "out of range falls back");
+  assert.equal(autoCompactThreshold(200_000, undefined, 40), 170_000, "out of range falls back");
 });
 
 test("W4b: a resumed long session compacts before its first call, while a fresh first message is never compacted", async () => {

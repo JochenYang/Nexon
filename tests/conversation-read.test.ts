@@ -189,6 +189,267 @@ test("an empty piece writes nothing, a tool's arguments are answer, and the thou
   }
 });
 
+test("a burst of streamed pieces is coalesced, keeping every sequence number consecutive", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-coalesce-"));
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const provider: Provider = {
+    async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
+      onEvent?.({ type: "delta", text: "a" });
+      onEvent?.({ type: "delta", text: "b" });
+      onEvent?.({ type: "delta", text: "c" });
+      await wait(100);
+      onEvent?.({ type: "delta", text: "d" });
+      onEvent?.({ type: "delta", text: "e" });
+      return { content: "abcde", toolCalls: [], usage };
+    },
+  };
+  const { running, controller, read } = await open(home, provider);
+  try {
+    const events: { type: string; seq?: number; delta?: string }[] = [];
+    let ended = false;
+    controller.subscribe((event) => {
+      events.push({
+        type: event.type,
+        seq: typeof event.seq === "number" ? event.seq : undefined,
+        delta: typeof event.delta === "string" ? event.delta : undefined,
+      });
+      if (event.type === "turn_end") ended = true;
+    });
+    controller.send("say the alphabet");
+    await until(() => ended, "the turn ended");
+    const seqs = events.map((event) => event.seq).filter((seq): seq is number => typeof seq === "number");
+    for (let i = 1; i < seqs.length; i += 1) {
+      assert.equal(seqs[i], seqs[i - 1] + 1, `the sequence numbers have no gap (${seqs.join(",")})`);
+    }
+    const pieces = events.filter((event) => event.type === "text").map((event) => event.delta ?? "");
+    assert.equal(pieces.join(""), "abcde", "every piece reaches the page");
+    assert.ok(pieces.length >= 2 && pieces.length <= 4, `a burst is coalesced into fewer events (${pieces.length})`);
+    const after = await read();
+    assert.ok(after.history.some((event) => event.type === "assistant" && event.text === "abcde"), "the finished reply is kept whole");
+  } finally {
+    controller.interrupt();
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("journal lines are written in batches, and every line is on disk once the turn ends", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-journal-batch-"));
+  let calls = 0;
+  const provider: Provider = {
+    async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          content: null, usage,
+          toolCalls: [{ id: "b1", name: "bash", arguments: { command: "echo hi", description: "say hi" } }],
+        };
+      }
+      onEvent?.({ type: "delta", text: "done" });
+      return { content: "done", toolCalls: [], usage };
+    },
+  };
+  const { running, origin, headers, id, controller } = await open(home, provider);
+  const journal = path.resolve(new SessionStore(home).dir(id), "log", "journal.jsonl");
+  const original = fs.appendFileSync;
+  let appends = 0;
+  (fs as unknown as { appendFileSync: typeof fs.appendFileSync }).appendFileSync = ((file: Parameters<typeof fs.appendFileSync>[0], ...rest: unknown[]) => {
+    if (typeof file === "string" && path.resolve(file) === journal) appends += 1;
+    return (original as (...args: unknown[]) => void)(file, ...rest);
+  }) as typeof fs.appendFileSync;
+  try {
+    await fetch(`${origin}/api/sessions/${id}/trust`, { method: "POST", headers, body: "{}" });
+    await fetch(`${origin}/api/sessions/${id}/config`, {
+      method: "POST", headers, body: JSON.stringify({ key: "mode", value: "full" }),
+    });
+    let ended = false;
+    controller.subscribe((event) => { if (event.type === "turn_end") ended = true; });
+    controller.send("run it");
+    await until(() => ended, "the turn ended");
+    const lines = fs.readFileSync(journal, "utf8").split("\n").filter(Boolean);
+    assert.ok(lines.length >= 6, `the turn wrote its lines (${lines.length})`);
+    assert.ok(appends > 0 && appends < lines.length, `the lines were written in batches (${appends} appends for ${lines.length} lines)`);
+    const history = controller.history();
+    assert.ok(history.some((event) => event.type === "user"), "the journal reads back complete");
+    assert.ok(history.some((event) => event.type === "tool" && event.name === "bash"), "the finished tool is on disk");
+    assert.ok(history.some((event) => event.type === "assistant" && String(event.text) === "done"), "the reply is on disk");
+  } finally {
+    (fs as unknown as { appendFileSync: typeof fs.appendFileSync }).appendFileSync = original;
+    controller.interrupt();
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("a boundary event is on disk before its listeners are told", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-boundary-flush-"));
+  const provider: Provider = {
+    async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
+      onEvent?.({ type: "delta", text: "ok" });
+      return { content: "ok", toolCalls: [], usage };
+    },
+  };
+  const { running, id, controller } = await open(home, provider);
+  const journal = path.join(new SessionStore(home).dir(id), "log", "journal.jsonl");
+  try {
+    let seen = "";
+    let ended = false;
+    controller.subscribe((event) => {
+      if (event.type !== "turn_end") return;
+      try { seen = fs.readFileSync(journal, "utf8"); } catch { seen = ""; }
+      ended = true;
+    });
+    controller.send("hi");
+    await until(() => ended, "the turn ended");
+    assert.match(seen, /"type":"turn_end"/, "the listener reads the line it was just told about");
+  } finally {
+    controller.interrupt();
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("a listener that emits while handling an event does not deliver events out of order", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-notify-order-"));
+  const provider: Provider = {
+    async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
+      onEvent?.({ type: "delta", text: "ok" });
+      return { content: "ok", toolCalls: [], usage };
+    },
+  };
+  const { running, id, controller } = await open(home, provider);
+  const journal = path.resolve(new SessionStore(home).dir(id), "log", "journal.jsonl");
+  try {
+    const events: Array<{ type: string; seq?: number }> = [];
+    let ended = false;
+    controller.subscribe((event) => {
+      if (event.type === "user") controller.markWorkUnread(["work-1"]);
+      if (event.type === "turn_end") ended = true;
+    });
+    controller.subscribe((event) => {
+      if (event.type === "user" || event.type === "background_unread") {
+        events.push({ type: event.type, seq: typeof event.seq === "number" ? event.seq : undefined });
+      }
+    });
+    controller.send("hi");
+    await until(() => ended, "the turn ended");
+    assert.deepEqual(events.map((event) => event.type), ["user", "background_unread"],
+      "the nested event follows the one that caused it");
+    assert.ok((events[1].seq ?? 0) > (events[0].seq ?? 0), "and carries the next sequence number");
+    const lines = fs.readFileSync(journal, "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as { type?: string; text?: string });
+    const at = lines.findIndex((row) => row.type === "user" && row.text === "hi");
+    assert.ok(at >= 0, "the message is on disk");
+    const item = controller.agent.transcript.get()
+      .find((message) => message.role === "user" && message.content === "hi") as { line?: number } | undefined;
+    assert.equal(item?.line, at, "the message's line is its own, not the one a listener wrote after it");
+  } finally {
+    controller.interrupt();
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("a failed journal batch leaves the line count reconciled with the file", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-journal-fail-"));
+  const provider: Provider = {
+    async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
+      onEvent?.({ type: "delta", text: "ok" });
+      return { content: "ok", toolCalls: [], usage };
+    },
+  };
+  const { running, id, controller } = await open(home, provider);
+  const journal = path.resolve(new SessionStore(home).dir(id), "log", "journal.jsonl");
+  const original = fs.appendFileSync;
+  let failing = true;
+  (fs as unknown as { appendFileSync: typeof fs.appendFileSync }).appendFileSync = ((file: Parameters<typeof fs.appendFileSync>[0], ...rest: unknown[]) => {
+    if (failing && typeof file === "string" && path.resolve(file) === journal) throw new Error("disk full");
+    return (original as (...args: unknown[]) => void)(file, ...rest);
+  }) as typeof fs.appendFileSync;
+  try {
+    let turns = 0;
+    controller.subscribe((event) => { if (event.type === "turn_end") turns += 1; });
+    controller.send("one");
+    await until(() => turns >= 1, "the first turn ended");
+    failing = false;
+    controller.send("two");
+    await until(() => turns >= 2, "the second turn ended");
+    const lines = fs.readFileSync(journal, "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as { type?: string; text?: string });
+    const at = lines.findIndex((row) => row.type === "user" && row.text === "two");
+    assert.ok(at >= 0, "the second turn's message is on disk");
+    const item = controller.agent.transcript.get()
+      .find((message) => message.role === "user" && message.content === "two") as { line?: number } | undefined;
+    assert.equal(item?.line, at, "the recorded line names the line the message is really on");
+  } finally {
+    (fs as unknown as { appendFileSync: typeof fs.appendFileSync }).appendFileSync = original;
+    controller.interrupt();
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("taking a message back leaves line numbers right for the next message", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-journal-retract-"));
+  const provider: Provider = {
+    async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
+      onEvent?.({ type: "delta", text: "ok" });
+      return { content: "ok", toolCalls: [], usage };
+    },
+  };
+  const { running, id, controller } = await open(home, provider);
+  const journal = path.join(new SessionStore(home).dir(id), "log", "journal.jsonl");
+  try {
+    let turns = 0;
+    let idle = false;
+    controller.subscribe((event) => {
+      if (event.type === "turn_end") turns += 1;
+      if (event.type === "idle") idle = true;
+    });
+    const nextTurn = async (text: string, n: number) => {
+      idle = false;
+      controller.send(text, "queue");
+      await until(() => turns >= n && idle, `turn ${n} ended`);
+    };
+    await nextTurn("A", 1);
+    const back = await controller.retract(1, undefined, { files: false });
+    assert.equal(back.ok, true, back.error);
+    await nextTurn("B", 2);
+    await nextTurn("C", 3);
+    const lines = fs.readFileSync(journal, "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as { type?: string; text?: string });
+    const at = lines.findIndex((row) => row.type === "user" && row.text === "C");
+    assert.ok(at >= 0, "the third message is on disk");
+    const item = controller.agent.transcript.get()
+      .find((message) => message.role === "user" && message.content === "C") as { line?: number } | undefined;
+    assert.equal(item?.line, at, "the third message names its own line, not the taken-back message's");
+    const cut = await controller.retract(3, undefined, { files: false });
+    assert.equal(cut.ok, true, cut.error);
+    const kept = controller.history().filter((event) => event.type === "user").map((event) => String(event.text));
+    assert.deepEqual(kept, ["B"], "taking the third message back leaves the second one");
+    const keptTranscript = controller.agent.transcript.get()
+      .filter((message) => message.role === "user").map((message) => String(message.content));
+    assert.ok(keptTranscript.includes("B"), "the model's own record keeps the second message");
+    assert.ok(!keptTranscript.includes("C"), "and drops the third");
+  } finally {
+    controller.interrupt();
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("a read taken while a tool runs holds the tool, and nothing is left over once the turn is over", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-read-tool-"));
   let calls = 0;

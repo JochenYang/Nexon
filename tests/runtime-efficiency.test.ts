@@ -401,7 +401,7 @@ test("F1: a big window at a low watermark is never folded, however much a pass c
   const api = await foldDecisionApi();
   assert.equal(api.TOOL_RESULT_FOLD_START_RATIO, 0.8, "the fold starts at 80% of the compaction threshold");
   assert.equal(api.TOOL_RESULT_FOLD_MIN_SAVED_RATIO, 0.1, "a pass must save a tenth of the compaction threshold");
-  const compactThreshold = 900_000; // a million-token window at the default 90%
+  const compactThreshold = 850_000; // a million-token window at the default 85%
   const at = (contextTokens: number, savableTokens: number) => ({
     due: api.toolResultFoldDue({ contextTokens, compactThreshold, estimatedTokens: Math.round(contextTokens / 3), anchorTokens: 10_000 }),
     ...api.decideToolResultFold({ contextTokens, compactThreshold, estimatedTokens: Math.round(contextTokens / 3), anchorTokens: 10_000, savableTokens }),

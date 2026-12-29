@@ -1703,7 +1703,7 @@ export interface Settings {
   media_max_images_per_request?: number | null;
   /** Serialized request body byte limit; absent uses the default (32 MB). */
   media_max_request_body_bytes?: number | null;
-  /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null uses the 90% default. */
+  /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null uses the 85% default. */
   auto_compact_threshold?: number | null;
   /** Absolute path of the local application chosen as the custom file opener; empty means none. */
   file_opener_custom_app?: string | null;

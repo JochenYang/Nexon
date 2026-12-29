@@ -6843,7 +6843,7 @@ const StableMarkdownBlock = memo(function StableMarkdownBlock({ text }: { text: 
  * a reply, so it is done once per text rather than once per render: while a reply streams, only
  * the trailing unclosed block is re-parsed while completed top-level blocks stay memoized.
  */
-function ReplyRow({ item }: {
+const ReplyRow = memo(function ReplyRow({ item }: {
   item: Extract<Item, { kind: "assistant" }>;
 }) {
   const replyRef = useRef<HTMLDivElement | null>(null);
@@ -6913,7 +6913,7 @@ function ReplyRow({ item }: {
       </StreamingResponse>
     </div>
   );
-}
+});
 
 function AskThreadItem({ item }: { item: Extract<Item, { kind: "ask" }> }) {
   const { t } = useI18n();

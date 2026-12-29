@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { isUtf8 } from "node:buffer";
 import { findSecret, redactSecretsWithCount } from "./memory.js";
@@ -844,7 +845,15 @@ function recentUserKept(items: ChatMessage[]): ChatMessage[] {
 }
 
 export type CompactionCandidate = "primary" | "strip_media" | "strip_old_tool_results" | "skeleton_recent_user";
-export type CompactSource = "prefix" | "summarizer" | "isolated" | "mechanical";
+export type CompactSource = "prefix" | "summarizer" | "isolated" | "precomputed" | "mechanical";
+
+/**
+ * How many messages a fold may keep beyond `keepRecent` when it swaps in a summary written in the
+ * background: the response and tool rounds that arrived after the summary was written stay whole
+ * in the tail, which is the point of a held summary. Beyond this the held text is stale and the
+ * fold summarizes again.
+ */
+export const PRECOMPUTED_MAX_TAIL_EXTRA = 6;
 
 export interface CompactionAdmissionDecision {
   candidate: CompactionCandidate;
@@ -906,6 +915,14 @@ export interface SplitTurnSummary {
 
 export interface CompactOptions {
   aggression?: number;
+  /**
+   * A summary written ahead of time (in the background, before the fold was due) for the prefix
+   * ending at `cut`: `prefixKey` fingerprints `items.slice(0, cut)`. When that prefix still
+   * matches, the fold keeps everything from `cut` on as its tail and swaps the text straight in
+   * without another model call; a changed prefix or a tail that outgrew `tailLimitTokens` makes
+   * the held text stale and the fold asks again.
+   */
+  precomputed?: { prefixKey: string; cut: number; text: string; tailLimitTokens?: number; prefixReused?: boolean } | null;
   /** Isolated-shape retry for the same candidate when the shared-prefix shape is refused. */
   isolatedSummarizer?: (older: ChatMessage[], previous: string) => Promise<string>;
   /** Host-owned state projected into the checkpoint without asking the model to repeat it. */
@@ -1005,6 +1022,48 @@ export function foldInstruction(keepRecent: number): string {
 export type FoldPrefixSummarizer = (instruction: string, older?: ChatMessage[]) => Promise<string>;
 
 /**
+ * Fingerprint of the transcript a fold would summarize: everything before the cut. A background
+ * summary is bound to this key so it is only swapped in for the exact conversation it describes;
+ * appended messages after the cut do not change it, an edited or folded prefix does.
+ */
+export function foldPrefixKey(items: readonly ChatMessage[], cut: number): string {
+  return createHash("sha1").update(JSON.stringify(items.slice(0, Math.max(0, cut)))).digest("hex");
+}
+
+/** Where a fold of `items` would cut, using the same rules as `compactTranscript`. */
+export function foldCutIndex(
+  items: readonly ChatMessage[],
+  keepRecent: number,
+  keepRecentTokens: number | undefined,
+  estimate: (items: ChatMessage[]) => number = (list) => estimateMessagesTokens(list),
+): number {
+  if (items.length <= 2) return 0;
+  let cut = safeCut(items as ChatMessage[], keepRecent);
+  if (keepRecentTokens !== undefined) {
+    const tokenCut = adjustSafeCut(items as ChatMessage[], tokenBudgetCut(items as ChatMessage[], keepRecentTokens, estimate));
+    cut = adjustSafeCut(items as ChatMessage[], Math.max(cut, tokenCut));
+    cut = Math.min(cut, Math.max(1, items.length - 1));
+  }
+  return cut;
+}
+
+/**
+ * The last person-turn start a fold at `cut` would have to split off, or -1 when the fold keeps
+ * that turn whole. Used to tell whether a precomputed summary can cover the fold at all.
+ */
+export function foldSplitStart(
+  items: readonly ChatMessage[],
+  cut: number,
+  keepRecentTokens: number,
+  estimate: (items: ChatMessage[]) => number = (list) => estimateMessagesTokens(list),
+): number {
+  if (!(keepRecentTokens > 0)) return -1;
+  const spanStart = lastUserTurnStart(items as ChatMessage[], cut);
+  if (spanStart < 1 || spanStart >= cut || spanStart - 1 <= 0 || cut - spanStart <= 0) return -1;
+  return Math.round(estimate(items.slice(spanStart))) > keepRecentTokens ? spanStart : -1;
+}
+
+/**
  * Compact `items`: keep item 0 (system) + the last `keepRecent` items, and
  * replace the middle with a single user message. Returns null when there is
  * nothing worth compacting.
@@ -1034,6 +1093,34 @@ export function compactTranscript(
     cut = adjustSafeCut(items, Math.max(countCut, tokenCut));
   }
   if (keepRecentTokens !== undefined) cut = Math.min(cut, Math.max(1, items.length - 1));
+  // A background summary anchors the cut it was written for. When the prefix up to that cut is
+  // unchanged (messages after it may have grown), the fold keeps that tail as is, so the held
+  // summary remains complete and valid — provided the tail still fits what this fold keeps.
+  const pre = options.precomputed;
+  const preText = typeof pre?.text === "string" ? pre.text.trim() : "";
+  let preCut = -1;
+  if (preText.length > 0 && typeof pre?.prefixKey === "string" && Number.isInteger(pre?.cut) && pre.cut > 2 && pre.cut < items.length) {
+    const anchored = adjustSafeCut(items, pre.cut);
+    // A cut that would split the last person turn needs two summaries, which a held text cannot
+    // stand in for; it must not move the fold's cut either.
+    const splitAtAnchor = keepRecentTokens !== undefined
+      ? foldSplitStart(items, anchored, keepRecentTokens, retentionEstimate)
+      : -1;
+    if (anchored === pre.cut && splitAtAnchor < 0 && pre.prefixKey === foldPrefixKey(items, anchored)) {
+      // The held summary describes everything before `anchored`. Keep that tail only while it:
+      //  - holds no more than the kept count plus the response rounds that arrived since (a cut
+      //    must not grow into keeping the whole conversation after many tool rounds);
+      //  - fits the current tail token budget and any explicit limit the caller gave the summary.
+      const tailMessages = items.length - anchored;
+      const tailTokens = Math.round(retentionEstimate(items.slice(anchored)));
+      const explicitLimit = typeof pre.tailLimitTokens === "number" && pre.tailLimitTokens > 0 ? pre.tailLimitTokens : Number.POSITIVE_INFINITY;
+      const currentLimit = keepRecentTokens !== undefined ? keepRecentTokens : Number.POSITIVE_INFINITY;
+      if (tailMessages <= keepRecent + PRECOMPUTED_MAX_TAIL_EXTRA && tailTokens <= Math.min(explicitLimit, currentLimit)) {
+        cut = anchored;
+        preCut = anchored;
+      }
+    }
+  }
   const older = items.slice(1, cut);
   const baseKept = pruneKeptImages(items.slice(cut));
   if (older.length === 0) return Promise.resolve(null);
@@ -1048,7 +1135,7 @@ export function compactTranscript(
   };
   // When the token budget cuts inside the last user turn, split the folded part into a history
   // summary and a summary of that turn's prefix, then merge them into one summary message.
-  const spanStart = keepRecentTokens !== undefined ? lastUserTurnStart(items, cut) : -1;
+  const spanStart = keepRecentTokens !== undefined ? foldSplitStart(items, cut, keepRecentTokens, retentionEstimate) : -1;
   const split = spanStart >= 1 && spanStart < cut
     && spanStart - 1 > 0 && cut - spanStart > 0
     && Math.round(retentionEstimate(items.slice(spanStart))) > keepRecentTokens!
@@ -1079,6 +1166,10 @@ export function compactTranscript(
       ? previousText.slice(SUM_PREFIX.length)
       : previousText.slice(LEGACY_SUM_PREFIX.length));
   const replaced = JSON.stringify(older).length;
+  // A background summary describes the transcript as of the cut it was written for. Kept messages
+  // that later changed (or the cut moving) make its prefix fingerprint differ: then it is ignored.
+  const precomputedText = preText;
+  const precomputedMatches = preCut >= 0;
   const hostState = typeof options.hostProjection === "function" ? options.hostProjection() : options.hostProjection;
   const host = renderHostProjection(hostState);
   const admission = options.admission;
@@ -1121,6 +1212,10 @@ export function compactTranscript(
       return mechanicalParts();
     }
     const base = summarize(clipped, verbatim);
+    // A summary already written for this exact cut is the cheapest of all: no model call now.
+    if (precomputedMatches && verbatim && aggression === 0) {
+      return { raw: precomputedText, source: "precomputed" };
+    }
     // The shared-prefix request comes first: it is the one the provider can answer from the cache
     // the main request just left. A refusal, an empty answer or a tool call is not a summary, and
     // the older-message path below still has its chance. The short-form fallback is a second ask
@@ -1217,7 +1312,7 @@ export function compactTranscript(
         summaryChars: full.length,
         commands: allCommands,
         deadEnds: allDeadEnds,
-        prefixReused: source === "prefix",
+        prefixReused: source === "prefix" || (source === "precomputed" && options.precomputed?.prefixReused === true),
         checkpoint: validation,
         candidate,
         source,

@@ -51,7 +51,7 @@ import { runSshCommand } from "./ssh-transport.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape, errorNudge, pollingNudge, type TurnFailure } from "./progress.js";
-import { BRANCH_SUMMARY_PREFIX, compactTranscript, foldInstruction, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
+import { BRANCH_SUMMARY_PREFIX, compactTranscript, foldCutIndex, foldInstruction, foldPrefixKey, foldSplitStart, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
 import { estimateContextUsage, type ContextUsageAnchor, type ContextUsageParts, type ContextUsageSnapshot } from "./context-usage.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
@@ -288,6 +288,8 @@ export interface AgentOptions {
   summarizer?: (older: ChatMessage[], previous: string) => Promise<string>;
   /** Token budget for the kept tail; absent derives 20% of a known context window. */
   compactionKeepRecentTokens?: number;
+  /** How long a background fold summary may run before it is abandoned; defaults to 60 seconds. */
+  precomputeTimeoutMs?: number;
   /** Branch summary metadata text to carry in the trailing context; never in the transcript prefix. */
   branchSummary?: string;
   /** Whether the selected model accepts image input; defaults to true. */
@@ -622,9 +624,9 @@ function looksLikeToolFailureText(text: string): boolean {
 
 /**
  * The default share of the context window at which an automatic fold starts. The person can pick
- * another percentage in settings; an absent setting means this 90% default.
+ * another percentage in settings; an absent setting means this 85% default.
  */
-export const DEFAULT_AUTO_COMPACT_PERCENT = 90;
+export const DEFAULT_AUTO_COMPACT_PERCENT = 85;
 
 /**
  * When a running command's output starts being streamed: not at all for the first second, so a
@@ -656,7 +658,7 @@ const CODE_ONLY_TOP_LEVEL_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The usage an automatic fold starts at: the default 90% of the window unless the person chose
+ * The usage an automatic fold starts at: the default 85% of the window unless the person chose
  * another explicit percentage. `0` means never: an unknown window is not guessed.
  */
 export function autoCompactThreshold(
@@ -1218,6 +1220,8 @@ export class Agent {
   private readonly sideBranch: boolean;
   /** Optional token budget for the compaction tail; absent derives from the context window. */
   private readonly compactionKeepRecentTokensOption: number | undefined;
+  /** How long a background fold summary may run; defaults to 60 seconds. */
+  private readonly precomputeTimeoutMs: number;
   /** Summary of the branch this conversation left, injected as a per-call cache tail. */
   private readonly branchSummaryText: string;
   /** Values one session keeps between `code` programs (`store` / `load`); held in memory only. */
@@ -1298,6 +1302,23 @@ export class Agent {
   private contextUsageTailText = "";
   /** Usage of the latest fold summary call, recorded on the compaction result when known. */
   private lastFoldUsage: CompactionUsage | null = null;
+  /**
+   * A summary written in the background just before the conversation reached the fold threshold:
+   * the prefix it describes and the text it produced. It is held, not applied: swapping it in
+   * early would rewrite the cached prefix for no gain. When compaction does become due it is used
+   * if its prefix still matches the transcript, so the fold costs no summary call at that moment.
+   */
+  private precomputedSummary: { prefixKey: string; cut: number; text: string; usage: CompactionUsage | null; prefixReused: boolean; at: number } | null = null;
+  /** The background summary request in flight, if any, with the controller that cancels it. */
+  private precomputeTask: {
+    controller: AbortController;
+    promise: Promise<void>;
+    cancel: () => void;
+    timedOut: boolean;
+    cancelled: boolean;
+  } | null = null;
+  /** Failed or unusable background summaries since the last fold or reset: bounded per cycle. */
+  private precomputeFailures = 0;
   private readonly providerWrapper: (provider: Provider) => Provider;
   /** Whether the caller built the provider: the shared-prefix fold is only safe when it did. */
   private readonly injectedProvider: boolean;
@@ -2551,6 +2572,10 @@ export class Agent {
       && Number.isFinite(opts.compactionKeepRecentTokens) && opts.compactionKeepRecentTokens > 0
       ? Math.floor(opts.compactionKeepRecentTokens)
       : undefined;
+    this.precomputeTimeoutMs = typeof opts.precomputeTimeoutMs === "number"
+      && Number.isFinite(opts.precomputeTimeoutMs) && opts.precomputeTimeoutMs > 0
+      ? Math.floor(opts.precomputeTimeoutMs)
+      : 60_000;
     this.branchSummaryText = typeof opts.branchSummary === "string" && opts.branchSummary.trim()
       ? opts.branchSummary.trim()
       : "";
@@ -3160,6 +3185,7 @@ export class Agent {
   /** Stop the turn that is running, if any. The next message starts a fresh turn. */
   interrupt(): void {
     this.abort?.abort();
+    this.cancelPrecompute();
   }
 
   /**
@@ -4165,8 +4191,18 @@ export class Agent {
   dispose(): void {
     this.codeWorker?.close();
     this.codeWorker = null;
+    this.cancelPrecompute();
     // Session-scoped desktop grants live in memory only: ending the session drops them.
     this.computerAppGrants.clear();
+  }
+
+  /** Drop a held or in-flight background summary; used on stop, close and reset. */
+  private cancelPrecompute(): void {
+    this.precomputedSummary = null;
+    this.precomputeFailures = 0;
+    const task = this.precomputeTask;
+    this.precomputeTask = null;
+    try { task?.cancel(); } catch { /* already settled */ }
   }
 
   /**
@@ -6952,6 +6988,217 @@ export class Agent {
     return (instruction, older) => this.writeSummaryOnPrefix(instruction, offered, contextText, older);
   }
 
+  /**
+   * Start writing the fold's summary in the background once the conversation is within a lead of
+   * the threshold and a later prompt is about to reach it. The summary is held, not applied: a
+   * swap would rewrite the cached prefix early. A failed or unusable answer leaves no precomputed
+   * text; at most two such attempts are made before the next fold or reset.
+   */
+  private maybePrecomputeSummary(usage: number, offered: unknown[], contextText: string, allowed: boolean): void {
+    if (!allowed) return;
+    const window = this.cfg.contextWindow;
+    const threshold = this.compactThreshold();
+    if (threshold <= 0 || window <= 0) return;
+    // Drop a held summary past the provider's cache lifetime before deciding whether to start.
+    this.precomputedForFold();
+    // Start only before the threshold: past it the normal fold runs on its own. The lead is capped
+    // at a quarter of the threshold so a small window does not start pre-generating from near zero.
+    const lead = Math.min(60_000, Math.max(8_000, threshold * 0.12), threshold * 0.25);
+    if (usage < threshold - lead || usage >= threshold) return;
+    if (this.precomputeTask || this.precomputedSummary) return;
+    if (this.precomputeFailures >= 2) return;
+    if (!this.injectedProvider) return;
+    const items = this.transcript.get();
+    if (items.length <= 2) return;
+    const keepRecent = this.cfg.compactionKeepRecent;
+    const estimate = (list: ChatMessage[]): number => this.transcript.estimateTokens(list);
+    const keepRecentTokens = this.compactionTokenBudget();
+    let cut = 0;
+    let countCut = 0;
+    try {
+      // Precompute only when the cut is the plain message-count cut. A token budget that moves
+      // the cut, or a split turn, needs a different summary shape; the normal fold handles those.
+      countCut = foldCutIndex(items, keepRecent, undefined, estimate);
+      cut = foldCutIndex(items, keepRecent, keepRecentTokens, estimate);
+    } catch {
+      return;
+    }
+    if (cut <= 2 || cut !== countCut || cut >= items.length) return;
+    if (keepRecentTokens !== undefined && foldSplitStart(items, cut, keepRecentTokens, estimate) >= 1) return;
+    const prefixKey = foldPrefixKey(items, cut);
+    const controller = new AbortController();
+    const external = this.abort?.signal;
+    if (external?.aborted) return;
+    let prepared: { messages: ChatMessage[]; tail: number };
+    try {
+      prepared = this.requestMessages(contextText);
+    } catch {
+      return;
+    }
+    // The instruction names how many request messages the fold keeps. That count is measured on
+    // the request the model actually sees (status lines dropped, trailing context included), not
+    // on the raw transcript, so the summary covers exactly the messages the cut removes.
+    const stored = this.transcript.get();
+    let keptInRequest = prepared.tail > 0 ? 1 : 0;
+    for (let index = cut; index < stored.length; index += 1) {
+      if (!isStatusLine(stored[index])) keptInRequest += 1;
+    }
+    if (keptInRequest <= 0) return;
+    let timeoutReject: ((error: Error) => void) | null = null;
+    const task = {
+      controller,
+      promise: Promise.resolve(),
+      timedOut: false,
+      cancelled: false,
+      cancel: (): void => {},
+    };
+    const timeout = setTimeout(() => {
+      if (task.cancelled) return;
+      task.timedOut = true;
+      controller.abort();
+      timeoutReject?.(new Error("background summary timed out"));
+    }, this.precomputeTimeoutMs);
+    task.cancel = () => {
+      if (task.cancelled) return;
+      task.cancelled = true;
+      clearTimeout(timeout);
+      controller.abort();
+      timeoutReject?.(new Error("background summary cancelled"));
+    };
+    const onExternalAbort = () => task.cancel();
+    if (external?.aborted) {
+      task.cancel();
+      return;
+    }
+    external?.addEventListener("abort", onExternalAbort, { once: true });
+    const startedAt = Date.now();
+    const goalAtStart = readGoal(this.sessionDir);
+    // Charge only the goal that was active when the request started: a goal cleared or replaced
+    // while the request ran must not receive its usage.
+    const chargeGoal = (tokens: number, elapsedMs: number): void => {
+      if (!goalAtStart) return;
+      const current = readGoal(this.sessionDir);
+      if (current && current.createdAt === goalAtStart.createdAt) addGoalUsage(this.sessionDir, tokens, elapsedMs);
+    };
+    // Registered before the request starts so a synchronous throw cannot leave a finished task
+    // registered as in flight, and cleanup always checks this exact task.
+    this.precomputeTask = task;
+    task.promise = (async () => {
+      try {
+        const cfg = this.summaryCfg();
+        const instruction = foldInstruction(keptInRequest);
+        const messages: ChatMessage[] = [
+          ...prepared.messages,
+          { role: "user", content: instruction },
+        ];
+        const maxRetries = this.configuredMaxRetries();
+        const request = this.provider.chat(messages, offered, cfg, undefined, {
+          signal: controller.signal,
+          cacheTail: this.cacheTailFor(contextText, 1),
+          cacheKey: this.promptCacheKey(cfg.model),
+          ...this.sideCallOpts(),
+          ...(maxRetries !== undefined ? { maxRetries } : {}),
+        });
+        // The timeout or a cancel also ends the wait when the provider ignores the abort signal.
+        const reply = await Promise.race([
+          request,
+          new Promise<never>((_resolve, reject) => { timeoutReject = reject; }),
+        ]);
+        // A reply that lands after this task was cancelled or replaced (stop, reset, close) must
+        // not be charged to a conversation that has moved on.
+        if (task.cancelled || this.precomputeTask !== task) {
+          this.observe("fold_call", { sharedPrefix: true, background: true, ok: false, aborted: true, chars: 0 });
+          return;
+        }
+        // The background summary is a real call on the person's account. Count it once, whether
+        // or not the fold ends up using it; a session that folds gets that text for free.
+        this.meta.modelCalls += 1;
+        this.meta.inputTokens += reply.usage.promptTokens;
+        this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
+        this.meta.outputTokens += reply.usage.completionTokens;
+        this.meta.costUsd += costOf(
+          reply.usage.promptTokens,
+          reply.usage.completionTokens,
+          reply.usage.cachedPromptTokens ?? 0,
+          cfg.pricing,
+        );
+        chargeGoal(reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
+        const text = String(reply.content ?? "").trim();
+        const usable = !reply.cut && reply.toolCalls.length === 0 && text.length >= SUMMARY_MIN_CHARS;
+        this.observe("fold_call", { sharedPrefix: true, background: true, ok: usable, chars: text.length });
+        if (usable && !task.cancelled && this.precomputeTask === task && !external?.aborted) {
+          this.precomputedSummary = {
+            prefixKey,
+            cut,
+            text,
+            usage: {
+              promptTokens: reply.usage.promptTokens,
+              completionTokens: reply.usage.completionTokens,
+              ...(reply.usage.cachedPromptTokens !== undefined ? { cachedPromptTokens: reply.usage.cachedPromptTokens } : {}),
+            },
+            prefixReused: true,
+            at: Date.now(),
+          };
+        } else if (!usable) {
+          this.precomputeFailures += 1;
+        }
+      } catch (err) {
+        const cancelled = task.cancelled || this.precomputeTask !== task || (controller.signal.aborted && !task.timedOut);
+        this.observe("fold_call", {
+          sharedPrefix: true, background: true, ok: false,
+          ...(cancelled ? { aborted: true } : {}),
+          ...(task.timedOut ? { timedOut: true } : {}),
+          error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+        });
+        // A failed or timed-out request still spent a goal request, like the synchronous path
+        // records; a cancelled one was the person's stop and is not charged as a failure.
+        if (!cancelled) {
+          chargeGoal(0, Date.now() - startedAt);
+          this.precomputeFailures += 1;
+        }
+      } finally {
+        clearTimeout(timeout);
+        timeoutReject = null;
+        external?.removeEventListener("abort", onExternalAbort);
+        if (this.precomputeTask === task) this.precomputeTask = null;
+      }
+    })();
+  }
+
+  /** Whether a held background summary describes the transcript as it stands at the fold cut. */
+  private precomputedForFold(): { prefixKey: string; cut: number; text: string; usage: CompactionUsage | null; prefixReused: boolean } | null {
+    const held = this.precomputedSummary;
+    if (!held) return null;
+    // A held summary older than the cache lifetime is stale: the provider would bill the whole
+    // prefix again, so the fold writes a fresh one instead.
+    if (Date.now() - held.at > 5 * 60_000) {
+      this.precomputedSummary = null;
+      return null;
+    }
+    return { prefixKey: held.prefixKey, cut: held.cut, text: held.text, usage: held.usage, prefixReused: held.prefixReused };
+  }
+
+  /** Wait for a background summary, stopping early when the current turn is interrupted. */
+  private async awaitPrecompute(task: { promise: Promise<void>; cancel: () => void }, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      task.cancel();
+      return;
+    }
+    let onAbort: (() => void) | null = null;
+    try {
+      await Promise.race([
+        task.promise,
+        new Promise<void>((resolve) => {
+          onAbort = () => { task.cancel(); resolve(); };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          if (signal?.aborted) onAbort();
+        }),
+      ]);
+    } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   /** Isolated-shape summary used when the shared-prefix request's shape is refused. */
   private async writeSummaryIsolated(older: ChatMessage[], instruction: string): Promise<string> {
     const lines = older.map((m) => {
@@ -7179,9 +7426,36 @@ export class Agent {
     const hadCutNote = this.transcript.get().some(cutNote);
     this.observe("compaction_start", { automatic: true, usage, window, threshold });
     await this.hooks.preCompact?.("automatic");
+    if (this.abort?.signal.aborted) {
+      // The stop may land during the hook, before any summary is asked for: close the pending
+      // "compacting" line here and let the turn loop report the interruption once.
+      this.cancelPrecompute();
+      this.observe("compaction_skipped", { automatic: true, reason: "interrupted" });
+      return false;
+    }
+    // A summary precomputed in the background is used when its prefix still matches the cut this
+    // fold takes and its tail still fits the retention budget; otherwise the fold writes one as
+    // before. A background request still in flight is waited for (bounded by its own timeout and
+    // the turn's abort), so the fold does not pay for a second summary request at the same time.
+    let precomputed: { prefixKey: string; cut: number; text: string; usage: CompactionUsage | null; prefixReused: boolean } | null = null;
+    let waitedTask: { promise: Promise<void>; cancel: () => void } | null = null;
+    if (this.precomputeTask) {
+      waitedTask = this.precomputeTask;
+    } else {
+      precomputed = this.precomputedForFold();
+    }
     let result: Awaited<ReturnType<typeof compactTranscript>>;
     let rejectedReason: string | null = null;
     try {
+      if (waitedTask) {
+        await this.awaitPrecompute(waitedTask, this.abort?.signal);
+        if (this.abort?.signal.aborted) {
+          this.cancelPrecompute();
+          this.observe("compaction_skipped", { automatic: true, reason: "interrupted" });
+          return false;
+        }
+        precomputed = this.precomputedForFold();
+      }
       const prefixSummarizer = window > 0 && usage < window
         ? this.foldPrefixSummarizer(offered, contextText)
         : undefined;
@@ -7189,6 +7463,12 @@ export class Agent {
       result = await compactTranscript(
         this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, prefixSummarizer,
         {
+          precomputed: precomputed
+            ? {
+              prefixKey: precomputed.prefixKey, cut: precomputed.cut, text: precomputed.text,
+              prefixReused: precomputed.prefixReused,
+            }
+            : null,
           isolatedSummarizer: (older, _previous) =>
             this.writeSummaryIsolated(older, foldInstruction(this.cfg.compactionKeepRecent)),
           hostProjection: this.checkpointHostState(),
@@ -7201,11 +7481,21 @@ export class Agent {
           onRejected: (reason) => { rejectedReason = reason; },
         },
       );
-      if (result && this.lastFoldUsage) result.usage = this.lastFoldUsage;
+      if (result) {
+        // Usage belongs to the summary that was actually adopted: a precomputed one when it was
+        // used, otherwise the summary call this fold made itself.
+        if (result.source === "precomputed" && precomputed?.usage) result.usage = precomputed.usage;
+        else if (this.lastFoldUsage) result.usage = this.lastFoldUsage;
+      }
+      // A precomputed text is never kept past its fold; a stale one is simply not used.
+      this.precomputedSummary = null;
+      if (result && result.removed > 0) this.precomputeFailures = 0;
     } catch (err) {
       // The turn goes on with the longer conversation rather than failing over a summary.
       this.observe("compaction_failed", { automatic: true, error: err instanceof Error ? err.message : String(err) });
       return false;
+    } finally {
+      if (waitedTask && this.precomputeTask === waitedTask) this.precomputeTask = null;
     }
     if (!result || result.removed === 0) {
       this.observe("compaction_skipped", {
@@ -7665,13 +7955,12 @@ export class Agent {
           const preThreshold = this.compactThreshold();
           const preUsage = preThreshold > 0 ? this.contextTokens() : 0;
           if (preThreshold > 0 && preUsage >= preThreshold) {
-            if (await this.compactWhenUsageHigh(preUsage, this.tools(), contextText)) {
-              if (accepted !== null) accepted = this.transcript.snapshot();
-              if (controller.signal.aborted) {
-                this.observe("interrupted", {});
-                this.writeResultReport("interrupted", finalReply || lastReply);
-                return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
-              }
+            const foldedBeforeCall = await this.compactWhenUsageHigh(preUsage, this.tools(), contextText);
+            if (foldedBeforeCall && accepted !== null) accepted = this.transcript.snapshot();
+            if (controller.signal.aborted) {
+              this.observe("interrupted", {});
+              this.writeResultReport("interrupted", finalReply || lastReply);
+              return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
             }
           }
         }
@@ -8030,23 +8319,44 @@ export class Agent {
         // The request the model just answered carried this turn's injection; it becomes the
         // baseline once a message of the person's has entered the history after it.
         if (this.turnInjection) this.injectedBaseline = this.turnInjection.current;
-        if (autoCompact && await this.compactWhenUsageHigh(
+        // Before the threshold is reached, write the next fold's summary in the background so the
+        // fold itself swaps it in instead of paying a model round trip at that moment. It is a
+        // paid call, so it is not started when the turn's cost, token or goal budget is spent.
+        if (autoCompact) {
+          // A paid background summary follows the goal's own caps even on a message the person
+          // sent (where `goalBudgetBlocked` exempts the main call). A goal capped by requests is
+          // never given a concurrent summary: its request would not be counted until it finished,
+          // and the main work could spend the same allowance at the same time.
+          const precomputeGoal = readGoal(this.sessionDir);
+          const goalSpent = precomputeGoal !== null && precomputeGoal.status === "active"
+            && goalBudgetReached(precomputeGoal) !== null;
+          const goalHasRequestCap = precomputeGoal !== null && precomputeGoal.status === "active"
+            && precomputeGoal.limits.requests !== undefined;
+          this.maybePrecomputeSummary(
+            reply.usage.promptTokens > 0 ? reply.usage.promptTokens : this.contextTokens(),
+            offeredTools,
+            contextText,
+            roomForAnotherCall() && !goalSpent && !goalHasRequestCap && !controller.signal.aborted,
+          );
+        }
+        const foldedNow = autoCompact && await this.compactWhenUsageHigh(
           reply.usage.promptTokens > 0 ? reply.usage.promptTokens : this.contextTokens(),
           offeredTools,
           contextText,
-        )) {
+        );
+        if (foldedNow) {
           foldedSinceLastCall = true;
           // The fold is this harness's own doing, so a conversation the provider later refuses goes
           // back to the folded one; without this the fold would be undone by that rollback.
           accepted = this.transcript.snapshot();
-          // Writing the summary is a model call of its own, and the person may have stopped the turn
-          // while it ran. A stopped turn runs no tool the reply asked for, whichever call it was
-          // waiting on.
-          if (controller.signal.aborted) {
-            this.observe("interrupted", {});
-            this.writeResultReport("interrupted", finalReply || lastReply);
-            return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
-          }
+        }
+        // Writing the summary is a model call of its own, and the person may have stopped the turn
+        // while it ran or while a background summary was awaited. A stopped turn runs no tool the
+        // reply asked for, whichever call it was waiting on.
+        if (controller.signal.aborted) {
+          this.observe("interrupted", {});
+          this.writeResultReport("interrupted", finalReply || lastReply);
+          return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
         }
 
         // Empty no-tool reply: retry instead of treating it as task completion;

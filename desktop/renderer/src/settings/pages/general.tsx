@@ -169,7 +169,7 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
         </Row>
         <Row label={t("autoCompactThreshold")} hint={t("autoCompactThresholdHint")}>
           <Select
-            value={typeof settings.auto_compact_threshold === "number" ? String(settings.auto_compact_threshold) : "90"}
+            value={typeof settings.auto_compact_threshold === "number" ? String(settings.auto_compact_threshold) : "85"}
             disabled={settings.auto_compact === false}
             onValueChange={(value) => change("auto_compact_threshold", Number(value))}
           >
@@ -178,8 +178,8 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="80">80%</SelectItem>
-              <SelectItem value="85">85%</SelectItem>
-              <SelectItem value="90">{t("autoCompactThresholdDefault")}</SelectItem>
+              <SelectItem value="85">{t("autoCompactThresholdDefault")}</SelectItem>
+              <SelectItem value="90">90%</SelectItem>
               <SelectItem value="95">95%</SelectItem>
             </SelectContent>
           </Select>
