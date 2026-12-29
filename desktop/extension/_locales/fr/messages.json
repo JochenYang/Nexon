@@ -72,5 +72,20 @@
   },
   "errWorkerUnavailable": {
     "message": "Impossible de joindre le processus d'arrière-plan de l'extension."
+  },
+  "errPairingRequired": {
+    "message": "Confirmez cette extension dans l'application de bureau Nexon pour terminer l'appairage."
+  },
+  "errPairingPending": {
+    "message": "En attente de confirmation dans l'application de bureau Nexon."
+  },
+  "errPairingDenied": {
+    "message": "L'appairage a été refusé dans l'application de bureau Nexon."
+  },
+  "pairingLabel": {
+    "message": "Appairage"
+  },
+  "pairingHint": {
+    "message": "Vérifiez que la boîte de dialogue de Nexon bureau affiche ce même code, puis cliquez sur Allow."
   }
 }

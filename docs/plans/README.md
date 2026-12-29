@@ -32,6 +32,7 @@
 | [exec-protocol-and-security.md](exec-protocol-and-security.md) | 机器协议、设置契约与安全硬化 | done |
 | [product-capabilities-and-long-term.md](product-capabilities-and-long-term.md) | 产品能力与长线工程 | done |
 | [builtin-browser.md](builtin-browser.md) | 内置浏览器：右侧面板、登录态与模型工具 | done |
+| [browser-computer-hardening.md](browser-computer-hardening.md) | browser 与 computer 工具加固（目标绑定、写保护与跨后端一致性） | active |
 | [builtin-prompts-audit.md](builtin-prompts-audit.md) | 内置系统提示词审计与三批修正 | in-review |
 | [builtin-websearch.md](builtin-websearch.md) | 内置网络搜索（默认免费额度 + 自备 key） | active |
 | [chromium-extension-bridge.md](chromium-extension-bridge.md) | Chrome / Edge 扩展桥接（默认不安装） | done |

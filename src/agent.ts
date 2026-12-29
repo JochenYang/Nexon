@@ -92,6 +92,8 @@ export type { TodoItem } from "./tools/steps.js";
 import { classifyToolFailure, runToolPipeline } from "./harness-contracts.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
+import { BrowserWriteLedger } from "./browser-write-ledger.js";
+import { readPageState, pageBlockedReasons, type BrowserPageProbe } from "./browser-core.js";
 import { isReadOnlyToolCall } from "./policy.js";
 import {
   isReadOnlyShellCommand, bashTouchesGitRefs,
@@ -105,7 +107,7 @@ export {
   outputFileName, fingerprintRequest, classifyRequestPrefix,
   type RequestFingerprint,
 };
-import { computerBatchRetargets, computerBatchRisk, parseComputerBatch, probeComputerTarget, type ComputerAppIdentity } from "./computer.js";
+import { computerBatchRetargets, computerBatchRisk, computerSnapshotFor, parseComputerBatch, probeComputerTarget, type ComputerAppIdentity } from "./computer.js";
 import { compileJsonSchema, parseJsonReply } from "./json-schema.js";
 import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall, Usage } from "./types.js";
@@ -329,7 +331,12 @@ export interface AgentOptions {
    * The built-in desktop browser's bridge, when the service was started by the desktop app. Null
    * (or absent) still offers the `browser` tool: a call then says no browser is attached.
    */
-  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
+  browser?: {
+    bridge?: BrowserBridge | null;
+    /** Resolves the bridge at call time, so a bridge registered after the session opened is used. */
+    resolveBridge?: () => BrowserBridge | null;
+    fetch?: typeof fetch;
+  };
   /**
    * Runs this session's bash on another computer over SSH instead of here: the alias the person
    * assigns to the session in its page, and the folder there commands start in. Absent is local.
@@ -1166,6 +1173,10 @@ export class Agent {
   private foregroundOverlayUsed = false;
   private computerPauseDepth = 0;
   private computerOverlayChain: Promise<unknown> = Promise.resolve();
+  /** Monotonic overlay event sequence for this conversation; the desktop HUD drops stale events. */
+  private computerOverlaySeq = 0;
+  /** Batch counter stamped on helper overlay events, so a HUD can tell two batches apart. */
+  private computerOverlayBatch = 0;
   /** Computer calls spent this run; the budget box the tool reads, zeroed when a run starts. */
   private computerBudget = { used: 0 };
   /**
@@ -1271,6 +1282,8 @@ export class Agent {
   private readonly coordinatorToolBudget: number;
   private readonly coordinatorSafetyCap: number;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
+  /** Remembers browser writes whose result could not be confirmed, so a blind retry is refused. */
+  private readonly browserLedger = new BrowserWriteLedger();
   /** The service API behind `nexon_config`; present only for the assistant inside the service. */
   private readonly nexonConfig: NexonConfigBridge | undefined;
   private readonly askHandler: AskHandler | undefined;
@@ -1443,9 +1456,23 @@ export class Agent {
     if (this.computerPauseDepth === 0) this.postComputerOverlay({ kind: "resumed" });
   }
 
+  /** The desktop browser bridge as it stands right now (a bridge registered after open counts). */
+  private currentBridge(): BrowserBridge | null {
+    if (this.browser.resolveBridge) return this.browser.resolveBridge();
+    return this.browser.bridge ?? null;
+  }
+
   private postComputerOverlay(event: Record<string, unknown>): void {
-    const bridge = this.browser.bridge;
+    const bridge = this.currentBridge();
     if (!bridge) return;
+    if (event.background === true) return;
+    if (event.kind === "start") this.computerOverlayBatch += 1;
+    const stamped = {
+      ...event,
+      session: this.sessionDir,
+      seq: ++this.computerOverlaySeq,
+      batch: this.computerOverlayBatch,
+    };
     // Overlay events must arrive in the order they were raised: a late resumed must not land
     // after session_end and leave the HUD visible.
     const run = async () => {
@@ -1453,7 +1480,7 @@ export class Agent {
         await (this.browser.fetch ?? fetch)(`${bridge.url}/api/browser`, {
           method: "POST",
           headers: { "content-type": "application/json", Authorization: `Bearer ${bridge.token}` },
-          body: JSON.stringify({ action: "computer_overlay", event }),
+          body: JSON.stringify({ action: "computer_overlay", event: stamped }),
           signal: AbortSignal.timeout(1500),
         });
       } catch { /* the desktop may be closed or busy */ }
@@ -1704,7 +1731,7 @@ export class Agent {
       review: this.allowedTools === null && this.depth === 0
         && s.review_mode === "on_demand" && s.proactive_advisor !== true
         && typeof s.review_model === "string" && s.review_model.trim().length > 0,
-      browser: this.browser.bridge !== null && s.browser_enabled !== false,
+      browser: this.currentBridge() !== null && s.browser_enabled !== false,
       browserTarget: s.browser_backend === "chrome" || s.browser_backend === "edge" || s.browser_backend === "auto"
         ? s.browser_backend
         : "builtin",
@@ -3654,10 +3681,16 @@ export class Agent {
     // the helper is asked which app is the target: a session grant for that exact app instance skips
     // a non-risky card, and otherwise the card can name the app and offer a session-scoped grant.
     let computerAppKey: string | undefined;
+    let computerApprovedSnapshots: { tableSnapshot: number; treeSnapshot: number } | undefined;
     let computerGateContext: GateContext | undefined;
     if (builtin && tc.name === "computer" && this.gate && this.toolSettings().computer !== false) {
       const mode = this.permissionMode();
       const parsedBatch = parseComputerBatch(args);
+      // The screen read the model saw when it wrote this call is frozen before the gate asks:
+      // a read that happens while the card is open must not silently re-target the approved ids.
+      if (parsedBatch.ok && parsedBatch.batch) {
+        computerApprovedSnapshots = computerSnapshotFor(this.sessionDir);
+      }
       if (parsedBatch.ok && parsedBatch.batch && (mode === "confirm" || mode === "autonomous")) {
         const risk = computerBatchRisk(args, this.sessionDir);
         const retargets = computerBatchRetargets(parsedBatch.batch);
@@ -3738,8 +3771,16 @@ export class Agent {
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
     // read are known not to.
     if (!builtin || !isReadOnlyToolCall(tc.name, args)) await this.beforeWrite?.();
-    if (builtin && tc.name === "computer" && this.browser.bridge) {
-      this.foregroundOverlayUsed = true;
+    if (builtin && tc.name === "computer" && this.currentBridge()) {
+      // A background UIA-only batch never draws the HUD or moves the pointer, so it does not
+      // mark the turn as having used foreground control.
+      const actions = (args as { actions?: unknown } | null)?.actions;
+      const foreground = Array.isArray(actions) && actions.some((entry) => {
+        if (!entry || typeof entry !== "object") return false;
+        const row = entry as { background?: unknown; kind?: unknown };
+        return row.background !== true && row.kind !== "screenshot";
+      });
+      if (foreground) this.foregroundOverlayUsed = true;
     }
     const planArgs = args && typeof args === "object" && !Array.isArray(args)
       ? args as Record<string, unknown>
@@ -3795,11 +3836,20 @@ export class Agent {
                   inheritModel: { providerId: this.currentProviderId(), model: this.cfg.model },
                 }
               : undefined,
-            browser: { ...this.browser, enabled: this.toolSettings().browser, target: this.toolSettings().browserTarget },
+            browser: {
+              ...this.browser,
+              bridge: this.currentBridge(),
+              enabled: this.toolSettings().browser,
+              target: this.toolSettings().browserTarget,
+              writeLedger: this.browserLedger,
+              session: this.sessionDir,
+            },
             computer: {
               budget: this.computerBudget,
               enabled: this.toolSettings().computer,
               scope: this.sessionDir,
+              onOverlay: (event) => this.postComputerOverlay(event),
+              ...(computerApprovedSnapshots ? { approvedSnapshots: computerApprovedSnapshots } : {}),
               ...(this.computerHelperPath ? { helperPath: this.computerHelperPath } : {}),
               ...(computerAppKey ? { expectedAppKey: computerAppKey } : {}),
             },
@@ -3835,11 +3885,45 @@ export class Agent {
     // bash cuts its own output; every other tool's result is cut the same way here, with the whole
     // of it stored as an artifact. An MCP server can return anything, and one unbounded result
     // would take the rest of the conversation's room with it.
+    // The PostToolUse hook runs before cutting, storing and announcing the result: a replacement
+    // is what the model, the journal, the artifact and the tool_end event all see, so the original
+    // text never leaks through a channel the model's message does not show.
+    {
+      const hookLimit = this.inlineLimitFor(tc.name);
+      const hookInput = Buffer.byteLength(result.text, "utf8") > hookLimit
+        ? `[nexon] oversized output preview: ${truncateMiddle(result.text, Math.min(400, hookLimit)).text}`
+        : result.text;
+      const replaced = await this.runPostTool(label, tc.name, hookInput, result.ok);
+      if (replaced !== undefined) {
+        // The hook's replacement is the result now: the old text inside the image parts and any
+        // structured value (a `code` program's `.json()`) are dropped with it, and so are the
+        // other text-bearing fields (a diff, a widget, a plan, sources) that could carry the
+        // replaced content past the hook.
+        const { structured: _replacedStructured, diff: _replacedDiff, widget: _replacedWidget, plan: _replacedPlan, sources: _replacedSources, ...rest } = result;
+        result = {
+          ...rest,
+          text: replaced,
+          ...(result.parts?.length
+            ? {
+                parts: result.parts.map((part) => (part.type === "text" ? { ...part, text: replaced } : part)),
+              }
+            : {}),
+        };
+      }
+    }
     const cut = this.cutToolOutput(result.text, tc.id, tc.name);
     if (this.subcallScope.getStore() && (cut.artifact || cut.text !== result.text)) {
       this.subcallScope.getStore()!.facts.truncated = true;
     }
-    result = { ...result, text: cut.text };
+    // One bounded text for every channel: the tool result text and any text part carried beside
+    // an image (a computer batch's screenshot, a read picture) show the same final text.
+    result = {
+      ...result,
+      text: cut.text,
+      ...(result.parts?.length
+        ? { parts: result.parts.map((part) => (part.type === "text" ? { ...part, text: cut.text } : part)) }
+        : {}),
+    };
     // A tool that came back with a picture — a computer batch's screenshot, or a file the read
     // tool opened — shows it on its row: the page can then open it full size, the way a picture in
     // the conversation opens. Only a bounded copy travels on the event stream; the model's own
@@ -3860,8 +3944,6 @@ export class Agent {
       ...(result.sources?.length ? { sources: result.sources } : {}),
     });
     if (builtin && tc.name === "present_plan" && result.ok) this.presentPlanCalledThisTurn = true;
-    const replaced = await this.runPostTool(label, tc.name, result.text, result.ok);
-    if (replaced !== undefined) result = { ...result, text: replaced };
     let content: ChatMessage["content"] = result.text;
     if (result.parts?.length) {
       const targetPath = path;
@@ -4416,13 +4498,15 @@ export class Agent {
     const outcomeText = replacedOutcome ?? outcome.text;
     // The code tool's large result goes through the same artifact path as any other tool result,
     // so a shortened reply keeps its receipt and the whole value stays readable in pieces.
-    const stored = outcome.full ?? outcomeText;
+    // A hook replacement is the whole result now: the original full text must not reach the
+    // transcript, the artifact or the tool_end event through `outcome.full`.
+    const stored = replacedOutcome ?? outcome.full ?? outcomeText;
     const cut = this.cutToolOutput(stored, tc.id, "code");
     const outputTruncated = outcome.outputTruncated === true || Boolean(cut.artifact);
     const truncatedNote = outputTruncated && !cut.artifact
       ? "\n[code] outputTruncated: captured output or logs were truncated; inspect current state before repeating completed actions."
       : "";
-    const outputText = (cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText) + truncatedNote;
+    const outputText = (cut.artifact && replacedOutcome === undefined ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText) + truncatedNote;
     const limits = this.mediaLimits();
     const chosenImages = outcome.inspected === true
       ? innerImages.filter((row) => (outcome.inspectedImages ?? []).includes(row.id))

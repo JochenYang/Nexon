@@ -20,6 +20,11 @@ const FALLBACK_MESSAGES = {
   errShareFailed: "Could not share this tab.",
   errReconnectFailed: "Reconnect failed.",
   errWorkerUnavailable: "Could not reach the extension background worker.",
+  errPairingRequired: "Confirm this extension in the Nexon desktop app to finish pairing.",
+  errPairingPending: "Waiting for confirmation in the Nexon desktop app.",
+  errPairingDenied: "Pairing was denied in the Nexon desktop app.",
+  pairingLabel: "Pairing",
+  pairingHint: "Check that the Nexon desktop dialog shows this same code, then click Allow there.",
 };
 
 function t(key, substitutions) {
@@ -56,6 +61,9 @@ function formatError(code, note, fallbackKey) {
     case "no_active_tab": return t("errNoActiveTab");
     case "restricted_tab": return t("errRestrictedTab");
     case "worker_unavailable": return t("errWorkerUnavailable");
+    case "pairing_required": return t("errPairingRequired");
+    case "pairing_pending": return t("errPairingPending");
+    case "pairing_denied": return t("errPairingDenied");
     default:
       return note || (fallbackKey ? t(fallbackKey) : "");
   }
@@ -74,6 +82,8 @@ const shareBtn = document.getElementById("share");
 const stopBtn = document.getElementById("stop");
 const reconnectBtn = document.getElementById("reconnect");
 const errorEl = document.getElementById("error");
+const pairingEl = document.getElementById("pairing");
+const pairingCodeEl = document.getElementById("pairing-code");
 
 let busy = false;
 let lastStatus = null;
@@ -91,6 +101,8 @@ function render(status, workerFailed = false) {
     statusTextEl.textContent = t("statusUnavailable");
     metaEl.textContent = "";
     metaEl.hidden = true;
+    pairingEl.hidden = true;
+    pairingCodeEl.textContent = "";
     shareBtn.disabled = true;
     stopBtn.disabled = true;
     reconnectBtn.disabled = busy;
@@ -117,6 +129,10 @@ function render(status, workerFailed = false) {
     metaEl.textContent = "";
     metaEl.hidden = true;
   }
+
+  const pairingCode = String(status?.pairingCode || "");
+  pairingEl.hidden = !pairingCode;
+  pairingCodeEl.textContent = pairingCode;
 
   const controlled = status?.controlledTab || null;
   if (controlled) {

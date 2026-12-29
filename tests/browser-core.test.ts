@@ -118,24 +118,35 @@ test("browser write ledger: classifies certain and uncertain writes and decides 
   assert.deepEqual({ outcome: notSent.outcome, certainty: notSent.certainty, retryable: notSent.retryable },
     { outcome: "not-sent", certainty: "certain", retryable: true });
 
-  const succeeded = classifyWriteOutcome({ sent: true, ok: true });
+  const succeeded = classifyWriteOutcome({ sent: true, ok: true, phase: "committed", uncertain: false });
   assert.deepEqual({ outcome: succeeded.outcome, certainty: succeeded.certainty, retryable: succeeded.retryable },
     { outcome: "succeeded", certainty: "certain", retryable: false });
 
-  const refused = classifyWriteOutcome({ sent: true, ok: false, note: "nothing clickable says that" });
+  const refused = classifyWriteOutcome({ sent: true, ok: false, phase: "not-started", uncertain: false, note: "nothing clickable says that" });
   assert.deepEqual({ outcome: refused.outcome, certainty: refused.certainty, retryable: refused.retryable },
     { outcome: "refused", certainty: "certain", retryable: true });
 
-  for (const note of [
-    "the browser extension did not answer in time; check that the browser window and Nexon extension are still open",
-    "the browser closed while the click was running",
-    "the browser closed while pressing the key",
+  // The backend must say so explicitly: missing fields and ambiguous ok:false answers are uncertain,
+  // never inferred from the wording of the note.
+  for (const input of [
+    { sent: true, ok: true },
+    { sent: true, ok: false, note: "nothing clickable says that" },
+    { sent: true, ok: false, uncertain: true, note: "nothing clickable says that" },
+    { sent: true, ok: true, phase: "sent", uncertain: false },
+    { sent: true, ok: false, phase: "sent", uncertain: false },
   ]) {
-    const lost = classifyWriteOutcome({ sent: true, ok: false, note });
-    assert.equal(lost.outcome, "uncertain", note);
-    assert.equal(lost.certainty, "uncertain", note);
-    assert.equal(lost.retryable, false, note);
+    const lost = classifyWriteOutcome(input);
+    assert.equal(lost.outcome, "uncertain", JSON.stringify(input));
+    assert.equal(lost.certainty, "uncertain", JSON.stringify(input));
+    assert.equal(lost.retryable, false, JSON.stringify(input));
   }
+  // A definite refusal carrying an alarming word stays certain: no English-note regex decides it.
+  const definiteRefusal = classifyWriteOutcome({
+    sent: true, ok: false, phase: "not-started", uncertain: false,
+    note: "the browser extension did not answer in time",
+  });
+  assert.equal(definiteRefusal.outcome, "refused");
+  assert.equal(definiteRefusal.retryable, true);
 
   for (const failure of ["timeout", "network", "aborted", "response-lost", "unknown"] as const) {
     const uncertain = classifyWriteOutcome({ sent: true, failure });
@@ -162,6 +173,8 @@ test("browser write ledger: classifies certain and uncertain writes and decides 
   const interrupted = classifyWriteOutcome({
     sent: true,
     ok: false,
+    phase: "sent",
+    uncertain: true,
     note: "the touch gesture was interrupted after it started; the page may have changed - check with read or screenshot before retrying",
   });
   assert.equal(interrupted.outcome, "uncertain");
@@ -170,7 +183,7 @@ test("browser write ledger: classifies certain and uncertain writes and decides 
   assert.equal(nextRetryDecision(undefined).decision, "retry");
   assert.equal(nextRetryDecision({ key: "k", action: "click", outcome: "refused", attempts: 1, at: 1 }).decision, "retry");
   assert.equal(nextRetryDecision({ key: "k", action: "click", outcome: "not-sent", attempts: 1, at: 1 }).decision, "retry");
-  assert.equal(nextRetryDecision({ key: "k", action: "click", outcome: "succeeded", attempts: 1, at: 1 }).decision, "do-not-retry");
+  assert.equal(nextRetryDecision({ key: "k", action: "click", outcome: "succeeded", attempts: 1, at: 1 }).decision, "retry");
   const block = nextRetryDecision({
     key: "k", action: "click", outcome: "uncertain", attempts: 1, at: 1, reason: "timed out",
   });
@@ -365,7 +378,7 @@ test("browser tool: write ledger blocks a blind retry of an uncertain write unti
   const working: BrowserTransport = {
     async send() {
       retryCalls += 1;
-      return { status: 200, body: { ok: true, url: "https://example.com/form" } };
+      return { status: 200, body: { ok: true, url: "https://example.com/form", phase: "committed", uncertain: false } };
     },
   };
   const blocked = await runBrowser(
@@ -392,8 +405,8 @@ test("browser tool: write ledger blocks a blind retry of an uncertain write unti
     async send() {
       refusalCalls += 1;
       return refusalCalls === 1
-        ? { status: 200, body: { ok: false, note: "no text field is named that" } }
-        : { status: 200, body: { ok: true, url: "https://example.com/form" } };
+        ? { status: 200, body: { ok: false, note: "no text field is named that", phase: "not-started", uncertain: false } }
+        : { status: 200, body: { ok: true, url: "https://example.com/form", phase: "committed", uncertain: false } };
     },
   };
   const first = await runBrowser(

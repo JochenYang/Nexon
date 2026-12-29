@@ -11,12 +11,16 @@ const { spawn } = require("node:child_process");
 // plain JSON: { type: "hello", token } then { type: "command", command } / { type: "result", id, result }.
 // A small RFC6455 implementation keeps us off a dependency the desktop build does not have.
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/** The largest single message the bridge accepts from an extension (screenshots fit comfortably). */
+const MAX_WS_MESSAGE_BYTES = 4 * 1024 * 1024;
+/** How long a one-time pairing code stays usable. */
+const PAIRING_TTL_MS = 5 * 60 * 1000;
 
 function wsAccept(key) {
   return crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
 }
 
-function wsParse(buffer) {
+function wsParse(buffer, maxBytes = MAX_WS_MESSAGE_BYTES) {
   const messages = [];
   let offset = 0;
   while (offset + 2 <= buffer.length) {
@@ -36,18 +40,25 @@ function wsParse(buffer) {
       length = Number(buffer.readBigUInt64BE(cursor));
       cursor += 8;
     }
+    // RFC 6455 client-to-server frames must be masked; control frames must be unfragmented and
+    // carry at most 125 bytes. A frame that breaks either rule is a protocol error, not data.
+    if (opcode >= 8 && (!fin || length > 125)) {
+      return { messages, rest: buffer.subarray(offset), tooLarge: false, error: "invalid control frame" };
+    }
+    if (!masked) {
+      return { messages, rest: buffer.subarray(offset), tooLarge: false, error: "client frame is not masked" };
+    }
+    if (length > maxBytes) return { messages, rest: buffer.subarray(offset), tooLarge: true };
     const maskOffset = cursor;
-    if (masked) cursor += 4;
+    cursor += 4;
     if (cursor + length > buffer.length) break;
     const payload = Buffer.from(buffer.subarray(cursor, cursor + length));
-    if (masked) {
-      const mask = buffer.subarray(maskOffset, maskOffset + 4);
-      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
-    }
+    const mask = buffer.subarray(maskOffset, maskOffset + 4);
+    for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
     messages.push({ fin, opcode, payload });
     offset = cursor + length;
   }
-  return { messages, rest: buffer.subarray(offset) };
+  return { messages, rest: buffer.subarray(offset), tooLarge: false, error: null };
 }
 
 function wsFrame(opcode, payload, mask) {
@@ -79,8 +90,10 @@ const TOKEN_HEADER = "x-nexon-token";
 const PORT_START = Number(process.env.NEXON_EXTENSION_PORT) || 47921;
 const PORT_COUNT = 40;
 const COMMAND_TIMEOUT_MS = 30000;
-/** A client that has not polled for this long is treated as disconnected (browser closed/reloaded). */
-const ACTIVE_MS = 6000;
+/** How often the bridge pings connected extensions and checks stale clients. */
+const DEFAULT_HEARTBEAT_MS = 20_000;
+/** A client silent for longer than this since its last message is treated as disconnected. */
+const DEFAULT_HEARTBEAT_DEADLINE_MS = 60_000;
 
 const BROWSERS = {
   chrome: { id: "chrome", name: "Chrome" },
@@ -175,65 +188,262 @@ function browserState(userData, browser) {
  * Start the loopback bridge the extension talks to. The extension knows a fixed port range and
  * probes `/api/extension/ping`; the first free port wins. A running desktop app owns one server.
  */
-function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }) {
+function createExtensionBridge({
+  userData,
+  onChange = () => {},
+  log = () => {},
+  requestPairing = null,
+  heartbeatMs = DEFAULT_HEARTBEAT_MS,
+  heartbeatDeadlineMs = DEFAULT_HEARTBEAT_DEADLINE_MS,
+  helloTimeoutMs = 10_000,
+  maxMessageBytes = MAX_WS_MESSAGE_BYTES,
+  now = Date.now,
+}) {
   let server = null;
   let port = 0;
+  /** Registered extension instances: token -> { browser, version, instanceId, registeredAt, connectedAt, lastSeen }. */
   const clients = new Map();
+  /** Live WebSocket per token; a registered client without an entry here is not ready. */
   const sockets = new Map();
+  /** Commands bound to one chosen client token: { id, token, command }. */
   const queue = [];
+  /** Pending answers: id -> { resolve, timer, token, socket, delivered }. */
   const pending = new Map();
+  /** Paired extension instances: instanceId -> { token, browser, version, pairedAt }. */
+  let paired = new Map();
+  /** Pairing attempts waiting for the person: instanceId -> { code, browser, version, status, createdAt }. */
+  const pendingPairings = new Map();
+  /** How many pairing dialogs may be open at once; a caller cycling instance ids cannot flood them. */
+  const MAX_PENDING_PAIRINGS = 4;
+  let pairedLoaded = false;
 
   const notify = () => { try { onChange(status()); } catch { /* listener */ } };
 
-  const prune = () => {
-    const cutoff = Date.now() - ACTIVE_MS;
-    for (const [token, client] of [...clients.entries()]) {
-      const sock = sockets.get(token);
-      if (sock && !sock.destroyed && sock.writable) {
-        client.lastSeen = Date.now();
-        continue;
+  const pairingFile = () => path.join(userData, "extension-pairing.json");
+  const loadPaired = () => {
+    if (pairedLoaded) return;
+    pairedLoaded = true;
+    const file = pairingFile();
+    try {
+      // The pairing file holds bearer tokens: refuse a file other local accounts can read, and
+      // tighten it when the filesystem supports POSIX modes (Windows has no such bits).
+      if (process.platform !== "win32" && fs.existsSync(file)) {
+        const stat = fs.statSync(file);
+        if ((stat.mode & 0o077) !== 0) {
+          log(`browser extension pairing file has permissions ${(stat.mode & 0o777).toString(8)}; tightening to 0600`);
+          try { fs.chmodSync(file, 0o600); } catch (error) {
+            log(`browser extension pairing file could not be tightened: ${error?.message || error}`);
+            return;
+          }
+        }
       }
-      if (client.lastSeen < cutoff) {
-        clients.delete(token);
-        sockets.delete(token);
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (raw && typeof raw === "object") {
+        for (const [instanceId, entry] of Object.entries(raw)) {
+          if (!entry || typeof entry !== "object") continue;
+          const token = String(entry.token || "");
+          const browser = entry.browser === "edge" ? "edge" : entry.browser === "chrome" ? "chrome" : "";
+          if (!instanceId || token.length < 32 || !browser) continue;
+          paired.set(instanceId, {
+            token,
+            browser,
+            version: String(entry.version || ""),
+            pairedAt: Number(entry.pairedAt) || 0,
+          });
+        }
       }
+    } catch { /* no pairing file yet */ }
+  };
+  /** Write the given pairing map with 0600 permissions; false (and a log line) when it fails. */
+  const savePaired = (entries = paired) => {
+    const file = pairingFile();
+    try {
+      fs.mkdirSync(userData, { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(Object.fromEntries(entries)), { mode: 0o600 });
+      try { fs.chmodSync(file, 0o600); } catch { /* Windows has no POSIX mode bits */ }
+      if (process.platform !== "win32") {
+        const mode = fs.statSync(file).mode & 0o777;
+        if ((mode & 0o077) !== 0) {
+          log(`browser extension pairing file is not private (mode ${mode.toString(8)})`);
+          return false;
+        }
+      }
+      return true;
+    } catch (error) {
+      log(`could not save browser extension pairing: ${error?.message || error}`);
+      return false;
     }
   };
+  const revokedResult = (note) => ({
+    ok: false,
+    phase: "sent",
+    uncertain: true,
+    note: note || "the browser extension pairing was revoked before answering; the command may have reached it",
+  });
+  /** Settle every pending command bound to one socket, whatever token currently maps to it. */
+  const settleSocket = (socket, result) => {
+    for (const [id, entry] of [...pending.entries()]) {
+      if (entry.socket !== socket) continue;
+      pending.delete(id);
+      clearTimeout(entry.timer);
+      const at = queue.findIndex((item) => item.id === id);
+      if (at >= 0) queue.splice(at, 1);
+      entry.resolve(entry.delivered
+        ? result
+        : { ok: false, phase: "not-started", uncertain: false, note: "the browser extension disconnected before the command was sent" });
+    }
+  };
+  /** Settle every pending command for a token (used when its socket mapping is already gone). */
+  const settleToken = (token, result) => {
+    for (const [id, entry] of [...pending.entries()]) {
+      if (entry.token !== token) continue;
+      pending.delete(id);
+      clearTimeout(entry.timer);
+      const at = queue.findIndex((item) => item.id === id);
+      if (at >= 0) queue.splice(at, 1);
+      entry.resolve(entry.delivered
+        ? result
+        : { ok: false, phase: "not-started", uncertain: false, note: "the browser extension disconnected before the command was sent" });
+    }
+  };
+  const dropClientToken = (token, note) => {
+    const socket = sockets.get(token);
+    if (socket) {
+      // Settle the pending commands before the socket mapping is removed so nothing waits for a
+      // timeout or leaks to a later connection.
+      settleSocket(socket, revokedResult(note));
+      sockets.delete(token);
+      try { socket.destroy(); } catch { /* closed */ }
+    } else {
+      settleToken(token, revokedResult(note));
+    }
+    clients.delete(token);
+  };
+  const registerClient = (token, browser, version, instanceId) => {
+    const at = now();
+    const existing = clients.get(token);
+    clients.set(token, {
+      browser,
+      version: String(version || ""),
+      instanceId,
+      registeredAt: existing?.registeredAt ?? at,
+      connectedAt: existing?.connectedAt ?? 0,
+      lastSeen: at,
+    });
+  };
+  const pairedByToken = (token) => {
+    if (!token) return null;
+    for (const [instanceId, entry] of paired.entries()) {
+      if (entry.token === token) return { instanceId, ...entry };
+    }
+    return null;
+  };
+  const pairInstance = (instanceId, browser, version) => {
+    // Build the next pairing map first: a failed write must not leave a token issued in memory.
+    const next = new Map(paired);
+    const dropped = new Set();
+    const previous = paired.get(instanceId);
+    if (previous && previous.token) dropped.add(previous.token);
+    for (const [otherId, entry] of [...next.entries()]) {
+      if (entry.browser === browser && otherId !== instanceId) {
+        next.delete(otherId);
+        dropped.add(entry.token);
+      }
+    }
+    const token = crypto.randomBytes(24).toString("hex");
+    next.set(instanceId, { token, browser, version: String(version || ""), pairedAt: Date.now() });
+    if (!savePaired(next)) return null;
+    paired = next;
+    for (const oldToken of dropped) dropClientToken(oldToken);
+    pendingPairings.delete(instanceId);
+    registerClient(token, browser, version, instanceId);
+    return token;
+  };
+  const prunePendingPairings = () => {
+    const cutoff = Date.now() - PAIRING_TTL_MS;
+    for (const [instanceId, entry] of [...pendingPairings.entries()]) {
+      if (entry.createdAt < cutoff) pendingPairings.delete(instanceId);
+    }
+  };
+
   const isLiveSocket = (token) => {
     const sock = sockets.get(token);
     return Boolean(sock && !sock.destroyed && sock.writable);
   };
+  const prune = () => {
+    const cutoff = now() - heartbeatDeadlineMs;
+    for (const [token, client] of [...clients.entries()]) {
+      if (client.lastSeen >= cutoff) continue;
+      const sock = sockets.get(token);
+      // Settle before dropping the mapping so no pending request waits for its timeout.
+      settleToken(token, {
+        ok: false,
+        phase: "sent",
+        uncertain: true,
+        note: "the browser extension stopped responding; the command may have reached it",
+      });
+      if (sock) {
+        sockets.delete(token);
+        try { sock.destroy(); } catch { /* closed */ }
+      }
+      clients.delete(token);
+      notify();
+    }
+    for (const [token, socket] of [...sockets.entries()]) {
+      if (!clients.has(token) || !isLiveSocket(token)) {
+        settleSocket(socket, {
+          ok: false,
+          phase: "sent",
+          uncertain: true,
+          note: "the browser extension connection was lost; the command may have reached it",
+        });
+        sockets.delete(token);
+      }
+    }
+  };
+  /** The one ready client chosen for a request; registered-only or stale clients are not ready. */
   const activeClient = (browser) => {
     prune();
     const matches = (client) => !browser || browser === "auto" || client.browser === browser;
     for (const [token, client] of clients.entries()) {
-      if (matches(client) && isLiveSocket(token)) return client;
+      if (matches(client) && isLiveSocket(token)) return { token, ...client };
     }
-    return [...clients.values()].find(matches) || null;
+    return null;
   };
+  const registeredClient = (browser) =>
+    [...clients.values()].find((client) => !browser || browser === "auto" || client.browser === browser) || null;
 
   function status() {
+    prune();
     const rows = Object.keys(BROWSERS).map((id) => {
       const row = browserState(userData, id);
       const client = activeClient(id);
-      return { ...row, connected: Boolean(client), version: client?.version || "", connectedAt: client?.connectedAt || 0 };
+      const registered = Boolean(registeredClient(id));
+      return {
+        ...row,
+        registered,
+        connected: Boolean(client),
+        state: client ? "ready" : registered ? "registered" : "disconnected",
+        version: client?.version || "",
+        connectedAt: client?.connectedAt || 0,
+      };
     });
     return { port, extensionId: EXTENSION_ID, source: extensionSourceDir(), browsers: rows };
   }
 
-  function nextCommandFor(browser) {
-    const index = queue.findIndex((item) => !item.target || item.target === "auto" || item.target === browser);
-    return index >= 0 ? queue.splice(index, 1)[0] : null;
-  }
-
   function deliver() {
-    for (const [token, client] of clients.entries()) {
+    for (const token of clients.keys()) {
       const socket = sockets.get(token);
       if (!socket || socket.destroyed || !socket.writable) continue;
       while (true) {
-        const command = nextCommandFor(client.browser);
-        if (!command) break;
-        try { socket.write(wsFrame(1, JSON.stringify({ type: "command", command }))); } catch { break; }
+        const index = queue.findIndex((item) => item.token === token);
+        if (index < 0) break;
+        const [item] = queue.splice(index, 1);
+        try {
+          socket.write(wsFrame(1, JSON.stringify({ type: "command", command: item.command })));
+          const entry = pending.get(item.id);
+          if (entry) entry.delivered = true;
+        } catch { break; }
       }
     }
   }
@@ -266,33 +476,106 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
     const route = req.url?.split("?")[0] || "";
     if (route === "/api/extension/ping" && req.method === "GET") {
       // A foreign service on one of our probe ports must never look like ours: the extension and
-      // a stale port record both check this exact body shape before talking further.
-      return reply(res, 200, { app: "nexon", version: 1, pid: process.pid });
+      // a stale port record both check this exact body shape before talking further. The pid is
+      // not part of that check (it told any local page which process to look for), so it is left out.
+      return reply(res, 200, { app: "nexon", version: 1 });
     }
     if (route === "/api/extension/hello" && req.method === "POST") {
       if (String(req.headers[EXTENSION_HEADER] || "") !== EXTENSION_ID) return reply(res, 403, { ok: false });
+      // Pairing hello attempts are rate limited: a local caller cycling instance ids cannot
+      // flood the pairing table or the desktop dialogs.
+      if (Date.now() - helloWindowStart > 60_000) {
+        helloWindowStart = Date.now();
+        helloAttempts = 0;
+      }
+      helloAttempts += 1;
+      if (helloAttempts > MAX_HELLO_ATTEMPTS * 10) {
+        return reply(res, 429, { ok: false, code: "pairing_busy", note: "too many pairing requests; try again shortly" });
+      }
       let body = {};
       try { body = await readJson(req); } catch { return reply(res, 400, { ok: false }); }
       const browser = body.browser === "edge" ? "edge" : body.browser === "chrome" ? "chrome" : "";
       if (!browser) return reply(res, 400, { ok: false });
-      // A reloaded extension registers again; the previous token for the same browser is retired.
-      for (const [oldToken, client] of [...clients.entries()]) {
-        if (client.browser === browser) {
-          clients.delete(oldToken);
-          const oldSocket = sockets.get(oldToken);
-          if (oldSocket) {
-            sockets.delete(oldToken);
-            try { oldSocket.destroy(); } catch { /* closed */ }
-          }
+      const version = String(body.version || "");
+      const instanceId = typeof body.instanceId === "string" && body.instanceId.length >= 8 && body.instanceId.length <= 200
+        ? body.instanceId
+        : "";
+      const token = typeof body.token === "string" ? body.token : "";
+      // A paired extension comes back with the token it was given; the token is the credential and
+      // stays bound to the instance it was paired with. The instance id is required and must match:
+      // a caller without it cannot prove which extension instance it is.
+      const known = pairedByToken(token);
+      if (known) {
+        if (!instanceId || instanceId !== known.instanceId) {
+          return reply(res, 403, { ok: false, code: "pairing_denied", note: "this token belongs to another extension instance" });
         }
+        if (known.browser !== browser) {
+          return reply(res, 403, { ok: false, code: "pairing_denied", note: "this token belongs to another browser" });
+        }
+        registerClient(token, browser, version || known.version, known.instanceId);
+        notify();
+        return reply(res, 200, { ok: true, token, extensionId: EXTENSION_ID, paired: true });
       }
-      const token = crypto.randomBytes(24).toString("hex");
-      clients.set(token, { browser, version: String(body.version || ""), connectedAt: Date.now(), lastSeen: Date.now() });
+      // First connection: the extension generates the one-time code and shows it in its popup;
+      // the desktop dialog shows the same code so the person can check they match. The code is
+      // never returned in a response — a caller that did not generate it cannot read it back.
+      if (!instanceId) {
+        return reply(res, 403, { ok: false, code: "pairing_required", note: "update the extension and confirm the pairing in the Nexon desktop app" });
+      }
+      prunePendingPairings();
+      const existing = pendingPairings.get(instanceId);
+      const givenCode = typeof body.pairingCode === "string" ? body.pairingCode.trim().toUpperCase() : "";
+      if (existing) {
+        if (existing.browser !== browser) {
+          pendingPairings.delete(instanceId);
+          return reply(res, 403, { ok: false, code: "pairing_denied", note: "this pairing belongs to another browser" });
+        }
+        if (!givenCode || givenCode !== existing.code) {
+          return reply(res, 403, { ok: false, code: "pairing_denied", note: "this pairing code does not match the extension that started the pairing" });
+        }
+        if (existing.status === "approved") {
+          const issued = pairInstance(instanceId, browser, version);
+          if (!issued) {
+            return reply(res, 500, { ok: false, code: "pairing_persist_failed", note: "the pairing could not be saved on this computer; no token was issued" });
+          }
+          notify();
+          return reply(res, 200, { ok: true, token: issued, extensionId: EXTENSION_ID, paired: true });
+        }
+        if (existing.status === "denied") {
+          pendingPairings.delete(instanceId);
+          return reply(res, 403, { ok: false, code: "pairing_denied", note: "the pairing was denied in the Nexon desktop app" });
+        }
+        return reply(res, 403, { ok: false, code: "pairing_pending", note: "waiting for confirmation in the Nexon desktop app" });
+      }
+      if (!/^[A-Z0-9]{6,16}$/.test(givenCode)) {
+        return reply(res, 403, { ok: false, code: "pairing_required", note: "the extension did not send a pairing code; update the extension and confirm the pairing in the Nexon desktop app" });
+      }
+      // A bounded number of pending pairings: a caller cycling instance ids cannot flood the dialog.
+      if (pendingPairings.size >= MAX_PENDING_PAIRINGS) {
+        return reply(res, 429, { ok: false, code: "pairing_busy", note: "too many pairing requests are waiting; confirm or close the open pairing dialogs first" });
+      }
+      const entry = { code: givenCode, browser, version, status: "pending", createdAt: Date.now() };
+      pendingPairings.set(instanceId, entry);
+      const ask = typeof requestPairing === "function"
+        ? requestPairing({ browser, version, code: entry.code, instanceId })
+        : Promise.resolve(false);
+      Promise.resolve(ask).then((ok) => {
+        if (pendingPairings.get(instanceId) === entry) entry.status = ok ? "approved" : "denied";
+      }, () => {
+        if (pendingPairings.get(instanceId) === entry) entry.status = "denied";
+      });
       notify();
-      return reply(res, 200, { ok: true, token, extensionId: EXTENSION_ID });
+      return reply(res, 403, { ok: false, code: "pairing_required", note: "confirm this extension in the Nexon desktop app" });
     }
     return reply(res, 404, { ok: false });
   }
+
+  /** Open sockets that have not authenticated yet: bounded so a local page cannot exhaust sockets. */
+  let pendingSocketCount = 0;
+  const MAX_PENDING_SOCKETS = 8;
+  const MAX_HELLO_ATTEMPTS = 5;
+  let helloAttempts = 0;
+  let helloWindowStart = Date.now();
 
   function attachWebSocket(req, socket) {
     socket.setTimeout(0);
@@ -305,6 +588,9 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
     const protocols = String(req.headers["sec-websocket-protocol"] || "").split(",").map((part) => part.trim()).filter(Boolean);
     const claimed = protocols.find((part) => part === `nexon-${EXTENSION_ID}`);
     if (!claimed) { socket.destroy(); return; }
+    if (pendingSocketCount >= MAX_PENDING_SOCKETS) { socket.destroy(); return; }
+    pendingSocketCount += 1;
+    socket.connectionId = crypto.randomUUID();
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
       + `Sec-WebSocket-Accept: ${wsAccept(String(key))}\r\n`
       + `Sec-WebSocket-Protocol: ${claimed}\r\n`
@@ -312,70 +598,176 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
     let token = null;
     let buffer = Buffer.alloc(0);
     let fragmented = null;
+    let fragmentedBytes = 0;
+    let closedForSize = false;
+    let closed = false;
+    let helloTimer = null;
+    const endSocket = () => {
+      try { socket.end(); } catch { /* closed */ }
+    };
+    function dropSocket() {
+      if (closed) return;
+      closed = true;
+      if (!token) pendingSocketCount = Math.max(0, pendingSocketCount - 1);
+      if (helloTimer) { clearTimeout(helloTimer); helloTimer = null; }
+      if (!token) return;
+      const mapped = sockets.get(token) === socket;
+      // Settle by socket identity, never only by token: after a reconnect the token maps to the
+      // new socket, and this old socket's commands must still be settled exactly once.
+      settleSocket(socket, {
+        ok: false,
+        phase: "sent",
+        uncertain: true,
+        note: "the browser extension disconnected before answering; the command may have reached it",
+      });
+      if (mapped) {
+        sockets.delete(token);
+        // The registration stays visible until the heartbeat deadline, but it is no longer ready.
+        const client = clients.get(token);
+        if (client) client.lastSeen = now();
+        notify();
+      }
+    }
+    const rejectProtocol = (reason) => {
+      if (closedForSize) return;
+      closedForSize = true;
+      dropSocket();
+      log(`browser extension ws protocol error: ${reason}`);
+      try { socket.write(wsFrame(8, Buffer.from([0x03, 0xea]))); } catch { /* closed */ }
+      endSocket();
+    };
+    const rejectTooLarge = () => {
+      if (closedForSize) return;
+      closedForSize = true;
+      try { socket.write(wsFrame(1, JSON.stringify({ type: "error", code: "message_too_large", note: "message exceeds the bridge limit" }))); } catch { /* closed */ }
+      try { socket.write(wsFrame(8, Buffer.alloc(0))); } catch { /* closed */ }
+      endSocket();
+      if (token) {
+        const mapped = sockets.get(token) === socket;
+        if (mapped) sockets.delete(token);
+        clients.delete(token);
+        settleSocket(socket, {
+          ok: false,
+          phase: "sent",
+          uncertain: true,
+          note: "the browser extension connection was closed because a message exceeded the limit",
+        });
+        notify();
+      }
+    };
+    helloTimer = setTimeout(() => {
+      if (token !== null || closed) return;
+      log("browser extension ws closed: no hello before the authentication deadline");
+      try { socket.write(wsFrame(8, Buffer.from([0x03, 0xf0]))); } catch { /* closed */ }
+      endSocket();
+    }, helloTimeoutMs);
+    helloTimer.unref?.();
     socket.on("data", (chunk) => {
+      if (closedForSize) return;
       buffer = Buffer.concat([buffer, chunk]);
-      const { messages, rest } = wsParse(buffer);
+      if (buffer.length > maxMessageBytes * 2) {
+        rejectTooLarge();
+        return;
+      }
+      const parsed = wsParse(buffer, maxMessageBytes);
+      if (parsed.error) {
+        rejectProtocol(parsed.error);
+        return;
+      }
+      if (parsed.tooLarge) {
+        rejectTooLarge();
+        return;
+      }
+      const { messages, rest } = parsed;
       buffer = rest;
       for (const { fin, opcode, payload } of messages) {
-        if (opcode === 8) { socket.end(); return; }
+        if (closedForSize) return;
+        if (opcode === 8) { dropSocket(); endSocket(); return; }
         if (opcode === 9) { socket.write(wsFrame(10, payload)); continue; }
         if (opcode === 10) {
-          if (token && clients.has(token)) clients.get(token).lastSeen = Date.now();
+          if (token && clients.has(token)) clients.get(token).lastSeen = now();
           continue;
         }
         let fullPayload = null;
-        if (opcode === 1) {
-          if (fin) {
-            fullPayload = payload;
-          } else {
-            fragmented = [payload];
-            continue;
+        if (opcode === 0) {
+          if (!fragmented) { rejectProtocol("continuation frame without a started message"); return; }
+          fragmentedBytes += payload.length;
+          if (fragmentedBytes > maxMessageBytes) {
+            rejectTooLarge();
+            return;
           }
-        } else if (opcode === 0 && fragmented) {
           fragmented.push(payload);
           if (!fin) continue;
           fullPayload = Buffer.concat(fragmented);
           fragmented = null;
+          fragmentedBytes = 0;
+        } else if (opcode === 1) {
+          if (fragmented) { rejectProtocol("new data frame while a fragmented message is open"); return; }
+          if (fin) {
+            fullPayload = payload;
+          } else {
+            fragmented = [payload];
+            fragmentedBytes = payload.length;
+            continue;
+          }
         } else {
-          continue;
+          rejectProtocol(`unsupported opcode ${opcode}`);
+          return;
+        }
+        if (fullPayload.length > maxMessageBytes) {
+          rejectTooLarge();
+          return;
         }
         let message;
         try { message = JSON.parse(fullPayload.toString("utf8")); } catch { continue; }
         if (message?.type === "hello" && token === null) {
-          const claimed = String(message.token || "");
-          if (!clients.has(claimed)) { socket.write(wsFrame(1, JSON.stringify({ type: "error", note: "unknown token" }))); socket.end(); return; }
-          token = claimed;
-          clients.get(token).lastSeen = Date.now();
+          const claimedToken = String(message.token || "");
+          if (!clients.has(claimedToken)) { socket.write(wsFrame(1, JSON.stringify({ type: "error", note: "unknown token" }))); endSocket(); return; }
+          token = claimedToken;
+          pendingSocketCount = Math.max(0, pendingSocketCount - 1);
+          if (helloTimer) { clearTimeout(helloTimer); helloTimer = null; }
+          const client = clients.get(token);
+          client.lastSeen = now();
+          client.connectedAt = now();
+          const previousSocket = sockets.get(token);
+          if (previousSocket && previousSocket !== socket) {
+            // Replacing a live connection settles the old connection's pending commands before the
+            // mapping moves, so nothing waits for a timeout or leaks to the new socket.
+            settleSocket(previousSocket, {
+              ok: false,
+              phase: "sent",
+              uncertain: true,
+              note: "the browser extension reconnected before answering; the command may have reached it",
+            });
+            try { previousSocket.destroy(); } catch { /* closed */ }
+          }
           sockets.set(token, socket);
-          log(`browser extension ws connected (${clients.get(token)?.browser || "unknown"})`);
-          try { socket.write(wsFrame(1, JSON.stringify({ type: "hello_ack", browser: clients.get(token)?.browser || "" }))); } catch { /* closed */ }
+          log(`browser extension ws connected (${client.browser || "unknown"})`);
+          try { socket.write(wsFrame(1, JSON.stringify({ type: "hello_ack", browser: client.browser || "" }))); } catch { /* closed */ }
           notify();
           deliver();
           continue;
         }
         if (!token) continue;
-        if (clients.has(token)) clients.get(token).lastSeen = Date.now();
+        if (clients.has(token)) clients.get(token).lastSeen = now();
         if (message?.type === "ping") {
           try { socket.write(wsFrame(1, JSON.stringify({ type: "pong" }))); } catch { /* closed */ }
           continue;
         }
         if (message?.type === "result") {
-          const entry = pending.get(String(message.id || ""));
-          if (!entry) continue;
-          pending.delete(String(message.id));
+          const id = String(message.id || "");
+          const entry = pending.get(id);
+          if (!entry || entry.token !== token || entry.socket !== socket) continue;
+          pending.delete(id);
           clearTimeout(entry.timer);
-          entry.resolve(message.result && typeof message.result === "object" ? message.result : { ok: false, note: "empty result" });
+          const result = message.result && typeof message.result === "object" ? message.result : { ok: false, note: "empty result" };
+          // Every extension answer names the backend that actually answered it, so page_state and
+          // the write ledger can bind to the same backend and refuse a switch.
+          entry.resolve({ ...result, backendIdentity: entry.backendIdentity });
         }
       }
     });
-    const dropSocket = () => {
-      if (!token) return;
-      if (sockets.get(token) === socket) {
-        sockets.delete(token);
-        clients.delete(token);
-        notify();
-      }
-    };
+    socket.on("end", dropSocket);
     socket.on("close", dropSocket);
     socket.on("error", dropSocket);
   }
@@ -425,13 +817,29 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
     });
   }
 
-  function request(action, target) {
-    if (!server) return Promise.resolve({ ok: false, note: "the browser extension bridge is not running" });
-    // A command targets a browser family or any active/connected extension.
+  function request(action, target, options = {}) {
+    if (!server) {
+      return Promise.resolve({ ok: false, phase: "not-started", uncertain: false, note: "the browser extension bridge is not running" });
+    }
+    // A command targets a browser family or any ready extension. The chosen client is fixed for
+    // this request: a reconnect or another browser never takes the command over midway.
     const client = activeClient(target);
     if (!client) {
+      const expectedBackend = typeof action.expectBackend === "string" && action.expectBackend ? action.expectBackend : "";
+      // The caller checked the page on an extension, but no extension answers now: the backend
+      // changed, so the write must be refused rather than fall through to another browser.
+      if (expectedBackend && expectedBackend !== "builtin") {
+        return Promise.resolve({
+          ok: false,
+          phase: "not-started",
+          uncertain: false,
+          note: "the browser changed since the page was checked; check the page again before retrying",
+        });
+      }
       return Promise.resolve({
         ok: false,
+        phase: "not-started",
+        uncertain: false,
         note: target === "chrome" || target === "edge"
           ? `no ${target} extension is connected`
           : "no browser extension is connected",
@@ -442,21 +850,130 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
     if (action.action === "swipe" && !versionAtLeast(client.version, MIN_TOUCH_VERSION)) {
       return Promise.resolve({
         ok: false,
+        phase: "not-started",
+        uncertain: false,
         note: `the ${client.browser} extension is version ${client.version || "unknown"}; reload the unpacked extension on the browser's extensions page so swipe uses the current build`,
       });
     }
     const id = crypto.randomUUID();
     const chosenTarget = target === "chrome" || target === "edge" ? target : undefined;
+    const requestedDeadline = Number.isFinite(action.deadline_ms) ? Number(action.deadline_ms) : 0;
+    if (requestedDeadline && requestedDeadline <= now()) {
+      return Promise.resolve({
+        ok: false,
+        phase: "not-started",
+        uncertain: false,
+        note: "the request deadline passed before the command was sent",
+      });
+    }
+    const socket = sockets.get(client.token);
+    if (!socket || socket.destroyed) {
+      return Promise.resolve({
+        ok: false,
+        phase: "not-started",
+        uncertain: false,
+        note: "the browser extension connection closed before the command was sent",
+      });
+    }
+    // The stable identity of the client this request will drive: the paired instance id when the
+    // extension proved one, else the connection's fixed id. The pairing token is never part of it.
+    const backendIdentity = `extension:${client.instanceId || socket.connectionId || ""}`;
+    const expectedBackend = typeof action.expectBackend === "string" && action.expectBackend ? action.expectBackend : "";
+    if (expectedBackend && expectedBackend !== backendIdentity) {
+      return Promise.resolve({
+        ok: false,
+        phase: "not-started",
+        uncertain: false,
+        note: "the browser changed since the page was checked; check the page again before retrying",
+      });
+    }
+    // The caller's Nexon session identifies the tab binding; a caller that has not sent one yet
+    // gets this connection's own id. The pairing token is a credential and is never used as a
+    // session identifier.
+    const session = typeof action.session === "string" && action.session
+      ? action.session
+      : socket.connectionId;
+    const startedAt = now();
+    // The extension must use the earliest deadline in play: the caller's deadline, or the bridge's
+    // own timeout when it is shorter. That way an extension that receives a deadline never keeps
+    // working on a queued write after the bridge has already answered its caller.
+    const effectiveDeadline = requestedDeadline
+      ? Math.min(requestedDeadline, startedAt + COMMAND_TIMEOUT_MS)
+      : startedAt + COMMAND_TIMEOUT_MS;
+    const timeoutMs = Math.max(1, effectiveDeadline - startedAt);
+    const command = { ...action, id, session, deadline_ms: effectiveDeadline, ...(chosenTarget ? { target: chosenTarget } : {}) };
+    const signal = options && typeof options === "object" ? options.signal : undefined;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
+      let settled = false;
+      let timer = null;
+      const sendCancelFor = (commandId, token, delivered) => {
+        if (!delivered) return;
+        const sock = sockets.get(token);
+        if (!sock || sock.destroyed || !sock.writable) return;
+        try { sock.write(wsFrame(1, JSON.stringify({ type: "cancel", id: commandId }))); } catch { /* closed */ }
+      };
+      const removeQueued = () => {
         const at = queue.findIndex((item) => item.id === id);
         if (at >= 0) queue.splice(at, 1);
+      };
+      const onAbort = () => {
+        const entry = pending.get(id);
+        if (!entry) return;
+        pending.delete(id);
+        removeQueued();
+        const delivered = Boolean(entry.delivered);
+        sendCancelFor(id, client.token, delivered);
+        finish({
+          ok: false,
+          code: "cancelled",
+          phase: delivered ? "sent" : "not-started",
+          uncertain: delivered,
+          note: delivered
+            ? "the browser call was cancelled after the command was sent; the extension was asked to cancel it"
+            : "the browser call was cancelled before the command was sent",
+        });
+      };
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (signal) { try { signal.removeEventListener("abort", onAbort); } catch { /* not removable */ } }
+        resolve(result);
+      };
+      timer = setTimeout(() => {
+        const entry = pending.get(id);
+        if (!entry) return;
+        pending.delete(id);
+        removeQueued();
+        const delivered = Boolean(entry.delivered);
+        sendCancelFor(id, client.token, delivered);
         log(`browser extension request timed out (${action.action}, clients=${clients.size}, sockets=${sockets.size})`);
-        resolve({ ok: false, note: "the browser extension did not answer in time; check that the browser window and Nexon extension are still open" });
-      }, COMMAND_TIMEOUT_MS);
-      pending.set(id, { resolve, timer });
-      queue.push({ id, ...action, target: chosenTarget });
+        finish({
+          ok: false,
+          phase: delivered ? "sent" : "not-started",
+          uncertain: delivered,
+          note: delivered
+            ? "the browser extension did not answer in time; the command was cancelled, but it may already have reached the extension"
+            : "the browser extension did not receive the command in time; check that the browser window and Nexon extension are still open",
+        });
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: finish,
+        timer,
+        token: client.token,
+        socket,
+        delivered: false,
+        pageState: action.action === "page_state",
+        backendIdentity,
+      });
+      queue.push({ id, token: client.token, command });
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       deliver();
     });
   }
@@ -488,14 +1005,17 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
 
   function uninstall(browser) {
     if (!BROWSERS[browser]) return { ok: false, note: "unknown browser" };
+    const nextPaired = new Map(paired);
+    for (const [instanceId, entry] of [...nextPaired.entries()]) {
+      if (entry.browser === browser) nextPaired.delete(instanceId);
+    }
+    if (nextPaired.size !== paired.size) {
+      if (!savePaired(nextPaired)) return { ok: false, note: "could not save the pairing removal on this computer" };
+      paired = nextPaired;
+    }
     for (const [token, client] of [...clients.entries()]) {
       if (client.browser === browser) {
-        clients.delete(token);
-        const socket = sockets.get(token);
-        if (socket) {
-          sockets.delete(token);
-          try { socket.destroy(); } catch { /* closed */ }
-        }
+        dropClientToken(token, "the browser extension was uninstalled before answering; the command may have reached it");
       }
     }
     const target = installedDir(userData, browser);
@@ -544,29 +1064,34 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
   }
 
   const heartbeatTimer = setInterval(() => {
+    prune();
     for (const [token, socket] of [...sockets.entries()]) {
-      if (!socket || socket.destroyed || !socket.writable) {
-        sockets.delete(token);
-        clients.delete(token);
-        continue;
-      }
+      if (!isLiveSocket(token)) continue;
       try { socket.write(wsFrame(9, Buffer.alloc(0))); } catch { /* closed */ }
     }
-  }, 20_000);
+  }, heartbeatMs);
   heartbeatTimer.unref?.();
 
   return {
-    start: () => { syncInstalled(); return listen(); },
+    start: () => { loadPaired(); syncInstalled(); return listen(); },
     stop: () => {
       clearInterval(heartbeatTimer);
+      for (const [id, entry] of [...pending.entries()]) {
+        if (entry.delivered && entry.socket && !entry.socket.destroyed && entry.socket.writable) {
+          try { entry.socket.write(wsFrame(1, JSON.stringify({ type: "cancel", id }))); } catch { /* closed */ }
+        }
+        clearTimeout(entry.timer);
+        pending.delete(id);
+        entry.resolve(entry.delivered
+          ? { ok: false, phase: "sent", uncertain: true, note: "the browser extension bridge stopped before an answer came back" }
+          : { ok: false, phase: "not-started", uncertain: false, note: "the browser extension bridge stopped before the command was sent" });
+      }
+      queue.length = 0;
       for (const socket of sockets.values()) { try { socket.destroy(); } catch { /* closed */ } }
       sockets.clear();
       clients.clear();
       server?.close();
       server = null;
-      for (const entry of pending.values()) clearTimeout(entry.timer);
-      pending.clear();
-      queue.length = 0;
     },
     status,
     request,
@@ -577,4 +1102,7 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
   };
 }
 
-module.exports = { createExtensionBridge, EXTENSION_ID, installedDir, extensionSourceDir, browserExecutable, versionAtLeast };
+module.exports = {
+  createExtensionBridge, EXTENSION_ID, MAX_WS_MESSAGE_BYTES,
+  installedDir, extensionSourceDir, browserExecutable, versionAtLeast,
+};

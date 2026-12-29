@@ -72,5 +72,20 @@
   },
   "errWorkerUnavailable": {
     "message": "无法连接到插件后台服务。"
+  },
+  "errPairingRequired": {
+    "message": "请在 Nexon 桌面端确认此扩展以完成配对。"
+  },
+  "errPairingPending": {
+    "message": "正在等待 Nexon 桌面端确认。"
+  },
+  "errPairingDenied": {
+    "message": "Nexon 桌面端拒绝了配对。"
+  },
+  "pairingLabel": {
+    "message": "配对"
+  },
+  "pairingHint": {
+    "message": "请核对 Nexon 桌面端弹窗显示的配对码与此码一致，再在弹窗中点「Allow」。"
   }
 }

@@ -1219,6 +1219,7 @@ export class WebHub {
         enableMcpServers: (names) => this.enableMcpServersForSkill(names),
         browser: {
           bridge: this.browserBridge,
+          resolveBridge: () => this.browserBridge,
           ...(this.browserFetch ? { fetch: this.browserFetch } : {}),
         },
         // The assistant's configuration tool reaches this service's own API over loopback. Only the

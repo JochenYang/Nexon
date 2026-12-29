@@ -72,5 +72,20 @@
   },
   "errWorkerUnavailable": {
     "message": "확장 프로그램 백그라운드 워커에 연결할 수 없습니다."
+  },
+  "errPairingRequired": {
+    "message": "페어링을 완료하려면 Nexon 데스크톱 앱에서 이 확장 프로그램을 확인하세요."
+  },
+  "errPairingPending": {
+    "message": "Nexon 데스크톱 앱의 확인을 기다리는 중입니다."
+  },
+  "errPairingDenied": {
+    "message": "Nexon 데스크톱 앱에서 페어링이 거부되었습니다."
+  },
+  "pairingLabel": {
+    "message": "페어링"
+  },
+  "pairingHint": {
+    "message": "Nexon 데스크톱 대화상자에 같은 코드가 표시되는지 확인한 뒤 [Allow]를 클릭하세요."
   }
 }

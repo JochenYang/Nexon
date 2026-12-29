@@ -67,10 +67,75 @@ function rectToDip(screen, rect) {
   return { x: topLeft.x, y: topLeft.y, w: width, h: height };
 }
 
+/** Drawing fields of a batch action the HUD draws: coordinates, stroke points, drag box and key label. */
+const ACTION_DRAW_FIELDS = ["kind", "x", "y", "x2", "y2", "dx", "dy", "points", "keys", "button", "delta"];
+
+/**
+ * The subset of an overlay event the HUD is allowed to see. Only drawing fields cross into the
+ * renderer: text typed, paths, element ids and window titles stay in the main process.
+ */
+function drawingEvent(event) {
+  if (!event || typeof event !== "object") return null;
+  const out = { kind: event.kind };
+  for (const key of ["reason", "screenW", "screenH", "outW", "outH", "actionsCount", "target", "hudX", "session", "seq", "batch"]) {
+    if (event[key] !== undefined) out[key] = event[key];
+  }
+  if (event.action && typeof event.action === "object") {
+    const action = {};
+    for (const key of ACTION_DRAW_FIELDS) {
+      if (event.action[key] !== undefined) action[key] = event.action[key];
+    }
+    out.action = action;
+  }
+  return out;
+}
+
+/**
+ * Orders overlay events across conversations: each conversation's events carry an increasing
+ * `seq`, and an event older than the last one seen for that conversation is dropped so a late
+ * write cannot override a newer state. Events from a background batch are dropped outright.
+ */
+function createOverlayOrder() {
+  const lastSeq = new Map();
+  let owner = null;
+  return {
+    accept(event) {
+      if (!event || typeof event !== "object") return false;
+      if (event.background === true) return false;
+      const session = typeof event.session === "string" && event.session ? event.session : null;
+      const seq = typeof event.seq === "number" && Number.isFinite(event.seq) ? event.seq : null;
+      if (session && seq !== null) {
+        const previous = lastSeq.get(session);
+        if (previous !== undefined && seq <= previous) return false;
+      }
+      if (session) {
+        if (event.kind === "start") {
+          owner = { session, batch: event.batch };
+        } else if (owner) {
+          if (owner.session !== session) {
+            // Another conversation's event must not move or close the HUD the owner drives.
+            return false;
+          }
+          if (typeof event.batch === "number" && typeof owner.batch === "number" && event.batch < owner.batch) {
+            return false;
+          }
+        }
+      }
+      if (session && seq !== null) lastSeq.set(session, seq);
+      return true;
+    },
+    reset() {
+      lastSeq.clear();
+      owner = null;
+    },
+  };
+}
+
 function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
   let win = null;
   let ready = null;
   let hideTimer = null;
+  const order = createOverlayOrder();
 
   function primaryBounds() {
     return desktopBounds(screen);
@@ -155,6 +220,7 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
   return {
     async handle(event) {
       if (!event || typeof event !== "object") return;
+      if (!order.accept(event)) return;
       const kind = String(event.kind || "");
       if (kind === "hide") {
         if (hideTimer) clearTimeout(hideTimer);
@@ -175,7 +241,7 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
       if (kind === "paused") {
         place();
         if (!win.isVisible()) win.showInactive();
-        win.webContents.send("overlay-event", { ...event, hudX: hudCenterX() });
+        win.webContents.send("overlay-event", drawingEvent({ ...event, hudX: hudCenterX() }));
         return;
       }
       let mapped = event;
@@ -207,7 +273,7 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
           win.showInactive();
         }
       }
-      win.webContents.send("overlay-event", { ...mapped, hudX: hudCenterX() });
+      win.webContents.send("overlay-event", drawingEvent({ ...mapped, hudX: hudCenterX() }));
       if (kind === "resumed") {
         hideTimer = setTimeout(() => {
           hideTimer = null;
@@ -241,4 +307,4 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
   };
 }
 
-module.exports = { createOverlay, desktopBounds, rectToDip };
+module.exports = { createOverlay, desktopBounds, rectToDip, drawingEvent, createOverlayOrder };

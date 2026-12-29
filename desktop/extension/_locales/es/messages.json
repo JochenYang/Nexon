@@ -72,5 +72,20 @@
   },
   "errWorkerUnavailable": {
     "message": "No se pudo contactar con el proceso en segundo plano de la extensión."
+  },
+  "errPairingRequired": {
+    "message": "Confirma esta extensión en la aplicación de escritorio Nexon para completar el emparejamiento."
+  },
+  "errPairingPending": {
+    "message": "Esperando confirmación en la aplicación de escritorio Nexon."
+  },
+  "errPairingDenied": {
+    "message": "El emparejamiento fue rechazado en la aplicación de escritorio Nexon."
+  },
+  "pairingLabel": {
+    "message": "Emparejamiento"
+  },
+  "pairingHint": {
+    "message": "Comprueba que el diálogo de Nexon de escritorio muestra este mismo código y pulsa Allow allí."
   }
 }

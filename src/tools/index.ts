@@ -29,7 +29,9 @@ import {
   COORDINATOR_TASK_TOOL_DEFINITIONS, COORDINATOR_TASK_TOOL_NAMES, runCoordinatorTaskTool,
   type CoordinatorTaskToolOptions,
 } from "./coordinator.js";
-import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } from "./browser.js";
+import { BROWSER_TOOL, runBrowser, bridgePageProbe, type BrowserBridge, type BrowserOutcome } from "./browser.js";
+import type { BrowserWriteLedger } from "../browser-write-ledger.js";
+import type { BrowserPageProbe } from "../browser-core.js";
 import { ASK_TOOL, runAsk, type AskHandler, type AskOutcome } from "./ask.js";
 import { RENDER_WIDGET_TOOL, runRenderWidget, type RenderWidgetOutcome, type RenderWidgetPayload } from "./render-widget.js";
 import { PRESENT_PLAN_TOOL, runPresentPlan, type PlanCardPayload, type PresentPlanOutcome } from "./present-plan.js";
@@ -286,11 +288,13 @@ function redactArgs(name: string, args: unknown): unknown {
     const action = args.action;
     return {
       action,
+      ...(typeof args.target === "string" ? { target: args.target } : {}),
       ...(typeof args.url === "string" ? { url: sanitizeUrl(args.url, { keepParams: true }) } : {}),
       ...(typeof args.label === "string" ? { label: args.label } : {}),
       ...(action === "click" && typeof args.text === "string" ? { text: args.text } : {}),
       ...(action === "type" && typeof args.text === "string" ? { chars: args.text.length } : {}),
-      ...(action === "scroll" && typeof args.direction === "string" ? { direction: args.direction } : {}),
+      ...((action === "scroll" || action === "swipe") && typeof args.direction === "string" ? { direction: args.direction } : {}),
+      ...((action === "type" || action === "click") && typeof args.index === "number" ? { index: args.index } : {}),
       ...(action === "press" && typeof args.key === "string" ? { key: args.key } : {}),
       ...(action === "read" && typeof args.offset === "number" ? { offset: args.offset } : {}),
       ...(action === "wait" && typeof args.text === "string" ? { text: args.text } : {}),
@@ -300,23 +304,39 @@ function redactArgs(name: string, args: unknown): unknown {
   // A computer batch on the card names its actions and counts, never the text it would type:
   // typed text may be a password the person pasted into the prompt. A launch is the exception
   // shown in full: what program and with what arguments is exactly what the person is approving.
+  // Each action also names its target (element id, key chord, window title, background flag) so
+  // the card shows what is approved, not only which kinds run.
   if (name === "computer") {
     const actions = Array.isArray(args.actions) ? args.actions : [];
+    const rowOf = (a: unknown): Record<string, unknown> => (a && typeof a === "object" && !Array.isArray(a) ? a as Record<string, unknown> : {});
     const launches = actions.flatMap((a) => {
-      if (!a || typeof a !== "object" || (a as { kind?: unknown }).kind !== "launch") return [];
-      const row = a as { path?: unknown; args?: unknown };
+      if (rowOf(a).kind !== "launch") return [];
+      const row = rowOf(a);
       const shown = [typeof row.path === "string" ? row.path : "?",
         ...(Array.isArray(row.args) ? row.args.filter((v): v is string => typeof v === "string") : [])].join(" ");
       return [shown.slice(0, 200)];
     });
     const windows = actions.flatMap((a) => {
-      if (!a || typeof a !== "object" || (a as { kind?: unknown }).kind !== "tree") return [];
-      const row = a as { window?: unknown };
+      const row = rowOf(a);
+      if (row.kind !== "tree" && row.kind !== "activate") return [];
       return typeof row.window === "string" && row.window.trim() ? [row.window.trim().slice(0, 120)] : [];
+    });
+    const targets = actions.map((a) => {
+      const row = rowOf(a);
+      const parts = [String(row.kind ?? "?")];
+      if (typeof row.element_id === "string" && row.element_id) parts.push(row.element_id);
+      if (typeof row.keys === "string" && row.keys) parts.push(`key=${row.keys}`);
+      if (typeof row.action === "string" && row.kind === "invoke") parts.push(row.action);
+      if (typeof row.window === "string" && row.window) parts.push(`window=${row.window.slice(0, 80)}`);
+      if (typeof row.path === "string" && row.kind === "launch") parts.push(row.path.slice(0, 120));
+      if (typeof row.text === "string") parts.push(`${row.text.length} chars`);
+      if (row.background === true) parts.push("background");
+      return parts.join(" ");
     });
     return {
       actions: actions.length,
       kinds: actions.map((a) => (a && typeof a === "object" && "kind" in a ? String((a as { kind?: unknown }).kind) : "?")).join(","),
+      ...(targets.length ? { targets } : {}),
       ...(launches.length ? { launches } : {}),
       ...(windows.length ? { windows } : {}),
       ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
@@ -508,7 +528,18 @@ export interface BuiltinToolOptions {
   /** Where the plugin tool writes installed plugins; absent means the plugin tool cannot run. */
   plugin?: Pick<PluginToolOptions, "home">;
   /** The desktop app's browser bridge, when this service was started by the desktop app. */
-  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch; enabled?: boolean; target?: string };
+  browser?: {
+    bridge: BrowserBridge | null;
+    fetch?: typeof fetch;
+    enabled?: boolean;
+    target?: string;
+    /** Confirmed/unconfirmed browser writes kept across calls so a blind retry is refused. */
+    writeLedger?: BrowserWriteLedger;
+    /** Page-state probe consulted before a write; absent means writes are not gated on page state. */
+    pageProbe?: BrowserPageProbe;
+    /** The conversation scope (session directory) sent with the bridge payload. */
+    session?: string;
+  };
   /**
    * The computer tool's executor seam and its per-turn budget box. The box is the caller's:
    * the agent holds one across a turn and zeroes it when the person's next message starts.
@@ -675,9 +706,17 @@ export async function runBuiltinTool(
     if (options.browser?.enabled === false) {
       return { ok: false, text: "[browser] browser control is turned off in Settings; nothing was run." };
     }
+    const browser = options.browser ?? { bridge: null };
+    // The page-state probe must hit the backend the call actually resolves: a call may name a
+    // `target` that overrides the settings default, so resolve it the same way runBrowser does.
+    const callRow = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {};
+    const callTarget = typeof callRow.target === "string" ? callRow.target : browser.target;
+    const pageProbe = browser.pageProbe
+      ?? (browser.bridge ? bridgePageProbe(browser.bridge, browser.fetch ?? globalThis.fetch, callTarget, browser.session) : undefined);
     const outcome: BrowserOutcome = await runBrowser(args, {
       signal,
-      ...(options.browser ?? { bridge: null }),
+      ...browser,
+      ...(pageProbe ? { pageProbe } : {}),
     });
     return { ok: outcome.ok, text: outcome.text, ...(outcome.parts?.length ? { parts: outcome.parts } : {}) };
   }

@@ -22,7 +22,7 @@ const { decideCloseAction, normalizeCloseAction, createTrayController } = requir
 const { createTaskbarBadge } = require("./taskbar-badge");
 const { preStartBackground } = require("./window-paint");
 const {
-  browserAddress, isAddressLiteral, privateAddress, pageNavigationRefused,
+  browserAddress, isAddressLiteral, privateAddress, navigationRefusalReason,
   openLanded, openLoadFailed, historyStepRefused, historyStepOutcome,
 } = require("./browser-guard");
 
@@ -276,6 +276,40 @@ let allowedOrigin = null;
 let browserContents = null;
 let browserServer = null;
 let browserToken = null;
+// Snapshot revision for the built-in page read: the URL names the document; repeated reads of the
+// same document increase the revision.
+let browserReadDocument = "";
+let browserReadRevision = 0;
+const WRITE_BROWSER_ACTIONS = new Set(["click", "type", "press", "swipe", "stop"]);
+/** The builtin backend's stable identity reported by page_state and checked by expectBackend. */
+const BUILTIN_BACKEND_IDENTITY = "builtin";
+/** Tag a builtin answer with the backend that actually handled it (for the write ledger and expectBackend). */
+function markBuiltin(result) {
+  return result && typeof result === "object" && !Array.isArray(result)
+    ? { ...result, backendIdentity: BUILTIN_BACKEND_IDENTITY }
+    : result;
+}
+
+/** A write whose checked page now belongs to another backend is refused before it is sent. */
+function backendChangedResult() {
+  return {
+    ok: false,
+    phase: "not-started",
+    uncertain: false,
+    note: "the browser changed since the page was checked; check the page again before retrying",
+  };
+}
+
+/** Ensure every write action's answer carries an explicit phase and certainty. */
+function normalizeWriteResult(action, result) {
+  if (!WRITE_BROWSER_ACTIONS.has(action) || !result || typeof result !== "object" || Array.isArray(result)) return result;
+  if (typeof result.phase === "string" && typeof result.uncertain === "boolean") return result;
+  // Never invent "committed" for a success that omitted the phase: a missing phase or uncertain
+  // field stays missing so the service classifies the write as uncertain. Only a result that
+  // already says it is uncertain gets its missing phase named.
+  if (result.uncertain === true && typeof result.phase !== "string") return { ...result, phase: "sent" };
+  return result;
+}
 // The optional Chrome / Edge extension bridge. Created on first need, listens only on loopback.
 let extensionBridge = null;
 const BROWSER_PARTITION = "persist:nexon-browser";
@@ -283,6 +317,11 @@ const BROWSER_PARTITION = "persist:nexon-browser";
 // failed load: both end the load with the same error.
 const heldNavigations = new WeakMap();
 const holdsOn = (contents) => (contents ? heldNavigations.get(contents) ?? 0 : 0);
+// Why the last navigation on a page was held, so an action that caused it reports the reason
+// instead of leaving the refusal silent.
+const refusedNavigations = new WeakMap();
+const refusalsOn = (contents) => (contents ? refusedNavigations.get(contents)?.count ?? 0 : 0);
+const lastRefusal = (contents) => (contents ? refusedNavigations.get(contents)?.last ?? null : null);
 
 // How to run the CLI: NEXON_BIN names an entry file; a built checkout uses dist/cli.js; a source checkout uses tsx.
 function findNexon() {
@@ -1002,21 +1041,60 @@ async function browserPage() {
  * One browser action, as the model's tool asks for it. Every answer is a plain object: a failed
  * action says why in words instead of throwing across the endpoint.
  */
-async function runBrowserAction(action, args) {
+async function runBrowserAction(action, args, control = {}) {
   if (typeof action !== "string" || action === "") return { ok: false, note: "no action was given" };
+  const deadline = Number.isFinite(args.deadline_ms) ? Number(args.deadline_ms) : Date.now() + 40000;
+  const cancelled = typeof control?.cancelled === "function" ? () => { try { return Boolean(control.cancelled()); } catch { return false; } } : () => false;
+  const notStarted = (note) => ({ ok: false, note, phase: "not-started", uncertain: false });
+  const sentUncertain = (note) => ({ ok: false, note, phase: "sent", uncertain: true });
+  const committed = (extra = {}) => ({ ok: true, ...extra, phase: "committed", uncertain: false });
+  const stoppedBeforeSend = (write) => {
+    if (cancelled()) return write ? notStarted("the request was cancelled before the action was sent") : { ok: false, note: "the request was cancelled before the action was sent" };
+    if (Date.now() >= deadline) return write ? notStarted("the request deadline passed before the action was sent") : { ok: false, note: "the request deadline passed before the action was sent" };
+    return null;
+  };
+  const initialStop = stoppedBeforeSend(WRITE_BROWSER_ACTIONS.has(action));
+  if (initialStop) return initialStop;
 
   if (action === "computer_overlay") {
     await computerOverlay.handle(args.event);
     return { ok: true };
   }
 
+  if (action === "page_state") {
+    // Whether the page can take input right now: a loading document is the signal the built-in
+    // webview exposes. A read failure must not look writable; Electron's webview cannot observe
+    // JavaScript dialogs here, so the answer says dialog support is unavailable. The answer names
+    // this backend so the next write can refuse to run against a different browser.
+    if (!browserContents) return { ok: true, loading: false, dialog: null, dialogSupported: false, backendIdentity: BUILTIN_BACKEND_IDENTITY };
+    if (browserContents.isDestroyed()) {
+      return { ok: false, error: "the browser page could not be read", note: "the browser page could not be read", dialogSupported: false, backendIdentity: BUILTIN_BACKEND_IDENTITY };
+    }
+    try {
+      const url = browserContents.getURL();
+      if (!url || url === "about:blank") return { ok: true, loading: false, dialog: null, dialogSupported: false, backendIdentity: BUILTIN_BACKEND_IDENTITY };
+      return { ok: true, loading: browserContents.isLoading(), dialog: null, dialogSupported: false, backendIdentity: BUILTIN_BACKEND_IDENTITY };
+    } catch (error) {
+      return {
+        ok: false,
+        error: "the browser page could not be read",
+        note: `the browser page could not be read: ${diagnostics.sanitize(error?.message ?? error)}`,
+        dialogSupported: false,
+        backendIdentity: BUILTIN_BACKEND_IDENTITY,
+      };
+    }
+  }
+
   if (action === "open") {
     const url = browserAddress(args.url);
     if (url === null) return { ok: false, note: "only http and https addresses can be opened" };
-    // The model may not aim the browser at this machine or the local network: a page reached that
-    // way can be an admin surface, or a cloud instance's credentials. The address bar is the
-    // person's own way in and is not limited here. A name is resolved first: a public-looking
-    // host that answers with a loopback address would load this machine just the same.
+    // The model may not aim the browser at this machine, the local network or a host outside the
+    // network allowlist: a page reached that way can be an admin surface, or a cloud instance's
+    // credentials. The address bar is the person's own way in and is not limited here. A name is
+    // resolved first: a public-looking host that answers with a loopback address would load this
+    // machine just the same.
+    const refusedByRule = navigationRefusalReason(url);
+    if (refusedByRule !== null) return { ok: false, note: refusedByRule };
     if (await hostReachesPrivate(url)) {
       return { ok: false, note: "the built-in browser will not open a local or private address, or a name that does not resolve" };
     }
@@ -1029,7 +1107,7 @@ async function runBrowserAction(action, args) {
     try {
       await Promise.race([
         contents.loadURL(url),
-        delay(20000).then(() => Promise.reject(new Error("the page did not finish loading"))),
+        delay(Math.min(20000, Math.max(1, deadline - Date.now()))).then(() => Promise.reject(new Error("the page did not finish loading"))),
       ]);
     } catch (error) {
       // Where the page stands now and whether the rule held anything say what happened; the
@@ -1053,20 +1131,27 @@ async function runBrowserAction(action, args) {
   }
 
   const contents = await browserPage();
-  if (contents === null) return { ok: false, note: "the browser is not open" };
+  if (contents === null) {
+    return WRITE_BROWSER_ACTIONS.has(action)
+      ? notStarted("the browser is not open")
+      : { ok: false, note: "the browser is not open" };
+  }
 
   if (action === "read") {
     const current = contents.getURL();
     if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
+    const beforeRead = stoppedBeforeSend(false);
+    if (beforeRead) return beforeRead;
     const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
     const data = await contents.executeJavaScript(`(() => {
       const full = String(document.body ? document.body.innerText : "");
       const visible = (el) => {
-        if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+        if (el.disabled || el.readOnly || el.getAttribute("aria-disabled") === "true") return false;
+        if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable === true)) return false;
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       };
-      const labelOf = (el) => {
+      const nameOf = (el) => {
         const own = (el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title") || "").trim();
         if (own) return own;
         if (el.id) {
@@ -1074,20 +1159,22 @@ async function runBrowserAction(action, args) {
           if (lab) return String(lab.innerText || "").trim();
         }
         const wrap = el.closest("label");
-        return wrap ? String(wrap.innerText || "").trim() : "";
+        if (wrap) return String(wrap.innerText || "").trim();
+        return String(el.getAttribute("name") || el.getAttribute("type") || "text field").trim();
       };
       const inputs = [];
-      const seenIn = new Set();
-      for (const el of document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,[contenteditable="true"],[role="textbox"],[role="searchbox"]')) {
+      for (const el of document.querySelectorAll('input:not([type]),input[type=text],input[type=search],input[type=email],input[type=url],input[type=tel],input[type=password],input[type=number],textarea,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"],[role="textbox"],[role="searchbox"]')) {
         if (!visible(el)) continue;
-        const name = (labelOf(el) || el.getAttribute("name") || el.getAttribute("type") || "text field").replace(/\\s+/g, " ").trim().slice(0, 80);
-        if (!seenIn.has(name)) { seenIn.add(name); inputs.push(name); }
+        const name = nameOf(el).replace(/\\s+/g, " ").trim().slice(0, 80);
+        inputs.push(name);
         if (inputs.length >= 12) break;
       }
       const clickables = [];
       const seenClick = new Set();
       for (const el of document.querySelectorAll('a,button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],input[type="submit"],input[type="button"],summary')) {
-        if (!visible(el)) continue;
+        if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
         const txt = String(el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("title") || "").replace(/\\s+/g, " ").trim().slice(0, 80);
         if (txt && !seenClick.has(txt)) { seenClick.add(txt); clickables.push(txt); }
         if (clickables.length >= 24) break;
@@ -1100,6 +1187,12 @@ async function runBrowserAction(action, args) {
         controls: { inputs, clickables },
       };
     })()`, false);
+    const documentId = String(data?.url ?? current);
+    if (documentId !== browserReadDocument) {
+      browserReadDocument = documentId;
+      browserReadRevision = 0;
+    }
+    browserReadRevision += 1;
     return {
       ok: true,
       url: String(data?.url ?? "").slice(0, 300),
@@ -1107,14 +1200,23 @@ async function runBrowserAction(action, args) {
       text: String(data?.text ?? ""),
       total: Number.isFinite(data?.total) ? Number(data.total) : undefined,
       controls: data?.controls,
+      documentId: documentId.slice(0, 300),
+      revision: browserReadRevision,
     };
   }
 
   if (action === "screenshot") {
     const current = contents.getURL();
     if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
+    const beforeShot = stoppedBeforeSend(false);
+    if (beforeShot) return beforeShot;
     let shot = await contents.capturePage();
     if (contents.isDestroyed()) return { ok: false, note: "the browser closed while capturing" };
+    // The page may have navigated while the capture was taken: the image belongs to the old page
+    // and must be discarded rather than reported as the new target.
+    if (contents.getURL() !== current) {
+      return { ok: false, code: "target_changed", note: "the page changed while the screenshot was captured; the image was discarded" };
+    }
     const size = shot.getSize();
     if (size.width > 1280) shot = shot.resize({ width: 1280 });
     const jpeg = shot.toJPEG(82);
@@ -1134,36 +1236,38 @@ async function runBrowserAction(action, args) {
     const timeoutMs = explicitTimeout
       ? Math.max(200, Math.min(10000, Math.round(args.timeout_ms)))
       : (wanted ? 5000 : 1000);
-    const deadline = Date.now() + timeoutMs;
+    const waitDeadline = Math.min(Date.now() + timeoutMs, deadline);
     if (wanted) {
-      while (!contents.isDestroyed() && Date.now() < deadline) {
+      while (!contents.isDestroyed() && Date.now() < waitDeadline) {
         const found = await contents.executeJavaScript(
           `String(document.body ? document.body.innerText : "").includes(${JSON.stringify(wanted)})`,
           false,
         ).catch(() => false);
-        if (found) return { ok: true, url: contents.getURL() };
-        await delay(150);
+        if (found) return { ok: true, url: contents.getURL(), observed: true };
+        await delay(Math.min(150, Math.max(0, waitDeadline - Date.now())));
       }
       if (contents.isDestroyed()) return { ok: false, note: "the browser closed while waiting" };
-      return { ok: false, note: `text did not appear within ${timeoutMs} ms` };
+      return { ok: false, note: Date.now() >= deadline ? "the request deadline passed while waiting" : `text did not appear within ${timeoutMs} ms` };
     }
     if (explicitTimeout) {
-      while (!contents.isDestroyed() && Date.now() < deadline) {
-        await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+      while (!contents.isDestroyed() && Date.now() < waitDeadline) {
+        await delay(Math.min(150, Math.max(0, waitDeadline - Date.now())));
       }
     } else {
-      while (!contents.isDestroyed() && Date.now() < deadline) {
-        if (!contents.isLoading() && deadline - Date.now() <= timeoutMs - 200) break;
-        await delay(150);
+      while (!contents.isDestroyed() && Date.now() < waitDeadline) {
+        if (!contents.isLoading() && waitDeadline - Date.now() <= timeoutMs - 200) break;
+        await delay(Math.min(150, Math.max(0, waitDeadline - Date.now())));
       }
     }
     if (contents.isDestroyed()) return { ok: false, note: "the browser closed while waiting" };
-    return { ok: true, url: contents.getURL() };
+    return { ok: true, url: contents.getURL(), observed: true };
   }
 
   if (action === "click") {
     const text = typeof args.text === "string" ? args.text.slice(0, 500) : "";
-    if (text.trim() === "") return { ok: false, note: "no text was given to click" };
+    if (text.trim() === "") return notStarted("no text was given to click");
+    const beforeClick = stoppedBeforeSend(true);
+    if (beforeClick) return beforeClick;
     const before = contents.getURL();
     const heldBefore = holdsOn(contents);
     const result = await contents.executeJavaScript(`(() => {
@@ -1205,60 +1309,82 @@ async function runBrowserAction(action, args) {
       hit.click();
       return { ok: true, text: name(hit).slice(0, 300) };
     })()`, true);
-    if (!result || result.ok !== true) return { ok: false, note: String(result?.note ?? "nothing clickable says that") };
+    if (!result || result.ok !== true) return notStarted(String(result?.note ?? "nothing clickable says that"));
     // Let any triggered navigation or SPA route settle briefly before returning, while enforcing
     // the same landing/redirect guard as history steps.
-    await delay(150);
-    for (const end = Date.now() + 3000; !contents.isDestroyed() && contents.isLoading() && Date.now() < end;) {
+    await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+    if (Date.now() >= deadline) return sentUncertain("the click was sent but did not finish before the request deadline");
+    for (const end = Math.min(Date.now() + 3000, deadline); !contents.isDestroyed() && contents.isLoading() && Date.now() < end;) {
       await delay(100);
     }
-    if (contents.isDestroyed()) return { ok: false, note: "the browser closed while the click was running" };
+    if (contents.isDestroyed()) return sentUncertain("the browser closed while the click was running");
     const outcome = historyStepOutcome({ before, after: contents.getURL(), held: holdsOn(contents) - heldBefore });
     if (outcome.ok !== true) {
       contents.stop();
-      return outcome;
+      return { ...outcome, phase: "committed", uncertain: false };
     }
     // Nothing of the page is echoed: the element's own label is page-written text, and the result
     // line the service writes already says what was asked for.
-    return { ok: true, url: contents.getURL() };
+    return committed({ url: contents.getURL() });
   }
 
   if (action === "type") {
     const value = typeof args.text === "string" ? args.text : "";
-    if (value === "") return { ok: false, note: "no text was given to type" };
+    if (value === "") return notStarted("no text was given to type");
     const label = typeof args.label === "string" ? args.label.slice(0, 300) : "";
+    const fieldIndex = typeof args.index === "number" && Number.isInteger(args.index) ? args.index : null;
+    const beforeType = stoppedBeforeSend(true);
+    if (beforeType) return beforeType;
     const result = await contents.executeJavaScript(`(() => {
       const value = ${JSON.stringify(value)};
       const wanted = ${JSON.stringify(label)}.trim().toLowerCase();
+      const fieldIndex = ${fieldIndex === null ? "null" : fieldIndex};
       // Text fields only: a file input cannot take a value, and a checkbox would be checked by it.
       const fields = Array.from(document.querySelectorAll(
         'input:not([type]),input[type=text],input[type=search],input[type=email],input[type=url],input[type=tel],input[type=password],input[type=number],textarea,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"],[role="textbox"],[role="searchbox"]'
       )).filter((el) => {
         if (el.disabled || el.readOnly || el.getAttribute("aria-disabled") === "true") return false;
+        if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable === true)) return false;
         const box = el.getBoundingClientRect();
         return box.width > 0 && box.height > 0;
       });
       const nameOf = (el) => {
-        const own = (el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim();
+        const own = (el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title") || "").trim();
         if (own) return own;
         if (el.id) {
           const label = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
           if (label) return String(label.innerText || "").trim();
         }
         const wrapping = el.closest("label");
-        return wrapping ? String(wrapping.innerText || "").trim() : "";
+        if (wrapping) return String(wrapping.innerText || "").trim();
+        return String(el.getAttribute("name") || el.getAttribute("type") || "text field").trim();
       };
-      const active = document.activeElement;
+      const normName = (el) => nameOf(el).replace(/\\s+/g, " ").trim().toLowerCase();
       let field = null;
-      if (wanted) {
-        // A named field that is not there is a failure: typing into whatever is first could put a
-        // password into the site's search box and then send it.
-        field = fields.find((el) => nameOf(el).toLowerCase().includes(wanted)) ?? null;
-        if (!field) return { ok: false, note: "no text field is named that" };
+      if (fieldIndex !== null) {
+        if (!Number.isInteger(fieldIndex) || fieldIndex < 0 || fieldIndex >= fields.length) {
+          return { ok: false, phase: "not-started", uncertain: false, note: "there is no text field at index " + fieldIndex };
+        }
+        field = fields[fieldIndex];
+        if (wanted && !normName(field).includes(wanted)) {
+          return { ok: false, phase: "not-started", uncertain: false, note: "the text field at index " + fieldIndex + " is not named that" };
+        }
+      } else if (wanted) {
+        const exact = fields.filter((el) => normName(el) === wanted);
+        if (exact.length === 1) field = exact[0];
+        else if (exact.length > 1) return { ok: false, phase: "not-started", uncertain: false, note: "more than one text field is named that; pass index to choose one" };
+        else {
+          const partial = fields.filter((el) => normName(el).includes(wanted));
+          if (partial.length === 1) field = partial[0];
+          else if (partial.length > 1) return { ok: false, phase: "not-started", uncertain: false, note: "more than one text field matches that; use an exact name or pass index" };
+          else return { ok: false, phase: "not-started", uncertain: false, note: "no text field is named that" };
+        }
       } else {
-        field = (active && fields.includes(active) ? active : fields[0]) ?? null;
+        const active = document.activeElement;
+        field = active && fields.includes(active) ? active : null;
+        if (!field) return { ok: false, phase: "not-started", uncertain: false, note: "no text field is focused; name the field or pass index" };
       }
-      if (!field) return { ok: false, note: "no text field is visible" };
+      if (!field) return { ok: false, phase: "not-started", uncertain: false, note: "no text field is visible" };
       field.scrollIntoView({ block: "center", inline: "center" });
       field.focus();
       const normText = (s) => String(s || "").replace(/\\s+/g, " ").trim();
@@ -1290,7 +1416,7 @@ async function runBrowserAction(action, args) {
           } catch {}
         }
         if (!landed()) {
-          return { ok: false, note: "the rich text editor did not accept the text" };
+          return { ok: false, phase: "sent", uncertain: true, note: "the rich text editor did not accept the text" };
         }
       } else {
         const proto = field.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -1299,20 +1425,25 @@ async function runBrowserAction(action, args) {
         field.dispatchEvent(new Event("input", { bubbles: true }));
         field.dispatchEvent(new Event("change", { bubbles: true }));
         if (field.value !== value && !(field.type === "number" && field.value !== "")) {
-          return { ok: false, note: "the field did not take the text" };
+          return { ok: false, phase: "sent", uncertain: true, note: "the field did not take the text" };
         }
       }
       return { ok: true, text: nameOf(field).slice(0, 300) };
     })()`, true);
-    if (!result || result.ok !== true) return { ok: false, note: String(result?.note ?? "no text field is visible") };
+    if (!result || result.ok !== true) {
+      const phase = result?.phase === "sent" ? "sent" : "not-started";
+      return { ok: false, note: String(result?.note ?? "no text field is visible"), phase, uncertain: phase === "sent" };
+    }
     // The field's own name is page-written text and is not echoed. Which field took the text is
     // said only when the model did not name one: the result line already names the field it asked for.
-    return { ok: true, url: contents.getURL(), note: label ? "" : "into the field in focus" };
+    return committed({ url: contents.getURL(), note: label ? "" : "into the field in focus" });
   }
 
   if (action === "scroll") {
     const current = contents.getURL();
     if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
+    const beforeScroll = stoppedBeforeSend(false);
+    if (beforeScroll) return beforeScroll;
     const direction = typeof args.direction === "string" ? args.direction : "down";
     const pos = await contents.executeJavaScript(`(() => {
       const step = Math.max(240, Math.round(window.innerHeight * 0.8));
@@ -1328,7 +1459,9 @@ async function runBrowserAction(action, args) {
 
   if (action === "swipe") {
     const current = contents.getURL();
-    if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
+    if (!current || current === "about:blank") return notStarted("no page is open yet; open one first");
+    const beforeSwipe = stoppedBeforeSend(true);
+    if (beforeSwipe) return beforeSwipe;
     const direction = ["left", "right", "up", "down"].includes(String(args.direction))
       ? String(args.direction)
       : "left";
@@ -1339,23 +1472,30 @@ async function runBrowserAction(action, args) {
       const outcome = historyStepOutcome({ before, after: contents.isDestroyed() ? "" : contents.getURL(), held: holdsOn(contents) - heldBefore });
       if (outcome.ok !== true) {
         if (!contents.isDestroyed()) contents.stop();
-        return { ...outcome, ...(swiped.uncertain ? { uncertain: true } : {}), note: outcome.note || swiped.note };
+        return { ...outcome, phase: "sent", uncertain: true, note: outcome.note || swiped.note };
       }
-      return { ok: false, ...(swiped.uncertain ? { uncertain: true } : {}), note: swiped.note || "the touch swipe could not be sent" };
+      return swiped.uncertain
+        ? sentUncertain(swiped.note || "the touch swipe could not be sent")
+        : notStarted(swiped.note || "the touch swipe could not be sent");
     }
-    await delay(180);
-    if (contents.isDestroyed()) return { ok: false, note: "the browser closed while swiping" };
+    await delay(Math.min(180, Math.max(0, deadline - Date.now())));
+    if (contents.isDestroyed()) return sentUncertain("the browser closed while swiping");
+    if (Date.now() >= deadline) return sentUncertain("the touch gesture was sent but did not finish before the request deadline");
     const outcome = historyStepOutcome({ before, after: contents.getURL(), held: holdsOn(contents) - heldBefore });
     if (outcome.ok !== true) {
       contents.stop();
-      return outcome;
+      return { ...outcome, phase: "sent", uncertain: true };
     }
-    return { ...outcome, note: swiped.note };
+    // The gesture was sent but the page change was not observed: sent/uncertain, without claiming
+    // an observation that did not happen.
+    return { ok: true, url: contents.getURL(), note: swiped.note, phase: "sent", uncertain: true };
   }
 
   if (action === "press") {
     const current = contents.getURL();
-    if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
+    if (!current || current === "about:blank") return notStarted("no page is open yet; open one first");
+    const beforePress = stoppedBeforeSend(true);
+    if (beforePress) return beforePress;
     const rawKey = String(args.key ?? "");
     const before = contents.getURL();
     const heldBefore = holdsOn(contents);
@@ -1371,20 +1511,23 @@ async function runBrowserAction(action, args) {
       else if (keyCode === "Space") contents.sendInputEvent({ type: "char", keyCode: " " });
       contents.sendInputEvent({ type: "keyUp", keyCode });
     }
-    await delay(150);
-    for (const end = Date.now() + 3000; !contents.isDestroyed() && contents.isLoading() && Date.now() < end;) {
+    await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+    if (Date.now() >= deadline) return sentUncertain("the key was sent but did not finish before the request deadline");
+    for (const end = Math.min(Date.now() + 3000, deadline); !contents.isDestroyed() && contents.isLoading() && Date.now() < end;) {
       await delay(100);
     }
-    if (contents.isDestroyed()) return { ok: false, note: "the browser closed while pressing the key" };
+    if (contents.isDestroyed()) return sentUncertain("the browser closed while pressing the key");
     const outcome = historyStepOutcome({ before, after: contents.getURL(), held: holdsOn(contents) - heldBefore });
     if (outcome.ok !== true) {
       contents.stop();
-      return outcome;
+      return { ...outcome, phase: "committed", uncertain: false };
     }
-    return { ok: true, url: contents.getURL() };
+    return committed({ url: contents.getURL() });
   }
 
   if (action === "back" || action === "forward") {
+    const beforeHistory = stoppedBeforeSend(false);
+    if (beforeHistory) return beforeHistory;
     const history = contents.navigationHistory;
     const can = action === "back" ? history.canGoBack() : history.canGoForward();
     if (!can) return { ok: false, note: action === "back" ? "there is no earlier page" : "there is no later page" };
@@ -1407,13 +1550,17 @@ async function runBrowserAction(action, args) {
   }
 
   if (action === "reload") {
+    const beforeReload = stoppedBeforeSend(false);
+    if (beforeReload) return beforeReload;
     contents.reload();
     return { ok: true, url: contents.getURL() };
   }
 
   if (action === "stop") {
+    const beforeStop = stoppedBeforeSend(true);
+    if (beforeStop) return beforeStop;
     contents.stop();
-    return { ok: true, url: contents.getURL() };
+    return committed({ url: contents.getURL() });
   }
 
   return { ok: false, note: `unknown action: ${action}` };
@@ -1461,16 +1608,47 @@ function startBrowserControl() {
       try { args = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return reply(400, { ok: false, note: "the body is not JSON" }); }
       if (!args || typeof args !== "object" || Array.isArray(args)) return reply(400, { ok: false, note: "the body is not an object" });
       const target = typeof args.target === "string" ? args.target : "builtin";
+      // The caller going away (timeout or cancel) stops the built-in action before it sends input,
+      // and tells the extension to cancel the command it may already have received.
+      let cancelled = false;
+      const controller = new AbortController();
+      res.on("close", () => {
+        if (res.writableEnded) return;
+        cancelled = true;
+        controller.abort();
+      });
       const run = async () => {
+        const expectBackend = typeof args.expectBackend === "string" && args.expectBackend ? args.expectBackend : "";
         if (args.action !== "computer_overlay" && (target === "chrome" || target === "edge" || target === "auto")) {
           ensureExtensionBridge();
-          if (target === "auto" && extensionBridge?.hasClient()) {
-            const answer = await extensionBridge.request(args, "auto");
-            if (answer?.ok || !/no .*extension is connected/i.test(String(answer?.note || ""))) return answer;
+          if (target === "auto") {
+            // One backend is chosen for this request inside the bridge (the first ready extension),
+            // and the built-in browser is used only when no extension was connected at all. The
+            // bridge checks expectBackend against the extension it actually selected.
+            const answer = await extensionBridge.request(args, "auto", { signal: controller.signal });
+            if (answer?.ok || !/no .*extension is connected/i.test(String(answer?.note || ""))) {
+              return normalizeWriteResult(args.action, answer);
+            }
           }
-          if (target === "chrome" || target === "edge") return extensionBridge.request(args, target);
+          if (target === "chrome" || target === "edge") {
+            return normalizeWriteResult(args.action, await extensionBridge.request(args, target, { signal: controller.signal }));
+          }
         }
-        return runBrowserAction(args.action, args);
+        // The built-in browser is the backend actually handling this request: a write checked
+        // against an extension (or another backend) must not run here after a switch.
+        if (expectBackend && expectBackend !== BUILTIN_BACKEND_IDENTITY && args.action !== "computer_overlay") {
+          return backendChangedResult();
+        }
+        const contents = browserContents;
+        const beforeRefusals = refusalsOn(contents);
+        const result = await runBrowserAction(args.action, args, { cancelled: () => cancelled });
+        const refused = refusalsOn(contents) > beforeRefusals ? lastRefusal(contents) : null;
+        if (!refused || !result || typeof result !== "object" || Array.isArray(result)) {
+          return markBuiltin(normalizeWriteResult(args.action, result));
+        }
+        const note = typeof result.note === "string" ? result.note : "";
+        if (note.includes(refused.reason)) return markBuiltin(normalizeWriteResult(args.action, result));
+        return markBuiltin(normalizeWriteResult(args.action, { ...result, note: note ? `${note}; ${refused.reason}` : refused.reason }));
       };
       void run().then(
         (result) => reply(200, result),
@@ -1494,6 +1672,34 @@ function ensureExtensionBridge() {
   extensionBridge = createExtensionBridge({
     userData: app.getPath("userData"),
     log: (message) => console.error(`[nexon:desktop] ${diagnostics.sanitize(message)}`),
+    // A first connection is confirmed by the person in the desktop window, with the same one-time
+    // code the extension popup shows.
+    requestPairing: async ({ browser, version, code }) => {
+      const name = browser === "edge" ? "Microsoft Edge" : "Google Chrome";
+      const options = {
+        type: "question",
+        title: "Nexon browser extension",
+        message: `Allow the ${name} extension to connect?`,
+        detail: `The extension shows this pairing code: ${code}. Allow only if the code matches the one in the ${name} extension popup.${version ? ` (version ${version})` : ""}`,
+        buttons: ["Allow", "Deny"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      };
+      try {
+        if (win && !win.isDestroyed()) {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+          const answer = await dialog.showMessageBox(win, options);
+          return answer.response === 0;
+        }
+        const answer = await dialog.showMessageBox(options);
+        return answer.response === 0;
+      } catch {
+        return false;
+      }
+    },
   });
   void extensionBridge.start();
   return extensionBridge;
@@ -1539,9 +1745,10 @@ function guardWebviewAttach(event, webPreferences, params) {
   webPreferences.disablePopups = true;
   webPreferences.partition = BROWSER_PARTITION;
   params.partition = BROWSER_PARTITION;
-  // An initial address goes through no navigation event; it is checked here instead.
+  // An initial address goes through no navigation event; it is checked here instead with the
+  // same rules the page's own navigations get (including the network allowlist).
   const src = String(params.src ?? "");
-  if (src !== "" && src !== "about:blank" && (browserAddress(src) === null || privateAddress(src))) {
+  if (src !== "" && src !== "about:blank" && navigationRefusalReason(src, false) !== null) {
     event.preventDefault();
   }
 }
@@ -2457,19 +2664,31 @@ if (!app.requestSingleInstanceLock()) {
     // The page's own navigation — a link, a script, a redirect, an iframe, a step through history —
     // is held to the rule for the model's own open: http(s) only, and never this machine, the
     // network around it, or a cloud instance's credentials. The model can click and type on
-    // whatever page is open, and a page can redirect by itself. This event covers the page's frames
-    // as well as the page itself, so a page cannot reach in through an iframe any more than through
-    // a link; `will-navigate`, which is the main frame's only, was not enough. A frame may load
-    // what has no address on any network (`data:`, a blob), which sites build frames from. Where a
-    // navigation comes from is not read — the rule says why. The person's address bar calls the
-    // webview's own loadURL, which is not a page navigation, so it is not decided here; going back
-    // and forward fires neither event and is checked where the model asks for it.
-    const guardPageNavigation = (event) => {
-      if (!pageNavigationRefused(event.url, event.isMainFrame === false)) return;
+    // whatever page is open, and a page can redirect by itself. `will-frame-navigate` covers the
+    // main frame and every iframe (Electron fires it for both), so one listener decides every
+    // navigation once; `will-navigate` would fire for the main frame again and count it twice. A
+    // frame may load what has no address on any network (`data:`, a blob), which sites build frames
+    // from. Where a navigation comes from is not read — the rule says why. The person's address bar
+    // calls the webview's own loadURL, which is not a page navigation, so it is not decided here;
+    // going back and forward fires neither event and is checked where the model asks for it.
+    const guardPageNavigation = (event, navigationUrl) => {
+      const target = event.url || navigationUrl;
+      const reason = navigationRefusalReason(target, event.isMainFrame === false);
+      if (reason === null) return;
       event.preventDefault();
       // Only the page's own navigation is counted: a frame of the page being held says nothing
       // about where the page itself was going.
       if (event.isMainFrame !== false) heldNavigations.set(contents, holdsOn(contents) + 1);
+      const previous = refusedNavigations.get(contents);
+      refusedNavigations.set(contents, {
+        count: (previous?.count ?? 0) + 1,
+        last: {
+          url: String(target || "").slice(0, 300),
+          reason,
+          mainFrame: event.isMainFrame !== false,
+          at: Date.now(),
+        },
+      });
     };
     contents.on("will-frame-navigate", guardPageNavigation);
     contents.on("will-redirect", guardPageNavigation);

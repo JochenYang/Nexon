@@ -18,6 +18,7 @@ namespace Nexon.ComputerUia
         private const int DefaultMaxDepth = 14;
         private const int MaxAllowedDepth = 30;
         private const int MaxWalkedNodes = 2500;
+        private const int MaxTextChars = 20000;
 
         private static readonly AutomationProperty[] CachedProperties =
         {
@@ -59,6 +60,10 @@ namespace Nexon.ComputerUia
             public Rect Bounds;
             public bool Password;
             public bool Enabled;
+            // The table/tree read that produced this record: an action must name the snapshot it
+            // was approved against, so an id read by another read or another conversation cannot
+            // resolve against a later table that reused the same `#N` or runtime id.
+            public long Snapshot;
         }
 
         private static readonly Dictionary<string, ElementRecord> SnapshotRecords =
@@ -67,6 +72,9 @@ namespace Nexon.ComputerUia
         // The numbered interactive table returned with a batch (`#1`, `#2`, ...).
         private static readonly Dictionary<string, ElementRecord> Table =
             new Dictionary<string, ElementRecord>(StringComparer.Ordinal);
+
+        // Monotonic across every table/tree read and every reset; never reused within a worker.
+        private static long SnapshotSeq = 0;
 
         private static string RoleName(ControlType ct)
         {
@@ -93,7 +101,7 @@ namespace Nexon.ComputerUia
 
         // Verify an element id (numbered table id or tree runtime id) against the live control.
         // Returns the fresh element and its live bounds, or an error naming stale_target.
-        private static ElementRecord VerifyRecord(string elementId, string need, out AutomationElement fresh, out Rect liveBounds, out string error)
+        private static ElementRecord VerifyRecord(string elementId, string need, long expectedSnapshot, out AutomationElement fresh, out Rect liveBounds, out string error)
         {
             fresh = null;
             liveBounds = Rect.Empty;
@@ -111,6 +119,16 @@ namespace Nexon.ComputerUia
             if (rec == null)
             {
                 error = "stale_target: unknown or expired element_id; read the screen again";
+                return null;
+            }
+            if (expectedSnapshot <= 0)
+            {
+                error = "stale_target: the element_id is not bound to the screen read that listed it; read the screen again";
+                return null;
+            }
+            if (rec.Snapshot != expectedSnapshot)
+            {
+                error = "stale_target: the screen was read again after this element_id was listed; read the screen again";
                 return null;
             }
             ControlType ct;
@@ -218,6 +236,20 @@ namespace Nexon.ComputerUia
             }
         }
 
+        private static long ReadLong(Dictionary<string, object> req, string key)
+        {
+            object raw;
+            if (!req.TryGetValue(key, out raw) || raw == null) return 0;
+            try
+            {
+                return Convert.ToInt64(raw, CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private static string ReadString(Dictionary<string, object> req, string key)
         {
             object raw;
@@ -232,6 +264,49 @@ namespace Nexon.ComputerUia
             if (op == "ping")
             {
                 return new Dictionary<string, object> { { "ok", true } };
+            }
+            if (op == "reset")
+            {
+                // A scope switch (another conversation's batch) invalidates every id read before it.
+                Snapshot.Clear();
+                SnapshotRecords.Clear();
+                Table.Clear();
+                SnapshotSeq++;
+                return new Dictionary<string, object> { { "ok", true }, { "snapshot", SnapshotSeq } };
+            }
+            if (op == "focused_sensitive")
+            {
+                // Whether the keyboard focus currently sits in a password field: text typed without
+                // an element_id (or a key chord) would go into it. When the request names the
+                // element that was focused for a type action, the live focused element is compared
+                // with it by runtime id (not by name, which repeats and truncates).
+                try
+                {
+                    var focused = AutomationElement.FocusedElement;
+                    bool hasFocus = focused != null;
+                    bool password = hasFocus && focused.Current.IsPassword;
+                    var result = new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "focused", hasFocus },
+                        { "password", password },
+                        { "name", hasFocus ? Clip(focused.Current.Name ?? "", 64) : "" },
+                    };
+                    var elementId = ReadString(req, "elementId");
+                    if (!string.IsNullOrEmpty(elementId))
+                    {
+                        var key = elementId.Trim();
+                        ElementRecord rec = null;
+                        if (key.StartsWith("#")) Table.TryGetValue(key, out rec);
+                        else SnapshotRecords.TryGetValue(key, out rec);
+                        result["matches"] = hasFocus && rec != null && SameRuntimeId(focused, rec.Element);
+                    }
+                    return result;
+                }
+                catch (Exception ex)
+                {
+                    return Err("could not read the focused control: " + ex.Message);
+                }
             }
             if (op == "tree")
             {
@@ -265,18 +340,21 @@ namespace Nexon.ComputerUia
             {
                 var elementId = ReadString(req, "elementId");
                 var need = ReadString(req, "need");
+                long snapshot = ReadLong(req, "snapshot");
                 double scale = ReadDouble(req, "scale", 1.0);
-                return VerifyCommand(elementId, need, scale);
+                return VerifyCommand(elementId, need, snapshot, scale);
             }
             if (op == "focus")
             {
                 var elementId = ReadString(req, "elementId");
-                return FocusCommand(elementId);
+                long snapshot = ReadLong(req, "snapshot");
+                return FocusCommand(elementId, snapshot);
             }
             if (op == "invoke")
             {
                 var elementId = ReadString(req, "elementId");
                 var action = ReadString(req, "action");
+                long snapshot = ReadLong(req, "snapshot");
                 double? rangeValue = null;
                 object rawValue;
                 if (req.TryGetValue("value", out rawValue) && rawValue != null)
@@ -284,19 +362,36 @@ namespace Nexon.ComputerUia
                     try { rangeValue = Convert.ToDouble(rawValue, CultureInfo.InvariantCulture); }
                     catch { return Err("value must be a number"); }
                 }
-                return InvokeElement(elementId, string.IsNullOrEmpty(action) ? "invoke" : action, rangeValue);
+                return InvokeElement(elementId, string.IsNullOrEmpty(action) ? "invoke" : action, rangeValue, snapshot);
             }
             if (op == "set_value")
             {
                 var elementId = ReadString(req, "elementId");
                 var text = ReadString(req, "text");
-                return SetElementValue(elementId, text);
+                long snapshot = ReadLong(req, "snapshot");
+                return SetElementValue(elementId, text, snapshot);
             }
             return Err("unknown UIA op: " + op);
         }
 
-        private static string RuntimeIdString(AutomationElement el)
+        private static bool SameRuntimeId(AutomationElement a, AutomationElement b)
         {
+            try
+            {
+                if (a == null || b == null) return false;
+                int[] ra = a.GetRuntimeId();
+                int[] rb = b.GetRuntimeId();
+                if (ra == null || rb == null || ra.Length == 0 || rb.Length == 0 || ra.Length != rb.Length) return false;
+                for (int i = 0; i < ra.Length; i++) if (ra[i] != rb[i]) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string RuntimeIdString(AutomationElement el)        {
             try
             {
                 var rid = el.GetRuntimeId();
@@ -351,18 +446,20 @@ namespace Nexon.ComputerUia
 
             Snapshot.Clear();
             SnapshotRecords.Clear();
+            long snapshot = ++SnapshotSeq;
             var lines = new List<string>();
             var walker = TreeWalker.ControlViewWalker;
             int walked = 0;
             bool truncated = false;
 
-            Walk(root, 0, 0, maxDepth, maxElements, ref walked, ref truncated, scale, cache, walker, lines);
+            Walk(root, 0, 0, maxDepth, maxElements, ref walked, ref truncated, scale, cache, walker, lines, snapshot);
 
             var result = new Dictionary<string, object>
             {
                 { "ok", true },
                 { "count", lines.Count },
                 { "truncated", truncated },
+                { "snapshot", snapshot },
                 { "tree", string.Join("\n", lines) },
             };
             return result;
@@ -385,7 +482,8 @@ namespace Nexon.ComputerUia
             TreeWalker walker,
             List<TableEntry> entries,
             ref int walked,
-            ref bool truncated)
+            ref bool truncated,
+            long snapshot)
         {
             if (walked >= MaxWalkedNodes || rawDepth > maxDepth) return;
             walked++;
@@ -479,6 +577,7 @@ namespace Nexon.ComputerUia
                         Bounds = bounds,
                         Password = password,
                         Enabled = enabled,
+                        Snapshot = snapshot,
                     };
                     entry.Value = hasVal && !string.IsNullOrEmpty(valText) ? Clip(valText, 48) : null;
                     entry.Actions = actions;
@@ -498,7 +597,7 @@ namespace Nexon.ComputerUia
             while (child != null)
             {
                 if (walked >= MaxWalkedNodes) { truncated = true; break; }
-                WalkTable(child, rawDepth + 1, maxDepth, cache, walker, entries, ref walked, ref truncated);
+                WalkTable(child, rawDepth + 1, maxDepth, cache, walker, entries, ref walked, ref truncated, snapshot);
                 try { child = walker.GetNextSibling(child, cache); }
                 catch { child = null; }
             }
@@ -525,7 +624,8 @@ namespace Nexon.ComputerUia
             var walker = TreeWalker.ControlViewWalker;
             int walked = 0;
             bool truncated = false;
-            WalkTable(root, 0, maxDepth, cache, walker, entries, ref walked, ref truncated);
+            long snapshot = ++SnapshotSeq;
+            WalkTable(root, 0, maxDepth, cache, walker, entries, ref walked, ref truncated, snapshot);
             // Enabled actionable controls first, then other enabled ones, then disabled ones; the
             // model's attention follows the same order.
             var ordered = new List<TableEntry>();
@@ -565,16 +665,17 @@ namespace Nexon.ComputerUia
                 { "ok", true },
                 { "count", items.Count },
                 { "truncated", truncated },
+                { "snapshot", snapshot },
                 { "items", items },
             };
         }
 
-        private static Dictionary<string, object> VerifyCommand(string elementId, string need, double scale)
+        private static Dictionary<string, object> VerifyCommand(string elementId, string need, long snapshot, double scale)
         {
             AutomationElement fresh;
             Rect bounds;
             string error;
-            var rec = VerifyRecord(elementId, need ?? "", out fresh, out bounds, out error);
+            var rec = VerifyRecord(elementId, need ?? "", snapshot, out fresh, out bounds, out error);
             if (rec == null) return Err(error);
             var result = new Dictionary<string, object>
             {
@@ -594,12 +695,12 @@ namespace Nexon.ComputerUia
             return result;
         }
 
-        private static Dictionary<string, object> FocusCommand(string elementId)
+        private static Dictionary<string, object> FocusCommand(string elementId, long snapshot)
         {
             AutomationElement fresh;
             Rect bounds;
             string error;
-            var rec = VerifyRecord(elementId, "type", out fresh, out bounds, out error);
+            var rec = VerifyRecord(elementId, "type", snapshot, out fresh, out bounds, out error);
             if (rec == null) return Err(error);
             try
             {
@@ -652,11 +753,14 @@ namespace Nexon.ComputerUia
             double scale,
             CacheRequest cache,
             TreeWalker walker,
-            List<string> lines)
+            List<string> lines,
+            long snapshot)
         {
-            if (lines.Count >= maxElements || walked >= MaxWalkedNodes || rawDepth > maxDepth)
+            if (rawDepth > maxDepth) return;
+            if (lines.Count >= maxElements || walked >= MaxWalkedNodes)
             {
-                if (lines.Count >= maxElements || walked >= MaxWalkedNodes) truncated = true;
+                // Another node exists that the limits do not let us read.
+                truncated = true;
                 return;
             }
             walked++;
@@ -775,6 +879,7 @@ namespace Nexon.ComputerUia
                     Bounds = bounds,
                     Password = password,
                     Enabled = enabled,
+                    Snapshot = snapshot,
                 };
                 var sb = new StringBuilder();
                 if (emitDepth > 0) sb.Append(' ', Math.Min(emitDepth, 8) * 2);
@@ -803,7 +908,7 @@ namespace Nexon.ComputerUia
                 nextEmitDepth = emitDepth + 1;
             }
 
-            if (rawDepth >= maxDepth || lines.Count >= maxElements || walked >= MaxWalkedNodes) return;
+            if (rawDepth >= maxDepth) return;
 
             AutomationElement child = null;
             try
@@ -816,12 +921,14 @@ namespace Nexon.ComputerUia
             }
             while (child != null)
             {
+                // A child that exists while the limits are spent is what makes the tree truncated.
+                // When the last line exactly fills maxElements and no child remains, it is complete.
                 if (lines.Count >= maxElements || walked >= MaxWalkedNodes)
                 {
                     truncated = true;
                     break;
                 }
-                Walk(child, rawDepth + 1, nextEmitDepth, maxDepth, maxElements, ref walked, ref truncated, scale, cache, walker, lines);
+                Walk(child, rawDepth + 1, nextEmitDepth, maxDepth, maxElements, ref walked, ref truncated, scale, cache, walker, lines, snapshot);
                 try
                 {
                     child = walker.GetNextSibling(child, cache);
@@ -833,12 +940,12 @@ namespace Nexon.ComputerUia
             }
         }
 
-        private static Dictionary<string, object> InvokeElement(string elementId, string action, double? rangeValue)
+        private static Dictionary<string, object> InvokeElement(string elementId, string action, double? rangeValue, long snapshot)
         {
             AutomationElement el;
             Rect bounds;
             string error;
-            var rec = VerifyRecord(elementId, action == "focus" ? "focus" : "invoke", out el, out bounds, out error);
+            var rec = VerifyRecord(elementId, action == "focus" ? "focus" : "invoke", snapshot, out el, out bounds, out error);
             if (rec == null) return Err(error);
             try
             {
@@ -886,8 +993,19 @@ namespace Nexon.ComputerUia
                 {
                     if (el.Current.IsPassword) return Err("refused: target control is a password field");
                     var pat = (TextPattern)el.GetCurrentPattern(TextPattern.Pattern);
-                    var text = pat.DocumentRange.GetText(-1) ?? "";
-                    return new Dictionary<string, object> { { "ok", true }, { "used", "get_text" }, { "text", text } };
+                    // Read at most one character past the cap: a huge document is not materialized
+                    // just to throw almost all of it away.
+                    var text = pat.DocumentRange.GetText(MaxTextChars + 1) ?? "";
+                    bool textTruncated = text.Length > MaxTextChars;
+                    if (textTruncated) text = text.Substring(0, MaxTextChars);
+                    var textResult = new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "used", "get_text" },
+                        { "text", text },
+                    };
+                    if (textTruncated) textResult["textTruncated"] = true;
+                    return textResult;
                 }
 
                 object rawPat;
@@ -925,12 +1043,12 @@ namespace Nexon.ComputerUia
             }
         }
 
-        private static Dictionary<string, object> SetElementValue(string elementId, string text)
+        private static Dictionary<string, object> SetElementValue(string elementId, string text, long snapshot)
         {
             AutomationElement el;
             Rect bounds;
             string error;
-            var rec = VerifyRecord(elementId, "set_value", out el, out bounds, out error);
+            var rec = VerifyRecord(elementId, "set_value", snapshot, out el, out bounds, out error);
             if (rec == null) return Err(error);
             try
             {

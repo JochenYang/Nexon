@@ -72,5 +72,20 @@
   },
   "errWorkerUnavailable": {
     "message": "Could not reach the extension background worker."
+  },
+  "errPairingRequired": {
+    "message": "Confirm this extension in the Nexon desktop app to finish pairing."
+  },
+  "errPairingPending": {
+    "message": "Waiting for confirmation in the Nexon desktop app."
+  },
+  "errPairingDenied": {
+    "message": "Pairing was denied in the Nexon desktop app."
+  },
+  "pairingLabel": {
+    "message": "Pairing"
+  },
+  "pairingHint": {
+    "message": "Check that the Nexon desktop dialog shows this same code, then click Allow there."
   }
 }

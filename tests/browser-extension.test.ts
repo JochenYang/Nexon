@@ -17,9 +17,30 @@ interface BridgeStatus {
   browsers: Array<{ id: string; connected: boolean; extensionInstalled: boolean }>;
 }
 
+/** Pair an extension instance through the desktop confirmation flow and return its token. */
+async function pairExtension(base: string, browser: string, version: string, instanceId: string): Promise<string> {
+  const headers = { "content-type": "application/json", "X-Nexon-Extension": EXTENSION_ID };
+  // The extension generates the pairing code itself and shows it in its popup; the desktop dialog
+  // echoes it. The server never returns the code, so a caller cannot read it back from a response.
+  const pairingCode = "PAIRCODE1";
+  const first = await fetch(`${base}/api/extension/hello`, {
+    method: "POST", headers, body: JSON.stringify({ browser, version, instanceId, pairingCode }),
+  });
+  assert.equal(first.status, 403, "a first connection must be paired");
+  const challenge = await first.json() as { code?: string; pairingCode?: string };
+  assert.equal(challenge.code, "pairing_required");
+  assert.equal(challenge.pairingCode, undefined, "the server never returns the pairing code");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const paired = await fetch(`${base}/api/extension/hello`, {
+    method: "POST", headers, body: JSON.stringify({ browser, version, instanceId, pairingCode }),
+  });
+  assert.equal(paired.status, 200);
+  return (await paired.json() as { token: string }).token;
+}
+
 test("extension bridge: starts off clean, requires the extension header, and routes commands", async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-extension-bridge-"));
-  const bridge = createExtensionBridge({ userData });
+  const bridge = createExtensionBridge({ userData, requestPairing: async () => true });
   try {
     assert.equal(await bridge.start(), true);
     const status = bridge.status() as BridgeStatus;
@@ -39,16 +60,15 @@ test("extension bridge: starts off clean, requires the extension header, and rou
     });
     assert.equal(refused.status, 403, "an extension call without the fixed id header is refused");
 
-    const hello = await fetch(`${base}/api/extension/hello`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "X-Nexon-Extension": EXTENSION_ID },
-      body: JSON.stringify({ browser: "chrome", version: "0.1.0" }),
-    });
-    assert.equal(hello.status, 200);
-    const { token } = await hello.json() as { token: string };
+    const token = await pairExtension(base, "chrome", "0.1.0", "instance-bridge-1111");
     assert.ok(token.length >= 32);
-    assert.equal(bridge.hasClient("chrome"), true);
-    assert.equal((bridge.status() as BridgeStatus).browsers.find((row) => row.id === "chrome")?.connected, true);
+    // Registered by HTTP hello but not yet connected over WebSocket: not ready for commands.
+    assert.equal(bridge.hasClient("chrome"), false);
+    assert.equal((bridge.status() as BridgeStatus).browsers.find((row) => row.id === "chrome")?.connected, false);
+    const notReady = await bridge.request({ action: "read" }, "chrome");
+    assert.equal(notReady.ok, false);
+    assert.equal(notReady.phase, "not-started");
+    assert.equal(notReady.uncertain, false);
 
     // A command is delivered over WebSocket right after the token registers, and its result comes
     // back on the same socket. Client frames are masked with the RFC 6455 length forms.
@@ -73,12 +93,13 @@ test("extension bridge: starts off clean, requires the extension header, and rou
       }
       return Buffer.concat([header, mask, masked]);
     };
-    const pending = bridge.request({ action: "read" }, "chrome");
+    let pending: Promise<{ ok: boolean; text: string }> | null = null;
     const wsKey = crypto.randomBytes(16).toString("base64");
     const command = await new Promise<{ command: { id: string; action: string } }>((resolve, reject) => {
       const socket = net.connect(EXT_PORT, "127.0.0.1");
       let shook = false;
       let buffer = Buffer.alloc(0);
+      let outcome: { ok: boolean; text: string } | null = null;
       const finish = () => { try { socket.destroy(); } catch { /* closed */ } };
       socket.on("data", (chunk) => {
         buffer = Buffer.concat([buffer, chunk]);
@@ -96,16 +117,20 @@ test("extension bridge: starts off clean, requires the extension header, and rou
           const text = buffer.subarray(offset, offset + size).toString("utf8");
           buffer = buffer.subarray(offset + size);
           const message = JSON.parse(text);
-          if (message.type === "command") {
+          if (message.type === "hello_ack" && pending === null) {
+            pending = bridge.request({ action: "read" }, "chrome") as Promise<{ ok: boolean; text: string }>;
+            void pending.then((result) => { outcome = result; finish(); }, reject);
+          }
+          if (message.type === "command" && pending !== null) {
             socket.write(maskedFrame(JSON.stringify({
               type: "result",
               id: message.command.id,
               result: { ok: true, url: "https://example.com", title: "Example", text: "hello" },
             })));
-            finish();
             resolve(message);
             return;
           }
+          if (outcome) return;
         }
       });
       socket.on("error", reject);
@@ -116,7 +141,9 @@ test("extension bridge: starts off clean, requires the extension header, and rou
       setTimeout(() => reject(new Error("no command frame")), 5000).unref();
     });
     assert.equal(command.command.action, "read");
-    const outcome = await pending as { ok: boolean; text: string };
+    assert.equal(bridge.hasClient("chrome"), true);
+    assert.equal((bridge.status() as BridgeStatus).browsers.find((row) => row.id === "chrome")?.connected, true);
+    const outcome = await pending! as { ok: boolean; text: string };
     assert.equal(outcome.ok, true);
     assert.equal(outcome.text, "hello");
 
@@ -126,12 +153,7 @@ test("extension bridge: starts off clean, requires the extension header, and rou
 
     // Re-register and connect over WebSocket: `auto` must route to the live client and
     // reassemble fragmented RFC 6455 continuation frames (`FIN=0` + `opcode=0`).
-    const autoReg = await fetch(`http://127.0.0.1:${EXT_PORT}/api/extension/hello`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "X-Nexon-Extension": EXTENSION_ID },
-      body: JSON.stringify({ browser: "chrome", version: "0.2.5" }),
-    });
-    const autoToken = (await autoReg.json() as { token: string }).token;
+    const autoToken = await pairExtension(base, "chrome", "0.2.5", "instance-bridge-2222");
     const maskedRaw = (firstByte: number, payload: Buffer): Buffer => {
       const mask = crypto.randomBytes(4);
       const masked = Buffer.from(payload);
@@ -207,19 +229,16 @@ test("extension bridge: starts off clean, requires the extension header, and rou
 
 test("extension bridge: an old extension that predates swipe is told to reload", async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-extension-old-"));
-  const bridge = createExtensionBridge({ userData });
+  const bridge = createExtensionBridge({ userData, requestPairing: async () => true });
   try {
     assert.equal(await bridge.start(), true);
     const base = `http://127.0.0.1:${EXT_PORT}`;
-    const reg = await fetch(`${base}/api/extension/hello`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "X-Nexon-Extension": EXTENSION_ID },
-      body: JSON.stringify({ browser: "chrome", version: "0.2.9" }),
-    });
-    const { token } = await reg.json() as { token: string };
+    const token = await pairExtension(base, "chrome", "0.2.9", "instance-old-1111");
+    let openSocket: net.Socket | null = null;
     await new Promise<void>((resolve, reject) => {
       const wsKey = crypto.randomBytes(16).toString("base64");
       const socket = net.connect(EXT_PORT, "127.0.0.1");
+      openSocket = socket;
       let shook = false;
       let buffer = Buffer.alloc(0);
       const finish = () => { try { socket.destroy(); } catch { /* closed */ } };
@@ -234,10 +253,7 @@ test("extension bridge: an old extension that predates swipe is told to reload",
           for (let i = 0; i < masked.length; i += 1) masked[i] ^= mask[i % 4];
           socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
         }
-        if (buffer.includes("hello_ack")) {
-          finish();
-          resolve();
-        }
+        if (buffer.includes("hello_ack")) resolve();
       });
       socket.on("error", reject);
       socket.write(
@@ -253,6 +269,7 @@ test("extension bridge: an old extension that predates swipe is told to reload",
     const refusal = await bridge.request({ action: "swipe", direction: "left" }, "chrome");
     assert.equal(refusal.ok, false);
     assert.match(String(refusal.note), /version 0\.2\.9.*reload the unpacked extension/);
+    try { openSocket?.destroy(); } catch { /* closed */ }
   } finally {
     bridge.stop();
     fs.rmSync(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -296,7 +313,7 @@ test("extension package: keeps fixed key, enables browser i18n across 6 locales,
   assert.ok(manifest.key && manifest.key.length > 100, "extension public key must remain set so EXTENSION_ID stays stable");
   assert.equal(manifest.description, "__MSG_extDescription__");
   assert.equal(manifest.action?.default_title, "__MSG_extTitle__");
-  assert.equal(manifest.version, "0.3.1");
+  assert.equal(manifest.version, "0.4.0");
 
   const locales = ["en", "zh_CN", "ja", "ko", "fr", "es"];
   const readMessages = (locale: string) =>
@@ -334,16 +351,11 @@ test("extension package: keeps fixed key, enables browser i18n across 6 locales,
 
 test("extension bridge: uninstall destroys live WebSocket for that browser", async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-extension-uninstall-"));
-  const bridge = createExtensionBridge({ userData });
+  const bridge = createExtensionBridge({ userData, requestPairing: async () => true });
   let closed = false;
   try {
     assert.equal(await bridge.start(), true);
-    const reg = await fetch(`http://127.0.0.1:${EXT_PORT}/api/extension/hello`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "X-Nexon-Extension": EXTENSION_ID },
-      body: JSON.stringify({ browser: "edge", version: "0.2.9" }),
-    });
-    const { token } = await reg.json() as { token: string };
+    const token = await pairExtension(`http://127.0.0.1:${EXT_PORT}`, "edge", "0.2.9", "instance-uninstall-1111");
     await new Promise<void>((resolve, reject) => {
       const wsKey = crypto.randomBytes(16).toString("base64");
       const socket = net.connect(EXT_PORT, "127.0.0.1");

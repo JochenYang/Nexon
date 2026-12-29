@@ -72,5 +72,20 @@
   },
   "errWorkerUnavailable": {
     "message": "拡張機能のバックグラウンドワーカーに接続できません。"
+  },
+  "errPairingRequired": {
+    "message": "ペアリングを完了するには Nexon デスクトップアプリでこの拡張機能を確認してください。"
+  },
+  "errPairingPending": {
+    "message": "Nexon デスクトップアプリでの確認を待っています。"
+  },
+  "errPairingDenied": {
+    "message": "Nexon デスクトップアプリでペアリングが拒否されました。"
+  },
+  "pairingLabel": {
+    "message": "ペアリング"
+  },
+  "pairingHint": {
+    "message": "Nexon デスクトップアプリのダイアログに同じコードが表示されていることを確認し、[Allow] をクリックしてください。"
   }
 }

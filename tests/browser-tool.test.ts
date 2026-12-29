@@ -31,6 +31,15 @@ function fakeFetch(answer: () => Response | Promise<Response>): { fetch: typeof 
   return { fetch: impl, calls };
 }
 
+/** The wire payload without the shared deadline, which must always be present. */
+function sentBody(call: Call): Record<string, unknown> {
+  const body = JSON.parse(String(call.init.body)) as Record<string, unknown>;
+  assert.equal(typeof body.deadline_ms, "number", "the shared deadline travels with the payload");
+  assert.ok((body.deadline_ms as number) > Date.now() - 1000);
+  delete body.deadline_ms;
+  return body;
+}
+
 test("browser: the tool definition names the action enum and requires only action", () => {
   const fn = (BROWSER_TOOL as { function: { name: string; description: string; parameters: Record<string, unknown> } }).function;
   assert.equal(fn.name, "browser");
@@ -99,7 +108,7 @@ test("browser: a read forwards the call with bearer auth and renders url, title 
   const headers = new Headers(calls[0].init.headers);
   assert.equal(headers.get("authorization"), `Bearer ${bridge.token}`);
   assert.match(headers.get("content-type") ?? "", /application\/json/);
-  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { action: "read" },
+  assert.deepEqual(sentBody(calls[0]), { action: "read" },
     "a read carries only the action: the desktop must not run page scripts on its behalf");
   assert.match(result.text, /^\[browser\] https:\/\/example\.com\/start\nExample page\n\n/);
   assert.match(result.text, /truncated/i);
@@ -111,7 +120,7 @@ test("browser: open and mutating actions forward their own parameters", async ()
   const open = fakeFetch(() => Response.json({ ok: true, url: "https://example.com/", title: "Home" }));
   const opened = await runBrowser({ action: "open", url: "https://example.com/" }, { bridge, fetch: open.fetch });
   assert.equal(opened.ok, true, opened.text);
-  assert.deepEqual(JSON.parse(String(open.calls[0].init.body)), { action: "open", url: "https://example.com/" });
+  assert.deepEqual(sentBody(open.calls[0]), { action: "open", url: "https://example.com/" });
   assert.match(opened.text, /https:\/\/example\.com\//);
   assert.match(opened.text, /Home/);
 
@@ -121,7 +130,7 @@ test("browser: open and mutating actions forward their own parameters", async ()
     { bridge, fetch: typed.fetch },
   );
   assert.equal(result.ok, true, result.text);
-  assert.deepEqual(JSON.parse(String(typed.calls[0].init.body)), {
+  assert.deepEqual(sentBody(typed.calls[0]), {
     action: "type", text: "hunter2", label: "Password",
   });
   assert.match(result.text, /typed 7 characters into "Password"/);
@@ -254,7 +263,8 @@ test("browser: ok:false carries the desktop's note as the reason", async () => {
   const { fetch } = fakeFetch(() => Response.json({ ok: false, note: "there is no button with that label" }));
   const result = await runBrowser({ action: "click", text: "Send" }, { bridge, fetch });
   assert.equal(result.ok, false);
-  assert.match(result.text, /^\[browser\] there is no button with that label$/);
+  assert.match(result.text, /^\[browser\] there is no button with that label/);
+  assert.match(result.text, /untrusted external content/i, "a failure note is marked as untrusted external content");
 });
 
 test("isLoopbackBridge accepts loopback origins and refuses everything else", () => {
@@ -450,7 +460,7 @@ test("browser: an empty field name is no name, and what the desktop adds to a re
   const typed = fakeFetch(() => Response.json({ ok: true, note: "into the field in focus" }));
   const result = await runBrowser({ action: "type", text: "Ada", label: "   " }, { bridge, fetch: typed.fetch });
   assert.equal(result.ok, true, result.text);
-  assert.equal("label" in (JSON.parse(String(typed.calls[0].init.body)) as object), false, "an empty name is not forwarded");
+  assert.equal("label" in sentBody(typed.calls[0]), false, "an empty name is not forwarded");
   // One sentence: the desktop adds where the text went, and does not say "typed" a second time.
   assert.equal(result.text.includes("typed 3 characters into the field in focus"), true, result.text);
 
@@ -522,7 +532,7 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   }));
   const scrolled = await runBrowser({ action: "scroll", direction: "down" }, { bridge, fetch: scrollFetch });
   assert.equal(scrolled.ok, true, scrolled.text);
-  assert.deepEqual(JSON.parse(String(scrollCalls[0].init.body)), { action: "scroll", direction: "down" });
+  assert.deepEqual(sentBody(scrollCalls[0]), { action: "scroll", direction: "down" });
   assert.match(scrolled.text, /\[browser\] scrolled down/);
 
   const badDir = await runBrowser({ action: "scroll", direction: "sideways" }, { bridge, fetch: scrollFetch });
@@ -533,11 +543,11 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   }));
   const swiped = await runBrowser({ action: "swipe" }, { bridge, fetch: swipeFetch });
   assert.equal(swiped.ok, true, swiped.text);
-  assert.deepEqual(JSON.parse(String(swipeCalls[0].init.body)), { action: "swipe", direction: "left" });
+  assert.deepEqual(sentBody(swipeCalls[0]), { action: "swipe", direction: "left" });
   assert.match(swiped.text, /\[browser\] swiped left/);
   const swipedRight = await runBrowser({ action: "swipe", direction: "right" }, { bridge, fetch: swipeFetch });
   assert.equal(swipedRight.ok, true, swipedRight.text);
-  assert.deepEqual(JSON.parse(String(swipeCalls[1].init.body)), { action: "swipe", direction: "right" });
+  assert.deepEqual(sentBody(swipeCalls[1]), { action: "swipe", direction: "right" });
   const badSwipe = await runBrowser({ action: "swipe", direction: "top" }, { bridge, fetch: swipeFetch });
   assert.equal(badSwipe.ok, false);
   const swipeWithKey = await runBrowser({ action: "swipe", key: "Enter" }, { bridge, fetch: swipeFetch });
@@ -550,12 +560,12 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   }));
   const pressed = await runBrowser({ action: "press", key: "enter" }, { bridge, fetch: pressFetch });
   assert.equal(pressed.ok, true, pressed.text);
-  assert.deepEqual(JSON.parse(String(pressCalls[0].init.body)), { action: "press", key: "Enter" });
+  assert.deepEqual(sentBody(pressCalls[0]), { action: "press", key: "Enter" });
   assert.match(pressed.text, /\[browser\] pressed Enter/);
 
   const pressedAll = await runBrowser({ action: "press", key: "ctrl+a" }, { bridge, fetch: pressFetch });
   assert.equal(pressedAll.ok, true, pressedAll.text);
-  assert.deepEqual(JSON.parse(String(pressCalls[1].init.body)), { action: "press", key: "Ctrl+A" });
+  assert.deepEqual(sentBody(pressCalls[1]), { action: "press", key: "Ctrl+A" });
 
   const badKey = await runBrowser({ action: "press", key: "Ctrl+Alt+Delete" }, { bridge, fetch: pressFetch });
   assert.equal(badKey.ok, false);
@@ -587,7 +597,7 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   }));
   const slice = await runBrowser({ action: "read", offset: 12_000 }, { bridge, fetch: readFetch });
   assert.equal(slice.ok, true, slice.text);
-  assert.deepEqual(JSON.parse(String(readCalls[0].init.body)), { action: "read", offset: 12_000 });
+  assert.deepEqual(sentBody(readCalls[0]), { action: "read", offset: 12_000 });
   assert.match(slice.text, /12000-12010 of 25000/);
 
   assert.deepEqual(decideBuiltinTool("browser", { action: "scroll", direction: "down" }, "plan"), { action: "allow" });
@@ -634,7 +644,7 @@ test("browser: screenshot, wait, and read controls validate cleanly", async () =
   const { fetch: waitFetch, calls: waitCalls } = fakeFetch(() => Response.json({ ok: true, url: "https://example.com/done" }));
   const waited = await runBrowser({ action: "wait", text: "Welcome", timeout_ms: 3000 }, { bridge, fetch: waitFetch });
   assert.equal(waited.ok, true, waited.text);
-  assert.deepEqual(JSON.parse(String(waitCalls[0].init.body)), { action: "wait", text: "Welcome", timeout_ms: 3000 });
+  assert.deepEqual(sentBody(waitCalls[0]), { action: "wait", text: "Welcome", timeout_ms: 3000 });
   assert.match(waited.text, /\[browser\] waited for "Welcome"/);
 
   const badWait = await runBrowser({ action: "wait", timeout_ms: 50 }, { bridge, fetch: waitFetch });

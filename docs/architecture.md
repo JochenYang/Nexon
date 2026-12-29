@@ -31,7 +31,19 @@ format lives in [plugins.md](plugins.md).
   are refused. An absolute path is accepted only inside an added directory, or inside the
   session's own `artifacts/` folder for `read` and `grep` alone (a read-only root that `write`,
   `edit` and `find` never gain). `browser` drives the desktop app's own browser through a loopback
-  bridge; a standalone service has none.
+  bridge; a standalone service has none. The extension bridge pairs each extension instance once
+  through a desktop confirmation (a one-time code shown in the extension popup, 403
+  `pairing_required`/`pairing_pending`/`pairing_denied` until confirmed; the token is bound to the
+  instance and persisted in `userData/extension-pairing.json`), caps a WebSocket message at 4 MiB,
+  serializes commands per tab, binds each session to its own tab and verifies the active tab and
+  document before and after a screenshot (`target_changed` discards the frame). Both the extension
+  and the built-in browser refuse non-http(s), loopback, private, link-local and metadata URLs on
+  the navigation boundary (`desktop/extension/guard.js`, `desktop/browser-guard.js`); the built-in
+  browser also enforces the service's network allowlist. The extension's allowlist lives in its
+  own storage and is not synced with `NEXON_NETWORK_ALLOWLIST`, MV3 has no blocking webRequest so a
+  user-triggered navigation is redirected at the webNavigation event boundary, and the URL host is
+  checked before DNS resolution, so a hostname that resolves to a private address remains a
+  documented residual risk (see the plan's Deferred table).
 - `src/tools/steps.ts` — the `update_steps` tool keeps the model's live step checklist: every call
   sends the full ordered list (at most 24 steps, guidance is 3–8 deliverable phases; each title plus
   status `pending`, `in_progress`, `done`, `skipped` or `failed`), replaces the previous list and
@@ -1291,7 +1303,11 @@ process start for the same executable, and listed/cleared through `GET /api/comp
 `POST /api/computer/grants/clear` (the "会话应用授权" card on Settings → Computer lists every
 active session's grants with the session identified). Risky batches (risky control names, line
 breaks in typed text, close/quit/delete chords) and batches that retarget the desktop always ask
-and never offer the session scope.
+in `confirm` mode and never offer the session scope. In `autonomous` mode the same risky batches
+ask (and unattended runs refuse them), while a batch that retargets the desktop without a risky
+action follows the ordinary autonomous rule and runs; `full` asks nothing. A batch that launches,
+activates or reads another window is still bound to the new target's identity by the helper
+after the retarget, so its following actions cannot drift onto a different application.
 
 **UIA patterns and background actions.** `src/computer-uia.cs` advertises and runs the patterns
 that do not need foreground focus: `invoke`, `toggle`, `select`, `expand`, `collapse`,

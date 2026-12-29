@@ -27,6 +27,57 @@ function hostOf(value) {
   }
 }
 
+/** One host entry as the allowlist stores it (same normalisation as src/policy.ts). */
+function normalizeHost(value) {
+  let raw = String(value || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.includes("://")) {
+    try {
+      raw = new URL(raw).hostname;
+    } catch {
+      return "";
+    }
+  }
+  raw = raw.replace(/^\[/, "").replace(/\]$/, "").replace(/\.$/, "");
+  if (/^[^:]+:\d+$/.test(raw)) raw = raw.slice(0, raw.lastIndexOf(":"));
+  return raw;
+}
+
+/**
+ * The hosts the built-in browser may reach, from `NEXON_NETWORK_ALLOWLIST`: comma or whitespace
+ * separated exact hosts and one-label wildcards (`*.example.com`, covering the bare domain too).
+ * `null` means the variable is unset, so no host restriction; an empty value is a set list with no
+ * entries, refusing every host. Same contract as `networkAllowlist` in src/policy.ts.
+ */
+function networkAllowlist(env = process.env) {
+  const raw = env ? env.NEXON_NETWORK_ALLOWLIST : undefined;
+  if (raw === undefined) return null;
+  return String(raw).split(/[\s,]+/).map(normalizeHost).filter(Boolean);
+}
+
+/** Whether one host is named by the allowlist (same rule as `hostAllowed` in src/policy.ts). */
+function hostAllowed(host, rules) {
+  const target = normalizeHost(host);
+  if (!target) return false;
+  return rules.some((rule) => {
+    const entry = normalizeHost(rule);
+    if (!entry) return false;
+    if (!entry.startsWith("*.")) return target === entry;
+    const base = entry.slice(2);
+    return target === base || target.endsWith(`.${base}`);
+  });
+}
+
+/** Why an allowlist, when set, refuses this address, or null. */
+function allowlistRefusalReason(value, env = process.env) {
+  const rules = networkAllowlist(env);
+  if (rules === null) return null;
+  const host = hostOf(value);
+  if (!host) return "the navigation target has no host name that the network allowlist can match";
+  if (hostAllowed(host, rules)) return null;
+  return `${host} is not on the network allowlist (NEXON_NETWORK_ALLOWLIST), so the built-in browser did not go there`;
+}
+
 /**
  * Cloud-metadata host names. A private DNS zone could point them at a metadata endpoint, so
  * anything under `metadata.` is refused before a name is resolved.
@@ -223,12 +274,48 @@ function privateAddress(value) {
  * `javascript:` address in a frame runs as that frame's own script, which the page could run
  * anyway. The page itself does not get this and stays on http(s). Where such a frame goes on to
  * is checked again like any navigation.
+ *
+ * Binding boundary: the check reads the URL's own scheme and host as written (with IP literals
+ * normalised by the URL parser); it does not know the address a host name finally resolves to. A
+ * public-looking name that answers with 127.0.0.1 or a private range (DNS rebinding, wildcard-DNS
+ * helpers) is therefore not stopped here. The layers in front reduce that risk: a model-requested
+ * `open` resolves its host before navigation (`hostReachesPrivate`), and the service refuses names
+ * that resolve into the machine. Closing the gap fully needs a request layer that sees resolved
+ * addresses (a local proxy or request interception with DNS pinning), which the webview does not
+ * have here.
  */
 const FRAME_ADDRESSES = /^(about:|data:|blob:|javascript:)/i;
 
-function pageNavigationRefused(to, inFrame = false) {
-  if (inFrame && FRAME_ADDRESSES.test(typeof to === "string" ? to : "")) return false;
-  return browserAddress(to) === null || privateAddress(to);
+/**
+ * Why a navigation target is refused, or null when it may go. The message is what the caller is
+ * told when the navigation is held, so a refusal is reported rather than silent. `options.allowlist`
+ * (an array of hosts) or `options.env` (read for NEXON_NETWORK_ALLOWLIST) applies the same host
+ * allowlist as the service's `blockedNetworkUrl`.
+ */
+function navigationRefusalReason(to, inFrame = false, options = {}) {
+  const opts = options || {};
+  if (inFrame && FRAME_ADDRESSES.test(typeof to === "string" ? to : "")) return null;
+  if (browserAddress(to) === null) {
+    return "the navigation target is not an http or https address, so the built-in browser did not go there";
+  }
+  if (privateAddress(to)) {
+    return "the navigation target is this machine, the network around it or a cloud instance's credentials, so the built-in browser did not go there";
+  }
+  const rules = Array.isArray(opts.allowlist)
+    ? opts.allowlist
+    : networkAllowlist(opts.env !== undefined ? opts.env : process.env);
+  if (rules !== null) {
+    const host = hostOf(to);
+    if (!host) return "the navigation target has no host name that the network allowlist can match, so the built-in browser did not go there";
+    if (!hostAllowed(host, rules)) {
+      return `${host} is not on the network allowlist (NEXON_NETWORK_ALLOWLIST), so the built-in browser did not go there`;
+    }
+  }
+  return null;
+}
+
+function pageNavigationRefused(to, inFrame = false, options = {}) {
+  return navigationRefusalReason(to, inFrame, options) !== null;
 }
 
 /** Said when a redirect on the way was held and nothing opened. */
@@ -295,5 +382,6 @@ function historyStepOutcome({ before, after, held }) {
 
 module.exports = {
   browserAddress, isAddressLiteral, metadataAddress, privateAddress, pageNavigationRefused,
+  navigationRefusalReason, networkAllowlist, hostAllowed, allowlistRefusalReason,
   openLanded, openLoadFailed, historyStepRefused, historyStepOutcome,
 };

@@ -20,6 +20,11 @@ var NexonTouch = (() => {
     }
     const init = { key, bubbles: true, cancelable: true };
     const allowed = target.dispatchEvent(new KeyboardEvent("keydown", init));
+    if (!allowed) {
+      // The page handled and cancelled the key: its own submit/click must not also run.
+      target.dispatchEvent(new KeyboardEvent("keyup", init));
+      return { ok: true };
+    }
     if (key === "Enter" && target.tagName === "INPUT") {
       const form = target.form;
       if (form) {

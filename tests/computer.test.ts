@@ -438,8 +438,8 @@ test("a batch stopped partway names what ran and what was skipped", async () => 
     }, { helperPath: stopped });
     assert.equal(outcome.ok, false);
     assert.match(outcome.text, /stopped partway: interrupted: user took over control \(mouse\)/);
-    assert.match(outcome.text, /ran 2 of 4 action\(s\): click \(5,5\), wait 100ms\./);
-    assert.match(outcome.text, /Skipped the remaining 2: type \(5 chars\), screenshot\./);
+    assert.match(outcome.text, /completed 2 of 4 action\(s\): click \(5,5\), wait 100ms\./);
+    assert.match(outcome.text, /not started \(2 skipped\): type \(5 chars\), screenshot\./);
   } finally {
     closeComputerHelper();
     fs.rmSync(path.dirname(stopped), { recursive: true, force: true });

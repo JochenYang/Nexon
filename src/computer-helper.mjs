@@ -23,11 +23,87 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { normalizeKeyChord, unknownKeyError } from "./computer-keys.mjs";
+import { launchForbiddenReason, normalizeKeyChord, unknownKeyError } from "./computer-keys.mjs";
 
 const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+
+/** A focused control whose name says Enter/Space may send, delete, pay or submit. */
+const RISK_CONTROL_NAME = /\b(send|submit|delete|remove|pay|purchase|buy|transfer|post|publish|confirm|erase|discard|captcha|recaptcha|hcaptcha|install|login|sign\s+in|log\s+in|allow|agree|upload|change\s+password)\b|发送|提交|删除|移除|支付|付款|购买|转账|发布|确认|验证码|安装|登录|登陆|允许|同意|上传|保存密码|修改密码/i;
+
+/** Whether a desktop name is the interactive unlocked input desktop. */
+export function desktopNameUnlocked(name) {
+  return String(name ?? "").replace(/\0/g, "").trim() === "Default";
+}
+
+/** Largest single JSON request line the helpers accept, in bytes. */
+export const MAX_REQUEST_LINE_BYTES = 4 * 1024 * 1024;
+/** Screenshot frames are capped at this width regardless of what the caller asks for. */
+export const MAX_CAPTURE_WIDTH = 1280;
+/** Largest text one `get_text` invoke may return, in characters. */
+const MAX_HELPER_TEXT_CHARS = 20_000;
+/** Largest single JSON line the UIA worker may send, in bytes; aligned with the service cap. */
+export const MAX_UIA_LINE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The snapshot number an element action is bound to. The model holds the read it was last shown,
+ * so the request carries that number (`expectTableSnapshot` / `expectTreeSnapshot`); 0 means the
+ * caller never saw a read that could have listed this id and the action must be refused.
+ */
+export function expectedSnapshotForElement(elementId, expectTableSnapshot, expectTreeSnapshot) {
+  const id = String(elementId ?? "").trim();
+  const raw = id.startsWith("#") ? Number(expectTableSnapshot) : Number(expectTreeSnapshot);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+/** Clamps a requested screenshot width into the supported range. */
+export function clampMaxWidth(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return MAX_CAPTURE_WIDTH;
+  return Math.max(1, Math.min(MAX_CAPTURE_WIDTH, Math.floor(n)));
+}
+
+/**
+ * Splits text into UTF-16 code units: Windows KEYEVENTF_UNICODE takes one `wScan` code unit per
+ * input, so a non-BMP character is two inputs (its surrogate pair), never one overflowing value.
+ */
+export function typeCodeUnits(text) {
+  const raw = String(text ?? "");
+  const units = new Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) units[i] = raw.charCodeAt(i);
+  return units;
+}
+
+/** Cache key for a tree read: one conversation, one application instance, one window handle. */
+export function treeSnapshotKey(scope, appKey, hwnd) {
+  return `${String(scope ?? "")}\u0000${String(appKey ?? "")}\u0000${String(hwnd ?? "")}`;
+}
+
+/**
+ * The diff text for a show_diff tree read, or null when the full tree must be returned (first
+ * read, either side truncated, or limits changed). An empty current tree still yields deletions
+ * from the previous tree rather than falling back to "no readable UI elements".
+ */
+export function treeShowDiff(previous, treeFull, truncated, limits) {
+  if (!previous || previous.truncated || truncated) return null;
+  if (previous.maxElements !== limits.maxElements || previous.maxDepth !== limits.maxDepth) return null;
+  return diffTreeLines(previous.text ?? "", treeFull ?? "");
+}
+
+/** Visible windows whose title contains the requested text (case-insensitive). */
+export function matchVisibleWindows(windows, wantedTitle) {
+  const wanted = String(wantedTitle ?? "").trim().toLowerCase();
+  if (!wanted) return [];
+  const list = Array.isArray(windows) ? windows : [];
+  return list.filter((win) => String(win?.title ?? "").toLowerCase().includes(wanted));
+}
+
+/** Whether a batch deadline has passed. Zero means no deadline. */
+export function deadlineReached(deadlineAt, now = Date.now()) {
+  return deadlineAt > 0 && now >= deadlineAt;
+}
 
 function startMenuDirs(env = process.env) {
   const dirs = [];
@@ -144,10 +220,11 @@ const KEYBD_FIELDS = {
  * registering the same name twice throws, so every batch shares these instead of defining them
  * again.
  */
-let KOFFI_TYPES = null;
+const KOFFI_TYPES = new WeakMap();
 function koffiTypes(koffi) {
-  if (KOFFI_TYPES) return KOFFI_TYPES;
-  KOFFI_TYPES = {
+  const cached = KOFFI_TYPES.get(koffi);
+  if (cached) return cached;
+  const types = {
     MouseInput: koffi.struct("MouseInput40", INPUT_STRUCT_FIELDS),
     KeyboardInput: koffi.struct("KeyboardInput40", KEYBD_FIELDS),
     POINT: koffi.struct("POINT", { x: "int32_t", y: "int32_t" }),
@@ -163,7 +240,8 @@ function koffiTypes(koffi) {
     }),
     WNDENUMPROC: koffi.proto("int WNDENUMPROC(void* hwnd, void* lParam)"),
   };
-  return KOFFI_TYPES;
+  KOFFI_TYPES.set(koffi, types);
+  return types;
 }
 
 /** Width and height, in screen pixels, of the box a settle check watches around the last action point. */
@@ -261,6 +339,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   const ShowWindow = user32.func("int ShowWindow(void* hWnd, int nCmdShow)");
   const OpenInputDesktop = user32.func("void* OpenInputDesktop(uint32_t dwFlags, int fInherit, uint32_t dwDesiredAccess)");
   const CloseDesktop = user32.func("int CloseDesktop(void* hDesktop)");
+  const GetUserObjectInformationW = user32.func("int GetUserObjectInformationW(void* hObj, int nIndex, void* pvInfo, uint32_t nLength, void* lpnLengthNeeded)");
   const GetForegroundWindow = user32.func("void* GetForegroundWindow()");
   const GetCursorPos = user32.func("int GetCursorPos(void* lpPoint)");
   const SetForegroundWindow = user32.func("int SetForegroundWindow(void* hWnd)");
@@ -331,6 +410,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   const VK = {
     back: 0x08, backspace: 0x08, tab: 0x09, enter: 0x0d, return: 0x0d,
     shift: 0x10, ctrl: 0x11, control: 0x11, alt: 0x12, esc: 0x1b, escape: 0x1b,
+    win: 0x5b, lwin: 0x5b, rwin: 0x5c,
     space: 0x20, pageup: 0x21, pagedown: 0x22, end: 0x23, home: 0x24,
     left: 0x25, up: 0x26, right: 0x27, down: 0x28, delete: 0x2e, del: 0x2e,
     num0: 0x60, num1: 0x61, num2: 0x62, num3: 0x63, num4: 0x64,
@@ -355,19 +435,33 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   let lastLaunchedPid = 0;
   // The last element table this runner returned: element ids in a new batch resolve against it.
   let lastTable = null;
+  // The snapshot numbers of the last table and tree reads: an element action names the read
+  // that listed its id, so an id read before another read (in this or another conversation)
+  // cannot act on whatever that later read happened to put at the same id.
+  let lastTableSnapshot = 0;
+  let lastTreeSnapshot = 0;
+  // The conversation scope the retained table/tree state belongs to: a batch from another
+  // conversation resets the UIA worker and drops the cached reads, so one conversation's ids
+  // never resolve in another's.
+  let lastScope = null;
   // The app instances that own the element ids most recently read: the numbered `#N` table
   // and the tree's runtime ids are separate registries in the UIA worker, so one cannot wash
   // the other's ownership while an approved app key is in force.
   let lastTableOwnerKey = "";
   let lastTreeOwnerKey = "";
-  // The last full tree read for each window, for `show_diff` incremental reads.
+  // The last full tree read for each scope/application/window, for `show_diff` incremental reads.
   const treeSnapshots = new Map();
+  // Batch bookkeeping for partial-execution reports: completed kinds and the action in flight.
+  let currentRan = [];
+  let currentStarted = "";
+  let stopRequested = false;
+  let batchDeadlineAt = 0;
 
   // Persistent UIA child process compiled on demand via Windows' built-in .NET Framework csc.exe.
-  let uiaProc = null;
-  let uiaPending = null;
-  let uiaBuffer = "";
-  let uiaDead = null;
+  // Each worker object owns its pending request, line buffer and decoder: callbacks from a child
+  // that has already been replaced check that they still belong to the current worker before they
+  // touch any state, so a late chunk or exit from an old process cannot answer a new request.
+  let uiaWorker = null;
 
   const findCompiler = () => {
     const winDir = process.env.WINDIR || "C:\\Windows";
@@ -381,7 +475,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   };
 
   const ensureUiaWorker = () => {
-    if (uiaProc && !uiaDead && uiaProc.exitCode === null) return { ok: true, proc: uiaProc };
+    if (uiaWorker && !uiaWorker.dead && uiaWorker.proc.exitCode === null) return { ok: true, worker: uiaWorker };
     const csSourcePath = path.join(path.dirname(fileURLToPath(import.meta.url)), "computer-uia.cs");
     if (!fs.existsSync(csSourcePath)) {
       return { ok: false, error: "UI Automation helper source (computer-uia.cs) is missing" };
@@ -425,26 +519,45 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         return { ok: false, error: `could not compile UI Automation helper: ${msg}` };
       }
     }
-    uiaDead = null;
-    uiaBuffer = "";
+    const worker = {
+      proc: null,
+      pending: null,
+      buffer: "",
+      dead: null,
+      decoder: new StringDecoder("utf8"),
+    };
     const child = spawn(exePath, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    worker.proc = child;
+    uiaWorker = worker;
+    const isCurrent = () => uiaWorker === worker;
     const failUia = (why) => {
-      uiaDead = why;
-      const waiter = uiaPending;
-      uiaPending = null;
+      if (!isCurrent()) return;
+      worker.dead = why;
+      uiaWorker = null;
+      const waiter = worker.pending;
+      worker.pending = null;
+      try { if (child.exitCode === null) child.kill(); } catch { /* gone */ }
       waiter?.({ ok: false, error: why });
-      uiaProc = null;
     };
     child.stdout?.on("data", (chunk) => {
-      uiaBuffer += chunk.toString("utf8");
+      if (!isCurrent()) return;
+      worker.buffer += worker.decoder.write(chunk);
+      if (Buffer.byteLength(worker.buffer, "utf8") > MAX_UIA_LINE_BYTES) {
+        failUia("UI Automation helper output exceeded the helper's size limit");
+        return;
+      }
       for (;;) {
-        const at = uiaBuffer.indexOf("\n");
+        const at = worker.buffer.indexOf("\n");
         if (at < 0) return;
-        const line = uiaBuffer.slice(0, at).trim();
-        uiaBuffer = uiaBuffer.slice(at + 1);
+        const line = worker.buffer.slice(0, at).trim();
+        worker.buffer = worker.buffer.slice(at + 1);
         if (!line) continue;
-        const waiter = uiaPending;
-        uiaPending = null;
+        if (Buffer.byteLength(line, "utf8") > MAX_UIA_LINE_BYTES) {
+          failUia("UI Automation helper output exceeded the helper's size limit");
+          return;
+        }
+        const waiter = worker.pending;
+        worker.pending = null;
         if (waiter) {
           try {
             waiter(JSON.parse(line));
@@ -456,28 +569,47 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     });
     child.on("error", (err) => failUia(`UI Automation helper failed to start: ${err.message}`));
     child.on("close", (code) => failUia(`UI Automation helper exited (code ${code ?? "none"})`));
-    uiaProc = child;
-    return { ok: true, proc: child };
+    return { ok: true, worker };
   };
 
   const requestUia = (payload) => new Promise((resolve) => {
+    if (stopRequested) {
+      resolve({ ok: false, error: "the batch was stopped by the service; remaining actions were not run" });
+      return;
+    }
     const started = ensureUiaWorker();
     if (!started.ok) {
       resolve({ ok: false, error: started.error });
       return;
     }
-    const timer = setTimeout(() => {
-      try { started.proc.kill(); } catch { /* gone */ }
-      uiaDead = "UI Automation helper timed out";
-      uiaProc = null;
-      uiaPending = null;
-      resolve({ ok: false, error: "UI Automation request timed out" });
-    }, 10_000);
-    uiaPending = (ans) => {
-      clearTimeout(timer);
-      resolve(ans);
+    const worker = started.worker;
+    let settled = false;
+    let timer = null;
+    let stopPoll = null;
+    let waiter = null;
+    const finish = (answer) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (stopPoll) clearInterval(stopPoll);
+      if (worker.pending === waiter) worker.pending = null;
+      resolve(answer);
     };
-    started.proc.stdin?.write(`${JSON.stringify(payload)}\n`);
+    waiter = (ans) => finish(ans);
+    timer = setTimeout(() => {
+      if (uiaWorker === worker) {
+        uiaWorker = null;
+        worker.dead = "UI Automation helper timed out";
+        try { worker.proc.kill(); } catch { /* gone */ }
+      }
+      finish({ ok: false, error: "UI Automation request timed out" });
+    }, 10_000);
+    stopPoll = setInterval(() => {
+      if (!stopRequested) return;
+      finish({ ok: false, error: "the batch was stopped by the service; remaining actions were not run" });
+    }, 100);
+    worker.pending = waiter;
+    worker.proc.stdin?.write(`${JSON.stringify(payload)}\n`);
   });
 
   let agentWinStart = 0;
@@ -501,16 +633,36 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const afterStart = ((tick - agentWinStart) >>> 0) <= ((agentWinEnd - agentWinStart) >>> 0);
     return afterStart;
   };
+  /**
+   * Whether the input desktop is the interactive "Default" desktop. A non-null handle alone is
+   * not enough: on some sessions OpenInputDesktop still succeeds while Winlogon owns the input.
+   */
   const isDesktopUnlocked = () => {
     const desk = OpenInputDesktop(0, 0, 0x0001);
     if (!desk) return false;
-    try { CloseDesktop(desk); } catch { /* closed */ }
-    return true;
+    let unlocked = false;
+    try {
+      const buf = Buffer.alloc(256);
+      const needed = Buffer.alloc(4);
+      // UOI_NAME = 2: the desktop's own name ("Default" is the interactive input desktop).
+      if (GetUserObjectInformationW(desk, 2, buf, buf.length, needed)) {
+        const name = buf.toString("utf16le", 0, buf.length).replace(/\0.*$/, "");
+        unlocked = desktopNameUnlocked(name);
+      }
+    } catch {
+      unlocked = false;
+    } finally {
+      try { CloseDesktop(desk); } catch { /* closed */ }
+    }
+    return unlocked;
   };
+  const STOPPED_REASON = "the batch was stopped by the service";
   const waitInputQuiet = async () => {
+    if (stopRequested) return { ok: false, reason: STOPPED_REASON, stopped: true };
     if ((Number(GetAsyncKeyState(0x1b)) & 0x8000) !== 0) return { ok: false, reason: "Esc key held" };
     const deadline = Date.now() + 2400;
     for (;;) {
+      if (stopRequested) return { ok: false, reason: STOPPED_REASON, stopped: true };
       if ((Number(GetAsyncKeyState(0x1b)) & 0x8000) !== 0) return { ok: false, reason: "Esc key pressed" };
       const lastTick = readLastInputTick();
       if (lastTick === null) return { ok: true };
@@ -532,30 +684,39 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     return null;
   };
   const sleepInterruptible = async (totalMs) => {
+    if (stopRequested) return STOPPED_REASON;
     const clamped = Math.min(Math.max(0, totalMs), 10_000);
     if (clamped <= 80) {
       await new Promise((resolve) => setTimeout(resolve, clamped));
+      if (stopRequested) return STOPPED_REASON;
       return checkUserTakeover();
     }
     const endAt = Date.now() + clamped;
     while (Date.now() < endAt) {
+      if (stopRequested) return STOPPED_REASON;
       const takeover = checkUserTakeover();
       if (takeover) return takeover;
       const step = Math.min(80, endAt - Date.now());
       if (step > 0) await new Promise((resolve) => setTimeout(resolve, step));
     }
+    if (stopRequested) return STOPPED_REASON;
     return checkUserTakeover();
   };
   const cleanup = () => {
-    try { if (uiaProc && uiaProc.exitCode === null) uiaProc.kill(); } catch { /* gone */ }
-    uiaProc = null;
+    try { if (uiaWorker?.proc && uiaWorker.proc.exitCode === null) uiaWorker.proc.kill(); } catch { /* gone */ }
+    uiaWorker = null;
     try { koffi.free(liiPtr); } catch { /* freed */ }
   };
 
   const runBatch = async (actions, maxWidth, options = {}) => {
+    currentRan = [];
+    currentStarted = "";
+    stopRequested = false;
+    const deadlineMs = Number(options.deadlineMs);
+    batchDeadlineAt = Number.isFinite(deadlineMs) && deadlineMs > 0 ? Date.now() + deadlineMs : 0;
     const screenW = GetSystemMetrics(0) || 1920;
     const screenH = GetSystemMetrics(1) || 1080;
-    const scale = Math.min(1, maxWidth / Math.max(1, screenW));
+    const scale = Math.min(1, clampMaxWidth(maxWidth) / Math.max(1, screenW));
     const outW = Math.max(1, Math.round(screenW * scale));
     const outH = Math.max(1, Math.round(screenH * scale));
 
@@ -611,9 +772,9 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       kind: "keyboard",
       fields: { type: 1, wVk, wScan: 0, dwFlags, time: 0, dwExtraInfo: 0 },
     });
-    const unicode = (ch, up) => ({
+    const unicode = (codeUnit, up) => ({
       kind: "keyboard",
-      fields: { type: 1, wVk: 0, wScan: ch.codePointAt(0), dwFlags: KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0), time: 0, dwExtraInfo: 0 },
+      fields: { type: 1, wVk: 0, wScan: codeUnit, dwFlags: KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0), time: 0, dwExtraInfo: 0 },
     });
 
     const readWide = (fn, hwnd) => {
@@ -665,8 +826,11 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         wins.push({ hwnd, title, className, pid, left, top, right, bottom, width, height });
         return 1;
       }, koffi.pointer(types.WNDENUMPROC));
-      EnumWindows(cb, null);
-      koffi.unregister(cb);
+      try {
+        EnumWindows(cb, null);
+      } finally {
+        koffi.unregister(cb);
+      }
       return wins;
     };
 
@@ -686,8 +850,11 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         if (sx >= left && sx < right && sy >= topY && sy < bottom) target = hwnd;
         return 1;
       }, koffi.pointer(types.WNDENUMPROC));
-      EnumChildWindows(top.hwnd, childCb, null);
-      koffi.unregister(childCb);
+      try {
+        EnumChildWindows(top.hwnd, childCb, null);
+      } finally {
+        koffi.unregister(childCb);
+      }
       lastTopHwnd = top.hwnd;
       lastTargetHwnd = target;
       return { top: top.hwnd, target, win: top };
@@ -775,11 +942,32 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       return { ok: true, target };
     }
     const expectedAppKey = typeof options.expectedAppKey === "string" && options.expectedAppKey ? options.expectedAppKey : "";
+    const expectTableSnapshot = expectedSnapshotForElement("#1", options.expectTableSnapshot, 0);
+    const expectTreeSnapshot = expectedSnapshotForElement("1/1", 0, options.expectTreeSnapshot);
+    const scope = typeof options.scope === "string" && options.scope ? options.scope : "";
+    if (lastScope !== null && lastScope !== scope) {
+      // Another conversation's batch: every id and cached read from the previous scope is gone,
+      // and the UIA worker drops its table/tree so a reused `#N` cannot resolve there.
+      lastTable = null;
+      lastTableSnapshot = 0;
+      lastTreeSnapshot = 0;
+      lastTableOwnerKey = "";
+      lastTreeOwnerKey = "";
+      treeSnapshots.clear();
+      lastTopHwnd = null;
+      lastTargetHwnd = null;
+      lastLaunchedPid = 0;
+      await requestUia({ op: "reset" });
+    }
+    lastScope = scope;
+    // The app instance the batch is bound to: starts as the approved one and follows an explicit
+    // launch/activate/tree-window to the new target's identity (or the batch stops there).
+    let activeAppKey = expectedAppKey;
     const targetMismatch = () => {
-      if (!expectedAppKey) return null;
+      if (!activeAppKey) return null;
       const win = targetWindow();
       const target = win ? windowIdentity(win) : null;
-      return !target || target.key !== expectedAppKey
+      return !target || target.key !== activeAppKey
         ? "the target application changed since it was approved; the batch was not run"
         : null;
     };
@@ -788,6 +976,12 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const allBackground = actions.length > 0 && actions.every((entry) =>
       entry && typeof entry === "object" && entry.background === true
       && (entry.kind === "invoke" || entry.kind === "set_value"));
+    // A background-only batch drives UIA patterns without touching the visible desktop, so it
+    // sends no overlay events at all (no start/action/end/takeover frames). The agent decides the
+    // same way whether the turn used foreground control, so the two ends agree.
+    const hasForegroundAction = actions.some((entry) =>
+      entry && typeof entry === "object" && entry.background !== true && entry.kind !== "screenshot");
+    const overlayEnabled = foreground && hasForegroundAction;
     const startMismatch = allBackground ? null : targetMismatch();
     if (startMismatch) return { ok: false, error: startMismatch, ran: [] };
     // Clear any stale Esc press toggle from before this batch started.
@@ -797,25 +991,27 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     agentWinEnd = 0;
     // The overlay draws the border around the window the batch works on; a batch with no
     // resolvable window simply has none, and the overlay shows nothing for it.
-    const startTarget = targetWindow();
-    onOverlay?.({
-      kind: "start",
-      screenW,
-      screenH,
-      outW,
-      outH,
-      actionsCount: actions.length,
-      ...(startTarget && startTarget.width > 0 && startTarget.height > 0
-        ? {
-          target: {
-            x: startTarget.left,
-            y: startTarget.top,
-            w: startTarget.width,
-            h: startTarget.height,
-          },
-        }
-        : {}),
-    });
+    if (overlayEnabled) {
+      const startTarget = targetWindow();
+      onOverlay?.({
+        kind: "start",
+        screenW,
+        screenH,
+        outW,
+        outH,
+        actionsCount: actions.length,
+        ...(startTarget && startTarget.width > 0 && startTarget.height > 0
+          ? {
+            target: {
+              x: startTarget.left,
+              y: startTarget.top,
+              w: startTarget.width,
+              h: startTarget.height,
+            },
+          }
+          : {}),
+      });
+    }
 
     const pointWindow = (sx, sy) => {
       const hitHwnd = WindowFromPoint({ x: sx, y: sy });
@@ -945,18 +1141,67 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const ran = [];
     currentRan = ran;
     const trees = [];
+    const treeFulls = [];
+    let treeDiffedAny = false;
+    let batchTreeSnapshot = 0;
+    let batchTableSnapshot = 0;
     const uiTexts = [];
     let treeTruncated = false;
     let overlayClosed = false;
     let activated = null;
     const closeOverlay = (event) => {
-      if (!foreground || overlayClosed) return;
+      if (!overlayEnabled || overlayClosed) return;
       overlayClosed = true;
       onOverlay?.(event ?? { kind: "end" });
     };
+    const stoppedResponse = () => ({ ok: false, error: "the batch was stopped by the service; remaining actions were not run", ran });
+    const interrupted = (reason) => {
+      if (reason === STOPPED_REASON) return stoppedResponse();
+      closeOverlay({ kind: "takeover", reason });
+      return { ok: false, error: `interrupted: user took over control (${reason}); stopped remaining actions`, ran };
+    };
+    // One live focus check before any keyboard input is sent. The listed table is only what the
+    // screen showed when it was read; the focus may have moved since. Anything that cannot be
+    // confirmed (query failure, no focused control for plain typing, a focus that is not the
+    // element just focused) refuses rather than guesses.
+    const liveFocusRefusal = async ({ kind, action, snapshot }) => {
+      const elementId = kind === "type" && typeof action.element_id === "string" && action.element_id.trim()
+        ? action.element_id.trim()
+        : "";
+      const focus = await requestUia({
+        op: "focused_sensitive",
+        ...(elementId ? { elementId, snapshot } : {}),
+      });
+      if (!focus.ok) {
+        return `refused: could not verify the focused control before typing or pressing a key (${focus.error || "unknown error"}); nothing was sent`;
+      }
+      if (focus.password === true) {
+        return "refused: the focused control is a password field; computer use does not type into password fields";
+      }
+      if (focus.focused !== true) {
+        if (kind === "key") return null; // a global chord (e.g. ctrl+tab) does not need a focused control
+        if (kind === "type" && !elementId) {
+          return "refused: no control has keyboard focus, so typed text would go nowhere; read the screen and click the field first";
+        }
+        return "refused: the focused control could not be confirmed after focusing the element; read the screen again";
+      }
+      if (kind === "key") {
+        const chord = normalizeKeyChord(action.keys);
+        if (chord.includes("enter") || chord.includes("space")) {
+          if (typeof focus.name === "string" && RISK_CONTROL_NAME.test(focus.name)) {
+            return `refused: the focused control "${focus.name.slice(0, 80)}" may send, delete, pay or submit; read the screen and approve a batch naming it`;
+          }
+        }
+      }
+      if (elementId && focus.matches !== true) {
+        // The live focus is compared with the element's own runtime id by the UIA worker: a
+        // same-named control, a tree id or an unnamed control cannot be confirmed by name.
+        return `refused: the keyboard focus is not on ${elementId}; read the screen again`;
+      }
+      return null;
+    };
 
     const MUTATING_KINDS = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch", "activate"]);
-    let explicitlyRetargeted = false;
     let lastMutatingIndex = -1;
     actions.forEach((entry, index) => { if (MUTATING_KINDS.has(entry?.kind)) lastMutatingIndex = index; });
     let settleBaseline = null;
@@ -990,6 +1235,23 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       return cursorPoint();
     };
 
+    const waitLaunchedIdentity = async (pid) => {
+      // A launched process's window takes a moment to appear; poll briefly for a visible top
+      // window of that pid and identify it.
+      const deadline = Date.now() + 2500;
+      for (;;) {
+        const wins = listTopWindows().filter((w) => w.pid === pid && !isOwnNexonWindow(w));
+        if (wins.length > 0) {
+          const identity = windowIdentity(wins[0]);
+          if (identity) return { ok: true, key: identity.key };
+        }
+        if (Date.now() >= deadline) {
+          return { ok: false, reason: "its window could not be identified as the new target" };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+    };
+
     try {
       for (let actionIndex = 0; actionIndex < actions.length; actionIndex += 1) {
         const rawAction = actions[actionIndex];
@@ -999,9 +1261,23 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           closeOverlay({ kind: "takeover", reason: midTakeover });
           return { ok: false, error: `interrupted: user took over control (${midTakeover}); stopped remaining actions`, ran };
         }
+        if (stopRequested) {
+          return { ok: false, error: "the batch was stopped by the service; remaining actions were not run", ran };
+        }
+        if (deadlineReached(batchDeadlineAt)) {
+          return { ok: false, error: "the batch deadline was reached; remaining actions were not run", ran };
+        }
         const kind = action?.kind;
-        const explicitRetarget = kind === "launch" || kind === "activate"
-          || (kind === "tree" && typeof action.window === "string" && action.window.trim() !== "");
+        const explicitTreeWindow = kind === "tree" && typeof action.window === "string" && action.window.trim() !== "";
+        const explicitRetarget = kind === "launch" || kind === "activate" || explicitTreeWindow;
+        // Lock-screen / secure-desktop check runs before any UIA call (verify/focus/invoke/set_value),
+        // synthetic input, or launch/activate, so a locked desktop never receives a SetFocus,
+        // pattern action or a newly started program.
+        const desktopTouching = kind === "move" || explicitTreeWindow
+          || (kind !== "screenshot" && kind !== "wait" && MUTATING_KINDS.has(kind));
+        if (desktopTouching && !isDesktopUnlocked()) {
+          return { ok: false, error: "the desktop is locked or showing a secure system prompt; unlock the screen before using computer input", ran };
+        }
         // An approved app key is checked again before every action that sends input or can
         // move focus: a batch that switches to another window mid-way stops there instead of
         // driving an application the person never approved. A launch/activate/tree-window the
@@ -1016,16 +1292,22 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             return { ok: false, error: "focus cannot run in the background; it changes which window receives input", ran };
           }
         }
-        if (!explicitlyRetargeted && !backgroundAction && (MUTATING_KINDS.has(kind) || explicitRetarget)) {
+        if (!backgroundAction && (MUTATING_KINDS.has(kind) || explicitRetarget)) {
           const mismatch = targetMismatch();
           if (mismatch) return { ok: false, error: mismatch, ran };
         }
-        if (expectedAppKey && !explicitlyRetargeted
+        const snapshotFor = (elementId) => expectedSnapshotForElement(elementId, expectTableSnapshot, expectTreeSnapshot);
+        if (typeof action.element_id === "string" && action.element_id.trim() && snapshotFor(action.element_id) <= 0) {
+          // The model never saw a read that could have listed this id (or the request did not
+          // carry one), so there is nothing the id can be checked against.
+          return { ok: false, error: "stale_target: read the screen again", ran };
+        }
+        if (activeAppKey
           && MUTATING_KINDS.has(kind)
           && typeof action.element_id === "string" && action.element_id.trim()) {
           const elementId = action.element_id.trim();
           const owner = elementId.startsWith("#") ? lastTableOwnerKey : lastTreeOwnerKey;
-          if (owner !== expectedAppKey) {
+          if (owner !== activeAppKey) {
             return {
               ok: false,
               error: owner
@@ -1037,8 +1319,15 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
         }
         if ((kind === "click" || kind === "double_click") && typeof action.element_id === "string" && action.element_id.trim()) {
           // An element click resolves the control's live centre: the check refuses an element that
-          // moved, changed or disappeared since the table was read (stale_target).
-          const res = await requestUia({ op: "verify", elementId: action.element_id.trim(), need: "click", scale });
+          // moved, changed or disappeared since the table was read (stale_target), or that was
+          // listed by a different read than the one this batch names.
+          const res = await requestUia({
+            op: "verify",
+            elementId: action.element_id.trim(),
+            need: "click",
+            snapshot: snapshotFor(action.element_id),
+            scale,
+          });
           if (!res.ok) return { ok: false, error: res.error || `element ${action.element_id} could not be verified`, ran };
           if (typeof res.cx !== "number" || typeof res.cy !== "number") {
             return { ok: false, error: `element ${action.element_id} has no visible position`, ran };
@@ -1047,16 +1336,24 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           action.y = res.cy;
         }
         if (kind === "type" && typeof action.element_id === "string" && action.element_id.trim()) {
-          const res = await requestUia({ op: "focus", elementId: action.element_id.trim() });
+          currentStarted = kind;
+          const res = await requestUia({ op: "focus", elementId: action.element_id.trim(), snapshot: snapshotFor(action.element_id) });
           if (!res.ok) return { ok: false, error: res.error || `element ${action.element_id} could not be focused`, ran };
+        }
+        if ((kind === "type" || kind === "key") && !(typeof action.element_id === "string" && action.element_id.trim())) {
+          // Typing without an element goes wherever the keyboard focus is right now: a password
+          // field there must not receive it.
+          const refusal = await liveFocusRefusal({ kind, action });
+          if (refusal) return { ok: false, error: refusal, ran };
         }
         // Pointer actions land on the window under their screen point, not necessarily the
         // foreground one: with an approved app key in force every point they touch must belong
         // to that same app instance.
-        if (expectedAppKey && !explicitlyRetargeted && !backgroundAction) {
+        const offTargetPoint = () => {
+          if (!activeAppKey || backgroundAction) return false;
           const belongs = (x, y) => {
             const p = toScreen(x, y);
-            return keyAtPoint(p.x, p.y) === expectedAppKey;
+            return keyAtPoint(p.x, p.y) === activeAppKey;
           };
           let offTarget = false;
           if (kind === "click" || kind === "double_click" || kind === "scroll") {
@@ -1069,7 +1366,10 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             offTarget = pts.some((pt) => pt && typeof pt === "object"
               && typeof pt.x === "number" && typeof pt.y === "number" && !belongs(pt.x, pt.y));
           }
-          if (offTarget) {
+          return offTarget;
+        };
+        if (activeAppKey && !backgroundAction) {
+          if (offTargetPoint()) {
             return {
               ok: false,
               error: "the target application changed since it was approved; the action would land on another application",
@@ -1087,7 +1387,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           settleRegionBox = settleRegion(actionPoint(action), screenW, screenH);
           settleBaseline = captureThumb(settleRegionBox);
         }
-        if (foreground && kind !== "screenshot") {
+        if (overlayEnabled && kind !== "screenshot") {
           let overlayAction = action;
           if (isRelativeMove(action)) {
             const target = relativeTarget(action);
@@ -1142,7 +1442,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           const delta = typeof action.delta === "number" && action.delta !== 0 ? Math.trunc(action.delta) : 3;
           inputs = [moveTo(action.x ?? 0, action.y ?? 0), mouse(MOUSEEVENTF_WHEEL, 0, 0, -delta * 120)];
         } else if (kind === "type") {
-          for (const ch of String(action.text ?? "")) inputs.push(unicode(ch, false), unicode(ch, true));
+          for (const unit of typeCodeUnits(action.text)) inputs.push(unicode(unit, false), unicode(unit, true));
         } else if (kind === "key") {
           const parts = normalizeKeyChord(action.keys);
           const codes = parts.map(keyCode).filter((code) => code > 0);
@@ -1151,38 +1451,23 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           }
           inputs = [...codes.map((code) => key(code)), ...[...codes].reverse().map((code) => key(code, KEYEVENTF_KEYUP))];
         } else if (kind === "wait") {
+          currentStarted = kind;
+          const requestedWait = action.until_stable === true ? (action.ms ?? 1800) : (action.ms ?? 0);
+          const deadlineLeft = batchDeadlineAt ? Math.max(0, batchDeadlineAt - Date.now()) : Number.POSITIVE_INFINITY;
+          const waitMs = Math.min(requestedWait, deadlineLeft);
           if (action.until_stable === true) {
-            const settled = await waitVisualSettle(action.ms ?? 1800);
+            const settled = await waitVisualSettle(waitMs);
             if (settled.takeover) {
-              closeOverlay({ kind: "takeover", reason: settled.takeover });
-              return { ok: false, error: `interrupted: user took over control (${settled.takeover}); stopped remaining actions`, ran };
+              return interrupted(settled.takeover);
             }
-          } else if (kind === "stroke") {
-            const upInput = inputs[inputs.length - 1];
-            sent += sendInputs([inputs[0], inputs[1]]);
-            noteAgentInput(sendStartTick);
-            const CHUNK = 6;
-            for (let idx = 2; idx < inputs.length - 1; idx += CHUNK) {
-              const slice = inputs.slice(idx, Math.min(idx + CHUNK, inputs.length - 1));
-              const stepTick = Number(GetTickCount()) >>> 0;
-              sent += sendInputs(slice);
-              noteAgentInput(stepTick);
-              const taken = await sleepInterruptible(4);
-              if (taken) {
-                sendInputs([upInput]); // always release held mouse button on takeover
-                closeOverlay({ kind: "takeover", reason: taken });
-                return { ok: false, error: `interrupted: user took over control (${taken}); stopped remaining actions`, ran };
-              }
-            }
-            const upTick = Number(GetTickCount()) >>> 0;
-            sent += sendInputs([upInput]);
-            noteAgentInput(upTick);
           } else {
-            const takeover = await sleepInterruptible(action.ms ?? 0);
+            const takeover = await sleepInterruptible(waitMs);
             if (takeover) {
-              closeOverlay({ kind: "takeover", reason: takeover });
-              return { ok: false, error: `interrupted: user took over control (${takeover}); stopped remaining actions`, ran };
+              return interrupted(takeover);
             }
+          }
+          if (waitMs < requestedWait && batchDeadlineAt && Date.now() >= batchDeadlineAt) {
+            return { ok: false, error: "the batch deadline was reached; remaining actions were not run", ran };
           }
         } else if (kind === "screenshot") {
           // Taken after the batch; nothing to send.
@@ -1191,6 +1476,8 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           // it. Each word is quoted whole with the Windows argv rules: backslashes before a quote
           // are doubled and the quote escaped, and trailing backslashes are doubled so they do not
           // escape the closing quote.
+          const directRefusal = launchForbiddenReason(action.path);
+          if (directRefusal) return { ok: false, error: directRefusal, ran };
           const quote = (word) => {
             const s = String(word);
             const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
@@ -1218,6 +1505,10 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             // resolve it through an installed app's Start Menu shortcut and try once more.
             const resolved = launchResolution(action.path);
             if (resolved && resolved !== action.path) {
+              const resolvedRefusal = launchForbiddenReason(resolved);
+              if (resolvedRefusal) {
+                return { ok: false, error: `refused after resolving ${action.path} to ${resolved}: ${resolvedRefusal}`, ran };
+              }
               action.path = resolved;
               launchedPid = launchOnce(action.path);
             }
@@ -1225,10 +1516,19 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           if (launchedPid === null) {
             return { ok: false, error: `launch could not start ${action.path}; the batch stopped there`, ran };
           }
+          currentStarted = kind;
           lastLaunchedPid = launchedPid;
           // The window a launch opens is the one this batch now works on, not the one clicked before.
           lastTopHwnd = null;
           lastTargetHwnd = null;
+          // The launched program becomes the batch's new target only once its window can be
+          // identified; without that binding the following actions could drive an app the person
+          // never approved, so an unidentifiable launch stops the batch.
+          const rebind = await waitLaunchedIdentity(launchedPid);
+          if (!rebind.ok) {
+            return { ok: false, error: `launch started pid ${launchedPid}, but ${rebind.reason}; the batch stopped there`, ran };
+          }
+          activeAppKey = rebind.key;
         } else if (kind === "activate") {
           const wins = listTopWindows();
           if (wins.length === 0) {
@@ -1236,12 +1536,20 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           }
           let targetWin = null;
           if (typeof action.window === "string" && action.window.trim()) {
-            const wanted = action.window.trim().toLowerCase();
-            targetWin = wins.find((w) => w.title.toLowerCase().includes(wanted)) ?? null;
-            if (!targetWin) {
+            const matches = matchVisibleWindows(wins, action.window);
+            if (matches.length === 0) {
               const titles = wins.map((w) => w.title || "(untitled)").slice(0, 8).join(", ");
               return { ok: false, error: `no visible window matched "${action.window}"; visible windows: ${titles}`, ran };
             }
+            if (matches.length > 1) {
+              const candidates = matches.slice(0, 8).map((w) => w.title || `(${w.className || "untitled"})`).join(", ");
+              return {
+                ok: false,
+                error: `activate is ambiguous: ${matches.length} visible windows match "${action.window}": ${candidates}; name a more specific window title`,
+                ran,
+              };
+            }
+            targetWin = matches[0];
           } else {
             const lastAddr = lastTopHwnd ? hwndAddress(lastTopHwnd) : null;
             const eligible = wins.filter((w) => !isOwnNexonWindow(w));
@@ -1258,6 +1566,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           }
           const quiet = await waitInputQuiet();
           if (!quiet.ok) {
+            if (quiet.stopped) return stoppedResponse();
             if (quiet.reason?.includes("Esc")) {
               closeOverlay({ kind: "takeover", reason: quiet.reason });
               return { ok: false, error: `interrupted: user took over control (${quiet.reason}); stopped remaining actions`, ran };
@@ -1265,10 +1574,19 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             return { ok: false, error: "the user is actively using the mouse or keyboard; computer input stepped aside so nothing was hijacked", ran };
           }
           const beforeFg = hwndAddress(GetForegroundWindow());
+          currentStarted = kind;
           focusWindow(targetWin.hwnd, targetWin.hwnd);
           const afterFg = hwndAddress(GetForegroundWindow());
           lastTopHwnd = targetWin.hwnd;
           lastTargetHwnd = targetWin.hwnd;
+          if (afterFg !== hwndAddress(targetWin.hwnd)) {
+            return { ok: false, error: `activate could not bring "${targetWin.title || targetWin.className || "(untitled)"}" to the foreground; the batch stopped there`, ran };
+          }
+          const activatedIdentity = windowIdentity(targetWin);
+          if (!activatedIdentity) {
+            return { ok: false, error: "activate could not verify the identity of the activated window; the batch stopped there", ran };
+          }
+          activeAppKey = activatedIdentity.key;
           activated = {
             window: targetWin.title || targetWin.className || "(untitled)",
             foregroundChanged: beforeFg !== afterFg,
@@ -1286,26 +1604,6 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
               const titles = wins.map((w) => w.title || "(untitled)").slice(0, 8).join(", ");
               return { ok: false, error: `no visible window matched "${action.window}"; visible windows: ${titles}`, ran };
             }
-          } else if (kind === "stroke") {
-            const upInput = inputs[inputs.length - 1];
-            sent += sendInputs([inputs[0], inputs[1]]);
-            noteAgentInput(sendStartTick);
-            const CHUNK = 6;
-            for (let idx = 2; idx < inputs.length - 1; idx += CHUNK) {
-              const slice = inputs.slice(idx, Math.min(idx + CHUNK, inputs.length - 1));
-              const stepTick = Number(GetTickCount()) >>> 0;
-              sent += sendInputs(slice);
-              noteAgentInput(stepTick);
-              const taken = await sleepInterruptible(4);
-              if (taken) {
-                sendInputs([upInput]); // always release held mouse button on takeover
-                closeOverlay({ kind: "takeover", reason: taken });
-                return { ok: false, error: `interrupted: user took over control (${taken}); stopped remaining actions`, ran };
-              }
-            }
-            const upTick = Number(GetTickCount()) >>> 0;
-            sent += sendInputs([upInput]);
-            noteAgentInput(upTick);
           } else {
             const lastAddr = lastTopHwnd ? hwndAddress(lastTopHwnd) : null;
             const eligible = wins.filter((w) => !isOwnNexonWindow(w));
@@ -1318,22 +1616,32 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           if (isOwnNexonWindow(targetWin)) {
             return { ok: false, error: "refused: computer use cannot target Nexon's own window", ran };
           }
-          const treeExplicitWindow = typeof action.window === "string" && action.window.trim() !== "";
-          if (expectedAppKey && !explicitlyRetargeted && !treeExplicitWindow
-            && (windowIdentity(targetWin)?.key ?? "") !== expectedAppKey) {
+          if (activeAppKey && !explicitTreeWindow
+            && (windowIdentity(targetWin)?.key ?? "") !== activeAppKey) {
             return {
               ok: false,
               error: "the target application changed since it was approved; the tree window belongs to another application",
               ran,
             };
           }
+          if (explicitTreeWindow) {
+            // An explicit window read is an approved retarget: the batch is bound to that window's
+            // application from here on, and an unidentifiable window stops the batch.
+            const treeIdentity = windowIdentity(targetWin);
+            if (!treeIdentity) {
+              return { ok: false, error: "tree could not verify the identity of the requested window; the batch stopped there", ran };
+            }
+            activeAppKey = treeIdentity.key;
+            // When a specific window is requested, raise and focus it (restoring if minimized) so
+            // subsequent clicks, typing, and screenshots target it cleanly instead of stale windows.
+            currentStarted = kind;
+            focusWindow(targetWin.hwnd, targetWin.hwnd);
+            if (hwndAddress(GetForegroundWindow()) !== hwndAddress(targetWin.hwnd)) {
+              return { ok: false, error: `tree could not bring "${targetWin.title || targetWin.className || "(untitled)"}" to the foreground; the batch stopped there`, ran };
+            }
+          }
           lastTopHwnd = targetWin.hwnd;
           lastTargetHwnd = targetWin.hwnd;
-          // When a specific window is requested, raise and focus it (restoring if minimized) so
-          // subsequent clicks, typing, and screenshots target it cleanly instead of stale windows.
-          if (typeof action.window === "string" && action.window.trim()) {
-            focusWindow(targetWin.hwnd, targetWin.hwnd);
-          }
           const res = await requestUia({
             op: "tree",
             hwnd: hwndAddress(targetWin.hwnd),
@@ -1345,37 +1653,61 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             return { ok: false, error: res.error || "failed to read UI Automation tree", ran };
           }
           if (res.truncated) treeTruncated = true;
+          if (typeof res.snapshot === "number" && res.snapshot > 0) {
+            lastTreeSnapshot = res.snapshot;
+            batchTreeSnapshot = res.snapshot;
+          }
           lastTreeOwnerKey = windowIdentity(targetWin)?.key ?? "";
           const treeHwnd = hwndAddress(targetWin.hwnd);
           const treeFull = res.tree || "";
           const treeLimits = { maxElements: action.max_elements ?? 120, maxDepth: action.max_depth ?? 14 };
+          const treeKey = treeSnapshotKey(scope, lastTreeOwnerKey, treeHwnd);
           let treeText = treeFull;
+          let treeDiffed = false;
           if (action.show_diff === true) {
-            const previous = treeSnapshots.get(treeHwnd);
-            if (previous && !previous.truncated && !res.truncated
-              && previous.maxElements === treeLimits.maxElements && previous.maxDepth === treeLimits.maxDepth) {
-              treeText = diffTreeLines(previous.text, treeFull);
+            const diff = treeShowDiff(treeSnapshots.get(treeKey), treeFull, res.truncated === true, treeLimits);
+            if (diff !== null) {
+              treeText = diff;
+              treeDiffed = true;
             }
           }
-          treeSnapshots.delete(treeHwnd);
-          treeSnapshots.set(treeHwnd, { text: treeFull, truncated: res.truncated === true, ...treeLimits });
+          treeSnapshots.delete(treeKey);
+          treeSnapshots.set(treeKey, { text: treeFull, truncated: res.truncated === true, ...treeLimits });
           while (treeSnapshots.size > 8) treeSnapshots.delete(treeSnapshots.keys().next().value);
           const visibleList = wins.map((w, idx) => `[${idx}] "${w.title || w.className || "(untitled)"}" (${w.width}x${w.height})`).slice(0, 20).join(", ");
           const winHeader = `Window "${targetWin.title || targetWin.className || "(untitled)"}" (visible z-order: ${visibleList})`;
-          trees.push(treeFull ? `${winHeader}\n${treeText}` : `${winHeader}\n(no readable UI elements)`);
+          trees.push(treeFull || treeDiffed ? `${winHeader}\n${treeText}` : `${winHeader}\n(no readable UI elements)`);
+          // The risk index needs the whole tree even when the answer shows a diff.
+          treeFulls.push(`${winHeader}\n${treeFull || "(no readable UI elements)"}`);
+          if (treeDiffed) treeDiffedAny = true;
         } else if (kind === "invoke") {
+          if (!isDesktopUnlocked()) {
+            return { ok: false, error: "the desktop is locked or showing a secure system prompt; unlock the screen before using computer input", ran };
+          }
+          currentStarted = kind;
           const res = await requestUia({
             op: "invoke",
             elementId: action.element_id,
             action: action.action ?? "invoke",
+            snapshot: snapshotFor(action.element_id),
             ...(typeof action.value === "number" ? { value: action.value } : {}),
           });
           if (!res.ok) return { ok: false, error: res.error || "UI invoke failed", ran };
           if (action.action === "get_text" && typeof res.text === "string") {
-            uiTexts.push(`${action.element_id}: ${res.text}`);
+            const got = res.text.slice(0, MAX_HELPER_TEXT_CHARS);
+            uiTexts.push(`${action.element_id}: ${got}${res.textTruncated === true || res.text.length > got.length ? "\n[text truncated]" : ""}`);
           }
         } else if (kind === "set_value") {
-          const res = await requestUia({ op: "set_value", elementId: action.element_id, text: action.text });
+          if (!isDesktopUnlocked()) {
+            return { ok: false, error: "the desktop is locked or showing a secure system prompt; unlock the screen before using computer input", ran };
+          }
+          currentStarted = kind;
+          const res = await requestUia({
+            op: "set_value",
+            elementId: action.element_id,
+            text: action.text,
+            snapshot: snapshotFor(action.element_id),
+          });
           if (!res.ok) return { ok: false, error: res.error || "UI set_value failed", ran };
         } else {
           return { ok: false, error: `unknown action kind: ${String(kind)}`, ran };
@@ -1420,12 +1752,43 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           }
           const quiet = await waitInputQuiet();
           if (!quiet.ok) {
+            if (quiet.stopped) return stoppedResponse();
             if (quiet.reason?.includes("Esc")) {
               closeOverlay({ kind: "takeover", reason: quiet.reason });
               return { ok: false, error: `interrupted: user took over control (${quiet.reason}); stopped remaining actions`, ran };
             }
             return { ok: false, error: "the user is actively using the mouse or keyboard; computer input stepped aside so nothing was hijacked", ran };
           }
+          if (kind === "type" || kind === "key") {
+            // One live focus check right before the input is sent: the quiet wait can take up to
+            // 2.4 seconds, so the focus may have moved into a password field, onto a risky control
+            // (for Enter/Space, with or without modifiers) or off the element that was just focused.
+            const snapshot = typeof action.element_id === "string" && action.element_id.trim()
+              ? snapshotFor(action.element_id)
+              : 0;
+            const refusal = await liveFocusRefusal({ kind, action, snapshot });
+            if (refusal) return { ok: false, error: refusal, ran };
+          }
+          // The wait also gives the person or another window time to change the foreground app or
+          // lock the desktop: both are re-checked right before the input is sent.
+          if (!backgroundAction && MUTATING_KINDS.has(kind)) {
+            const mismatch = targetMismatch();
+            if (mismatch) return { ok: false, error: mismatch, ran };
+            // The wait can also let another window cover the target: the screen points are checked
+            // again right before the input is sent.
+            if (offTargetPoint()) {
+              return {
+                ok: false,
+                error: "the target application changed since it was approved; the action would land on another application",
+                ran,
+              };
+            }
+          }
+          if (!isDesktopUnlocked()) {
+            return { ok: false, error: "the desktop is locked or showing a secure system prompt; unlock the screen before using computer input", ran };
+          }
+          if (stopRequested) return stoppedResponse();
+          currentStarted = kind;
           const sendStartTick = Number(GetTickCount()) >>> 0;
           let sent = 0;
           if (kind === "click" || kind === "double_click") {
@@ -1433,10 +1796,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             sent += sendInputs([inputs[0]]);
             noteAgentInput(sendStartTick);
             const t1 = await sleepInterruptible(25);
-            if (t1) {
-              closeOverlay({ kind: "takeover", reason: t1 });
-              return { ok: false, error: `interrupted: user took over control (${t1}); stopped remaining actions`, ran };
-            }
+            if (t1) return interrupted(t1);
             for (let idx = 1; idx < inputs.length; idx += 2) {
               const stepTick = Number(GetTickCount()) >>> 0;
               sent += sendInputs([inputs[idx]]);
@@ -1444,8 +1804,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
               const t2 = await sleepInterruptible(20);
               if (t2) {
                 if (idx + 1 < inputs.length) sendInputs([inputs[idx + 1]]); // always release held mouse button
-                closeOverlay({ kind: "takeover", reason: t2 });
-                return { ok: false, error: `interrupted: user took over control (${t2}); stopped remaining actions`, ran };
+                return interrupted(t2);
               }
               if (idx + 1 < inputs.length) {
                 const upTick = Number(GetTickCount()) >>> 0;
@@ -1466,8 +1825,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
               const taken = await sleepInterruptible(4);
               if (taken) {
                 sendInputs([upInput]); // always release held mouse button on takeover
-                closeOverlay({ kind: "takeover", reason: taken });
-                return { ok: false, error: `interrupted: user took over control (${taken}); stopped remaining actions`, ran };
+                return interrupted(taken);
               }
             }
             const upTick = Number(GetTickCount()) >>> 0;
@@ -1481,8 +1839,8 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             return { ok: false, error: `the OS delivered ${sent} of ${inputs.length} inputs for ${kind}; the batch stopped there`, ran };
           }
         }
+        currentStarted = "";
         ran.push(kind);
-        if (explicitRetarget) explicitlyRetargeted = true;
       }
     } finally {
       closeOverlay({ kind: "end" });
@@ -1499,8 +1857,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       for (;;) {
         const takeover = await sleepInterruptible(70);
         if (takeover) {
-          closeOverlay({ kind: "takeover", reason: takeover });
-          return { ok: false, error: `interrupted: user took over control (${takeover}); stopped remaining actions`, ran };
+          return interrupted(takeover);
         }
         const curr = captureThumb(settleRegionBox);
         const total = diffRatio(settleBaseline, curr);
@@ -1537,6 +1894,10 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             items: tableRes.items,
           };
           lastTable = elements;
+          if (typeof tableRes.snapshot === "number" && tableRes.snapshot > 0) {
+            lastTableSnapshot = tableRes.snapshot;
+            batchTableSnapshot = tableRes.snapshot;
+          }
           lastTableOwnerKey = windowIdentity(targetWin)?.key ?? "";
           lastTopHwnd = targetWin.hwnd;
         }
@@ -1582,6 +1943,10 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const pointerOut = liveCursor
       ? { x: Math.round(liveCursor.x * scale), y: Math.round(liveCursor.y * scale) }
       : null;
+    const rawUiText = uiTexts.join("\n");
+    const uiText = rawUiText.length > MAX_HELPER_TEXT_CHARS
+      ? `${rawUiText.slice(0, MAX_HELPER_TEXT_CHARS)}\n[ui text truncated]`
+      : rawUiText;
     return {
       ok: true,
       desktop: "this desktop",
@@ -1591,8 +1956,11 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       ran,
       context: { window: fgTitle, pointer: pointerOut },
       windows: drawn,
-      ...(uiTexts.length > 0 ? { uiText: uiTexts.join("\n") } : {}),
+      ...(uiText ? { uiText } : {}),
       ...(trees.length > 0 ? { tree: trees.join("\n\n"), treeTruncated } : {}),
+      ...(treeDiffedAny && treeFulls.length > 0 ? { treeFull: treeFulls.join("\n\n") } : {}),
+      ...(batchTreeSnapshot > 0 ? { treeSnapshot: batchTreeSnapshot } : {}),
+      ...(batchTableSnapshot > 0 ? { tableSnapshot: batchTableSnapshot } : {}),
       ...(elements ? { elements } : {}),
       ...(activated ? { activated } : {}),
       ...(settleChanged !== null ? { changed: settleChanged, settled: settleSettled === true } : {}),
@@ -1600,8 +1968,13 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   };
 
   // The actions the batch in flight has already run: a batch that throws still reports them.
-  let currentRan = [];
-  return { runBatch, cleanup, currentRan: () => currentRan };
+  return {
+    runBatch,
+    cleanup,
+    currentRan: () => currentRan,
+    currentStarted: () => currentStarted,
+    requestStop: () => { stopRequested = true; },
+  };
 }
 
 const CRC_TABLE = (() => {
@@ -1680,10 +2053,24 @@ async function parentMain() {
     pending += chunk;
     for (;;) {
       const at = pending.indexOf("\n");
-      if (at < 0) return;
+      if (at < 0) {
+        if (Buffer.byteLength(pending, "utf8") > MAX_REQUEST_LINE_BYTES) {
+          pending = "";
+          reply({ ok: false, error: "the request line exceeded the helper's size limit" });
+        }
+        return;
+      }
       const line = pending.slice(0, at).trim();
       pending = pending.slice(at + 1);
       if (!line) continue;
+      if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_LINE_BYTES) {
+        reply({ ok: false, error: "the request line exceeded the helper's size limit" });
+        continue;
+      }
+      if (line === '{"stop":true}') {
+        runner.requestStop();
+        continue;
+      }
       busy = busy.then(async () => {
         let parsed = null;
         try { parsed = JSON.parse(line); } catch { /* reported below */ }
@@ -1691,18 +2078,38 @@ async function parentMain() {
           process.stdout.write(`${JSON.stringify({ ok: false, error: "the batch was not readable JSON" })}\n`);
           return;
         }
+        const batchActions = Array.isArray(parsed.actions) ? parsed.actions : [];
         try {
           const result = await runner.runBatch(
-            Array.isArray(parsed.actions) ? parsed.actions : [],
+            batchActions,
             Number(parsed.maxWidth) || 1280,
             {
               targetOnly: parsed.target === true,
+              deadlineMs: Number(parsed.deadlineMs) || 0,
               ...(typeof parsed.expectedAppKey === "string" ? { expectedAppKey: parsed.expectedAppKey } : {}),
+              ...(typeof parsed.scope === "string" ? { scope: parsed.scope } : {}),
+              ...(parsed.expectTableSnapshot !== undefined ? { expectTableSnapshot: parsed.expectTableSnapshot } : {}),
+              ...(parsed.expectTreeSnapshot !== undefined ? { expectTreeSnapshot: parsed.expectTreeSnapshot } : {}),
             },
           );
+          if (result && result.ok === false) {
+            const started = runner.currentStarted();
+            if (started) result.started = started;
+            if (Array.isArray(result.ran)) {
+              result.remaining = Math.max(0, batchActions.length - result.ran.length - (started ? 1 : 0));
+            }
+          }
           process.stdout.write(`${JSON.stringify(result)}\n`);
         } catch (error) {
-          process.stdout.write(`${JSON.stringify({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}`, ran: runner.currentRan() })}\n`);
+          const started = runner.currentStarted();
+          const ran = runner.currentRan();
+          process.stdout.write(`${JSON.stringify({
+            ok: false,
+            error: `the helper failed: ${error instanceof Error ? error.message : String(error)}`,
+            ran,
+            ...(started ? { started } : {}),
+            remaining: Math.max(0, batchActions.length - ran.length - (started ? 1 : 0)),
+          })}\n`);
         }
       });
     }

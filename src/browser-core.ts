@@ -10,6 +10,8 @@ export interface BrowserTransportRequest {
   payload: Record<string, unknown>;
   /** Ends when the caller cancels or the tool's fixed bridge timeout fires. */
   signal: AbortSignal;
+  /** Absolute epoch deadline shared with the bridge and extension, when one applies. */
+  deadlineMs?: number;
 }
 
 /** A parsed answer from a browser backend. */
@@ -62,6 +64,8 @@ export interface BrowserSnapshot {
 export const MAX_SNAPSHOT_INPUTS = 12;
 export const MAX_SNAPSHOT_CLICKABLES = 24;
 export const MAX_SNAPSHOT_NAME_CHARS = 80;
+/** Revision given to a snapshot when the backend does not report one. */
+export const DEFAULT_SNAPSHOT_REVISION = 1;
 
 function snapshotNames(raw: unknown, limit: number): string[] {
   if (!Array.isArray(raw)) return [];
@@ -76,7 +80,13 @@ function snapshotNames(raw: unknown, limit: number): string[] {
   return names;
 }
 
-/** Build refs for the controls the backend reported; refs never leak across a new snapshot. */
+/**
+ * Build refs for the controls the backend reported; refs never leak across a new snapshot.
+ * Snapshots are internal and reserved for a future ref-based action surface (no tool action takes
+ * a ref yet). `documentId` and `revision` come from the backend when it reports them; otherwise
+ * they take the documented defaults below. Duplicate control names stay as separate elements so a
+ * later `index` can tell them apart.
+ */
 export function createBrowserSnapshot(input: {
   url?: string;
   documentId?: string;
@@ -98,9 +108,59 @@ export function createBrowserSnapshot(input: {
     documentId: typeof input.documentId === "string" ? input.documentId : "",
     revision: typeof input.revision === "number" && Number.isFinite(input.revision)
       ? Math.max(0, Math.trunc(input.revision))
-      : 1,
+      : DEFAULT_SNAPSHOT_REVISION,
     elements,
   };
+}
+
+export interface ControlQuery {
+  /** The field name asked for; an exact case-insensitive name disambiguates duplicates. */
+  label?: string;
+  /** 0-based position in the control list a `read` returned. */
+  index?: number;
+  /** Index of the currently focused writable field, when one is focused. */
+  focusedIndex?: number | null;
+}
+
+export type ControlSelection =
+  | { ok: true; index: number }
+  | { ok: false; code: "not-found" | "ambiguous" | "no-focus" | "no-index"; reason: string };
+
+/**
+ * Pick one writable field by the same name/index rules the extension and built-in browser use.
+ * A duplicate name is ambiguous unless an index is given or an exact name matches one field; with
+ * neither a name nor an index the focused field is used, and no focus is an explicit refusal.
+ */
+export function selectControl(fields: readonly string[], query: ControlQuery = {}): ControlSelection {
+  const norm = (value: unknown) => String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  const names = fields.map(norm);
+  const label = norm(query.label);
+  if (query.index !== undefined) {
+    if (!Number.isInteger(query.index) || query.index < 0 || query.index >= names.length) {
+      return { ok: false, code: "no-index", reason: `there is no text field at index ${query.index}` };
+    }
+    if (label && !names[query.index].includes(label)) {
+      return { ok: false, code: "not-found", reason: `the text field at index ${query.index} is not named "${query.label}"` };
+    }
+    return { ok: true, index: query.index };
+  }
+  if (label) {
+    const exact = names.map((name, index) => (name === label ? index : -1)).filter((index) => index >= 0);
+    if (exact.length === 1) return { ok: true, index: exact[0] };
+    if (exact.length > 1) {
+      return { ok: false, code: "ambiguous", reason: `more than one text field is named "${query.label}"; pass index to choose one` };
+    }
+    const partial = names.map((name, index) => (name.includes(label) ? index : -1)).filter((index) => index >= 0);
+    if (partial.length === 1) return { ok: true, index: partial[0] };
+    if (partial.length > 1) {
+      return { ok: false, code: "ambiguous", reason: `more than one text field matches "${query.label}"; use an exact name or pass index` };
+    }
+    return { ok: false, code: "not-found", reason: "no text field is named that" };
+  }
+  if (Number.isInteger(query.focusedIndex) && (query.focusedIndex as number) >= 0 && (query.focusedIndex as number) < names.length) {
+    return { ok: true, index: query.focusedIndex as number };
+  }
+  return { ok: false, code: "no-focus", reason: "no text field is focused; name the field or pass index" };
 }
 
 /** Find one element by ref in the snapshot that issued it. */
@@ -175,15 +235,22 @@ export interface BrowserPageState {
   dialog?: BrowserDialogState | null;
   /** Refs the backend reports as visible, enabled and able to receive input. */
   interactiveRefs?: readonly string[];
+  /** Which backend actually answered the probe; the write is bound to it so a switch cannot redirect it. */
+  backendIdentity?: string;
 }
 
-/** Normalise a backend's raw dialog report. An unrecognised shape counts as a blocking dialog. */
+/**
+ * Normalise a backend's raw dialog report. An unrecognised shape counts as a blocking dialog: a
+ * malformed report must never let a write proceed as if the page were free.
+ */
 export function parseBrowserDialog(raw: unknown): BrowserDialogState | null {
   if (raw === undefined || raw === null || raw === false) return null;
   if (typeof raw === "string") {
     return { type: "unknown", message: raw.replace(/\s+/g, " ").trim().slice(0, 300) };
   }
-  if (typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { type: "unknown", message: "" };
+  }
   const row = raw as Record<string, unknown>;
   const rawType = typeof row.type === "string" ? row.type.toLowerCase() : "";
   const type: BrowserDialogType = rawType === "alert" || rawType === "confirm" || rawType === "prompt" || rawType === "beforeunload"
@@ -246,5 +313,6 @@ export async function readPageState(
     ...(row.hidden === true ? { hidden: true } : {}),
     ...(dialog ? { dialog } : {}),
     ...(interactiveRefs ? { interactiveRefs } : {}),
+    ...(typeof row.backendIdentity === "string" && row.backendIdentity ? { backendIdentity: row.backendIdentity.slice(0, 200) } : {}),
   };
 }

@@ -234,7 +234,12 @@ export interface ControllerOptions {
   /** Optional callback fired after a foreground turn completes cleanly. */
   onTurnComplete?: (cwd: string) => void;
   /** The desktop app's browser bridge; null or absent means this service has no browser. */
-  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
+  browser?: {
+    bridge?: BrowserBridge | null;
+    /** Resolves the bridge at call time, so a bridge registered after the session opened is used. */
+    resolveBridge?: () => BrowserBridge | null;
+    fetch?: typeof fetch;
+  };
   /**
    * Enables user-level MCP servers a skill declared it needs, for servers that are configured but
    * switched off. Returns which were enabled and which are still missing (not configured or not

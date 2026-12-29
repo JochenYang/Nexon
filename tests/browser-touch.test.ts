@@ -487,3 +487,49 @@ test("extension touch: a cancelled keydown and a non-scroll key leave the page a
   assert.equal(harness.api.pressPage("Escape").ok, true);
   assert.equal(harness.inner.scrollTop, 0);
 });
+
+test("extension touch: a cancelled Enter does not submit the form or click the button a second time", () => {
+  // The page handled the Enter itself and cancelled keydown: the synthetic path must not submit.
+  const events: string[] = [];
+  const form = {
+    requestSubmit: () => { events.push("submit"); },
+    submit: () => { events.push("submit"); },
+  };
+  const input = {
+    tagName: "INPUT",
+    form,
+    getAttribute: () => null,
+    dispatchEvent: (event: { type: string }) => {
+      events.push(event.type);
+      return event.type !== "keydown";
+    },
+  };
+  const button = {
+    tagName: "BUTTON",
+    getAttribute: () => null,
+    click: () => { events.push("click"); },
+    dispatchEvent: (event: { type: string }) => {
+      events.push(event.type);
+      return event.type !== "keydown";
+    },
+  };
+  const source = fs.readFileSync(path.join(process.cwd(), "desktop", "extension", "touch.js"), "utf8");
+  const run = (target: unknown) => {
+    const sandbox = {
+      window: { innerWidth: 800, innerHeight: 600, scrollX: 0, scrollY: 0, scrollTo: () => {} },
+      document: { body: { tagName: "BODY" }, documentElement: { scrollHeight: 600, clientHeight: 600 }, scrollingElement: null, activeElement: target, getSelection: () => null },
+      getComputedStyle: () => ({ overflowY: "visible" }),
+      KeyboardEvent: class { constructor(readonly type: string, readonly init: unknown) {} },
+      Date, Number, Math, Promise, setInterval, clearInterval,
+    };
+    const context = vm.createContext(sandbox);
+    vm.runInContext(source, context);
+    return (context as { NexonTouch: { pressPage: (key: string) => { ok: boolean } } }).NexonTouch;
+  };
+  events.length = 0;
+  run(input).pressPage("Enter");
+  assert.ok(!events.includes("submit"), `a cancelled Enter must not submit the form (${events.join(" ")})`);
+  events.length = 0;
+  run(button).pressPage("Enter");
+  assert.ok(!events.includes("click"), `a cancelled Enter must not click the button (${events.join(" ")})`);
+});

@@ -15,8 +15,10 @@ export function isBrowserWriteAction(action: string): action is BrowserWriteActi
 /** Transport-level failure with no usable answer. */
 export type WriteFailureKind = "timeout" | "network" | "aborted" | "response-lost" | "unknown";
 
-export type WriteOutcome = "not-sent" | "succeeded" | "refused" | "uncertain";
+export type WriteOutcome = "not-sent" | "succeeded" | "refused" | "uncertain" | "pending";
 export type WriteCertainty = "certain" | "uncertain";
+/** Execution phase a backend reports for a write, kept separate from success/failure. */
+export type WritePhase = "not-started" | "sent" | "committed";
 
 export interface WriteAttemptOutcome {
   /** False when the call was refused before it reached the browser. */
@@ -27,6 +29,10 @@ export interface WriteAttemptOutcome {
   note?: string;
   /** Why no usable answer arrived, when `ok` is absent. */
   failure?: WriteFailureKind;
+  /** Explicit backend certainty; a write answer without it is treated as uncertain. */
+  uncertain?: boolean;
+  /** Backend execution phase; a write answer without a known phase is uncertain. */
+  phase?: string;
 }
 
 export interface WriteClassification {
@@ -38,13 +44,6 @@ export interface WriteClassification {
   reason?: string;
 }
 
-/**
- * Notes that mean the backend lost track of the write rather than refusing it: the command may
- * have been delivered before the answer went missing. Kept narrow so an ordinary refusal stays
- * a certain failure.
- */
-const LOST_ANSWER_NOTE = /did not answer|timed out|timeout|connection (?:lost|closed|reset|refused)|disconnected|closed while|response (?:was )?lost|not json|may have changed|interrupted after/i;
-
 const FAILURE_REASON: Record<WriteFailureKind, string> = {
   timeout: "the browser did not answer in time, so the write may have happened",
   network: "the connection to the browser failed, so the write may have happened",
@@ -53,30 +52,54 @@ const FAILURE_REASON: Record<WriteFailureKind, string> = {
   unknown: "the browser's answer is unknown, so the write may have happened",
 };
 
-/** Classify one write attempt as certain (did happen / did not happen) or uncertain. */
+const WRITE_PHASES: readonly WritePhase[] = ["not-started", "sent", "committed"];
+
+function isWritePhase(value: unknown): value is WritePhase {
+  return typeof value === "string" && (WRITE_PHASES as readonly string[]).includes(value);
+}
+
+function uncertainOutcome(reason: string): WriteClassification {
+  return { outcome: "uncertain", certainty: "uncertain", retryable: false, reason };
+}
+
+/**
+ * Classify one write attempt as certain (did happen / did not happen) or uncertain. The backend
+ * must say so explicitly with `phase` and `uncertain`: a successful write needs `committed` and
+ * `uncertain: false`, a definite refusal needs `not-started` and `uncertain: false`. Anything
+ * missing or contradictory is uncertain, never inferred from the wording of an error note.
+ */
 export function classifyWriteOutcome(input: WriteAttemptOutcome): WriteClassification {
   if (!input.sent) {
     return { outcome: "not-sent", certainty: "certain", retryable: true, reason: "the write was not sent" };
   }
   if (input.failure !== undefined) {
-    return { outcome: "uncertain", certainty: "uncertain", retryable: false, reason: FAILURE_REASON[input.failure] };
+    return uncertainOutcome(FAILURE_REASON[input.failure]);
+  }
+  if (input.uncertain === true) {
+    return uncertainOutcome(
+      input.phase === "sent"
+        ? "the browser sent the write but did not confirm whether it finished, so it may have happened"
+        : FAILURE_REASON.unknown,
+    );
+  }
+  if (input.uncertain !== false || !isWritePhase(input.phase)) {
+    return uncertainOutcome("the browser's answer did not say whether the write happened, so it may have happened");
   }
   if (input.ok === true) {
-    return { outcome: "succeeded", certainty: "certain", retryable: false };
+    if (input.phase === "committed") {
+      return { outcome: "succeeded", certainty: "certain", retryable: false };
+    }
+    return uncertainOutcome(`the browser answered ok but reported phase "${input.phase}", so the write may have happened`);
   }
   if (input.ok === false) {
-    const note = typeof input.note === "string" ? input.note.trim() : "";
-    if (note !== "" && LOST_ANSWER_NOTE.test(note)) {
-      return { outcome: "uncertain", certainty: "uncertain", retryable: false, reason: note };
+    if (input.phase === "not-started") {
+      const note = typeof input.note === "string" ? input.note.trim() : "";
+      return { outcome: "refused", certainty: "certain", retryable: true, reason: note || "the browser refused the write" };
     }
-    return { outcome: "refused", certainty: "certain", retryable: true, reason: note || "the browser refused the write" };
+    const note = typeof input.note === "string" ? input.note.trim() : "";
+    return uncertainOutcome(note || `the browser reported a failure in phase "${input.phase}", so the write may have happened`);
   }
-  return {
-    outcome: "uncertain",
-    certainty: "uncertain",
-    retryable: false,
-    reason: FAILURE_REASON.unknown,
-  };
+  return uncertainOutcome(FAILURE_REASON.unknown);
 }
 
 export interface WriteLedgerEntry {
@@ -88,6 +111,20 @@ export interface WriteLedgerEntry {
   /** Epoch milliseconds when the entry was last updated. */
   at: number;
   reason?: string;
+  /** Which target, backend and page the attempt belonged to, so a read clears only its own page. */
+  scope?: LedgerScope;
+}
+
+/** The backend and page an attempt belongs to. */
+export interface LedgerScope {
+  target: string;
+  backend: string;
+  page: string;
+}
+
+function sameScope(entry: WriteLedgerEntry, scope: LedgerScope): boolean {
+  const own = entry.scope;
+  return Boolean(own) && own!.target === scope.target && own!.backend === scope.backend && own!.page === scope.page;
 }
 
 export type RetryDecision =
@@ -112,6 +149,12 @@ export class BrowserWriteLedger {
   private readonly limit: number;
   private readonly now: () => number;
   private readonly entriesByKey = new Map<string, WriteLedgerEntry>();
+  /** Identity of the page/document last observed, per target and backend. */
+  private readonly pageKeys = new Map<string, string>();
+
+  private static backendKey(target: string, backend: string): string {
+    return `${target}\u0000${backend}`;
+  }
 
   constructor(options: WriteLedgerOptions = {}) {
     const requested = options.limit;
@@ -123,6 +166,33 @@ export class BrowserWriteLedger {
 
   get size(): number { return this.entriesByKey.size; }
   get capacity(): number { return this.limit; }
+  /** The shared default page identity (no target named); kept for callers without a target. */
+  get pageIdentity(): string { return this.pageKeys.get(BrowserWriteLedger.backendKey("", "")) ?? ""; }
+
+  /** The page identity observed for one target and backend; the shared default before any scoped read. */
+  pageFor(target: string, backend: string): string {
+    return this.pageKeys.get(BrowserWriteLedger.backendKey(target, backend))
+      ?? this.pageKeys.get(BrowserWriteLedger.backendKey("", ""))
+      ?? "";
+  }
+
+  /**
+   * Remember which page/document the browser showed in the last successful answer for one target
+   * and backend. A write key carries this identity, so the same click on another page or backend
+   * is not blocked and a read on one browser never moves another browser's key.
+   */
+  observePage(
+    identity: { url?: string; documentId?: string } | null | undefined,
+    context?: { target?: string; backend?: string },
+  ): void {
+    if (!identity) return;
+    const documentId = typeof identity.documentId === "string" ? identity.documentId.trim() : "";
+    const url = typeof identity.url === "string" ? identity.url.trim() : "";
+    const page = documentId ? `document=${documentId}` : url ? `url=${url}` : "";
+    if (!page) return;
+    const key = BrowserWriteLedger.backendKey(context?.target ?? "", context?.backend ?? "");
+    this.pageKeys.set(key, page);
+  }
 
   get(key: string): WriteLedgerEntry | undefined {
     const entry = this.entriesByKey.get(key);
@@ -133,8 +203,39 @@ export class BrowserWriteLedger {
     return [...this.entriesByKey.values()].map((entry) => ({ ...entry }));
   }
 
+  /**
+   * Reserve a key from the check until the send finishes, so two concurrent identical writes do
+   * not both pass the check. Refuses an in-flight key and an uncertain earlier write.
+   */
+  reserve(key: string, action: string, scope?: LedgerScope): { ok: true } | { ok: false; reason: string } {
+    const previous = this.entriesByKey.get(key);
+    if (previous?.outcome === "pending") {
+      return { ok: false, reason: "an identical browser write is already in progress; nothing was sent" };
+    }
+    if (previous?.outcome === "uncertain") {
+      const decision = nextRetryDecision(previous);
+      if (decision.decision === "do-not-retry") return { ok: false, reason: decision.reason };
+    }
+    const placeholder: WriteLedgerEntry = {
+      key,
+      action,
+      outcome: "pending",
+      attempts: previous?.attempts ?? 0,
+      at: this.now(),
+      ...(scope ? { scope: { ...scope } } : {}),
+    };
+    this.entriesByKey.delete(key);
+    this.entriesByKey.set(key, placeholder);
+    while (this.entriesByKey.size > this.limit) {
+      const oldest = this.entriesByKey.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      this.entriesByKey.delete(oldest);
+    }
+    return { ok: true };
+  }
+
   /** Record the classification of one attempt. The oldest entry is evicted beyond the limit. */
-  record(key: string, action: string, classification: WriteClassification): WriteLedgerEntry {
+  record(key: string, action: string, classification: WriteClassification, scope?: LedgerScope): WriteLedgerEntry {
     const previous = this.entriesByKey.get(key);
     const reason = classification.reason?.trim().slice(0, MAX_LEDGER_REASON_CHARS);
     const entry: WriteLedgerEntry = {
@@ -144,6 +245,7 @@ export class BrowserWriteLedger {
       attempts: (previous?.attempts ?? 0) + 1,
       at: this.now(),
       ...(reason ? { reason } : {}),
+      ...(scope ? { scope: { ...scope } } : previous?.scope ? { scope: { ...previous.scope } } : {}),
     };
     // Re-insert so Map order is oldest-to-newest and eviction drops the least recently recorded.
     this.entriesByKey.delete(key);
@@ -160,25 +262,44 @@ export class BrowserWriteLedger {
   reset(): void {
     this.entriesByKey.clear();
   }
+
+  /**
+   * Forget uncertain writes on the browser a successful read just showed as it stands now. With a
+   * scope only entries recorded for that same target and backend are cleared: a read on one
+   * browser says nothing about an uncertain write left on another. The page identity is not
+   * compared: the write key names the page observed before the write, while the read names the
+   * page after it, so a page change caused by the uncertain write would otherwise never match.
+   * Without a scope every uncertain entry is cleared.
+   */
+  clearUncertain(scope?: LedgerScope): void {
+    for (const [key, entry] of [...this.entriesByKey.entries()]) {
+      if (entry.outcome !== "uncertain") continue;
+      if (scope && !(entry.scope && entry.scope.target === scope.target && entry.scope.backend === scope.backend)) continue;
+      this.entriesByKey.delete(key);
+    }
+  }
 }
 
 /**
- * Whether the next identical write may be sent. A prior uncertain write blocks the retry until
- * the caller resets the ledger; a definite refusal or a write that never went out may be retried.
+ * Whether the next identical write may be sent. Only an uncertain write blocks the retry: a write
+ * the browser refused, one that never went out, or one already confirmed is safe to send again.
  */
 export function nextRetryDecision(previous: WriteLedgerEntry | null | undefined): RetryDecision {
   if (!previous) {
     return { decision: "retry", reason: "no earlier write is recorded for this action" };
   }
+  if (previous.outcome === "pending") {
+    return { decision: "do-not-retry", reason: "an identical browser write is already in progress" };
+  }
   if (previous.outcome === "uncertain") {
     const why = previous.reason ? ` (${previous.reason})` : "";
     return {
       decision: "do-not-retry",
-      reason: `the earlier write may already have happened${why}; check the page and reset the write ledger before trying again`,
+      reason: `the earlier write may already have happened${why}; read the page to check its state before trying again`,
     };
   }
   if (previous.outcome === "succeeded") {
-    return { decision: "do-not-retry", reason: "the earlier write was confirmed by the browser" };
+    return { decision: "retry", reason: "the earlier write was confirmed by the browser" };
   }
   return { decision: "retry", reason: `the earlier write did not happen${previous.reason ? ` (${previous.reason})` : ""}` };
 }
