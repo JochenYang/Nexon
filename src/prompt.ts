@@ -469,7 +469,7 @@ export const RUNTIME_PROMPT = (
     ? ` MCP tools not in this list are loaded on demand: call ${TOOL_SEARCH_NAME} with a query, a namespace (mcp__<server>), or select:<tool>[,<tool>]${onDemandCall}.`
     : "";
   const stepsLine = has("update_steps")
-    ? `Steps: call update_steps with the full list for multi-step work (aim 3-8 phases, max 24; status pending | in_progress | done | skipped | failed). Mark active steps in_progress and update as they end; mark all done before your final reply. Step check notes mean update_steps is due.`
+    ? `Steps: call update_steps with the full list for multi-step work (aim 3-8 phases, max 24; status pending | in_progress | done | skipped | failed). Mark active steps in_progress and update as they end; mark a step done only when its work truly succeeded, and keep steps you skipped or failed as skipped/failed with the reason in your reply — before your final reply leave no step in_progress or pending unless you stopped early. Step check notes mean update_steps is due.`
     : "";
   // In the code-only surface the request declares only `code` and the interactive controls; say so
   // in the tool guidance itself (not only in the SDK section far below) so the model does not

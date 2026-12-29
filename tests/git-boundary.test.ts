@@ -41,7 +41,7 @@ function linkOutside(repo: string, outside: string): boolean {
   }
 }
 
-test("a folder that leads outside the repository is neither listed, read nor written", (t) => {
+test("a folder that leads outside the repository is neither listed, read nor written", async (t) => {
   const repo = createRepo();
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-boundary-outside-"));
   t.after(() => {
@@ -60,6 +60,12 @@ test("a folder that leads outside the repository is neither listed, read nor wri
   const listing = git.review(repo, "unstaged");
   assert.deepEqual(listing.files.map((file) => file.path), [], "a path through the link was listed");
   assert.ok(!JSON.stringify(listing).includes("OUTSIDE-SECRET"), "content beyond the link was returned");
+
+  // Fetching one file's patch by path refuses the path through the link as well.
+  const fetched = await git.reviewFilePatch(repo, "unstaged", "sub/secret.txt");
+  assert.equal(fetched.ok, false);
+  assert.equal(fetched.ok ? "" : fetched.code, "outside");
+  assert.ok(!(fetched.ok ? "" : fetched.error).includes("OUTSIDE-SECRET"));
 
   // Writing by path: stage and discard refuse the path instead of touching what lies beyond.
   const staged = git.stage(repo, ["sub/secret.txt"]);

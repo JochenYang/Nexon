@@ -35,6 +35,11 @@ export interface SshConnection {
   auth?: "key" | "password";
   /** Credential entry id holding this connection's password; never the password itself. */
   passwordCredentialId?: string;
+  /**
+   * Incremented whenever the stored password changes. It is not a secret: it lets a test result
+   * for the old credential be told apart from one for the new one.
+   */
+  credentialVersion?: number;
   /** Credential entry id holding the private key's passphrase, when it has one. */
   passphraseCredentialId?: string;
   /** Absolute folder on that host commands start in. */
@@ -61,6 +66,22 @@ export interface SshTestResult {
   at: number;
   status: string;
   detail?: string;
+}
+
+/**
+ * What a connection test depends on: where the connection points and how it authenticates. A
+ * test result belongs to one of these; changing any of them makes the saved result stale.
+ */
+export function sshConnectionTargetKey(connection: Pick<SshConnection, "alias" | "remoteCwd" | "port" | "privateKeyPath" | "auth" | "shell" | "credentialVersion">): string {
+  return JSON.stringify([
+    connection.alias,
+    connection.remoteCwd,
+    connection.port ?? 22,
+    connection.privateKeyPath ?? "",
+    connection.auth ?? "key",
+    connection.shell ?? "posix",
+    connection.credentialVersion ?? 0,
+  ]);
 }
 
 function cleanLabel(value: unknown, max: number): string | undefined {
@@ -96,6 +117,7 @@ function isConnection(value: unknown): value is SshConnection {
     && typeof row.alias === "string" && isSshDestination(row.alias)
     && (row.port === undefined || (typeof row.port === "number" && row.port >= 1 && row.port <= 65535))
     && (row.privateKeyPath === undefined || (typeof row.privateKeyPath === "string" && row.privateKeyPath.length > 0 && row.privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(row.privateKeyPath)))
+    && (row.credentialVersion === undefined || (typeof row.credentialVersion === "number" && Number.isInteger(row.credentialVersion) && row.credentialVersion >= 0))
     && (row.shell === undefined || isSshShell(row.shell))
     && (row.group === undefined || (typeof row.group === "string" && row.group.length <= 120))
     && (row.note === undefined || (typeof row.note === "string" && row.note.length <= 500))
@@ -260,16 +282,42 @@ export function updateSshConnection(home: string, id: string, patch: SshConnecti
   if (patch.note !== undefined && cleanNote === undefined) delete updated.note;
   if (nextAuth !== "password") delete updated.passwordCredentialId;
   if (nextShell === "posix") delete updated.shell;
+  // A result for the old host says nothing about the new one: it goes with the repoint.
+  if (repointed) delete updated.lastTest;
   connections[at] = updated;
   saveConnections(home, connections);
   return updated;
 }
 
-/** Saves the outcome of one connection test on the connection record. */
-export function recordSshTest(home: string, id: string, status: string, detail?: string): SshConnection | null {
+/**
+ * Records that a connection's stored password was replaced. The credential version moves on so a
+ * test made with the old password is stale (cleared here, and refused by `recordSshTest` if late).
+ */
+export function noteSshCredentialChanged(home: string, id: string): SshConnection | null {
   const connections = listSshConnections(home);
   const at = connections.findIndex((row) => row.id === id);
   if (at < 0) return null;
+  const current = connections[at]!;
+  const updated: SshConnection = {
+    ...current,
+    credentialVersion: (current.credentialVersion ?? 0) + 1,
+  };
+  delete updated.lastTest;
+  connections[at] = updated;
+  saveConnections(home, connections);
+  return updated;
+}
+
+/**
+ * Saves the outcome of one connection test on the connection record. When `expectedTarget` is
+ * given (the key captured before the test began), a connection that was repointed or removed
+ * meanwhile is left alone: a result for the old host never lands on the new one.
+ */
+export function recordSshTest(home: string, id: string, status: string, detail?: string, expectedTarget?: string): SshConnection | null {
+  const connections = listSshConnections(home);
+  const at = connections.findIndex((row) => row.id === id);
+  if (at < 0) return null;
+  if (expectedTarget !== undefined && sshConnectionTargetKey(connections[at]!) !== expectedTarget) return null;
   const cleanStatus = typeof status === "string" && status ? status.slice(0, 40) : "failed";
   const cleanDetail = typeof detail === "string" && detail ? detail.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 300) : undefined;
   const updated: SshConnection = {

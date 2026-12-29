@@ -332,6 +332,17 @@ test("host projection: controller compaction projects the live Todo state into t
       const summary = String(event.summary ?? "");
       assert.match(summary, /ship checkpoint/);
       assert.match(summary, /<nexon:checkpoint_host>/);
+      controller.close();
+      const reopened = new SessionController({
+        id: record.id, cwd: work, store, provider,
+        configOverride: { workdir: work, contextWindow: 200_000, stallThreshold: 0 } as Partial<Config>,
+      });
+      try {
+        assert.deepEqual(reopened.state().todos, [{ id: "0", title: "ship checkpoint", status: "in-progress" }],
+          "the plan recorded in the folded summary survives a restart");
+      } finally {
+        reopened.close();
+      }
     } finally {
       controller.close();
     }

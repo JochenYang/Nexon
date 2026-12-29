@@ -3,7 +3,7 @@
 
 import { ChevronRight, ListTodo, X } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef } from "react";
 import { ClipResizeFrame } from "@/components/agents/clip-resize-frame";
 import { TooltipButton } from "@/components/tooltip-button";
 import { ActionSwapRollText } from "@/components/motion/action-swap-roll";
@@ -265,6 +265,8 @@ export function TodoList({
   const triggerId = `${baseId}-trigger`;
   const contentId = `${baseId}-content`;
   const viewportRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const completed = items.filter((item) => item.status === "completed").length;
   const allComplete = items.length > 0 && completed === items.length;
   const itemCount = items.length;
@@ -284,6 +286,25 @@ export function TodoList({
       return undefined;
     },
   });
+  // Rows keep their animation and focus with the same step when the list is reordered or a step
+  // is inserted: the key follows the title (duplicates by occurrence), not the position.
+  const seenTitles = new Map<string, number>();
+  const rowKeys = items.map((item, index) => {
+    const title = typeof item.title === "string" ? item.title : "";
+    if (!title) return `row-${index}`;
+    const nth = (seenTitles.get(title) ?? 0) + 1;
+    seenTitles.set(title, nth);
+    return `${title}\u0000${nth}`;
+  });
+  const closeAndReturnFocus = (next: boolean) => {
+    if (!next && contentRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
+    setOpen(next);
+  };
+  useEffect(() => {
+    if (currentOpen) return;
+    const active = document.activeElement;
+    if (active && contentRef.current?.contains(active)) triggerRef.current?.focus();
+  }, [currentOpen]);
 
   // Keep the step being worked on in view: an opened or updated list scrolls to the active row
   // when it is outside the visible slice, and otherwise leaves the reader's own scroll alone.
@@ -311,10 +332,11 @@ export function TodoList({
     <div className="flex items-center gap-1 pr-1.5">
       <button
         id={triggerId}
+        ref={triggerRef}
         type="button"
         aria-expanded={currentOpen}
         aria-controls={contentId}
-        onClick={() => setOpen(!currentOpen)}
+        onClick={() => closeAndReturnFocus(!currentOpen)}
         className="group flex h-11 min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-3.5 text-start outline-none  "
       >
         <TodoHeaderIcon complete={allComplete} />
@@ -374,8 +396,10 @@ export function TodoList({
       {items.length ? (
         <ol aria-live="polite" className="space-y-0">
         <AnimatePresence initial={false} mode="popLayout">
-          {items.map((item) => {
+          {items.map((item, index) => {
             const status = item.status ?? "pending";
+            const statusLabel = t(STATUS_MESSAGE[status]);
+            const titleText = typeof item.title === "string" ? item.title : "";
             const row = (
               <>
                 <TodoStatusIcon status={status} progress={item.progress} />
@@ -417,7 +441,7 @@ export function TodoList({
             return (
               <motion.li
                 layout="position"
-                key={item.id}
+                key={rowKeys[index]}
                 initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
@@ -437,7 +461,9 @@ export function TodoList({
                   <button
                     type="button"
                     onClick={() => onToggleItem(item)}
-                    aria-label={status === "completed" ? t("markPending") : t("markComplete")}
+                    aria-label={titleText
+                      ? `${statusLabel}: ${titleText} — ${status === "completed" ? t("markPending") : t("markComplete")}`
+                      : status === "completed" ? t("markPending") : t("markComplete")}
                     data-testid={`todo-item-${item.id}`}
                     className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg text-start outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
@@ -465,6 +491,7 @@ export function TodoList({
     <motion.div
       key="list"
       id={contentId}
+      ref={contentRef}
       role="region"
       aria-labelledby={triggerId}
       initial={{ opacity: 0 }}
@@ -511,7 +538,9 @@ export function TodoList({
         >
           <div
             id={contentId}
+            ref={contentRef}
             aria-hidden={!currentOpen}
+            inert={!currentOpen}
             className="grid overflow-hidden"
             style={{
               gridTemplateRows: currentOpen ? "1fr" : "0fr",

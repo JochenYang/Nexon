@@ -147,6 +147,9 @@ function TerminalView({
   const [starting, setStarting] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exit, setExit] = useState<number | null>(null);
+  /** Why output stopped arriving: the link is down, or the service no longer has this shell. */
+  const [linkLost, setLinkLost] = useState<"offline" | "gone" | null>(null);
+  const reconnectRef = useRef<(() => void) | null>(null);
   /** The shell's ending is reported to the dock once, whichever path sees it first. */
   const exitReported = useRef(false);
   const onExitRef = useRef(onExit);
@@ -261,6 +264,8 @@ function TerminalView({
     setStarting(true);
     setError(null);
     setExit(null);
+    setLinkLost(null);
+    reconnectRef.current = null;
 
     // The fallback for when the stream fails: the same read the panel used to poll for.
     let misses = 0;
@@ -269,6 +274,21 @@ function TerminalView({
       if (timer !== null) window.clearInterval(timer);
       timer = null;
     };
+    const applyRead = (item: { output: string; cursor: number; exit: number | null; reset?: boolean } | undefined) => {
+      if (!item || !alive) return;
+      // The server trimmed its ring buffer and answered with everything it still holds:
+      // start from a clean screen, so the history is not written a second time.
+      if (item.reset) term.clear();
+      if (item.output) term.write(item.output);
+      cursor = item.cursor;
+      if (item.exit !== null) {
+        reportExit(item.exit);
+        stopPolling();
+      }
+    };
+    const shellGone = (failure: unknown): boolean =>
+      (failure as { status?: unknown } | null)?.status === 404
+      || /no such terminal/i.test(failure instanceof Error ? failure.message : String(failure));
     const startPolling = () => {
       if (!alive || timer !== null) return;
       timer = window.setInterval(async () => {
@@ -276,27 +296,20 @@ function TerminalView({
         reading = true;
         try {
           const data = await api.terminalRead(sessionId, id, cursor);
-          const item = data.items[0];
           misses = 0;
-          if (item && alive) {
-            // The server trimmed its ring buffer and answered with everything it still holds:
-            // start from a clean screen, so the history is not written a second time.
-            if (item.reset) term.clear();
-            if (item.output) term.write(item.output);
-            cursor = item.cursor;
-            if (item.exit !== null) {
-              reportExit(item.exit);
-              stopPolling();
-            }
-          }
+          applyRead(data.items[0]);
           // A stream that dropped once may come back; ask again after a few reads.
           if (alive && stream === null && ++reads % 10 === 0) {
             stopPolling();
             openStream();
           }
-        } catch {
-          // The shell is gone: three misses in a row end the polling instead of asking forever.
-          if (++misses >= 3) stopPolling();
+        } catch (failure) {
+          // Three misses in a row mean the link or the shell is gone; say which instead of
+          // polling forever in silence, and let the person reconnect from the same shell.
+          if (++misses >= 3) {
+            stopPolling();
+            setLinkLost(shellGone(failure) ? "gone" : "offline");
+          }
         } finally {
           reading = false;
         }
@@ -330,6 +343,27 @@ function TerminalView({
       };
     };
 
+    // Reconnect after a disconnect: read what was missed from the same shell and listen again; a
+    // shell the service no longer has says so, so the panel can offer a fresh start instead.
+    const resume = () => {
+      if (!alive || !id || reading) return;
+      reading = true;
+      void api.terminalRead(sessionId, id, cursor).then((data) => {
+        reading = false;
+        if (!alive) return;
+        misses = 0;
+        reads = 0;
+        setLinkLost(null);
+        applyRead(data.items[0]);
+        if (data.items[0]?.exit === null && stream === null) openStream();
+      }, (failure: unknown) => {
+        reading = false;
+        if (!alive) return;
+        setLinkLost(shellGone(failure) ? "gone" : "offline");
+      });
+    };
+    reconnectRef.current = resume;
+
     api.terminalStart(sessionId, cwd, shell || undefined).then(
       (made) => {
         if (!alive) {
@@ -355,6 +389,7 @@ function TerminalView({
 
     return () => {
       alive = false;
+      reconnectRef.current = null;
       if (fitRaf !== null) window.cancelAnimationFrame(fitRaf);
       stream?.close();
       if (timer !== null) window.clearInterval(timer);
@@ -393,6 +428,21 @@ function TerminalView({
       {exit !== null ? (
         <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-caption text-muted-foreground">
           <span className="min-w-0 flex-1 truncate">{t("terminalExited", { code: exit })}</span>
+          <Button variant="secondary" size="sm" onClick={onRestart} className="gap-1" data-testid="terminal-restart">
+            <Play className="size-icon-xs" aria-hidden="true" />
+            {t("terminalStart")}
+          </Button>
+        </div>
+      ) : linkLost === "offline" ? (
+        <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-caption text-muted-foreground" data-testid="terminal-disconnected">
+          <span className="min-w-0 flex-1 truncate">{t("terminalDisconnected")}</span>
+          <Button variant="secondary" size="sm" onClick={() => reconnectRef.current?.()} className="gap-1" data-testid="terminal-reconnect">
+            {t("terminalReconnect")}
+          </Button>
+        </div>
+      ) : linkLost === "gone" ? (
+        <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-caption text-muted-foreground" data-testid="terminal-gone">
+          <span className="min-w-0 flex-1 truncate">{t("terminalGone")}</span>
           <Button variant="secondary" size="sm" onClick={onRestart} className="gap-1" data-testid="terminal-restart">
             <Play className="size-icon-xs" aria-hidden="true" />
             {t("terminalStart")}

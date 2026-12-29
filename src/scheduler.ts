@@ -169,6 +169,11 @@ export function schedulesFile(home = nexonHome()): string {
   return path.join(home, "schedules.json");
 }
 
+/** Default working directory for time-triggered runs that carry no explicit folder. */
+export function scheduleDefaultCwd(home: string): string {
+  return path.join(home, "workspaces", "automations");
+}
+
 /** The legacy root is a bare array, so its schema uses the envelope container. */
 const SCHEDULES_STORAGE: StorageSchema<Schedule[]> = {
   name: "schedules.json",
@@ -584,7 +589,8 @@ export async function runWithAgent(
   onTamper?: (reason: string, cwd: string) => void,
   control?: ScheduleControl,
 ): Promise<ScheduleRunTelemetry> {
-  const cwd = job.cwd ?? process.cwd();
+  const cwd = job.cwd ?? scheduleDefaultCwd(home);
+  if (cwd === scheduleDefaultCwd(home)) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
   // Resolving a stored UNC or volume-GUID path can block the whole process, so it is refused
   // before the overlap check (which would resolve it) and before anything is read.
   if (isUnresolvableWorkdirPath(cwd)) {
@@ -726,6 +732,8 @@ export class Scheduler {
   private readonly running = new Set<string>();
   private readonly activeControllers = new Map<string, AbortController>();
   private timer: NodeJS.Timeout | null = null;
+  /** A startup write that failed: tick retries it instead of running the overdue jobs late. */
+  private startupPending: Schedule[] | null = null;
   /** Read errors are kept for callers that want to explain an empty list. */
   readonly loadError: string | null = null;
   /** A corrupt or future-version file is read-only: saving refuses rather than overwriting it. */
@@ -833,7 +841,7 @@ export class Scheduler {
 
     const cwd = typeof input.cwd === "string" && input.cwd.trim()
       ? path.resolve(input.cwd)
-      : existing?.cwd ?? path.resolve(process.cwd());
+      : existing?.cwd ?? scheduleDefaultCwd(this.home);
     const enabled = input.enabled === undefined ? existing?.enabled ?? true : input.enabled === true;
     const name = input.name === undefined
       ? (existing?.name ?? null)
@@ -861,9 +869,10 @@ export class Scheduler {
     };
 
     const at = this.jobs.findIndex((row) => row.id === id);
-    if (at >= 0) this.jobs[at] = draft;
-    else this.jobs.push(draft);
-    this.persist();
+    const next = at >= 0
+      ? this.jobs.map((row, index) => (index === at ? draft : row))
+      : [...this.jobs, draft];
+    this.commit(next);
     return cloneSchedule(draft);
   }
 
@@ -874,8 +883,7 @@ export class Scheduler {
     }
     const at = this.jobs.findIndex((row) => row.id === id);
     if (at < 0) return false;
-    this.jobs.splice(at, 1);
-    this.persist();
+    this.commit(this.jobs.filter((_, index) => index !== at));
     return true;
   }
 
@@ -899,22 +907,42 @@ export class Scheduler {
    * is still running is skipped and its next occurrence is planned from `at`.
    */
   async tick(at = this.clock()): Promise<void> {
+    if (this.startupPending) {
+      try {
+        this.commit(this.startupPending);
+        this.startupPending = null;
+      } catch {
+        // Still not writable: wait for the next tick rather than run overdue jobs late.
+        return;
+      }
+    }
     const due = this.jobs.filter((job) => job.enabled && job.nextRun !== null && job.nextRun <= at);
     const work: Promise<void>[] = [];
-    let changed = false;
+    const skipped: Array<{ id: string; reason: string }> = [];
     for (const job of due) {
       if (this.running.has(job.id)) {
-        this.noteSkip(job.id, at);
-        const fresh = this.jobs.find((row) => row.id === job.id);
-        if (fresh) {
-          fresh.nextRun = this.nextAfter(fresh.cron, fresh.everyMinutes, at);
-          changed = true;
-        }
+        const reason = `Skipped at ${new Date(at).toISOString()}: the previous run was still in progress.`;
+        skipped.push({ id: job.id, reason: summary(reason) });
         continue;
       }
       work.push(this.trigger(job));
     }
-    if (changed) this.persist();
+    if (skipped.length > 0) {
+      const byId = new Map(skipped.map((row) => [row.id, row.reason]));
+      const next = this.jobs.map((row) => {
+        const reason = byId.get(row.id);
+        if (reason === undefined) return row;
+        return {
+          ...row,
+          lastError: reason,
+          nextRun: this.nextAfter(row.cron, row.everyMinutes, at),
+        };
+      });
+      this.commit(next);
+      for (const row of skipped) {
+        this.appendLedger({ id: row.id, at, outcome: "skipped", ms: 0, error: row.reason });
+      }
+    }
     await Promise.all(work);
   }
 
@@ -926,22 +954,33 @@ export class Scheduler {
     if (this.timer) return;
     const now = this.clock();
     let changed = false;
-    for (const job of this.jobs) {
-      if (!job.enabled) continue;
+    const next = this.jobs.map((job) => {
+      if (!job.enabled) return job;
       if (job.nextRun === null) {
-        job.nextRun = this.nextAfter(job.cron, job.everyMinutes, now);
         changed = true;
-        continue;
+        return { ...job, nextRun: this.nextAfter(job.cron, job.everyMinutes, now) };
       }
       if (job.nextRun <= now) {
-        job.lastError = summary(
-          `Missed a scheduled run at ${new Date(job.nextRun).toISOString()} while Nexon was not running.`,
-        );
-        job.nextRun = this.nextAfter(job.cron, job.everyMinutes, now);
         changed = true;
+        return {
+          ...job,
+          lastError: summary(
+            `Missed a scheduled run at ${new Date(job.nextRun).toISOString()} while Nexon was not running.`,
+          ),
+          nextRun: this.nextAfter(job.cron, job.everyMinutes, now),
+        };
+      }
+      return job;
+    });
+    if (changed) {
+      try {
+        this.commit(next);
+      } catch {
+        // Startup must not crash when the missed-run note cannot be written. Until it is written,
+        // tick retries the note instead of running the overdue job late.
+        this.startupPending = next;
       }
     }
-    if (changed) this.persist();
     this.timer = setInterval(() => {
       void this.tick().catch(() => undefined);
     }, this.tickMs);
@@ -967,7 +1006,8 @@ export class Scheduler {
       // so a process that crashes mid-run cannot start the same occurrence again after a restart.
       // Inside the try: a failed write must still release the running mark in finally.
       this.patch(job.id, { nextRun: this.nextAfter(job.cron, job.everyMinutes, started) });
-      const cwd = job.cwd ?? process.cwd();
+      const cwd = job.cwd ?? scheduleDefaultCwd(this.home);
+      if (cwd === scheduleDefaultCwd(this.home)) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
       // A folder that can reach NEXON_HOME can rewrite the trust list and the settings this job
       // obeys, so it is refused with the same rule the CLI uses. An unresolvable path is refused
       // first: asking whether it overlaps would block the process. A scratch workspace needs no
@@ -1100,18 +1140,17 @@ export class Scheduler {
 
   /** Update a job that still exists; a job deleted while running is not resurrected. */
   private patch(id: string, changes: Partial<Schedule>): void {
-    const job = this.jobs.find((row) => row.id === id);
-    if (!job) return;
-    Object.assign(job, changes);
-    this.persist();
+    const at = this.jobs.findIndex((row) => row.id === id);
+    if (at < 0) return;
+    this.commit(this.jobs.map((row, index) => (index === at ? { ...row, ...changes } : row)));
   }
 
   private noteSkip(id: string, at: number): void {
-    const job = this.jobs.find((row) => row.id === id);
-    if (!job) return;
+    const index = this.jobs.findIndex((row) => row.id === id);
+    if (index < 0) return;
     const reason = `Skipped at ${new Date(at).toISOString()}: the previous run was still in progress.`;
-    job.lastError = summary(reason);
-    this.persist();
+    const next = this.jobs.map((row, i) => (i === index ? { ...row, lastError: summary(reason) } : row));
+    this.commit(next);
     this.appendLedger({ id, at, outcome: "skipped", ms: 0, error: summary(reason) });
   }
 
@@ -1119,13 +1158,19 @@ export class Scheduler {
     return nextRunAfter(cron, everyMinutes, from);
   }
 
-  private persist(): void {
+  /** Write `next` and only then swap it in, so a failed write leaves memory unchanged. */
+  private commit(next: Schedule[]): void {
+    this.persist(next);
+    this.jobs = next;
+  }
+
+  private persist(list: Schedule[] = this.jobs): void {
     if (this.storageReadOnly) {
       throw new ScheduleError(
         `schedules.json is read-only until it is repaired: ${this.loadError ?? "it could not be read"}`,
       );
     }
     fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
-    writeVersionedJson(this.file, SCHEDULES_STORAGE, this.jobs);
+    writeVersionedJson(this.file, SCHEDULES_STORAGE, list);
   }
 }

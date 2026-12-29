@@ -9,7 +9,7 @@ import { decideBuiltinTool } from "../src/policy.js";
 import { WebHub } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import {
-  ensureSshConnection, getSshConnection, listSshConnections, recordSshTest, updateSshConnection,
+  ensureSshConnection, getSshConnection, listSshConnections, noteSshCredentialChanged, recordSshTest, sshConnectionTargetKey, updateSshConnection,
 } from "../src/ssh-connections.js";
 import { resolveSshHost } from "../src/tools/ssh.js";
 import type { Provider } from "../src/provider.js";
@@ -46,6 +46,35 @@ test("connection metadata persists and updates without marking a repoint", () =>
     const failed = recordSshTest(home, created.id, "connection-failed", "no route");
     assert.equal(failed?.lastTest?.status, "connection-failed");
     assert.equal(failed?.lastTest?.detail, "no route");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a connection's test result goes when it is repointed, and a late test never lands on the new host", () => {
+  const home = tmp("nexon-ssh-stale-test-");
+  try {
+    const created = ensureSshConnection(home, "ops@prod.example", "/srv/app", 2222, undefined, "key", undefined, "Prod");
+    assert.ok(created);
+    const tested = recordSshTest(home, created.id, "ok");
+    assert.equal(tested?.lastTest?.status, "ok");
+    // A rename or note edit is not a repoint: the result still describes this host.
+    const renamed = updateSshConnection(home, created.id, { note: "primary" });
+    assert.equal(renamed?.lastTest?.status, "ok");
+    // A probe started before the edit must not overwrite after the host changed.
+    const staleTarget = sshConnectionTargetKey(getSshConnection(home, created.id)!);
+    const repointed = updateSshConnection(home, created.id, { alias: "ops@prod2.example" });
+    assert.ok(repointed);
+    assert.equal(repointed?.lastTest, undefined, "a result for the old host is cleared on repoint");
+    assert.equal(recordSshTest(home, created.id, "failed", "late", staleTarget), null, "a late result is refused");
+    assert.equal(getSshConnection(home, created.id)?.lastTest, undefined);
+    const fresh = recordSshTest(home, created.id, "ok", undefined, sshConnectionTargetKey(getSshConnection(home, created.id)!));
+    assert.equal(fresh?.lastTest?.status, "ok", "a result for the current target is kept");
+    // Replacing the stored password makes an earlier test result stale, even on the same host.
+    const beforePassword = sshConnectionTargetKey(getSshConnection(home, created.id)!);
+    const changed = noteSshCredentialChanged(home, created.id);
+    assert.equal(changed?.lastTest, undefined, "a new password clears the old test result");
+    assert.equal(recordSshTest(home, created.id, "ok", undefined, beforePassword), null, "a test from the old password is refused");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

@@ -10,6 +10,7 @@
  * executes them.
  */
 import { execFile, spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { insideRoot } from "./boundary.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
@@ -66,6 +67,12 @@ export interface ReviewFile {
   binary: boolean;
   /** True for a file git lists as untracked (unstaged source only). */
   untracked: boolean;
+  /**
+   * Why `patch` is empty although the file has changes: `too-large` when the
+   * patch exceeds the size limit, `limit` when untracked files passed the batch
+   * patch cap. Absent for binary files and files with no diff.
+   */
+  patchOmitted?: "too-large" | "limit";
 }
 
 export interface ReviewListing {
@@ -729,9 +736,11 @@ function patchFiles(sections: string[]): ReviewFile[] {
     if (files.length >= MAX_REVIEW_FILES) break;
     const parsed = parsePatchSection(section);
     if (!parsed) continue;
+    const omitted = parsed.patch.length > MAX_PATCH_CHARS;
     files.push({
       ...parsed,
-      patch: parsed.patch.length > MAX_PATCH_CHARS ? "" : parsed.patch,
+      patch: omitted ? "" : parsed.patch,
+      ...(omitted ? { patchOmitted: "too-large" as const } : {}),
       index: "",
       worktree: "",
       untracked: false,
@@ -743,12 +752,12 @@ function patchFiles(sections: string[]): ReviewFile[] {
 /** An untracked file has no index entry, so it is diffed against `/dev/null`. */
 function untrackedFilePatch(root: string, rel: string): string {
   // --no-index exits 1 when the inputs differ, which is the normal case here.
-  const run = execRaw("git", root, ["diff", "--no-index", "--", "/dev/null", rel]);
+  const run = execRaw("git", root, ["--literal-pathspecs", "diff", "--no-index", "--", "/dev/null", rel]);
   return run.stdout.includes("diff --git ") ? run.stdout : "";
 }
 
 async function untrackedFilePatchAsync(root: string, rel: string): Promise<string> {
-  const run = await execRawAsync("git", root, ["diff", "--no-index", "--", "/dev/null", rel]);
+  const run = await execRawAsync("git", root, ["--literal-pathspecs", "diff", "--no-index", "--", "/dev/null", rel]);
   return run.stdout.includes("diff --git ") ? run.stdout : "";
 }
 
@@ -894,6 +903,7 @@ export function review(cwd: string, source: ReviewSource): ReviewListing {
 
   const files: ReviewFile[] = [];
   let truncated = false;
+  let untrackedPatched = 0;
   for (const row of wanted) {
     if (files.length >= MAX_REVIEW_FILES) {
       truncated = true;
@@ -903,20 +913,34 @@ export function review(cwd: string, source: ReviewSource): ReviewListing {
     // A path that leads out through a link or a Windows junction is not this folder's file: its
     // patch would carry what lies beyond, and acting on it would write there.
     if (!insideRoot(root, row.path)) continue;
-    // An untracked file has no entry in the diff of the tracked ones, so it is diffed on its own.
-    const details = untracked
-      ? patchDetails(untrackedFilePatch(root, row.path))
-      : tracked.get(row.path) ?? { patch: "", from: "", added: 0, removed: 0, binary: false };
+    // An untracked file has no entry in the diff of the tracked ones, so it is diffed on its own,
+    // up to the same batch cap the async listing uses.
+    let details: { patch: string; from: string; added: number; removed: number; binary: boolean };
+    let omitted: "too-large" | "limit" | undefined;
+    if (untracked) {
+      if (untrackedPatched >= MAX_UNTRACKED_PATCHES) {
+        details = { patch: "", from: "", added: 0, removed: 0, binary: false };
+        omitted = "limit";
+      } else {
+        untrackedPatched += 1;
+        details = patchDetails(untrackedFilePatch(root, row.path));
+        if (details.patch.length > MAX_PATCH_CHARS) omitted = "too-large";
+      }
+    } else {
+      details = tracked.get(row.path) ?? { patch: "", from: "", added: 0, removed: 0, binary: false };
+      if (details.patch.length > MAX_PATCH_CHARS) omitted = "too-large";
+    }
     files.push({
       path: row.path,
       from: row.from || details.from,
       index: row.index,
       worktree: row.worktree,
-      patch: details.patch.length > MAX_PATCH_CHARS ? "" : details.patch,
+      patch: omitted ? "" : details.patch,
       added: details.added,
       removed: details.removed,
       binary: details.binary,
       untracked,
+      ...(omitted ? { patchOmitted: omitted } : {}),
     });
   }
   return { root, branch, base: null, files, truncated };
@@ -1003,19 +1027,87 @@ export async function reviewAsync(cwd: string, source: ReviewSource): Promise<Re
     const details = untracked
       ? patchDetails(patchIndex >= 0 ? untrackedPatches[patchIndex] : "")
       : tracked.get(row.path) ?? { patch: "", from: "", added: 0, removed: 0, binary: false };
+    // Past MAX_UNTRACKED_PATCHES the row keeps its place but was never diffed.
+    const omitted: "too-large" | "limit" | undefined = untracked && patchIndex < 0
+      ? "limit"
+      : details.patch.length > MAX_PATCH_CHARS
+        ? "too-large"
+        : undefined;
     return {
       path: row.path,
       from: row.from || details.from,
       index: row.index,
       worktree: row.worktree,
-      patch: details.patch.length > MAX_PATCH_CHARS ? "" : details.patch,
+      patch: omitted ? "" : details.patch,
       added: details.added,
       removed: details.removed,
       binary: details.binary,
       untracked,
+      ...(omitted ? { patchOmitted: omitted } : {}),
     };
   });
   return { root, branch, base: null, files, truncated };
+}
+
+export type ReviewFilePatchResult =
+  | { ok: true; patch: string }
+  | { ok: false; code: "too-large" | "not-found" | "outside" | "no-repo"; error: string };
+
+/**
+ * One file's full patch for a review source, for loading a patch the listing
+ * omitted. Read-only: paths get the same containment checks as the listing and
+ * a patch over MAX_PATCH_CHARS is refused instead of returned.
+ */
+export async function reviewFilePatch(
+  cwd: string,
+  source: ReviewSource,
+  filePath: string,
+): Promise<ReviewFilePatchResult> {
+  if (source !== "unstaged" && source !== "staged" && source !== "branch") {
+    return { ok: false, code: "not-found", error: "unknown review source" };
+  }
+  const root = await repoRootAsync(cwd);
+  if (!root) return { ok: false, code: "no-repo", error: "not a git repository" };
+  const rel = relativeRepoPath(root, filePath);
+  if (rel === null || !insideRoot(root, rel)) {
+    return { ok: false, code: "outside", error: "path is outside the repository" };
+  }
+
+  let raw = "";
+  if (source === "branch") {
+    const base = await reviewBaseAsync(root);
+    if (!base) return { ok: false, code: "not-found", error: "no review base found" };
+    raw = (await execRawAsync("git", root, ["--literal-pathspecs", "diff", `${base}...HEAD`, "--", rel])).stdout;
+  } else if (source === "staged") {
+    raw = (await execRawAsync("git", root, ["--literal-pathspecs", "diff", "--cached", "--", rel])).stdout;
+  } else {
+    raw = (await execRawAsync("git", root, ["--literal-pathspecs", "diff", "--", rel])).stdout;
+    if (!raw.includes("diff --git ")) {
+      // No tracked worktree diff: an untracked file has no index entry and is
+      // diffed against /dev/null, exactly as the listing does. Ignored files are not listed and
+      // are not served here either.
+      const inIndex = (await execRawAsync("git", root, ["--literal-pathspecs", "ls-files", "--", rel])).stdout.trim() !== "";
+      let isFile = false;
+      try {
+        isFile = fs.statSync(path.join(root, rel)).isFile();
+      } catch {
+        isFile = false;
+      }
+      if (inIndex || !isFile) return { ok: false, code: "not-found", error: "no patch found for path" };
+      const untracked = (await execRawAsync("git", root, [
+        "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "--", rel,
+      ])).stdout.trim() !== "";
+      if (!untracked) return { ok: false, code: "not-found", error: "no patch found for path" };
+      raw = await untrackedFilePatchAsync(root, rel);
+    }
+  }
+
+  const details = patchDetails(raw);
+  if (!details.patch) return { ok: false, code: "not-found", error: "no patch found for path" };
+  if (details.patch.length > MAX_PATCH_CHARS) {
+    return { ok: false, code: "too-large", error: "patch exceeds size limit" };
+  }
+  return { ok: true, patch: details.patch };
 }
 
 /** A patch path that is absolute, drive-rooted or climbs out with a `..` segment. */

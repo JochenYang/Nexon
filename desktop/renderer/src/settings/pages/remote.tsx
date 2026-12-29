@@ -259,15 +259,16 @@ export function RemotePage() {
                         onAction={async () => {
                           try {
                             const answer = await api.sshConnectionProbe(row.id);
+                            // The connection was changed while the probe ran: its result is for the old
+                            // host, so it is not shown against the new one.
+                            if (answer.stale || !answer.connection) return false;
                             setProbeNotes((current) => ({
                               ...current,
                               [row.id]: answer.status === "ok"
                                 ? { ok: true, text: t("sshTestOk") }
-                                : { ok: false, text: t("sshTestFailed", { reason: answer.detail ?? answer.status }) },
+                                : { ok: false, text: t("sshTestFailed", { reason: answer.detail ?? answer.status ?? "failed" }) },
                             }));
-                            if (answer.connection) {
-                              setConnections((current) => current.map((entry) => (entry.id === row.id ? answer.connection! : entry)));
-                            }
+                            setConnections((current) => current.map((entry) => (entry.id === row.id ? answer.connection! : entry)));
                             return answer.status === "ok";
                           } catch (error: unknown) {
                             setProbeNotes((current) => ({

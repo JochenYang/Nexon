@@ -415,6 +415,120 @@ test("a new folder is listed file by file, each with its own patch", (t) => {
   assert.equal(one.removed, 0);
 });
 
+test("untracked files past the patch cap carry patchOmitted: limit and can be fetched by path", async (t) => {
+  const repo = createRepo();
+  t.after(() => cleanup(repo));
+
+  const count = 201;
+  for (let i = 0; i < count; i++) {
+    write(repo, `u-${String(i).padStart(3, "0")}.txt`, `content ${i}\n`);
+  }
+
+  const listing = await git.reviewAsync(repo, "unstaged");
+  assert.equal(listing.files.length, count);
+  assert.equal(listing.truncated, false);
+  const patched = listing.files.filter((file) => file.patch.startsWith("diff --git "));
+  assert.equal(patched.length, 200);
+  for (const file of listing.files) {
+    if (file.patch.startsWith("diff --git ")) assert.equal(file.patchOmitted, undefined);
+  }
+  const omitted = listing.files.filter((file) => file.patchOmitted === "limit");
+  assert.equal(omitted.length, 1);
+  const hidden = omitted[0];
+  assert.equal(hidden.patch, "");
+  assert.equal(hidden.untracked, true);
+
+  const fetched = await git.reviewFilePatch(repo, "unstaged", hidden.path);
+  assert.equal(fetched.ok, true);
+  assert.match(fetched.ok ? fetched.patch : "", /^diff --git /);
+  assert.match(fetched.ok ? fetched.patch : "", new RegExp(`\\+content ${Number(hidden.path.slice(2, 5))}`));
+});
+
+test("a patch over the size limit is marked too-large and refused by reviewFilePatch", async (t) => {
+  const repo = createRepo();
+  t.after(() => cleanup(repo));
+
+  // Over MAX_PATCH_CHARS (1,000,000) once git prefixes each added line.
+  write(repo, "huge.txt", `${"x".repeat(100)}\n`.repeat(11_000));
+
+  const listing = await git.reviewAsync(repo, "unstaged");
+  const file = find(listing, "huge.txt");
+  assert.ok(file);
+  assert.equal(file.patch, "");
+  assert.equal(file.patchOmitted, "too-large");
+
+  const fetched = await git.reviewFilePatch(repo, "unstaged", "huge.txt");
+  assert.equal(fetched.ok, false);
+  assert.equal(fetched.ok ? "" : fetched.code, "too-large");
+  assert.ok((fetched.ok ? "" : fetched.error).length > 0);
+});
+
+test("reviewFilePatch serves tracked staged, unstaged and branch patches and rejects bad paths", async (t) => {
+  const repo = createRepo();
+  const remote = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-review-remote-"));
+  t.after(() => cleanup(repo, remote));
+
+  raw(remote, ["init", "-q", "--bare", "."]);
+  const branchName = raw(repo, ["branch", "--show-current"]).trim();
+  raw(repo, ["remote", "add", "origin", remote]);
+  raw(repo, ["push", "-q", "-u", "origin", branchName]);
+
+  write(repo, "base.txt", "feature change\n");
+  raw(repo, ["add", "-A"]);
+  raw(repo, ["commit", "-q", "-m", "feature"]);
+
+  write(repo, "base.txt", "staged change\n");
+  raw(repo, ["add", "base.txt"]);
+
+  const staged = await git.reviewFilePatch(repo, "staged", "base.txt");
+  assert.equal(staged.ok, true);
+  assert.match(staged.ok ? staged.patch : "", /\+staged change/);
+
+  const branch = await git.reviewFilePatch(repo, "branch", "base.txt");
+  assert.equal(branch.ok, true);
+  assert.match(branch.ok ? branch.patch : "", /\+feature change/);
+
+  write(repo, "base.txt", "worktree change\n");
+  const unstaged = await git.reviewFilePatch(repo, "unstaged", "base.txt");
+  assert.equal(unstaged.ok, true);
+  assert.match(unstaged.ok ? unstaged.patch : "", /\+worktree change/);
+
+  for (const source of ["unstaged", "staged", "branch"] as const) {
+    for (const badPath of ["../outside.txt", path.join(repo, "base.txt"), "missing.txt"]) {
+      const result = await git.reviewFilePatch(repo, source, badPath);
+      assert.equal(result.ok, false, `${source} accepted ${badPath}`);
+      const code = result.ok ? "" : result.code;
+      assert.ok(code === "outside" || code === "not-found", `unexpected code ${code}`);
+      if (badPath === "missing.txt") assert.equal(code, "not-found");
+      else assert.equal(code, "outside");
+    }
+  }
+});
+
+test("reviewFilePatch matches a literal file name, not a pathspec pattern", async (t) => {
+  const repo = createRepo();
+  t.after(() => cleanup(repo));
+  write(repo, "a[1].txt", "bracket\n");
+  write(repo, "a1.txt", "plain\n");
+  const bracket = await git.reviewFilePatch(repo, "unstaged", "a[1].txt");
+  assert.equal(bracket.ok, true, bracket.ok ? "" : bracket.error);
+  const patch = bracket.ok ? bracket.patch : "";
+  assert.match(patch, /a\[1\]\.txt/, "the literal file is diffed");
+  assert.match(patch, /\+bracket/);
+  assert.doesNotMatch(patch, /\+plain/, "the pattern's other match is not included");
+  const plain = await git.reviewFilePatch(repo, "unstaged", "a1.txt");
+  assert.equal(plain.ok, true);
+  assert.match(plain.ok ? plain.patch : "", /\+plain/);
+});
+
+test("reviewFilePatch reports no-repo outside a repository", async (t) => {
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-review-plain-"));
+  t.after(() => cleanup(plain));
+  const result = await git.reviewFilePatch(plain, "unstaged", "base.txt");
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? "" : result.code, "no-repo");
+});
+
 test("a tracked file keeps its own patch when the whole tree is diffed at once", (t) => {
   const repo = createRepo();
   t.after(() => cleanup(repo));

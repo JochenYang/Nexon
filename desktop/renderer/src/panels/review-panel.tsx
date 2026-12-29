@@ -66,7 +66,7 @@ import {
   type PatchHunk,
   type PatchLine,
 } from "@/lib/review-patch";
-import { api, type ReviewSource, type ReviewTarget } from "../api";
+import { api, type GitReviewSource, type ReviewSource, type ReviewTarget } from "../api";
 import { enforceCacheBudget, estimateStringBytes, parseTupleKey, registerSessionCachePruner, storeWithCacheBudget } from "@/lib/cache-budget";
 import { ConfirmIconButton, IconButton, PanelEmpty, PanelLoading, errorText, useAsync } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
@@ -195,6 +195,34 @@ function storeListingCache(key: string, listing: Listing): void {
   });
 }
 
+/** Reads already on their way, so a warm-up asked for twice runs once. */
+const reviewPrefetching = new Map<string, Promise<void>>();
+
+/**
+ * Read one Git source into the panel's cache before the panel is opened, so Review shows its rows
+ * at once instead of a cold loading state (the mounted panel still refreshes them in the
+ * background). Best effort: a failed read leaves the panel to load the source itself.
+ */
+export function prefetchReviewListing(cwd: string, sessionId: string | null, which: GitReviewSource): Promise<void> {
+  if (!cwd) return Promise.resolve();
+  const key = reviewCacheKey(cwd, sessionId, which, null);
+  const running = reviewPrefetching.get(key);
+  if (running) return running;
+  const task = api.gitReview(cwd, which).then((listing) => {
+    const result: Listing = {
+      root: listing.root,
+      base: listing.base,
+      truncated: listing.truncated,
+      files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked, file.patchOmitted)),
+    };
+    storeListingCache(key, result);
+  }, () => undefined).finally(() => {
+    reviewPrefetching.delete(key);
+  });
+  reviewPrefetching.set(key, task);
+  return task;
+}
+
 const SOURCES: ReviewSource[] = ["unstaged", "staged", "turn", "session", "branch"];
 const SOURCE_LABEL: Record<ReviewSource, string> = {
   unstaged: "reviewSourceUnstaged",
@@ -220,6 +248,8 @@ type FileView = {
   removed: number;
   binary: boolean;
   untracked: boolean;
+  /** Set when the listing left the patch out to stay bounded; loaded when the row is opened. */
+  patchOmitted?: "too-large" | "limit";
 };
 
 type Listing = {
@@ -234,9 +264,40 @@ type Listing = {
   missing?: boolean;
   /** True only when backed by a closed `from -> to` snapshot pair that never drifts. */
   immutable?: boolean;
+  /** Bumped on every read of the folder, so a row knows its listing was refreshed. */
+  generation?: number;
 };
 
-function viewOf(filePath: string, patch: FilePatch, counts?: { added: number; removed: number }, untracked = false): FileView {
+let listingGeneration = 0;
+
+/** Bounded reads of omitted patches: opening many rows at once must not flood the service. */
+const PATCH_FETCH_CONCURRENCY = 4;
+const patchFetchQueue: Array<() => void> = [];
+let patchFetchActive = 0;
+function fetchFilePatch(cwd: string, source: GitReviewSource, path: string): Promise<{ ok: true; patch: string } | { ok: false; code: string; error: string }> {
+  return new Promise((resolve) => {
+    const start = () => {
+      patchFetchActive += 1;
+      void api.gitFilePatch(cwd, source, path).then(resolve, () => {
+        resolve({ ok: false, code: "unavailable", error: "The diff could not be loaded." });
+      }).finally(() => {
+        patchFetchActive -= 1;
+        const next = patchFetchQueue.shift();
+        if (next) next();
+      });
+    };
+    if (patchFetchActive < PATCH_FETCH_CONCURRENCY) start();
+    else patchFetchQueue.push(start);
+  });
+}
+
+function viewOf(
+  filePath: string,
+  patch: FilePatch,
+  counts?: { added: number; removed: number },
+  untracked = false,
+  patchOmitted?: "too-large" | "limit",
+): FileView {
   const own = patchCounts(patch);
   const slash = filePath.lastIndexOf("/");
   return {
@@ -248,6 +309,7 @@ function viewOf(filePath: string, patch: FilePatch, counts?: { added: number; re
     removed: counts?.removed ?? own.removed,
     binary: patch.binary,
     untracked,
+    ...(patchOmitted ? { patchOmitted } : {}),
   };
 }
 
@@ -350,9 +412,10 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
         truncated: listing.truncated,
         // The service's path is the row's name and the path a write names: a patch header may spell
         // a non-ASCII name in git's octal escapes, which the service has already decoded.
-        files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked)),
+        files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked, file.patchOmitted)),
       };
     }
+    result = { ...result, generation: ++listingGeneration };
     const cacheAllowed = startEpoch === liveEpochRef.current && (which === "unstaged" || which === "staged" || which === "branch" || startSessionId === sessionIdRef.current);
     if (cacheAllowed || (which === "turn" && result.immutable && startSessionId === sessionIdRef.current)) {
       storeListingCache(reviewCacheKey(cwd, startSessionId, which, which === "turn" ? target : null), result);
@@ -530,6 +593,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
 
   const readOnly = source === "turn" || source === "session" || source === "branch";
   const snapshotSource = source === "turn" || source === "session";
+  const gitSource = source === "turn" || source === "session" ? null : source;
   /**
    * Restoring throws work away, so it is offered only where what is thrown away is what the person
    * sees: the working folder. In the index the change is already staged for a commit, and the Git
@@ -1002,6 +1066,10 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
                   diffLoading={!effectivePatch && turnState?.loading === true}
                   diffError={turnState?.error}
                   onNeedDiff={snapshotSource ? (filePath) => { void loadSnapshotDiff(rangeScope, filePath); } : undefined}
+                  omittedPatch={file.patchOmitted}
+                  refreshKey={refreshKey}
+                  listingGeneration={activeData?.generation ?? 0}
+                  onNeedPatch={gitSource ? () => fetchFilePatch(cwd, gitSource, file.path) : undefined}
                   onOpenFile={cwd ? () => {
                     void openFileWithOpener(cwd, file.path).catch((error) => {
                       setNote(errorText(error));
@@ -1014,10 +1082,10 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
                     { paths: [file.path] },
                   )}
                   onDiscard={() => void write(`discard:${file.path}`, "discard", { paths: [file.path] })}
-                  onHunk={(index, action) => void write(
+                  onHunk={(index, action, patchText) => void write(
                     `hunk:${file.path}:${index}`,
                     "apply-hunk",
-                    { mode: action, patch: hunkPatch(resolvedFile.patch, index) },
+                    { mode: action, patch: hunkPatch(patchText, index) },
                   )}
                 />
               );
@@ -1030,7 +1098,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
 }
 
 /** One file: its row, and the diff under it once it is open. */
-function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSource, diffLoading = false, diffError, onNeedDiff, onOpenFile, onToggle, onStage, onDiscard, onHunk }: {
+function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSource, diffLoading = false, diffError, onNeedDiff, onNeedPatch, omittedPatch, refreshKey = 0, listingGeneration = 0, onOpenFile, onToggle, onStage, onDiscard, onHunk }: {
   file: FileView;
   cwd: string;
   open: boolean;
@@ -1043,16 +1111,62 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
   diffLoading?: boolean;
   diffError?: string;
   onNeedDiff?: (filePath: string) => void;
+  onNeedPatch?: () => Promise<{ ok: true; patch: string } | { ok: false; code: string; error: string }>;
+  /** Set when the listing left this file's patch out; it is fetched on first open. */
+  omittedPatch?: "too-large" | "limit";
+  /** Changes when the panel re-read the folder: an omitted patch is fetched again for the new listing. */
+  refreshKey?: number;
+  /** The listing read this row came from: a newer read replaces a patch loaded for an older one. */
+  listingGeneration?: number;
   onOpenFile?: () => void;
   onToggle: () => void;
   onStage: () => void;
   onDiscard: () => void;
-  onHunk: (index: number, action: "stage" | "unstage" | "discard") => void;
+  onHunk: (index: number, action: "stage" | "unstage" | "discard", patch: FilePatch) => void;
 }) {
   const { t } = usePanelStrings();
+  const patchKey = `${file.path}\u0000${omittedPatch ?? ""}\u0000${refreshKey}\u0000${listingGeneration}`;
+  // The load state belongs to the request key too: a request cancelled by a newer listing or a
+  // closed row leaves no loading flag behind for the next render.
+  const [extra, setExtra] = useState<{ key: string; patch?: FilePatch; error?: "too-large" | "unavailable" } | null>(null);
+  const [loadingKey, setLoadingKey] = useState("");
+  const extraLoading = loadingKey === patchKey;
+  const extraCurrent = extra && extra.key === patchKey ? extra : null;
+  const onNeedPatchRef = useRef(onNeedPatch);
+  onNeedPatchRef.current = onNeedPatch;
   useEffect(() => {
     if (open && onNeedDiff) onNeedDiff(file.path);
   }, [open, onNeedDiff, file.path]);
+  useEffect(() => {
+    if (!open || !omittedPatch || !onNeedPatchRef.current || file.patch.hunks.length > 0) {
+      setLoadingKey((current) => (current === patchKey ? "" : current));
+      return;
+    }
+    let cancelled = false;
+    setLoadingKey(patchKey);
+    setExtra(null);
+    void onNeedPatchRef.current().then((result) => {
+      if (cancelled) return;
+      setLoadingKey("");
+      if (result.ok) setExtra({ key: patchKey, patch: parseFilePatch(result.patch) });
+      else setExtra({ key: patchKey, error: result.code === "too-large" ? "too-large" : "unavailable" });
+    }, () => {
+      if (cancelled) return;
+      setLoadingKey("");
+      setExtra({ key: patchKey, error: "unavailable" });
+    });
+    return () => { cancelled = true; };
+  }, [open, patchKey, omittedPatch, file.patch.hunks.length]);
+  const extraPatch = file.patch.hunks.length === 0 ? extraCurrent?.patch ?? null : null;
+  const patch = extraPatch ?? file.patch;
+  const patchFailure = file.patch.hunks.length === 0 ? extraCurrent?.error ?? null : null;
+  const shownFile = patch === file.patch ? file : {
+    ...file,
+    patch,
+    binary: patch.binary,
+    added: file.added || patch.hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === "add").length, 0),
+    removed: file.removed || patch.hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === "del").length, 0),
+  };
   // A block of a file git does not track cannot be staged on its own: only the whole file can.
   const hunkWritable = !readOnly && !file.untracked && !file.binary;
   return (
@@ -1134,12 +1248,16 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
 
       {open ? (
         <div className="mx-3 mb-3 overflow-hidden rounded-md border border-border bg-background" data-testid="review-diff">
-          {diffLoading ? (
+          {diffLoading || (extraLoading && file.patch.hunks.length === 0) ? (
             <div className="px-3">
               <PanelLoading label={t("reviewLoading")} />
             </div>
           ) : diffError ? (
             <p className="px-3 py-2 text-caption text-destructive">{diffError}</p>
+          ) : patchFailure ? (
+            <p className="px-3 py-2 text-caption text-tertiary" data-testid="review-patch-note">
+              {patchFailure === "too-large" ? t("reviewPatchTooLarge") : t("reviewPatchUnavailable")}
+            </p>
           ) : file.binary ? (
             cwd && /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(file.path) ? (
               <div className="flex flex-col gap-2 p-2">
@@ -1154,11 +1272,11 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
             ) : (
               <p className="px-3 py-2 text-caption text-tertiary">{t("reviewBinary")}</p>
             )
-          ) : file.patch.hunks.length === 0 ? (
+          ) : patch.hunks.length === 0 ? (
             <p className="px-3 py-2 text-caption text-tertiary">{t("reviewNoHunks")}</p>
           ) : (
             <div>
-              {file.patch.hunks.map((hunk, index) => (
+              {patch.hunks.map((hunk, index) => (
                 <div key={index} className="border-b border-border last:border-b-0" data-testid="review-hunk">
                   <p className="bg-muted/50 px-3 py-1 font-mono text-caption text-tertiary">{hunk.head}</p>
                   {mode === "split" ? (
@@ -1166,12 +1284,12 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
                       hunk={hunk}
                       actions={<HunkActions
                         index={index}
-                        file={file}
-                        busy={busy}
+                        file={shownFile}
+                        busy={extraLoading ? "loading" : busy}
                         writable={hunkWritable}
                         restorable={restorable}
                         stagedSource={stagedSource}
-                        onHunk={onHunk}
+                        onHunk={(at, action) => onHunk(at, action, shownFile.patch)}
                       />}
                     />
                   ) : (
@@ -1179,12 +1297,12 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
                       hunk={hunk}
                       actions={<HunkActions
                         index={index}
-                        file={file}
-                        busy={busy}
+                        file={shownFile}
+                        busy={extraLoading ? "loading" : busy}
                         writable={hunkWritable}
                         restorable={restorable}
                         stagedSource={stagedSource}
-                        onHunk={onHunk}
+                        onHunk={(at, action) => onHunk(at, action, shownFile.patch)}
                       />}
                     />
                   )}

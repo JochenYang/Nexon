@@ -715,7 +715,9 @@ export interface CheckpointHostProjection {
 }
 
 function hostLine(value: string, max = 300): string {
-  return value.replace(/[\r\n\t]+/g, " ").replace(/</g, "&lt;").replace(/>/g, "&gt;").trim().slice(0, max);
+  // Cut the raw text first so an escape sequence is never split by the length cap.
+  return value.replace(/[\r\n\t]+/g, " ").trim().slice(0, max)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function todoMark(status: string): string {
@@ -734,7 +736,8 @@ export function renderHostProjection(input: CheckpointHostState | null | undefin
   if (!input) return null;
   const todos = (input.todos ?? [])
     .filter((todo) => todo && typeof todo.title === "string" && todo.title.trim() !== "")
-    .slice(0, 20)
+    // As many steps as one `update_steps` call may carry, so a folded plan is never cut short.
+    .slice(0, 24)
     .map((todo) => ({ title: hostLine(todo.title, 200), status: hostLine(String(todo.status ?? "pending"), 40) }));
   const runningWork = (input.runningWork ?? [])
     .filter((value): value is string => typeof value === "string" && value.trim() !== "")
@@ -815,6 +818,49 @@ export function renderHostProjection(input: CheckpointHostState | null | undefin
     text: lines.join("\n"),
     counts,
   };
+}
+
+const CHECKPOINT_TODO_MARK: Record<string, string> = {
+  " ": "pending",
+  x: "completed",
+  "~": "in-progress",
+  "-": "cancelled",
+};
+
+/**
+ * The step list a folded summary recorded in its Host Checkpoint, or null when the summary has
+ * none. This is how the model's plan survives a fold: the update_steps calls that set it were
+ * folded away, but the checkpoint kept the list the fold started from.
+ */
+export function hostCheckpointTodos(summary: string): { title: string; status: string }[] | null {
+  // The host block is appended at the end of the summary; an earlier mention of the tag inside
+  // model-written text must not be taken for it, so the last complete block wins.
+  const open = "<nexon:checkpoint_host>";
+  const close = "</nexon:checkpoint_host>";
+  const end = summary.lastIndexOf(close);
+  const start = end >= 0 ? summary.lastIndexOf(open, end) : -1;
+  if (start < 0 || end < start) return null;
+  const rows: { title: string; status: string }[] = [];
+  let inTodos = false;
+  for (const raw of summary.slice(start + open.length, end).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!inTodos) {
+      if (line === "Todos:") inTodos = true;
+      continue;
+    }
+    const match = /^- \[( |x|~|-)\] (.*)$/.exec(line);
+    if (!match) {
+      // Another section or the section's end closes the list.
+      if (line !== "") break;
+      continue;
+    }
+    const title = match[2].replace(/&(lt|gt|amp);/g, (whole, name: string) => (
+      name === "lt" ? "<" : name === "gt" ? ">" : "&"
+    )).trim().slice(0, 200);
+    const status = CHECKPOINT_TODO_MARK[match[1]!] ?? "pending";
+    if (title) rows.push({ title, status });
+  }
+  return rows.length > 0 ? rows : null;
 }
 
 const CANDIDATE_MEDIA_PLACEHOLDER = "[image omitted during compaction]";

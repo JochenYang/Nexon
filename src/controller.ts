@@ -2890,12 +2890,30 @@ export class SessionController {
    * Replaces the visible step list from the page: a person may mark an item done or dismiss a
    * stale/errored list without waiting for the model. The model's next update_steps event clears
    * this override by arriving as a fresh `todo` event.
+   *
+   * `base` is the list the person was looking at when the edit was made. When the visible list
+   * has changed since (the model updated it, or another window edited it), the edit is refused
+   * and the current list is returned instead, so a stale click never erases newer progress.
    */
-  setTodosFromPage(todos: TodoItem[]): readonly TodoItem[] {
+  setTodosFromPage(
+    todos: TodoItem[],
+    base?: readonly TodoItem[],
+  ): { ok: boolean; stale?: boolean; todos: readonly TodoItem[] } {
+    // Both sides go through the same normalization, so a title that was cut to its limit (and
+    // may end in a space) compares equal on both sides.
+    const normalize = (list: readonly TodoItem[]) => list.map((todo, index) => ({
+      id: String(index),
+      title: String(todo.title ?? "").trim().slice(0, 200),
+      status: todo.status,
+    }));
+    const current = normalize(this.todosForState());
+    if (base !== undefined && JSON.stringify(normalize(base)) !== JSON.stringify(current)) {
+      return { ok: false, stale: true, todos: current };
+    }
     const next = todos.map((todo, index) => ({ id: String(index), title: todo.title, status: todo.status }));
     this.patch({ todos: next });
     this.emit({ type: "todo", todos: next });
-    return next;
+    return { ok: true, todos: next };
   }
 
   state(): Record<string, unknown> {

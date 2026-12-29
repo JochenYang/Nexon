@@ -66,7 +66,7 @@ import {
   PREVIEW_VIDEO, injectPreviewBase, injectPreviewGuard, previewDescriptor, previewDocumentCsp,
 } from "./preview-types.js";
 import { listSshAliases } from "./ssh-config.js";
-import { ensureSshConnection, getSshConnection, listSshConnections, recordSshTest, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
+import { ensureSshConnection, getSshConnection, listSshConnections, noteSshCredentialChanged, recordSshTest, removeSshConnection, sshConnectionTargetKey, updateSshConnection } from "./ssh-connections.js";
 import { runSshCommand } from "./ssh-transport.js";
 import { isSshShell, isRemoteCwd, isWindowsRemoteCwd } from "./ssh-transport.js";
 import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "./providers/store.js";
@@ -5185,23 +5185,39 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, result);
     }
     if (action === "todos") {
-      if (!Array.isArray(data.todos) || data.todos.length > 50) {
-        return json(res, 400, { error: "todos must be a list of at most 50 items." });
-      }
       const allowed = new Set(["pending", "in-progress", "completed", "cancelled"]);
-      const todos: Array<{ id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }> = [];
-      for (let index = 0; index < data.todos.length; index += 1) {
-        const row = data.todos[index];
-        if (!row || typeof row !== "object" || Array.isArray(row)) return json(res, 400, { error: "each todo must be an object." });
-        const entry = row as Record<string, unknown>;
-        const title = typeof entry.title === "string" ? entry.title.trim() : "";
-        if (!title || title.length > 200) return json(res, 400, { error: "each todo needs a title of at most 200 characters." });
-        if (typeof entry.status !== "string" || !allowed.has(entry.status)) {
-          return json(res, 400, { error: "each todo needs a known status." });
+      const parseTodos = (raw: unknown, label: string): Array<{ id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }> | string => {
+        if (!Array.isArray(raw) || raw.length > 50) return `${label} must be a list of at most 50 items.`;
+        const rows: Array<{ id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }> = [];
+        for (let index = 0; index < raw.length; index += 1) {
+          const row = raw[index];
+          if (!row || typeof row !== "object" || Array.isArray(row)) return `each entry of ${label} must be an object.`;
+          const entry = row as Record<string, unknown>;
+          const title = typeof entry.title === "string" ? entry.title.trim() : "";
+          if (!title || title.length > 200) return `each entry of ${label} needs a title of at most 200 characters.`;
+          if (typeof entry.status !== "string" || !allowed.has(entry.status)) {
+            return `each entry of ${label} needs a known status.`;
+          }
+          rows.push({ id: String(index), title, status: entry.status as "pending" | "in-progress" | "completed" | "cancelled" });
         }
-        todos.push({ id: String(index), title, status: entry.status as "pending" | "in-progress" | "completed" | "cancelled" });
+        return rows;
+      };
+      const todos = parseTodos(data.todos, "todos");
+      if (typeof todos === "string") return json(res, 400, { error: todos });
+      // An edit names the list it was made on; the service refuses it when the list moved on.
+      let base: Array<{ id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }> | undefined;
+      if (data.base !== undefined) {
+        const parsedBase = parseTodos(data.base, "base");
+        if (typeof parsedBase === "string") return json(res, 400, { error: parsedBase });
+        base = parsedBase;
       }
-      c.setTodosFromPage(todos);
+      const result = c.setTodosFromPage(todos, base);
+      if (!result.ok) {
+        return json(res, 200, {
+          ok: false, stale: true, error: "the step list changed since this edit was made",
+          todos: result.todos, state: c.state(),
+        });
+      }
       return json(res, 200, { ok: true, state: c.state() });
     }
     if (action === "unqueue") return json(res, 200, c.unqueue(String(data.text ?? ""), String(data.queue_id ?? "")));
@@ -5437,6 +5453,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     try {
       if (auth === "password" && typeof data.password === "string" && data.password) {
         putStoredSecret(hub.store.home, connection.passwordCredentialId ?? connection.id, data.password);
+        connection = noteSshCredentialChanged(hub.store.home, connection.id) ?? connection;
       }
     } catch (error) {
       return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -5447,7 +5464,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const id = typeof data.id === "string" ? data.id : "";
     const existing = id ? getSshConnection(hub.store.home, id) : null;
     if (!existing) return json(res, 404, { error: "No such connection." });
-    const updated = updateSshConnection(hub.store.home, id, {
+    let updated = updateSshConnection(hub.store.home, id, {
       ...(typeof data.name === "string" ? { name: data.name } : {}),
       ...(typeof data.alias === "string" ? { alias: data.alias } : {}),
       ...(typeof data.remote_cwd === "string" ? { remoteCwd: data.remote_cwd } : {}),
@@ -5467,6 +5484,8 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       }
       if (data.auth === "password" && typeof data.password === "string" && data.password) {
         putStoredSecret(hub.store.home, updated.passwordCredentialId ?? updated.id, data.password);
+        // A new password makes an earlier test result stale.
+        updated = noteSshCredentialChanged(hub.store.home, updated.id) ?? updated;
       }
     } catch (error) {
       return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -5479,6 +5498,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const connection = id ? getSshConnection(hub.store.home, id) : null;
     if (!connection) return json(res, 404, { error: "No such connection." });
     const { probeSshHost } = await import("./ssh-transport.js");
+    const testedTarget = sshConnectionTargetKey(connection);
     const result = await probeSshHost(connection.alias, {
       ...(connection.port ? { port: connection.port } : {}),
       ...(connection.privateKeyPath ? { identityFile: connection.privateKeyPath } : {}),
@@ -5487,8 +5507,10 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         ? { password: getStoredSecret(hub.store.home, connection.passwordCredentialId) ?? undefined }
         : {}),
     });
-    const updated = recordSshTest(hub.store.home, id, result.status, "detail" in result && typeof result.detail === "string" ? result.detail : undefined);
-    return json(res, 200, { ...result, ...(updated ? { connection: updated } : {}) });
+    // A connection repointed while the probe ran keeps its new state: the result was for the old host.
+    const updated = recordSshTest(hub.store.home, id, result.status, "detail" in result && typeof result.detail === "string" ? result.detail : undefined, testedTarget);
+    if (!updated) return json(res, 200, { stale: true });
+    return json(res, 200, { ...result, connection: updated });
   }
   // One temporary command on a saved connection from its settings console, with the
   // connection's own credentials and shell. Output is returned as one bounded result.
@@ -7044,7 +7066,10 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
   if (!cwdCheck.ok) return json(res, 400, { error: cwdCheck.error });
   const cwd = cwdCheck.cwd;
   const sessionRoot = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : null;
-  if (!sessionRoot && !readableFolder(hub, cwd)) {
+  // The session-folder exemption covers only the routes that read that folder; a Git action always
+  // reads `cwd`, so it needs the folder itself to be readable (opened or trusted).
+  const readsSessionRoot = sessionRoot !== null && !action.startsWith("git");
+  if (!readsSessionRoot && !readableFolder(hub, cwd)) {
     return json(res, 403, { error: "This folder is outside the conversation and is not trusted; open it as a project or trust it before reading it." });
   }
   if (action === "state") return json(res, 200, readUiState(hub.store.home));
@@ -7116,6 +7141,15 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
       return json(res, 400, { error: "Choose a review source: unstaged, staged or branch." });
     }
     return json(res, 200, await gitOps.reviewAsync(cwd, source));
+  }
+  if (action === "git-file-patch") {
+    const source = q.get("source");
+    const target = q.get("path") ?? "";
+    if (source !== "unstaged" && source !== "staged" && source !== "branch") {
+      return json(res, 400, { error: "Choose a review source: unstaged, staged or branch." });
+    }
+    if (!target) return json(res, 400, { error: "A file path is required." });
+    return json(res, 200, await gitOps.reviewFilePatch(cwd, source, target));
   }
   if (action === "git-commits") {
     const maxCount = Number(q.get("max") ?? 50);

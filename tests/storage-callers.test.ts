@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { AutomationManager, automationsFile } from "../src/automations.js";
 import { Scheduler, schedulesFile } from "../src/scheduler.js";
 import { mutateTeamStore, readTeamStore, teamStorePath } from "../src/team.js";
 
@@ -67,6 +68,39 @@ test("schedules.json: saves use a versioned envelope, legacy arrays migrate, cor
       assert.ok(fs.existsSync(`${corrupt}.corrupt.bak`));
       assert.throws(() => broken.save({ prompt: "x", everyMinutes: 5 }), /read-only/);
       assert.equal(fs.readFileSync(corrupt, "utf8"), "{ broken");
+    } finally {
+      fs.rmSync(corruptHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("automations.json: saves use a versioned envelope, legacy arrays migrate, corrupt files are read-only", () => {
+  const home = tmp("nexon-automation-storage-");
+  try {
+    const file = automationsFile(home);
+    fs.writeFileSync(file, "[]", "utf8");
+    const manager = new AutomationManager({ home });
+    assert.equal(manager.loadError, null, "a legacy array is accepted");
+    assert.ok(fs.existsSync(`${file}.v0.bak`), "the legacy array was backed up when wrapped");
+    const saved = manager.save({ name: "check", trigger: "manual", steps: [{ title: "Run", prompt: "check" }] });
+    assert.ok(saved.id);
+    const stored = JSON.parse(fs.readFileSync(file, "utf8")) as { schemaVersion?: number; value?: unknown[] };
+    assert.equal(stored.schemaVersion, 1);
+    assert.ok(Array.isArray(stored.value) && stored.value.length === 1);
+
+    const corruptHome = tmp("nexon-automation-corrupt-");
+    try {
+      const corrupt = automationsFile(corruptHome);
+      fs.writeFileSync(corrupt, "{ broken", "utf8");
+      const broken = new AutomationManager({ home: corruptHome });
+      assert.ok(broken.loadError, "the read error is surfaced");
+      assert.ok(fs.existsSync(`${corrupt}.corrupt.bak`), "the corrupt bytes have a backup");
+      const input = { name: "x", trigger: "manual" as const, steps: [{ title: "Run", prompt: "check" }] };
+      assert.throws(() => broken.save(input), /read-only/);
+      assert.throws(() => broken.remove("auto-missing"), /read-only/);
+      assert.equal(fs.readFileSync(corrupt, "utf8"), "{ broken", "the original file was not overwritten");
     } finally {
       fs.rmSync(corruptHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

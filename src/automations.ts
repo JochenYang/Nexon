@@ -2,9 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import {
-  atomicWriteJson,
   nexonHome,
 } from "./session.js";
+import { readVersionedJson, writeVersionedJson, type StorageSchema } from "./storage-format.js";
 import { redactSecretsWithCount } from "./memory.js";
 import {
   checkUnattendedCwd,
@@ -12,6 +12,7 @@ import {
   parseCron,
   readLedgerTail,
   runWithAgent,
+  scheduleDefaultCwd,
   ScheduleTamperError,
   SCHEDULE_WATCHDOG_MS,
   summarizeError,
@@ -79,6 +80,8 @@ export interface AutomationLedgerRow {
   trigger: AutomationTrigger;
   ms: number;
   error?: string;
+  /** Working directory the run actually used. */
+  cwd?: string;
 }
 
 export interface AutomationManagerOptions {
@@ -112,9 +115,25 @@ export function automationsFile(home = nexonHome()): string {
   return path.join(home, "automations.json");
 }
 
+/** Default working directory for automations that carry no folder and inherit none. */
+export function automationDefaultCwd(home: string): string {
+  return scheduleDefaultCwd(home);
+}
+
 export function automationsLogFile(home = nexonHome()): string {
   return path.join(home, "automations.log.jsonl");
 }
+
+/** The legacy root is a bare array, so its schema uses the envelope container. */
+const AUTOMATIONS_STORAGE: StorageSchema<Automation[]> = {
+  name: "automations.json",
+  currentVersion: 1,
+  legacyVersion: 0,
+  container: "envelope",
+  migrations: [{ from: 0, to: 1, description: "wrap the automation array in a versioned envelope", migrate: (data) => data }],
+  validate: (data): data is Automation[] => Array.isArray(data),
+  invalidMessage: "automations.json is not an array; starting empty",
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -210,6 +229,8 @@ export class AutomationManager {
   readonly file: string;
   readonly ledgerFile: string;
   readonly loadError: string | null = null;
+  /** A corrupt or future-version file is read-only: saving refuses rather than overwriting it. */
+  private readonly storageReadOnly: boolean = false;
   private items: Automation[] = [];
   private readonly execute: (job: Schedule, control: ScheduleControl) => Promise<string | ScheduleRunTelemetry>;
   private readonly clock: () => number;
@@ -222,6 +243,8 @@ export class AutomationManager {
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly lastSessionTrigger = new Map<string, number>();
   private timer: NodeJS.Timeout | null = null;
+  /** A startup write that failed: tick retries it instead of running the overdue rules late. */
+  private startupPending: Automation[] | null = null;
 
   constructor(opts: AutomationManagerOptions = {}) {
     this.home = opts.home ?? nexonHome();
@@ -234,24 +257,16 @@ export class AutomationManager {
     this.clock = opts.now ?? Date.now;
     this.tickMs = Math.max(1_000, opts.tickMs ?? DEFAULT_TICK_MS);
     this.watchdogMs = Math.max(1, opts.watchdogMs ?? SCHEDULE_WATCHDOG_MS);
-    let raw: unknown = [];
-    let loadError: string | null = null;
-    try {
-      raw = JSON.parse(fs.readFileSync(this.file, "utf8"));
-    } catch (err) {
-      loadError = (err as NodeJS.ErrnoException).code === "ENOENT"
-        ? null
-        : `could not read automations: ${err instanceof Error ? err.message : String(err)}`;
-      raw = [];
-    }
-    this.loadError = loadError;
-    if (Array.isArray(raw)) {
-      for (const row of raw) {
+    const read = readVersionedJson(this.file, AUTOMATIONS_STORAGE);
+    this.storageReadOnly = read.readOnly;
+    this.loadError = read.status === "ok" || read.status === "missing"
+      ? null
+      : read.error ?? "could not read automations";
+    if (read.status === "ok" && Array.isArray(read.data)) {
+      for (const row of read.data) {
         const parsed = normalizeAutomation(row);
         if (parsed) this.items.push(parsed);
       }
-    } else {
-      this.loadError = this.loadError ?? "automations.json is not an array; starting empty";
     }
   }
 
@@ -341,18 +356,19 @@ export class AutomationManager {
     };
 
     const at = this.items.findIndex((row) => row.id === id);
-    if (at >= 0) this.items[at] = draft;
-    else this.items.push(draft);
-    this.persist();
+    const next = at >= 0
+      ? this.items.map((row, index) => (index === at ? draft : row))
+      : [...this.items, draft];
+    this.commit(next);
     return cloneAutomation(draft);
   }
 
   remove(id: string): boolean {
     if (!ID_RE.test(id)) throw new AutomationError("Invalid automation id.");
+    this.assertWritable();
     const at = this.items.findIndex((row) => row.id === id);
     if (at < 0) return false;
-    this.items.splice(at, 1);
-    this.persist();
+    this.commit(this.items.filter((_, index) => index !== at));
     return true;
   }
 
@@ -360,7 +376,15 @@ export class AutomationManager {
     const item = this.get(id);
     if (!item) return { ok: false, started: false, skipped: false, error: "No such automation." };
     if (this.running.has(id)) {
-      this.appendLedger({ id, at: this.clock(), outcome: "skipped", trigger: item.trigger, ms: 0, error: "Already running." });
+      this.appendLedger({
+        id,
+        at: this.clock(),
+        outcome: "skipped",
+        trigger: item.trigger,
+        ms: 0,
+        error: "Already running.",
+        cwd: item.cwd ?? automationDefaultCwd(this.home),
+      });
       return { ok: true, started: false, skipped: true };
     }
     void this.trigger(item, item.trigger).catch(() => undefined);
@@ -378,43 +402,83 @@ export class AutomationManager {
       if (now - lastAt < SESSION_END_COOLDOWN_MS) continue;
       if (this.running.has(item.id)) continue;
       this.lastSessionTrigger.set(item.id, now);
-      void this.trigger(cloneAutomation(item), "session_end").catch(() => undefined);
+      void this.trigger(cloneAutomation(item), "session_end", resolved || undefined).catch(() => undefined);
     }
   }
 
   async tick(at = this.clock()): Promise<void> {
+    if (this.startupPending) {
+      try {
+        this.commit(this.startupPending);
+        this.startupPending = null;
+      } catch {
+        // Still not writable: wait for the next tick rather than run overdue rules late.
+        return;
+      }
+    }
     const due = this.items.filter((row) => row.enabled && row.trigger === "schedule" && row.nextRun !== null && row.nextRun <= at);
     const work: Promise<void>[] = [];
-    let changed = false;
+    const skipped: Array<{ id: string; error: string }> = [];
     for (const item of due) {
       if (this.running.has(item.id)) {
-        this.appendLedger({ id: item.id, at, outcome: "skipped", trigger: "schedule", ms: 0, error: "Previous run still in progress." });
-        item.nextRun = this.nextAfter(item.cron, item.everyMinutes, at);
-        changed = true;
+        const error = "Previous run still in progress.";
+        skipped.push({ id: item.id, error });
         continue;
       }
       work.push(this.trigger(cloneAutomation(item), "schedule"));
     }
-    if (changed) this.persist();
+    if (skipped.length > 0) {
+      const byId = new Map(skipped.map((row) => [row.id, row.error]));
+      const next = this.items.map((row) => {
+        const error = byId.get(row.id);
+        if (error === undefined) return row;
+        return { ...row, nextRun: this.nextAfter(row.cron, row.everyMinutes, at) };
+      });
+      this.commit(next);
+      for (const row of skipped) {
+        const item = this.items.find((entry) => entry.id === row.id);
+        this.appendLedger({
+          id: row.id,
+          at,
+          outcome: "skipped",
+          trigger: "schedule",
+          ms: 0,
+          error: row.error,
+          ...(item?.cwd ? { cwd: item.cwd } : {}),
+        });
+      }
+    }
     await Promise.all(work);
   }
 
   start(): void {
     if (this.timer) return;
     const now = this.clock();
+    let next = this.items;
     let changed = false;
-    for (const item of this.items) {
-      if (!item.enabled || item.trigger !== "schedule") continue;
-      if (item.nextRun === null || item.nextRun <= now) {
-        if (item.nextRun !== null && item.nextRun <= now) {
-          item.lastError = summarizeError(`Missed scheduled run at ${new Date(item.nextRun).toISOString()} while Nexon was not running.`);
-          item.lastOutcome = "skipped";
-        }
-        item.nextRun = this.nextAfter(item.cron, item.everyMinutes, now);
-        changed = true;
+    next = this.items.map((item) => {
+      if (!item.enabled || item.trigger !== "schedule") return item;
+      if (item.nextRun !== null && item.nextRun > now) return item;
+      changed = true;
+      if (item.nextRun !== null) {
+        return {
+          ...item,
+          lastError: summarizeError(`Missed scheduled run at ${new Date(item.nextRun).toISOString()} while Nexon was not running.`),
+          lastOutcome: "skipped" as const,
+          nextRun: this.nextAfter(item.cron, item.everyMinutes, now),
+        };
+      }
+      return { ...item, nextRun: this.nextAfter(item.cron, item.everyMinutes, now) };
+    });
+    if (changed) {
+      try {
+        this.commit(next);
+      } catch {
+        // Startup must not crash when the missed-run note cannot be written. Until it is written,
+        // tick retries the note instead of running the overdue rule late.
+        this.startupPending = next;
       }
     }
-    if (changed) this.persist();
     this.timer = setInterval(() => {
       void this.tick().catch(() => undefined);
     }, this.tickMs);
@@ -431,10 +495,12 @@ export class AutomationManager {
     return readLedgerTail<AutomationLedgerRow>(this.ledgerFile, id, limit);
   }
 
-  private async trigger(item: Automation, trigger: AutomationTrigger): Promise<void> {
+  private async trigger(item: Automation, trigger: AutomationTrigger, contextCwd?: string): Promise<void> {
     if (this.running.has(item.id)) return;
     this.running.add(item.id);
     const started = this.clock();
+    const usesDefaultCwd = item.cwd === null && contextCwd === undefined;
+    const cwd = item.cwd ?? contextCwd ?? automationDefaultCwd(this.home);
     let outcome: ScheduleOutcome = "error";
     let detail = "";
     let ms = 0;
@@ -443,7 +509,8 @@ export class AutomationManager {
       if (trigger === "schedule") {
         this.patch(item.id, { nextRun: this.nextAfter(item.cron, item.everyMinutes, started) });
       }
-      const cwd = item.cwd ?? process.cwd();
+      // The default scratch folder sits inside NEXON_HOME; it must exist before the trust gate runs.
+      if (usesDefaultCwd) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
       const refusal = checkUnattendedCwd(this.home, cwd);
       if (refusal) {
         detail = refusal;
@@ -523,13 +590,18 @@ export class AutomationManager {
       detail = err instanceof Error ? err.message : String(err);
       outcome = "error";
       const current = this.items.find((row) => row.id === item.id);
-      this.patch(item.id, {
-        lastRun: finished,
-        lastOutcome: outcome,
-        lastError: summarizeError(detail),
-        runCount: (current?.runCount ?? item.runCount) + 1,
-        ...(tampered ? { enabled: false, nextRun: null } : {}),
-      });
+      try {
+        this.patch(item.id, {
+          lastRun: finished,
+          lastOutcome: outcome,
+          lastError: summarizeError(detail),
+          runCount: (current?.runCount ?? item.runCount) + 1,
+          ...(tampered ? { enabled: false, nextRun: null } : {}),
+        });
+      } catch (patchError) {
+        // A second failed write (the first one is what brought us here) must not escape the run.
+        detail = detail || (patchError instanceof Error ? patchError.message : String(patchError));
+      }
     } finally {
       const doneAt = this.clock();
       this.appendLedger({
@@ -538,6 +610,7 @@ export class AutomationManager {
         outcome,
         trigger,
         ms,
+        cwd,
         ...(detail ? { error: summarizeError(detail) } : {}),
       });
       if (this.onComplete) {
@@ -564,10 +637,9 @@ export class AutomationManager {
   }
 
   private patch(id: string, changes: Partial<Automation>): void {
-    const found = this.items.find((row) => row.id === id);
-    if (!found) return;
-    Object.assign(found, changes);
-    this.persist();
+    const at = this.items.findIndex((row) => row.id === id);
+    if (at < 0) return;
+    this.commit(this.items.map((row, index) => (index === at ? { ...row, ...changes } : row)));
   }
 
   private appendLedger(row: AutomationLedgerRow): void {
@@ -579,8 +651,23 @@ export class AutomationManager {
     }
   }
 
-  private persist(): void {
+  /** Write `next` and only then swap it in, so a failed write leaves memory unchanged. */
+  private commit(next: Automation[]): void {
+    this.persist(next);
+    this.items = next;
+  }
+
+  private assertWritable(): void {
+    if (this.storageReadOnly) {
+      throw new AutomationError(
+        `automations.json is read-only until it is repaired: ${this.loadError ?? "it could not be read"}`,
+      );
+    }
+  }
+
+  private persist(list: Automation[] = this.items): void {
+    this.assertWritable();
     fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
-    atomicWriteJson(this.file, this.items);
+    writeVersionedJson(this.file, AUTOMATIONS_STORAGE, list);
   }
 }

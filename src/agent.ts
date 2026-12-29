@@ -51,7 +51,7 @@ import { runSshCommand } from "./ssh-transport.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape, errorNudge, pollingNudge, type TurnFailure } from "./progress.js";
-import { BRANCH_SUMMARY_PREFIX, compactTranscript, foldCutIndex, foldInstruction, foldPrefixKey, foldSplitStart, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
+import { BRANCH_SUMMARY_PREFIX, compactTranscript, foldCutIndex, foldInstruction, foldPrefixKey, foldSplitStart, hostCheckpointTodos, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
 import { estimateContextUsage, type ContextUsageAnchor, type ContextUsageParts, type ContextUsageSnapshot } from "./context-usage.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
@@ -1002,21 +1002,37 @@ export function parseTodoBlock(content: string): TodoItem[] | null {
  * The plan a transcript still carries: the last valid `update_steps` call that succeeded or, for
  * older transcripts, the last valid ```todo block in an assistant reply. A resumed session must
  * not lose its plan until the model states it again, and both are already in the transcript.
+ * A fold replaces the messages that carried the plan with a summary whose Host Checkpoint keeps
+ * the list as it stood at the fold; the replay starts from that list, and update_steps and todo
+ * blocks still in the transcript are applied on top.
  */
 export function lastPlanIn(items: ChatMessage[]): TodoItem[] {
   let plan: TodoItem[] = [];
-  const results = new Map<string, string>();
-  for (const item of items) {
-    if (item.role !== "tool" || typeof item.tool_call_id !== "string" || typeof item.content !== "string") continue;
-    results.set(item.tool_call_id, item.content);
-  }
-  for (const item of items) {
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (item.role === "user" && typeof item.content === "string" && isSummaryMessage(item)) {
+      const baseline = hostCheckpointTodos(item.content);
+      if (baseline) {
+        plan = baseline.map((row, at) => ({ id: String(at), title: row.title, status: row.status as TodoItem["status"] }));
+      }
+      continue;
+    }
     if (item.role !== "assistant") continue;
     if (typeof item.content === "string") {
       const todos = parseTodoBlock(item.content);
       if (todos) plan = todos;
     }
     if (!Array.isArray(item.tool_calls)) continue;
+    // Results are the tool messages that directly follow this reply. Some providers reuse call
+    // ids across rounds, so matching only inside the reply keeps an old success from a later
+    // failed call that happens to carry the same id.
+    const results = new Map<string, string>();
+    for (let next = index + 1; next < items.length && items[next]?.role === "tool"; next += 1) {
+      const result = items[next]!;
+      if (typeof result.tool_call_id === "string" && typeof result.content === "string") {
+        results.set(result.tool_call_id, result.content);
+      }
+    }
     for (const call of item.tool_calls) {
       if (call?.name !== "update_steps") continue;
       const result = results.get(call.id);
@@ -3126,7 +3142,8 @@ export class Agent {
   private applyTodos(todos: TodoItem[]): boolean {
     const changed = JSON.stringify(todos) !== JSON.stringify(this.currentTodos);
     this.currentTodos = todos;
-    this.observe("todo", { todos });
+    // Repeating the same list changes nothing on screen and must not undo a person's own edit.
+    if (changed) this.observe("todo", { todos });
     return changed;
   }
 

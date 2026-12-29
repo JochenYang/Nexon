@@ -261,7 +261,9 @@ function withoutPlanFence(text: string, streaming: boolean): string {
     }
     const fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
-      const plan = /^\s*todo\s*$/.test(fence[2]);
+      // Only a backtick fence whose info string is exactly `todo` is a plan block (the kernel's
+      // own rule); any other fence stays in the prose.
+      const plan = fence[1][0] === "`" && /^\s*todo\s*$/.test(fence[2]);
       open = { marker: fence[1], plan };
       if (plan) pending = [line];
       else kept.push(line);
@@ -1162,6 +1164,18 @@ function Workbench({ settings, changeSetting, setSettings }: {
       () => undefined,
     );
   }, [session?.id, sessionId, session?.cwd]);
+  // The Review panel opens on rows too: its default source is read into the panel's cache as soon
+  // as a conversation is open (and again after a turn or file change), before Review is asked for.
+  // Loading the lazy chunk here as well means opening the panel waits for neither the module nor
+  // the git read; the mounted panel still refreshes the source in the background.
+  const reviewOpen = openPanels.includes("review");
+  useEffect(() => {
+    const cwd = session?.id === sessionId ? session.cwd : "";
+    if (!cwd || reviewOpen) return;
+    void import("./panels/review-panel")
+      .then((mod) => mod.prefetchReviewListing(cwd, sessionId, "unstaged"))
+      .catch(() => undefined);
+  }, [session?.id, sessionId, session?.cwd, folderRefresh, reviewOpen]);
   // Another window, the assistant or a background turn can add, rename, archive or remove a
   // conversation without this page hearing an event. A slow visible-page fallback keeps the
   // sidebar's list and counts current without polling a hidden window.
@@ -3473,19 +3487,54 @@ function Workbench({ settings, changeSetting, setSettings }: {
 
   const todoItems = todos ?? [];
   const activeTodo = todoItems.find((row) => row.status === "in-progress");
+  // Manual edits go out one after another, each built on the one before, and name the list they
+  // were made on. A save the service refuses as stale (the model or another window changed the
+  // list) shows the latest list instead of overwriting newer progress.
+  const todoSaveRef = useRef<{ session: string | null; pending: TodoRow[] | null; chain: Promise<void>; seq: number }>({
+    session: null, pending: null, chain: Promise.resolve(), seq: 0,
+  });
   /** A person's edit to the step list (mark done or dismiss); the model's next update replaces it. */
-  const saveTodos = (next: TodoRow[]): void => {
+  const saveTodos = (mutate: (base: TodoRow[]) => TodoRow[]): void => {
     if (!sessionId) return;
     const target = sessionId;
-    void api.setTodos(target, next.map((row) => ({
+    const save = todoSaveRef.current;
+    if (save.session !== target) {
+      save.session = target;
+      save.pending = null;
+      save.chain = Promise.resolve();
+      save.seq = 0;
+    }
+    const base = (save.pending ?? todoItems).slice();
+    const next = mutate(base);
+    save.pending = next;
+    const seq = ++save.seq;
+    const rows = (list: TodoRow[]) => list.map((row) => ({
       id: row.id,
       title: typeof row.title === "string" ? row.title : String(row.title ?? ""),
       status: row.status ?? "pending",
-    }))).then((data) => {
-      if (sessionIdRef.current !== target) return;
-      setSession(data.state);
-      setTodos(readTodos(data.state));
-    }, () => undefined);
+    }));
+    save.chain = save.chain.then(async () => {
+      try {
+        const data = await api.setTodos(target, rows(next), rows(base));
+        if (sessionIdRef.current !== target) return;
+        setSession(data.state);
+        setTodos(readTodos(data.state));
+        if (!data.ok) {
+          save.pending = null;
+          showToast({ title: t("todoNotSaved"), description: t("todoStale"), status: "error" });
+        } else if (seq === save.seq) {
+          save.pending = null;
+        }
+      } catch (error: unknown) {
+        if (sessionIdRef.current !== target) return;
+        save.pending = null;
+        showToast({
+          title: t("todoNotSaved"),
+          description: error instanceof Error ? error.message : String(error),
+          status: "error",
+        });
+      }
+    });
   };
   // The step list is folded by default and remembers its toggle per conversation; a finished list
   // folds itself. Kept here rather than left to the list's own status hook so a session switch or
@@ -4211,8 +4260,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
                     expandOverlay
                     open={todoExpanded}
                     onOpenChange={(open) => setTodoOpen({ for: sessionId, open })}
-                    onDismiss={() => saveTodos([])}
-                    onToggleItem={(item) => saveTodos(todoItems.map((row) =>
+                    onDismiss={() => saveTodos(() => [])}
+                    onToggleItem={(item) => saveTodos((base) => base.map((row) =>
                       row.id === item.id
                         ? { ...row, status: row.status === "completed" ? "pending" : "completed" }
                         : row))}

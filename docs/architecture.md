@@ -44,6 +44,12 @@ format lives in [plugins.md](plugins.md).
   new turn resets the count. It is read-only and allowed in
   every permission mode. The legacy assistant `todo` fence still parses for older transcripts;
   resume and retract recompute the plan from successful `update_steps` results (or legacy fences).
+  A fold keeps the list at the fold in the summary's Host Checkpoint (up to 24 steps), and a
+  resume replays later updates on top of it; a call's result is paired with the reply that made
+  the call, so a reused call id cannot shadow an earlier update. The page's manual edit (mark done
+  or dismiss) names the list it was made on and a stale edit is refused with the current list
+  instead of overwriting newer progress; an unchanged model list leaves the manual edit standing,
+  and a changed one replaces it. The step-check note lists unfinished steps first.
 - `src/tools/native-search.ts` — optional native engines behind the same tools: a bundled,
   checksum-pinned ripgrep binary answers `grep` for literal patterns and JavaScript-compatible
   regular expressions (other syntax falls back so semantics match), and `bfs` answers the
@@ -134,7 +140,9 @@ classification and plain-language description, and standing approvals stored in
 `src/scheduler.ts` (scheduled runs), `src/memory.ts` (cross-session memory), `src/memory-ledger.ts`
 (append-only working-state ledger), `src/git.ts`,
 `src/diff.ts` / `src/review.ts` (change cards and review), `src/ssh-*.ts` (SSH connections),
-`src/terminal.ts` / `src/pty.ts` (terminal panel).
+`src/terminal.ts` / `src/pty.ts` (terminal panel); a terminal panel whose stream and polling both
+fail says the link was lost and reconnects to the same shell on request, and a shell the service no
+longer has offers a fresh start instead.
 
 SSH connections are remote capabilities, not the session's working folder: `bash` and the built-in
 file tools always run on this computer, and bound hosts are reached through the dedicated
@@ -213,7 +221,10 @@ The workbench git and review HTTP routes (`statusAsync`, `reviewAsync`, `diffAsy
 `commitGraphAsync` in `src/git.ts`, backed by async child processes) run independent git queries
 concurrently instead of serial `spawnSync` on the service event loop; worktrees, remotes and stashes
 are cached for 10s and invalidated after git write actions, and untracked review patches run with
-bounded concurrency. The Review panel re-reads all four sources on open or a turn refresh, but its
+bounded concurrency. Untracked patches past the batch cap and patches over the size cap are left
+out of the listing with `patchOmitted` (`limit` or `too-large`) and loaded on first open through
+`reviewFilePatch` (`/api/workbench/git-file-patch`); a diff that is still too large says so. The
+Review panel re-reads all four sources on open or a turn refresh, but its
 8-second background poll only reloads the currently selected source. Vite content-hashed files under
 `/assets/` are served with `Cache-Control: public, max-age=31536000, immutable` while HTML and
 `/api/boot.js` remain `no-store`; shiki core and its regex engine are dynamically imported so
@@ -666,7 +677,12 @@ refuses whatever would need an approval. A schedule's target is either a prompt 
 in `scripts.allowlist.json` with its sha256); saving a script stores no prompt, so one schedule has
 exactly one target. A script target runs through the `code` tool's own path — the same gate,
 allowlist, sha256 check, output cut and timeout — and the run's signal reaches it, so stopping a
-run or the watchdog aborts the program. The one-off CLI (`nexon "task"`) uses the same mode and
+run or the watchdog aborts the program. An automation or schedule with no folder of its own never
+runs in the service's launch directory: a `session_end` automation uses the folder of the
+conversation whose turn just ended, and a scheduled or manual run uses
+`<home>/workspaces/automations`, a scratch workspace created on first use (a saved folder is used
+as given). The automation ledger records the folder each run actually used. The one-off CLI
+(`nexon "task"`) uses the same mode and
 the same folder-trust gate: in a folder nobody has trusted it refuses to run (exit code 3) until
 `--trust` is passed or a `y` is typed on a terminal.
 
@@ -1460,8 +1476,10 @@ recent projects, choosing a
 - **Versioned storage.** `src/storage-format.ts` writes `schemaVersion` metadata, runs registered
   migrations with a `.v<from>.bak` backup of the original bytes, preserves corrupt files beside
   the store (`.corrupt.bak`) and marks them read-only so callers report the backup path and refuse
-  to overwrite them. `info.json`, `settings.json`, `teams.json` and `schedules.json` (envelope)
-  use it. Persisting a migration takes the same file lock as writers and reports a conflict instead
+  to overwrite them. `info.json`, `settings.json`, `teams.json`, `schedules.json` and
+  `automations.json` (envelope) use it, and a corrupt or future-version schedules/automations file
+  is read-only: saving refuses rather than overwriting it. A failed write
+  leaves the in-memory list unchanged (the candidate list is written before it is swapped in). Persisting a migration takes the same file lock as writers and reports a conflict instead
   of overwriting a concurrent update. `nexon doctor` and `/api/state` expose session storage
   diagnostics (corrupt, read-only records with their backup paths). Settings gain
   `DELETE /api/settings/override` to remove one key from a trusted folder's `.nexon/settings.json`,

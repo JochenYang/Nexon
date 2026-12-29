@@ -441,13 +441,22 @@ export function AutomationsView({
             ) : null}
 
             <div className="grid gap-3 md:grid-cols-2">
-              <Field label={zh ? "作用项目目录" : "Project folder"} hint={zh ? "仅在已信任目录中自动执行" : "Runs only in trusted folders"}>
+              <Field
+                label={zh ? "作用项目目录" : "Project folder"}
+                hint={form.trigger === "session_end"
+                  ? (zh ? "未选项目时在触发它的会话目录运行；仅在已信任目录中自动执行" : "Without a folder, runs in the folder of the conversation that ended the turn; only in trusted folders")
+                  : (zh ? "未选项目时在 Nexon 的自动化工作区运行；仅在已信任目录中自动执行" : "Without a folder, runs in Nexon's automation workspace; only in trusted folders")}
+              >
                 <Select value={form.cwd} onValueChange={(cwd) => { if (cwd !== null) setForm((c) => ({ ...c, cwd })); }}>
                   <SelectTrigger compact className="w-full" aria-label={zh ? "作用项目目录" : "Project folder"}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__default__">{zh ? "默认 / 全局" : "Default / Any"}</SelectItem>
+                    <SelectItem value="__default__">
+                      {form.trigger === "session_end"
+                        ? (zh ? "跟随触发会话目录" : "Follow the conversation's folder")
+                        : (zh ? "默认自动化目录" : "Default automation folder")}
+                    </SelectItem>
                     {projects.filter((p): p is ProjectGroup & { path: string } => typeof p.path === "string" && p.path.length > 0).map((p) => (
                       <SelectItem key={p.path} value={p.path}>{p.name || p.path}</SelectItem>
                     ))}
@@ -572,7 +581,11 @@ export function AutomationsView({
                         : row.trigger === "session_end"
                           ? (zh ? "监听前台回合完成" : "Watches foreground turns")
                           : (zh ? "按需手动运行" : "On-demand")}
-                      {row.cwd ? ` · ${row.cwd}` : ""}
+                      {row.cwd
+                        ? ` · ${row.cwd}`
+                        : row.trigger === "session_end"
+                          ? ` · ${zh ? "跟随触发会话目录" : "follows the triggering folder"}`
+                          : ` · ${zh ? "默认自动化目录" : "default automation folder"}`}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">

@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { lastPlanIn } from "../src/agent.js";
+import { renderHostProjection, SUM_PREFIX } from "../src/compact.js";
 import { SessionController, type UiEvent } from "../src/controller.js";
 import { decideBuiltinTool, hasBuiltinVerdict, isReadOnlyToolCall } from "../src/policy.js";
 import type { Provider } from "../src/provider.js";
@@ -348,6 +349,113 @@ test("lastPlanIn reads update_steps calls, ignores failed calls and keeps fence 
     result("c", "[update_steps] updated 1 step: 1 done, 0 in progress, 0 pending."),
   ]);
   assert.deepEqual(fence, [{ id: "0", title: "New", status: "completed" }]);
+});
+
+test("hostCheckpointTodos round-trips escaped titles and ignores summaries without a step list", () => {
+  const title = "a < b & c &lt; d";
+  const projection = renderHostProjection({ todos: [{ title, status: "pending" }] });
+  assert.ok(projection);
+  const summary: ChatMessage = { role: "user", content: `${SUM_PREFIX}summary\n\n${projection.text}` };
+  assert.deepEqual(lastPlanIn([{ role: "system", content: "system" }, summary]), [{ id: "0", title, status: "pending" }]);
+  const noTodos = renderHostProjection({ runningWork: ["x"] });
+  assert.ok(noTodos);
+  assert.deepEqual(lastPlanIn([
+    { role: "system", content: "system" },
+    { role: "user", content: `${SUM_PREFIX}summary\n\n${noTodos.text}` },
+  ]), [], "a summary without a Todos section leaves no plan");
+  assert.deepEqual(lastPlanIn([
+    { role: "system", content: "system" },
+    { role: "user", content: `${SUM_PREFIX}<nexon:checkpoint_host>\nTodos:\n- [ ] unclosed` },
+  ]), [], "an unclosed Host Checkpoint is ignored");
+});
+
+test("lastPlanIn keeps the plan recorded in a folded summary and replays later updates", () => {
+  const todos = Array.from({ length: 24 }, (_, index) => ({
+    title: `Step ${index + 1}`, status: index === 0 ? "in-progress" : "pending",
+  }));
+  const projection = renderHostProjection({ todos });
+  assert.ok(projection);
+  assert.equal(projection.state.todos?.length, 24, "a compacted checkpoint keeps all 24 steps");
+  const summary: ChatMessage = { role: "user", content: `${SUM_PREFIX}summary of the work\n\n${projection.text}` };
+  const restored = lastPlanIn([{ role: "system", content: "system" }, summary]);
+  assert.equal(restored.length, 24);
+  assert.deepEqual(restored[0], { id: "0", title: "Step 1", status: "in-progress" });
+  assert.deepEqual(restored[23], { id: "23", title: "Step 24", status: "pending" });
+  const next = lastPlanIn([
+    { role: "system", content: "system" }, summary,
+    { role: "assistant", content: null, tool_calls: [{ id: "u1", name: "update_steps", arguments: { steps: [{ title: "Step 1", status: "done" }] } }] },
+    { role: "tool", tool_call_id: "u1", content: "[update_steps] updated 1 step: 1 done, 0 in progress, 0 pending." },
+  ]);
+  assert.deepEqual(next.map((row) => row.status), ["completed"]);
+});
+
+test("lastPlanIn pairs results within the reply that made the call", () => {
+  const items: ChatMessage[] = [
+    { role: "assistant", content: null, tool_calls: [{ id: "call_1", name: "update_steps", arguments: { steps: [{ title: "Keep", status: "pending" }] } }] },
+    { role: "tool", tool_call_id: "call_1", content: "[update_steps] updated 1 step: 0 done, 0 in progress, 1 pending." },
+    { role: "assistant", content: null, tool_calls: [{ id: "call_1", name: "update_steps", arguments: { steps: [{ title: "Bad", status: "bad" }] } }] },
+    { role: "tool", tool_call_id: "call_1", content: "[update_steps] steps[0].status must be one of pending, in_progress, done, skipped, failed." },
+  ];
+  assert.deepEqual(lastPlanIn(items).map((row) => row.title), ["Keep"],
+    "a reused id on a later failed call does not shadow the earlier success");
+});
+
+test("a page edit naming an older list is refused and the current steps stay", async () => {
+  const f = fixture([
+    toolReply("steps-1", [{ title: "One", status: "in_progress" }, { title: "Two", status: "pending" }]),
+    textReply("ok"),
+  ]);
+  try {
+    await turn(f, "start");
+    const before = todosOf(f);
+    const events: UiEvent[] = [];
+    const off = f.controller.subscribe((event) => { if (event.type === "todo") events.push(event); });
+    try {
+      const stale = f.controller.setTodosFromPage(
+        [{ id: "0", title: "One", status: "completed" }],
+        [{ id: "0", title: "Old", status: "pending" }],
+      );
+      assert.equal(stale.ok, false);
+      assert.equal(stale.stale, true);
+      assert.deepEqual(stale.todos, before);
+      assert.deepEqual(todosOf(f), before, "the stale edit changed nothing");
+      assert.equal(events.length, 0, "no todo event is sent for a refused edit");
+      const ok = f.controller.setTodosFromPage(
+        [{ id: "0", title: "One", status: "completed" }, { id: "1", title: "Two", status: "pending" }],
+        before.map((row) => ({ ...row })),
+      );
+      assert.equal(ok.ok, true);
+      assert.equal(todosOf(f)[0]?.status, "completed");
+      assert.equal(events.length, 1);
+    } finally {
+      off();
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("repeating the same model list does not undo a person's page edit", async () => {
+  const f = fixture([
+    toolReply("steps-1", [{ title: "Open", status: "in_progress" }, { title: "Play", status: "pending" }]),
+    textReply("ready"),
+    toolReply("steps-2", [{ title: "Open", status: "in_progress" }, { title: "Play", status: "pending" }]),
+    textReply("same"),
+  ]);
+  try {
+    await turn(f, "start");
+    f.controller.setTodosFromPage([
+      { id: "0", title: "Open", status: "completed" },
+      { id: "1", title: "Play", status: "cancelled" },
+    ]);
+    await turn(f, "again");
+    assert.deepEqual(todosOf(f), [
+      { id: "0", title: "Open", status: "completed" },
+      { id: "1", title: "Play", status: "cancelled" },
+    ], "the unchanged model list leaves the person's edit visible");
+  } finally {
+    cleanup(f);
+  }
 });
 
 test("update_steps keeps a long task's plan to its remaining phases", async () => {

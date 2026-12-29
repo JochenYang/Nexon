@@ -837,6 +837,8 @@ export interface GitReviewFile {
   index: string;
   worktree: string;
   patch: string;
+  /** Why the patch was left out of the listing: too large, or past the untracked patch cap. */
+  patchOmitted?: "too-large" | "limit";
   added: number;
   removed: number;
   binary: boolean;
@@ -1196,10 +1198,11 @@ async function request<T>(path: string, body?: unknown, method?: string): Promis
   const data = (await response.json().catch(() => ({}))) as T & { error?: string; code?: string; host?: string };
   if (!response.ok) {
     // What kind of refusal it was travels with the error: a save the person has to confirm carries
-    // its code and the host it is about.
-    const failure = new Error(data.error || `The local service refused ${path}.`) as Error & { code?: string; host?: string };
+    // its code and the host it is about, and a missing resource its HTTP status.
+    const failure = new Error(data.error || `The local service refused ${path}.`) as Error & { code?: string; host?: string; status?: number };
     if (typeof data.code === "string") failure.code = data.code;
     if (typeof data.host === "string") failure.host = data.host;
+    failure.status = response.status;
     throw failure;
   }
   return data;
@@ -1540,7 +1543,7 @@ export const api = {
     }),
   /** Whether one saved connection answers; nothing is changed on the host. */
   sshConnectionProbe: (id: string) =>
-    request<{ status: string; detail?: string; connection?: SshConnectionState }>("/api/ssh-connections/probe", { id }),
+    request<{ stale?: boolean; status?: string; detail?: string; connection?: SshConnectionState }>("/api/ssh-connections/probe", { id }),
   /** Runs one temporary command on a saved connection from its settings console. */
   sshConnectionRun: (id: string, command: string, timeoutS?: number) =>
     request<{ ok: boolean; outcome: string; exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean; detail?: string; durationMs?: number }>("/api/ssh-connections/run", { id, command, ...(timeoutS ? { timeout_s: timeoutS } : {}) }),
@@ -1562,8 +1565,14 @@ export const api = {
       : allow === "always"
         ? { id: approvalId, outcome: "allow-always" }
         : { id: approvalId, allow }),
-  setTodos: (id: string, todos: Array<{ id?: string; title: string; status: string }>) =>
-    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/todos`, { todos }),
+  setTodos: (
+    id: string,
+    todos: Array<{ id?: string; title: string; status: string }>,
+    base?: Array<{ id?: string; title: string; status: string }>,
+  ) =>
+    request<{ ok: boolean; stale?: boolean; error?: string; state: SessionState }>(
+      `/api/sessions/${id}/todos`, { todos, ...(base ? { base } : {}) },
+    ),
   approvalGrants: () => request<{ grants: ApprovalGrantRow[]; session_grants?: SessionApprovalGrantRow[]; error?: string }>("/api/approval/grants"),
   revokeApprovalGrant: (id: string) =>
     request<{ ok: true; removed: number; grants: ApprovalGrantRow[]; error?: string }>("/api/approval/grants/revoke", { id }),
@@ -1939,6 +1948,10 @@ export const api = {
   gitReview: (cwd: string, source: GitReviewSource) =>
     request<GitReviewListing>(
       `/api/workbench/git-review?cwd=${encodeURIComponent(cwd)}&source=${encodeURIComponent(source)}`),
+  /** One file's patch for a Git source, for a diff the listing left out to keep it bounded. */
+  gitFilePatch: (cwd: string, source: GitReviewSource, filePath: string) =>
+    request<{ ok: true; patch: string } | { ok: false; code: string; error: string }>(
+      `/api/workbench/git-file-patch?cwd=${encodeURIComponent(cwd)}&source=${encodeURIComponent(source)}&path=${encodeURIComponent(filePath)}`),
   /** A page of commits with parents and refs, laid out as lanes by the Git panel. */
   gitCommits: (cwd: string, max = 50, skip = 0) =>
     request<{ ok: boolean; commits: Array<{ hash: string; parents: string[]; refs: string[]; subject: string; author: string; time: number }>; truncated: boolean; error: string }>(

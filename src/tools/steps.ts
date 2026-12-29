@@ -40,8 +40,8 @@ export const UPDATE_STEPS_TOOL = {
       + "- Always send the full list. Each call replaces the previous one, so to re-plan, send the new list. Keep steps in the order you do them: when you split or add a step, put it where it happens, not at the end.\n"
       + "- A step that was done stays in the list as \"done\" while the rest of the work continues; a phase that turns out to be much larger is replaced by its own steps in place. When a list would exceed the ceiling, send the phases that remain (the finished ones may drop off) rather than refusing the update.\n"
       + "- Mark the step you are working on \"in_progress\"; the rest are \"pending\", \"done\", \"skipped\" or \"failed\". When you work on several steps at once (for example, parallel subagents), mark each of them \"in_progress\".\n"
-      + "- Call it in parallel with the first tool call of a step, so it adds no extra turn: once at the start (first step in_progress), then each time you move on (mark the finished step done and the next one in_progress in the same call).\n"
-      + "- When the last step is finished, call it once more with every step done before writing your final reply.\n"
+      + "- Send it in the same reply as the step's first tool call, with update_steps as the first call in that reply, so it adds no extra turn: once at the start (first step in_progress), then each time you move on (mark the finished step done and the next one in_progress in the same call).\n"
+      + "- Before your final reply, call it once more: finished steps are \"done\", anything you did not do or could not finish is \"skipped\" or \"failed\" (say why in your reply), and no step is left \"in_progress\" or \"pending\" unless you stopped early. Only mark a step \"done\" when its work actually succeeded; never mark unfinished or failed work done.\n"
       + "- When the user asks to close, dismiss or clear the checklist, or the work ends with skipped/failed steps and the list should go away, call update_steps with an empty steps array (`steps: []`); saying it in text alone leaves the list on screen.\n"
       + "- Each time you mark a step done, tell the user in one or two sentences what you did and what comes next, in your message alongside that call.\n"
       + "- A tool result that includes a `[nexon] step check` note means this list is overdue: call update_steps with the full list alongside your next tool call.\n\n"
@@ -189,7 +189,9 @@ export function stepCheckReminder(todos: readonly TodoItem[], toolCalls: number)
   if (open.length === 0) return "";
   const mark = (step: TodoItem): string =>
     step.status === "completed" ? "[x]" : step.status === "in-progress" ? "[~]" : step.status === "cancelled" ? "[-]" : "[ ]";
-  const list = todos.map((step) => `${mark(step)} ${step.title}`).join(" · ");
+  // Unfinished steps come first, so a long list's 480-character cut never hides the work left.
+  const ordered = [...open, ...todos.filter((step) => !open.includes(step))];
+  const list = ordered.map((step) => `${mark(step)} ${step.title}`).join(" · ");
   const shown = list.length > 480 ? `${list.slice(0, 480)}…` : list;
   return `[nexon] step check: ${toolCalls} tool calls since the last update_steps; ${open.length} of ${todos.length} ${todos.length === 1 ? "step is" : "steps are"} unfinished: ${shown}. If a step ended, call update_steps with the full list (mark it done, next step in_progress) alongside your next tool call.`;
 }
