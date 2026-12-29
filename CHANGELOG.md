@@ -7,6 +7,38 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-29
+
+### 中文
+
+#### Added
+- 自动压缩默认阈值改为 85%（设置支持 80/85/90/95 自选），并在达到阈值前于后台预生成摘要，到点直接替换、不再阻塞回合；预摘要会计入目标预算，可取消、有超时与失败上限。
+- 待办计划在压缩后保留在宿主检查点里（最多 24 步）并可从摘要恢复；页面手动勾选/关闭会带上所基于的列表版本，过期操作会被拒绝并提示，重复的相同计划不再覆盖手动编辑。
+- 定时任务与自动化支持版本化存储、损坏文件只读保护，写盘失败不再改变内存状态；未指定目录的会话结束规则跟随触发会话目录，定时/手动规则在 `workspaces/automations` 默认工作区运行，界面与台账显示实际目录语义。
+- 审查面板在会话打开时预取默认来源，打开即可看到文件列表；被省略的补丁可按需加载（带并发上限），补丁过大时给出明确提示。
+- 终端面板在连接丢失时给出提示并可用原终端重连；终端不存在时引导新建。
+- SSH 连接的测试结果在修改地址/端口/密钥/认证/Shell 或更换密码后清除，异步探测结果不会落到已改动的主机上。
+
+#### Fixed
+- 流式文本、思考和工具输出的增量按 60ms 合并发送，序列号保持连续；journal 改为 80ms 批量写入并在边界与读取前刷盘，重入通知按序交付。
+- `update_steps` 的结果按所在回复配对，避免复用调用 ID 误判；失败/跳过/取消状态语义在提示词中统一，step check 提醒优先列出未完成步骤。
+- 修复审查面板按需补丁用于 hunk 操作失败、特殊文件名被 git pathspec 误匹配等问题。
+
+### English
+
+#### Added
+- Default automatic compaction threshold is now 85% (80/85/90/95 selectable in settings), with a background precomputed summary used at the threshold so the turn is not blocked; it counts against the goal budget and can be cancelled with timeout and failure caps.
+- The step plan survives compaction through the host checkpoint (up to 24 steps) and is restored from the summary; manual page edits carry the list version they were made on, stale edits are refused with a notice, and an unchanged model list no longer overrides a manual edit.
+- Schedules and automations use versioned storage with corrupt-file read-only protection, and a failed write leaves memory unchanged; folderless session-end rules follow the triggering conversation's folder, scheduled/manual rules run in the `workspaces/automations` default workspace, and the UI and ledger show the actual folder semantics.
+- The review panel prefetches its default source when a conversation opens so rows appear at once; omitted patches load on demand with a concurrency cap, and an oversized diff says so.
+- The terminal panel reports a lost link and reconnects to the same shell; a missing shell offers a fresh start.
+- SSH connection test results are cleared when the destination, port, key, auth or shell changes or the password is replaced, and a late probe result never lands on a changed host.
+
+#### Fixed
+- Streamed text, reasoning and tool-output deltas are coalesced at 60 ms with consecutive sequence numbers; journal lines are written in 80 ms batches and flushed at boundaries and before reads, and reentrant notifications are delivered in order.
+- `update_steps` results pair with the reply that made the call so a reused call id cannot mislead; status semantics for failed/skipped/cancelled are aligned in prompts and the step check lists unfinished steps first.
+- Fix review panel hunk actions failing for on-demand patches and special filenames being misread by git pathspecs.
+
 ## [2.6.5] - 2026-12-28
 
 ### 中文
@@ -987,7 +1019,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.6.5...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/JochenYang/Nexon/compare/v2.6.5...v2.7.0
 [2.6.5]: https://github.com/JochenYang/Nexon/compare/v2.6.4...v2.6.5
 [2.6.4]: https://github.com/JochenYang/Nexon/compare/v2.6.3...v2.6.4
 [2.6.3]: https://github.com/JochenYang/Nexon/compare/v2.6.2...v2.6.3
