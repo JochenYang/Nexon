@@ -17,6 +17,7 @@ npm run start          # tsx src/cli.ts（CLI/TUI）
 npm run web            # 本地 web 服务（--no-open）
 npm run desktop        # Electron 窗口（读 tests/ 外的 dist 与 renderer dist）
 npm run desktop:smoke  # 无头冒烟：加载页面并打印一行 JSON
+npm run lint:rules     # 结构规则（AST）检查；--list / --only 见 docs/development.md
 npm run pack:dir       # 未打包目录版 -> release/win-unpacked
 npm run dist:win       # NSIS + zip（另有 dist:mac / dist:linux）
 npm run rebuild:electron

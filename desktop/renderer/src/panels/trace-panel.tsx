@@ -321,14 +321,22 @@ function StepRow({ step, requests }: { step: TraceStep; requests: TraceEntry[] }
         .filter(Boolean).join(" · ");
   return (
     <li className="border-t border-border first:border-t-0">
-      <button type="button" aria-expanded={expandable ? open : undefined} data-testid={`trace-step-${step.kind}`}
+      <Button
+        variant="ghost"
+        size="sm"
+        aria-expanded={expandable ? open : undefined}
+        data-testid={`trace-step-${step.kind}`}
         onClick={expandable ? () => setOpen((value) => !value) : undefined}
-        className={cn("flex w-full items-center gap-2 px-2 py-1.5 text-left transition-colors", expandable && "hover:bg-hover")}>
+        className={cn(
+          "h-auto w-full justify-start gap-2 rounded-none px-2 py-1.5 text-left font-normal",
+          !expandable && "hover:bg-transparent hover:text-muted-foreground",
+        )}
+      >
         <span className="shrink-0 text-muted-foreground" aria-hidden="true">{icon}</span>
         <span className="shrink-0 text-caption font-medium text-foreground">{title}</span>
         <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{meta}</span>
         <span className={cn("size-1.5 shrink-0 rounded-full", step.kind === "tool" && !step.ok ? "bg-pen-red" : step.kind === "approval" && step.allowed === false ? "bg-pen-orange" : "bg-transparent")} />
-      </button>
+      </Button>
       {expandable ? (
       <AgentDisclosure open={open}>
         <div className="px-2 pb-2 pt-1 text-caption text-muted-foreground" data-testid={`trace-step-detail-${step.kind}`}>

@@ -113,9 +113,11 @@ npx tsx --test tests/<name>.test.ts   # one file
 ### Quality gates
 
 ```bash
-node scripts/run-gates.mjs             # static + types + config-validation + harness-gates + deps + deps-pinned
+node scripts/run-gates.mjs             # static + types + config-validation + harness-gates + deps + deps-pinned + structure
 node scripts/run-gates.mjs --list      # list gate names and descriptions
 node scripts/run-gates.mjs --only deps,deps-pinned  # source imports and dependency versions
+node scripts/run-gates.mjs --only structure         # structure rules (AST)
+npm run lint:rules                     # structure rules standalone; --list / --only id1,id2
 node scripts/perf-gate.mjs             # per-user-path synthetic benchmarks -> .tmp/perf-gate.json
 node scripts/perf-gate.mjs --list      # list benchmark paths
 ```
@@ -124,8 +126,14 @@ node scripts/perf-gate.mjs --list      # list benchmark paths
 path in an independent child process with a fixed seed so two runs can be compared. The `deps`
 gate uses `scripts/check-deps.mjs` (TypeScript compiler API) to require every external import under
 `src/` to be declared in `package.json`; `deps-pinned` checks version specs are explicit semver
-ranges or exact versions (no `*`/`latest`/URLs/`file:`/`workspace:`). Security boundaries and
-out-of-scope reports are documented in [SECURITY.md](../SECURITY.md).
+ranges or exact versions (no `*`/`latest`/URLs/`file:`/`workspace:`). The `structure` gate uses
+`scripts/check-structure.mjs` (TypeScript AST) to enforce the executable skeleton: page-layer JSX
+must use beUI controls and semantic color tokens, renderer code stays off Node/Electron builtins
+and the shared API bridge, the kernel stays Electron-free, Electron webPreferences stay hardened,
+and source code avoids explicit `any`. Each rule declares its own directory scope, so the UI rules
+are rolled out one directory at a time (currently `desktop/renderer/src/panels`); list them with
+`npm run lint:rules -- --list` and add fixture cases in `tests/structure-rules.test.ts`.
+Security boundaries and out-of-scope reports are documented in [SECURITY.md](../SECURITY.md).
 `tests/prompt-cache.test.ts` covers the cache-tail marker, placement of the status line and
 protocol-specific cache key defaults. `tests/agent-cache-contract.test.ts` checks session identity,
 resuming tool declarations and review evidence. `tests/session-affinity.test.ts` and

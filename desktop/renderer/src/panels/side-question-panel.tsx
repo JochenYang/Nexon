@@ -555,14 +555,15 @@ export function SideQuestionPanel({
                     className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-xs"
                     onClick={() => setPicture(null)}
                   >
-                    <button
-                      type="button"
+                    <Button
+                      variant="ghost"
+                      size="icon"
                       aria-label={t("closePanel")}
-                      className="absolute right-4 top-4 rounded-full bg-black/50 p-1.5 text-white"
+                      className="absolute right-4 top-4 size-7 rounded-full bg-black/50 p-1.5 text-white hover:bg-black/60 hover:text-white"
                       onClick={() => setPicture(null)}
                     >
                       <X className="size-4" aria-hidden />
-                    </button>
+                    </Button>
                     <img src={picture.src} alt={picture.alt} className="max-h-full max-w-full rounded-lg object-contain" />
                   </div>
                 ) : null}

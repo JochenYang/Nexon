@@ -18,6 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { checkDependencyDeclarations, checkDependencyPins } from "./check-deps.mjs";
+import { checkStructure } from "./check-structure.mjs";
 
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const node = process.execPath;
@@ -97,6 +98,21 @@ export const GATES = Object.freeze([
     run() {
       const issues = checkDependencyPins(rootDir);
       if (issues.length > 0) return { ok: false, exitCode: 1, message: issues.join("; ") };
+      return { ok: true, exitCode: 0 };
+    },
+  },
+  {
+    name: "structure",
+    description: "Structure rules: UI controls and colors, renderer and kernel boundaries, Electron preferences, explicit any",
+    run() {
+      const issues = checkStructure(rootDir);
+      if (issues.length > 0) {
+        return {
+          ok: false,
+          exitCode: 1,
+          message: issues.map((issue) => `${issue.file}:${issue.line}:${issue.column} ${issue.ruleId}`).join("; "),
+        };
+      }
       return { ok: true, exitCode: 0 };
     },
   },

@@ -336,9 +336,10 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
         return (
           <div key={row.id} data-testid="task-row" data-status={row.status} className="rounded-md border border-border">
             <div className="flex items-center gap-2 px-2 py-1.5">
-              <button
-                type="button"
-                className="min-w-0 flex-1 text-left"
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-auto min-w-0 flex-1 flex-col items-start justify-center gap-0 rounded-none px-0 py-0 text-left font-normal hover:bg-transparent"
                 aria-expanded={open}
                 onClick={() => setOpenId(open ? null : row.id)}
               >
@@ -346,7 +347,7 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
                 <span className="block truncate text-caption text-tertiary">
                   {row.id} · {status}{row.exitCode !== undefined && row.exitCode !== 0 ? ` · ${t("taskExit", { code: row.exitCode })}` : ""} · {duration}s
                 </span>
-              </button>
+              </Button>
               {noticePending ? (
                 <span data-testid="task-undelivered" className="shrink-0 text-caption text-tertiary">{t("taskUndelivered")}</span>
               ) : null}

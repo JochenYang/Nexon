@@ -778,27 +778,29 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
         ) : null}
 
         {hasAnyRepo ? (
-          <div className="ml-1 flex shrink-0 items-center overflow-hidden rounded-full bg-[#2563eb] text-white" data-testid="review-commit-split">
-            <button
-              type="button"
+          <div className="ml-1 flex shrink-0 items-center overflow-hidden rounded-full bg-primary text-primary-foreground" data-testid="review-commit-split">
+            <Button
+              variant="primary"
+              size="sm"
               disabled={busy !== null || (stagedCount === 0 && unstagedCount === 0)}
               onClick={() => openQuickCommit()}
               data-testid="review-commit-primary"
-              className="flex h-7 items-center px-2.5 text-caption font-medium transition-colors hover:bg-[#1d4ed8] disabled:pointer-events-none disabled:opacity-50"
+              className="h-7 rounded-none px-2.5 text-caption"
             >
               {t("gitCommit")}
-            </button>
+            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger>
-                <button
-                  type="button"
+                <Button
+                  variant="primary"
+                  size="sm"
                   aria-label={t("reviewCommitMenu")}
                   disabled={busy !== null}
                   data-testid="review-commit-menu"
-                  className="flex h-7 items-center border-l border-white/25 px-1.5 transition-colors hover:bg-[#1d4ed8] disabled:pointer-events-none disabled:opacity-50"
+                  className="h-7 rounded-none border-l border-primary-foreground/25 px-1.5 text-caption"
                 >
                   <ChevronDown className="size-3" aria-hidden="true" />
-                </button>
+                </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" sideOffset={6} className="min-w-52">
                 <DropdownMenuItem
@@ -878,14 +880,13 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
             <span className="truncate font-medium text-foreground">
               {t(commitMode === "all" ? "reviewStageAndCommitAll" : "reviewCommitStaged")}
             </span>
-            <button
-              type="button"
-              aria-label={t("cancel")}
+            <IconButton
+              label={t("cancel")}
               onClick={() => { setCommitMode(null); setFailure(null); }}
-              className="grid size-5 place-items-center rounded text-muted-foreground hover:bg-hover hover:text-foreground"
+              className="size-5"
             >
               <X className="size-3" aria-hidden="true" />
-            </button>
+            </IconButton>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="min-w-0 flex-1">
@@ -931,14 +932,15 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, target = n
             {t(source === "turn" ? "reviewReadOnlyTurn" : source === "session" ? "reviewReadOnlySession" : "reviewReadOnlyBranch")}
           </span>
           {pinnedTurn && onTargetChange ? (
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => onTargetChange(null)}
               data-testid="review-back-latest-turn"
-              className="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 text-caption font-medium text-foreground transition-colors hover:bg-hover"
+              className="h-6 shrink-0 rounded-md px-2 text-caption"
             >
               {t("reviewBackToLatestTurn")}
-            </button>
+            </Button>
           ) : null}
         </p>
       ) : null}
@@ -1182,12 +1184,13 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
       >
         <Tooltip>
           <TooltipTrigger asChild>
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={onToggle}
               aria-expanded={open}
               data-testid="review-file-toggle"
-              className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
+              className="h-full min-w-0 flex-1 justify-start gap-1.5 rounded-none px-0 py-0 text-left font-normal hover:bg-transparent"
             >
               <ChevronRight className={cn("size-3 shrink-0 text-tertiary transition-transform", open && "rotate-90")} aria-hidden="true" />
               <FileTypeIcon path={file.path} />
@@ -1197,7 +1200,7 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
                 <span className="text-pen-green">+{file.added}</span>
                 <span className="text-pen-pink">−{file.removed}</span>
               </span>
-            </button>
+            </Button>
           </TooltipTrigger>
           <TooltipContent side="top" interactive={false}>
             <span className="max-w-sm break-all font-mono">{file.path}</span>

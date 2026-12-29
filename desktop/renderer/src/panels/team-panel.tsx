@@ -253,14 +253,15 @@ export function TeamPanel({
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", STATUS_DOT[worker.status])} aria-hidden="true" />
               <div className="min-w-0 flex-1">
                 <Tooltip content={workerTitle(worker.role, worker.label)} side="top">
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     data-testid={`team-worker-open-${worker.id}`}
                     onClick={() => onOpenSession(worker.session_id)}
-                    className="block max-w-full truncate text-left text-body font-medium text-foreground outline-none hover:underline"
+                    className="block h-auto max-w-full truncate rounded-none px-0 py-0 text-left text-body font-medium text-foreground hover:bg-transparent hover:text-foreground hover:underline"
                   >
                     {roleLabel(worker.role, t)} <span className="font-mono text-caption text-muted-foreground">{worker.label}</span>
-                  </button>
+                  </Button>
                 </Tooltip>
                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-tertiary">
                   <span>{statusLabel(worker.status, t)}</span>

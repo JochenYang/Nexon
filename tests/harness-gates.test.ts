@@ -39,7 +39,7 @@ test("run-gates lists gates by name and rejects unknown names with exit code 2",
   const list = runNode([runGatesPath, "--list"]);
   assert.equal(list.status, 0, list.stderr);
   const names = list.stdout.trim().split(/\r?\n/).map((line) => line.split("\t")[0]);
-  assert.deepEqual(names, ["static", "types", "config-validation", "harness-gates", "deps", "deps-pinned"]);
+  assert.deepEqual(names, ["static", "types", "config-validation", "harness-gates", "deps", "deps-pinned", "structure"]);
 
   const json = runNode([runGatesPath, "--list", "--json"]);
   assert.equal(json.status, 0, json.stderr);
@@ -59,6 +59,13 @@ test("run-gates executes a named gate and reports PASS with exit code 0", () => 
   assert.match(result.stdout, /RUN static/);
   assert.match(result.stdout, /PASS static/);
   assert.match(result.stdout, /gates: 1 passed/);
+});
+
+test("run-gates registers the structure gate and it passes on the repository", () => {
+  const result = runNode([runGatesPath, "--only", "structure"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /RUN structure/);
+  assert.match(result.stdout, /PASS structure/);
 });
 
 test("run-gates aggregates by name and stops at the first failure", async () => {
