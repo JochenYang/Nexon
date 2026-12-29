@@ -54,7 +54,7 @@ import { AgentProgress } from "@/components/agents/loading-states/agent-progress
 import { ResponseAction, StreamingResponse } from "@/components/agents/streaming-response";
 import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/components/agents/message";
 import { MessageScroller } from "@/components/agents/message-scroller";
-import { PromptInput } from "@/components/agents/prompt-input";
+import { ConversationComposer, ComposerToolbar, commandItems, type ComposerHandle, type SlashCommand } from "@/components/agents/conversation-composer";
 import { QueuedInputs } from "@/components/agents/queued-inputs";
 const QuickWindow = lazy(() => import("@/views/quick-window").then((m) => ({ default: m.QuickWindow })));
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
@@ -131,7 +131,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { updateSurfaceVisible } from "@/lib/update-surface";
 import { cn } from "@/lib/utils";
-import { api, eventSource, globalEvents, type Attachment, type Overview, type ProviderRow, type ReviewSource, type ReviewTarget, type SavedTeamView, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
+import { api, eventSource, globalEvents, type Attachment, type Overview, type ProviderRow, type ReviewSource, type ReviewTarget, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -149,18 +149,15 @@ const PluginsView = lazy(() => import("./views/plugins").then((m) => ({ default:
 import { AboutModal } from "./components/about-modal";
 import { CloseConfirmModal } from "./components/close-confirm-modal";
 import { ConfirmModal } from "./components/confirm-modal";
-import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
+import type { AddContextSkill } from "./components/add-context-panel";
+import { SlashKindIcon, type SlashPanelSubagent } from "@/components/slash-panel";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
-import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
-import { MentionPanel } from "./components/mention-panel";
-import { deriveMentionFolders, findMentionMatch, insertMentionToken } from "./lib/mentions";
 import { HelpModal } from "./components/help-modal";
 import { UpdateCheckModal } from "./components/update-check-modal";
 import { normalizeBase } from "@/lib/utils";
 import { Tooltip } from "@/components/motion/tooltip";
 import { TooltipButton } from "./components/tooltip-button";
 import { TeamControlButton } from "./components/teams/team-control";
-import { TeamTemplatePanel } from "./components/teams/team-template-panel";
 import { roleLabel, selectableTemplates } from "./lib/team-ui";
 import { useSettingsStrings } from "./settings/use-settings-strings";
 
@@ -597,21 +594,17 @@ function Workbench({ settings, changeSetting, setSettings }: {
   /** What the thread holds, for an action that has to put it back. */
   const itemsRef = useRef<Item[]>([]);
   useEffect(() => { itemsRef.current = items; }, [items]);
-  const [draft, setDraft] = useState("");
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
-  // Where the caret is in the draft (in the text the prompt draws) and a one-shot request to
-  // place it after a menu pick; the `/` panel reads the token before the caret.
-  const [draftCaret, setDraftCaret] = useState(0);
+  const draftRef = useRef("");
+  /** Whether the composer holds any text: flips rarely, so the page is not redrawn per keystroke. */
+  const [draftHasText, setDraftHasText] = useState(false);
+  const composerRef = useRef<ComposerHandle>(null);
   const [worktreeMode, setWorktreeMode] = useState(false);
-  const [selectionRequest, setSelectionRequest] = useState<{ start: number; end: number; nonce: number } | null>(null);
-  const selectionNonce = useRef(0);
   // A plugin's default prompt reaches the composer through this event, with settings closed.
   useEffect(() => {
     const fill = (event: Event) => {
       const prompt = (event as CustomEvent<{ prompt?: unknown }>).detail?.prompt;
       if (typeof prompt !== "string" || !prompt.trim()) return;
-      setDraft(withTokenTrailingSpace(prompt));
+      composerRef.current?.setDraft(withTokenTrailingSpace(prompt));
       setSettingsOpen(false);
     };
     window.addEventListener("nexon:composer-fill", fill);
@@ -1055,9 +1048,9 @@ function Workbench({ settings, changeSetting, setSettings }: {
       return;
     }
     if (!sessionId || session?.busy || items.length === 0) return;
-    if (draft.trim() !== "") return;
+    if (draftHasText) return;
     requestPrediction(sessionId, `${sessionId}:${placement}:${predictionTurn}`);
-  }, [clearPrediction, draft, items.length, placement, predictionTurn, requestPrediction, session?.busy, sessionId, settings.prompt_prediction]);
+  }, [clearPrediction, draftHasText, items.length, placement, predictionTurn, requestPrediction, session?.busy, sessionId, settings.prompt_prediction]);
 
   /**
    * The dot on the app's taskbar button. A conversation counts as looked at only while the window is
@@ -1835,7 +1828,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     let id = open;
     // The words leave the composer once, when they are sent, and only if they are still what was
     // sent: nothing that comes back later may clear what the person has typed since.
-    const clearSent = () => setDraft((current) => (current.trim() === clean ? "" : current));
+    const clearSent = () => composerRef.current?.clearIfClean(clean);
     if (!id) {
       id = await create(worktreeMatch ? { worktree: true } : undefined);
       if (!id) return;
@@ -1879,7 +1872,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       // It never reached the service: take it off the screen and give the words back, unless the
       // person has typed something since.
       setItems((current) => current.filter((item) => !(item.kind === "user" && item.optimistic && item.text === clean)));
-      setDraft((current) => (current.trim() === "" ? withTokenTrailingSpace(clean) : current));
+      composerRef.current?.restoreIfEmpty(withTokenTrailingSpace(clean));
       showToast({
         title: t("sendFailed"),
         description: failure instanceof Error ? failure.message : String(failure),
@@ -2200,166 +2193,17 @@ function Workbench({ settings, changeSetting, setSettings }: {
         .catch(() => undefined));
   }, [change, sessionId]);
 
-  /**
-   * The `/` panel is open while the token before the caret is a slash and the start of one word:
-   * the slash may follow any text as long as it stands at a word start (start of the draft or
-   * after whitespace), so a URL or a path segment does not open it. What follows the slash
-   * narrows both groups; the arrow keys and Enter work from the prompt, which keeps the focus.
-   */
-  const fullDraftCaret = useMemo(() => {
-    // The caret is reported in the displayed text, which leaves out a leading chip's prefix. The
-    // head is a chip only when it names a known skill, sub-agent or command (same test as below).
-    let chipPrefixLength = 0;
-    const skill = /^\$([A-Za-z0-9._-]+) /.exec(draft);
-    if (skill && skills.some((entry) => entry.name === skill[1])) chipPrefixLength = skill[0].length;
-    const subagent = /^@agent:([A-Za-z0-9-]+) /.exec(draft);
-    if (!chipPrefixLength && subagent && subagents.some((entry) => entry.name === subagent[1])) chipPrefixLength = subagent[0].length;
-    const command = /^\/([A-Za-z0-9._-]+) /.exec(draft);
-    if (!chipPrefixLength && command && (command[1] === "worktree" || commands.some((entry) => entry.value === command[1]))) chipPrefixLength = command[0].length;
-    return Math.max(0, Math.min(draft.length, draftCaret + chipPrefixLength));
-  }, [draft, draftCaret, skills, subagents, commands]);
-  const slashMatch = useMemo(() => {
-    const before = draft.slice(0, fullDraftCaret);
-    const found = /(?:^|\s)\/([\w.-]*)$/.exec(before);
-    if (!found) return null;
-    return { query: found[1] ?? "", start: found.index + found[0].indexOf("/"), end: fullDraftCaret };
-  }, [draft, fullDraftCaret]);
-  const slashQuery = slashMatch ? slashMatch.query : null;
-  const slashOpen = slashMatch !== null;
-  /** The room above the composer for the floating panels, so a centred empty-page composer
-   *  never pushes a panel past the top of the window. */
-  const composerPanelRef = useRef<HTMLDivElement>(null);
-  const [panelRoom, setPanelRoom] = useState<number | null>(null);
-  // `@` mentions never open alongside the `/` panel so only one autocomplete owns the keyboard.
-  const mentionMatch = useMemo(
-    () => (slashMatch ? null : findMentionMatch(draft, fullDraftCaret)),
-    [draft, fullDraftCaret, slashMatch],
-  );
-  // Keyed by where the token starts, not by what has been typed since: Escape has to keep the panel
-  // closed for the rest of this token, and one more character is still the same token.
-  const mentionKey = mentionMatch ? String(mentionMatch.start) : null;
-  const [mentionDismissed, setMentionDismissed] = useState<string | null>(null);
-  useEffect(() => {
-    if (mentionKey === null || (mentionDismissed !== null && mentionDismissed !== mentionKey)) {
-      setMentionDismissed(null);
-    }
-  }, [mentionKey, mentionDismissed]);
-  const mentionQuery = mentionMatch ? mentionMatch.query : null;
-  const mentionOpen = mentionMatch !== null && mentionKey !== mentionDismissed;
+  // The composer owns the live draft, the panels that open from it and how they search; the page
+  // keeps a live ref (updated here on every edit) and only redraws when the draft becomes empty
+  // or non-empty, so typing never runs this page's render.
   const mentionCwd = session?.cwd || draftCwd || "";
-  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
-  const [mentionLoading, setMentionLoading] = useState(false);
-  const [mentionError, setMentionError] = useState<string | null>(null);
-  const [mentionNote, setMentionNote] = useState<string | null>(null);
-  const [mentionActive, setMentionActive] = useState(0);
-  useEffect(() => { setMentionFiles([]); setMentionNote(null); setMentionError(null); }, [mentionCwd]);
-  useEffect(() => { setMentionActive(0); }, [mentionQuery, mentionOpen]);
-  const mentionFolders = useMemo(
-    () => deriveMentionFolders(mentionFiles, mentionQuery ?? "", 8),
-    [mentionFiles, mentionQuery],
-  );
-  const mentionSubagents = useMemo(() => {
-    const raw = (mentionQuery ?? "").trim();
-    const needle = raw.startsWith("agent:") ? raw.slice("agent:".length) : raw;
-    return subagents.filter((row) => slashMatches(needle, row.name, row.description));
-  }, [subagents, mentionQuery]);
-  const localizedCommands = useMemo(() => {
-    const base = commands.map((row) => ({
-      ...row,
-      description: row.source === "builtin" && BUILTIN_COMMAND_DESC[row.value]
-        ? t(BUILTIN_COMMAND_DESC[row.value])
-        : (row.description ?? ""),
-    }));
-    if (!base.some((row) => row.value === "worktree")) {
-      base.push({
-        value: "worktree",
-        label: t("composerWorktree"),
-        description: t("composerWorktreeHint"),
-        source: "builtin",
-      });
-    }
-    return base;
-  }, [commands, t]);
-  const slashCommands = useMemo(
-    () => localizedCommands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
-    [localizedCommands, slashQuery],
-  );
-  // A prompt that starts with an expandable template command shows what the service will send
-  // before it is sent: `$1`, `${N:-default}` and quoted arguments resolved the same way.
-  const [commandPreview, setCommandPreview] = useState<{ name: string; text: string; error?: string } | null>(null);
-  useEffect(() => {
-    const match = /^\/([A-Za-z0-9._-]+)[ \t]+([^\n]*)$/.exec(draft.trim());
-    const command = match ? commands.find((row) => row.value === match[1] && row.expandable) : null;
-    if (!match || !command) {
-      setCommandPreview(null);
-      return;
-    }
-    let alive = true;
-    const timer = window.setTimeout(() => {
-      void api.commandPreview(match[1]!, match[2]!, mentionCwd || undefined)
-        .then((data) => {
-          if (!alive) return;
-          const text = data.text.trim();
-          setCommandPreview(text || data.error
-            ? { name: match[1]!, text, ...(data.error ? { error: data.error } : {}) }
-            : null);
-        })
-        .catch(() => { if (alive) setCommandPreview(null); });
-    }, 180);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [draft, commands, mentionCwd]);
-  const slashSkills = useMemo(
-    () => skills.filter((row) => slashMatches(slashQuery ?? "", row.name, row.description)),
-    [skills, slashQuery],
-  );
-  const slashSubagents = useMemo(
-    () => subagents.filter((row) => slashMatches(slashQuery ?? "", row.name, row.description)),
-    [subagents, slashQuery],
-  );
-  const [slashActive, setSlashActive] = useState(0);
-  useEffect(() => { setSlashActive(0); }, [slashQuery]);
-  // `/team ` opens the template picker: its first row lets the Lead assemble a team, followed by
-  // the person's own templates and the enabled built-in presets. Typing a task closes it.
-  const [teamPickerActive, setTeamPickerActive] = useState(0);
-  const [teamPickerDismissed, setTeamPickerDismissed] = useState(false);
-  const teamPickerOpen = draft === "/team " && !teamPickerDismissed;
-  const teamPickerUserTemplates = teamsPayload?.templates ?? [];
-  const teamPickerBuiltinTemplates = (teamsPayload?.builtin_templates ?? []).filter((row) => row.enabled === true);
-  const teamPickerTemplates: Array<SavedTeamView | null> = [
-    null,
-    ...teamPickerUserTemplates,
-    ...teamPickerBuiltinTemplates,
-  ];
-  useEffect(() => { if (draft !== "/team ") setTeamPickerDismissed(false); }, [draft]);
-  useEffect(() => { setTeamPickerActive(0); }, [teamPickerOpen, teamPickerUserTemplates.length, teamPickerBuiltinTemplates.length]);
-  const pickTeamTemplate = (template: SavedTeamView | null) => {
-    if (template?.command) setDraft(`/team ${template.command} `);
-    else if (template) setDraft(`/team "${template.name}" `);
-    else setDraft("/team ");
-    setTeamPickerDismissed(true);
-  };
-  useLayoutEffect(() => {
-    const box = composerPanelRef.current;
-    if (!box) return;
-    const measure = () => {
-      const rect = box.getBoundingClientRect();
-      // The floating layer's bottom sits 2.5rem below this box's top; its top padding is 2.5rem.
-      // A max of box.top + 1.5rem leaves the panel content 3.5rem below the viewport top (clear
-      // of the title bar) and scrolls inside when the content is taller.
-      setPanelRoom(Math.max(140, Math.floor(rect.top + 24)));
-    };
-    measure();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    observer?.observe(box);
-    window.addEventListener("resize", measure);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", measure);
-    };
-  }, [sessionId, slashOpen, mentionOpen, addOpen, teamPickerOpen, pickerOpen]);
+  const [composerSlashOpen, setComposerSlashOpen] = useState(false);
+  const [composerMentionOpen, setComposerMentionOpen] = useState(false);
+  const handleComposerDraft = useCallback((text: string) => {
+    draftRef.current = text;
+    const has = text.trim() !== "";
+    setDraftHasText((prev) => (prev === has ? prev : has));
+  }, []);
   // A retry, conversation switch, or trust change reads the available skills afresh. Keeping the
   // list keyed by owner prevents cross-session leakage while avoiding flicker during same-session
   // reloads so skill chips in the composer and thread do not drop to plain text.
@@ -2412,7 +2256,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       .catch(() => undefined);
   }), [sessionId, loadSkills, loadSubagents]);
   useEffect(() => {
-    if (!slashOpen) return;
+    if (!composerSlashOpen) return;
     // One panel at a time above the input.
     setAddOpen(false);
     setPickerOpen(false);
@@ -2433,178 +2277,17 @@ function Workbench({ settings, changeSetting, setSettings }: {
         })
         .catch(() => undefined);
     }
-  }, [slashOpen, sessionId, sessionFailure, commands.length, mentionCwd, loadSkills, loadSubagents]);
+  }, [composerSlashOpen, sessionId, sessionFailure, commands.length, mentionCwd, loadSkills, loadSubagents]);
   useEffect(() => {
-    if (!mentionOpen) {
-      setMentionLoading(false);
-      setMentionError(null);
-      setMentionNote(null);
-      return;
-    }
+    if (!composerMentionOpen) return;
+    // One panel at a time above the input; the mention rows themselves load in the composer.
     setAddOpen(false);
     setPickerOpen(false);
     if (!subagentsLoaded.current) {
       subagentsLoaded.current = true;
       void loadSubagents();
     }
-    if (!mentionCwd) {
-      setMentionFiles([]);
-      setMentionLoading(false);
-      setMentionError(null);
-      setMentionNote(null);
-      return;
-    }
-    let alive = true;
-    // The rows have to belong to the query in the header: while the answer for a new query is still
-    // on its way, the previous rows would be the ones Enter picks, so they are dropped, not shown.
-    setMentionFiles([]);
-    setMentionNote(null);
-    setMentionLoading(true);
-    setMentionError(null);
-    const timer = window.setTimeout(() => {
-      void api.mentionFiles(mentionCwd, mentionQuery ?? "", 50).then(
-        (listing) => {
-          if (!alive) return;
-          setMentionFiles(listing.files);
-          setMentionNote(listing.note);
-          setMentionLoading(false);
-        },
-        (failure: unknown) => {
-          if (!alive) return;
-          setMentionFiles([]);
-          setMentionNote(null);
-          setMentionError(failure instanceof Error ? failure.message : String(failure));
-          setMentionLoading(false);
-        },
-      );
-    }, 100);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [mentionOpen, mentionCwd, mentionQuery, loadSubagents]);
-  /**
-   * The picked command or skill at the head of the draft, drawn as a chip in the prompt like the
-   * reference composer does: `/name` and `$name` stay the text the service reads, the chip only
-   * shows what they mean. A draft still being typed (no trailing space yet) gets no chip.
-   */
-  const leadingChip = useMemo((): { chip: ReactNode; prefix: string } | undefined => {
-    const skill = /^\$([A-Za-z0-9._-]+) /.exec(draft);
-    if (skill) {
-      const row = skills.find((entry) => entry.name === skill[1]);
-      if (!row) return undefined;
-      return {
-        prefix: skill[0],
-        chip: (
-          <span data-testid="draft-chip-skill" className="inline-flex h-6 items-center gap-1.5 rounded-md bg-muted px-2 text-xs font-medium text-foreground">
-            <SlashKindIcon name={row.name} skill />
-            {row.name}
-          </span>
-        ),
-      };
-    }
-    const subagent = /^@agent:([A-Za-z0-9-]+) /.exec(draft);
-    if (subagent) {
-      const row = subagents.find((entry) => entry.name === subagent[1]);
-      if (!row) return undefined;
-      return {
-        prefix: subagent[0],
-        chip: (
-          <span data-testid="draft-chip-subagent" className="inline-flex h-6 items-center gap-1.5 rounded-md bg-muted px-2 text-xs font-medium text-foreground">
-            <SlashKindIcon name={row.name} subagent />
-            {row.name}
-          </span>
-        ),
-      };
-    }
-    const command = /^\/([A-Za-z0-9._-]+) /.exec(draft);
-    if (command) {
-      const row = localizedCommands.find((entry) => entry.value === command[1]);
-      if (!row) return undefined;
-      return {
-        prefix: command[0],
-        chip: (
-          <span data-testid="draft-chip-command" className="inline-flex h-6 items-center gap-1.5 rounded-md bg-muted px-2 text-xs font-medium text-foreground">
-            <SlashKindIcon name={row.value} />
-            {row.label.charAt(0).toUpperCase() + row.label.slice(1)}
-          </span>
-        ),
-      };
-    }
-    return undefined;
-  }, [draft, localizedCommands, skills, subagents]);
-
-  /** Replaces the draft and places the caret, counting in the full draft. */
-  const placeDraft = (next: string, caret: number) => {
-    setDraft(next);
-    setDraftCaret(caret);
-    selectionNonce.current += 1;
-    setSelectionRequest({ start: caret, end: caret, nonce: selectionNonce.current });
-  };
-
-  /**
-   * A picked slash token replaces the token being typed wherever it sits. A token picked after
-   * other text moves to the head of the draft, because the service expands `/name`, `$skill`
-   * and `@agent:name` only at the head; the text already written follows it as its arguments.
-   */
-  const insertSlashToken = (token: string) => {
-    if (!slashMatch) return;
-    const before = draft.slice(0, slashMatch.start);
-    const after = draft.slice(slashMatch.end);
-    const rest = `${before}${after}`.trim();
-    const next = rest ? `${token}${rest}` : token;
-    placeDraft(next, next.length);
-  };
-
-  const pickSlash = (index: number) => {
-    const command = slashCommands[index];
-    if (command) {
-      insertSlashToken(`/${command.value} `);
-      return;
-    }
-    const skill = slashSkills[index - slashCommands.length];
-    if (skill) {
-      insertSlashToken(`$${skill.name} `);
-      return;
-    }
-    const subagent = slashSubagents[index - slashCommands.length - slashSkills.length];
-    if (subagent) insertSlashToken(`@agent:${subagent.name} `);
-  };
-
-  const applyMentionToken = (token: string, moveToHead = false) => {
-    if (!mentionMatch) return;
-    const next = insertMentionToken(draft, mentionMatch, token, moveToHead);
-    setMentionDismissed(null);
-    placeDraft(next.text, next.caret);
-  };
-
-  const pickMention = (index: number) => {
-    const file = mentionFiles[index];
-    if (file) {
-      applyMentionToken(`@${file}`);
-      return;
-    }
-    const folder = mentionFolders[index - mentionFiles.length];
-    if (folder) {
-      applyMentionToken(`@${folder}`);
-      return;
-    }
-    const subagent = mentionSubagents[index - mentionFiles.length - mentionFolders.length];
-    if (subagent) applyMentionToken(`@agent:${subagent.name}`, true);
-  };
-
-  /**
-   * A skill picked from the panel goes into the prompt as a leading `$name`, which the service
-   * expands; whatever was already written follows it as the skill's arguments.
-   */
-  const pickSkill = useCallback((name: string) => {
-    setDraft((current) => {
-      const rest = current.trim();
-      return rest ? `$${name} ${rest} ` : `$${name} `;
-    });
-    setAddOpen(false);
-  }, []);
-
+  }, [composerMentionOpen, loadSubagents]);
   const openSession = useCallback(async (id: string) => {
     setView("chat");
     setDraftSshId(null);
@@ -3319,7 +3002,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     await api.ask(sessionId, askId, answers, cancelled);
   }, [sessionId]);
   const sendWidgetPrompt = useCallback((text: string) => {
-    setDraft(withTokenTrailingSpace(text));
+    composerRef.current?.setDraft(withTokenTrailingSpace(text));
   }, []);
   const planAct = useCallback(async (
     action: "approve" | "revise" | "dismiss",
@@ -3403,7 +3086,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       // again. A draft already there keeps its place, with the restored words after it.
       if (retractedText.trim()) {
         const restored = withTokenTrailingSpace(retractedText);
-        setDraft((current) => {
+        composerRef.current?.updateDraft((current) => {
           if (!current.trim()) return restored;
           const kept = /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+[ \t]+$/.test(current)
             ? `${current.trimEnd()} `
@@ -4160,26 +3843,54 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 ) : null}
               </div>
             ) : null}
-            {/* The panels above the input and the input itself share this element, so Escape reaches
-                it from a panel's own search box as well as from the prompt. The composer is wider
-                than the thread above it: a prompt is read and written here, and the room matters
-                more than the measure of the replies. */}
-            <div ref={composerPanelRef} className="relative mx-auto w-full max-w-[var(--conversation-width)]" onKeyDownCapture={(event) => {
-              if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen || mentionOpen)) {
-                event.preventDefault();
-                event.stopPropagation();
+            {/* The composer owns the live draft and the panels that open from it, so typing does
+                not redraw this page. The status rows below stay in the page's layout and ride
+                along inside the same wrapper, which the panels float above. */}
+            <ConversationComposer
+              ref={composerRef}
+              sessionId={sessionId}
+              running={Boolean(session?.busy)}
+              working={busy || subagentRows.some((row) => row.status === "running")}
+              placeholder={session?.busy ? t(runningMode === "queue" ? "queuePlaceholder" : "steerPlaceholder") : undefined}
+              runningMode={runningMode}
+              onSubmit={(value, mode) => void send(value, mode)}
+              onStop={() => sessionId && void api.interrupt(sessionId)}
+              onDraftChange={handleComposerDraft}
+              prediction={prediction}
+              onPredictionAccept={clearPrediction}
+              skills={skills}
+              commands={commands}
+              subagents={subagents}
+              teamsPayload={teamsPayload}
+              mentionCwd={mentionCwd}
+              addOpen={addOpen}
+              pickerOpen={pickerOpen}
+              onCloseAdd={() => setAddOpen(false)}
+              onClosePicker={() => setPickerOpen(false)}
+              onAttach={() => {
                 setAddOpen(false);
-                setPickerOpen(false);
-                // The `/` panel follows the prompt: it closes when the slash is taken back out.
-                if (slashOpen && slashMatch) {
-                  const next = draft.slice(0, slashMatch.start) + draft.slice(slashMatch.end);
-                  placeDraft(next, slashMatch.start);
-                } else if (mentionOpen && mentionKey !== null) {
-                  // Dismiss without deleting `@...` so literal mentions can stay in the prompt.
-                  setMentionDismissed(mentionKey);
-                }
-              }
-            }}>
+                fileInput.current?.click();
+              }}
+              onSlashOpenChange={setComposerSlashOpen}
+              onMentionOpenChange={setComposerMentionOpen}
+              onPaste={(event) => {
+                // A picture on the clipboard is something to send with the message, not something
+                // to paste as text: it goes to the conversation as an attachment, the way a file
+                // from the plus panel does. Anything else on the clipboard is left to the prompt.
+                const clip = event.clipboardData;
+                if (!clip) return;
+                const fromItems = [...clip.items]
+                  .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+                  .map((item) => item.getAsFile())
+                  .filter((file): file is File => file !== null);
+                const files = fromItems.length > 0
+                  ? fromItems
+                  : [...clip.files].filter((file) => file.type.startsWith("image/"));
+                if (files.length === 0) return;
+                event.preventDefault();
+                void uploadAttachments(files);
+              }}
+            >
               {/* Status rows that belong to the whole conversation (goal, approved plan, step list,
                   queued messages) take their own space above the composer, in normal flow: floating
                   them over the thread covered the running status line and the last messages. Only
@@ -4331,7 +4042,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                     <Sparkles className="size-icon-xs" /> {t("suggestionsTitle")}
                   </span>
                   {suggestions.map((text) => (
-                    <Button key={text} variant="outline" size="sm" onClick={() => setDraft(text)}>{text}</Button>
+                    <Button key={text} variant="outline" size="sm" onClick={() => composerRef.current?.setDraft(text)}>{text}</Button>
                   ))}
                 </div>
               )}
@@ -4380,200 +4091,10 @@ function Workbench({ settings, changeSetting, setSettings }: {
                   void uploadAttachments(files);
                 }}
               />
-            {/* The transient panels that open from the composer (context picker, slash, mention,
-                team, command preview) float above it, over the conversation, the way a menu opens
-                from its control: the conversation keeps its height while one is open. The wrapper
-                takes no clicks itself where a panel is closed. It is no taller than the room above
-                the composer, and scrolls when a panel is longer than that. Its padding is the room
-                a panel's shadow needs: without it the scroll box would cut the shadow off at the
-                panel's own edge. */}
-            <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto"
-              style={panelRoom === null ? undefined : { maxHeight: panelRoom }}>
-              <AddContextPanel
-                open={addOpen}
-                skills={skills}
-                labels={{
-                  title: t("addContextTitle"),
-                  search: t("addContextSearch"),
-                  attachments: t("addContextAttachments"),
-                  skills: t("addContextSkills"),
-                  noSkills: t("addContextNoSkills"),
-                  noMatches: t("addContextNoMatches"),
-                  pick: t("addContextPick"),
-                  slash: t("addContextSlash"),
-                }}
-                sourceLabels={{
-                  builtin: t("slashBuiltin"),
-                  user: t("slashUser"),
-                  project: t("slashProject"),
-                  plugin: t("slashPlugin"),
-                }}
-                onClose={() => setAddOpen(false)}
-                onAttach={() => {
-                  setAddOpen(false);
-                  fileInput.current?.click();
-                }}
-                onPickSkill={pickSkill}
-              />
-              {slashOpen ? (
-                <SlashPanel
-                  query={slashQuery ?? ""}
-                  commands={slashCommands.map((row) => ({
-                    name: row.value, description: row.description ?? "",
-                    ...(row.argumentHint ? { argumentHint: row.argumentHint } : {}), source: row.source,
-                  }))}
-                  skills={slashSkills.map((row) => ({ name: row.name, description: row.description, source: row.source }))}
-                  subagents={slashSubagents}
-                  active={slashActive}
-                  labels={{
-                    commands: t("slashCommands"),
-                    skills: t("slashSkills"),
-                    subagents: t("slashSubagents"),
-                    noMatches: t("slashNoMatches"),
-                    hint: t("slashHint"),
-                    builtin: t("slashBuiltin"),
-                    user: t("slashUser"),
-                    project: t("slashProject"),
-                    plugin: t("slashPlugin"),
-                  }}
-                  onPickCommand={(name) => insertSlashToken(`/${name} `)}
-                  onPickSkill={(name) => insertSlashToken(`$${name} `)}
-                  onPickSubagent={(name) => insertSlashToken(`@agent:${name} `)}
-                />
-              ) : null}
-              {mentionOpen ? (
-                <MentionPanel
-                  query={mentionQuery ?? ""}
-                  files={mentionFiles}
-                  folders={mentionFolders}
-                  subagents={mentionSubagents}
-                  active={mentionActive}
-                  loading={mentionLoading}
-                  hasWorkspace={Boolean(mentionCwd)}
-                  error={mentionError}
-                  note={mentionNote}
-                  labels={{
-                    files: t("mentionFiles"),
-                    folders: t("mentionFolders"),
-                    subagents: t("mentionSubagents"),
-                    noMatches: t("mentionNoMatches"),
-                    loading: t("mentionLoading"),
-                    noWorkspace: t("mentionNoWorkspace"),
-                    hint: t("mentionHint"),
-                    builtin: t("slashBuiltin"),
-                    user: t("slashUser"),
-                    project: t("slashProject"),
-                    plugin: t("slashPlugin"),
-                  }}
-                  onPickFile={(file) => applyMentionToken(`@${file}`)}
-                  onPickFolder={(folder) => applyMentionToken(`@${folder}`)}
-                  onPickSubagent={(name) => applyMentionToken(`@agent:${name}`, true)}
-                />
-              ) : null}
-              {teamPickerOpen ? (
-                <TeamTemplatePanel
-                  userTemplates={teamPickerUserTemplates}
-                  builtinTemplates={teamPickerBuiltinTemplates}
-                  active={teamPickerActive}
-                  onPick={pickTeamTemplate}
-                />
-              ) : null}
-              {commandPreview && (commandPreview.text || commandPreview.error) ? (
-                <div
-                  data-testid="command-preview"
-                  className="mx-2 mb-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-caption"
-                >
-                  <span className="text-tertiary">{t("commandPreviewLabel")}</span>
-                  {commandPreview.error ? (
-                    <span className="ml-2 text-pen-orange" data-testid="command-preview-error">{commandPreview.error}</span>
-                  ) : null}
-                  {commandPreview.text ? (
-                    <p className="mt-0.5 line-clamp-3 whitespace-pre-wrap break-words font-mono text-foreground">
-                      {commandPreview.text}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-              <div className="@container" onKeyDownCapture={(event) => {
-                // While the `/` panel is open its rows take the arrow keys, Enter and Tab; the
-                // prompt keeps the focus and shows what was picked.
-                const rows = slashCommands.length + slashSkills.length + slashSubagents.length;
-                if (teamPickerOpen && ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(event.key)) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (event.key === "Escape") { setTeamPickerDismissed(true); return; }
-                  const count = teamPickerTemplates.length;
-                  if (event.key === "ArrowDown") setTeamPickerActive((at) => (at + 1) % count);
-                  else if (event.key === "ArrowUp") setTeamPickerActive((at) => (at - 1 + count) % count);
-                  else pickTeamTemplate(teamPickerTemplates[Math.min(count - 1, teamPickerActive)] ?? null);
-                  return;
-                }
-                if (slashOpen && rows > 0 && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (event.key === "ArrowDown") setSlashActive((at) => (at + 1) % rows);
-                  else if (event.key === "ArrowUp") setSlashActive((at) => (at - 1 + rows) % rows);
-                  else pickSlash(Math.min(rows - 1, slashActive));
-                  return;
-                }
-                const mentionRows = mentionFiles.length + mentionFolders.length + mentionSubagents.length;
-                if (mentionOpen && mentionRows > 0 && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (event.key === "ArrowDown") setMentionActive((at) => (at + 1) % mentionRows);
-                  else if (event.key === "ArrowUp") setMentionActive((at) => (at - 1 + mentionRows) % mentionRows);
-                  else pickMention(Math.min(mentionRows - 1, mentionActive));
-                  return;
-                }
-                if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && draft.trim()) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  void send(draft, runningMode === "queue" ? "steer" : "queue");
-                }
-              }}
-              onPaste={(event) => {
-                // A picture on the clipboard is something to send with the message, not something
-                // to paste as text: it goes to the conversation as an attachment, the way a file
-                // from the plus panel does. Anything else on the clipboard is left to the prompt.
-                const clip = event.clipboardData;
-                if (!clip) return;
-                const fromItems = [...clip.items]
-                  .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-                  .map((item) => item.getAsFile())
-                  .filter((file): file is File => file !== null);
-                const files = fromItems.length > 0
-                  ? fromItems
-                  : [...clip.files].filter((file) => file.type.startsWith("image/"));
-                if (files.length === 0) return;
-                event.preventDefault();
-                void uploadAttachments(files);
-              }}>
-                <PromptInput
-                  value={draft}
-                  minRows={sessionId ? 2 : 3}
-                  className={cn(!sessionId && "p-2.5")}
-                  onValueChange={setDraft}
-                  onCaretChange={setDraftCaret}
-                  selectionRequest={selectionRequest}
-                  prediction={prediction}
-                  onPredictionAccept={clearPrediction}
-                  leadingChip={leadingChip?.chip}
-                  leadingChipPrefix={leadingChip?.prefix}
-                  // While a turn runs the composer still sends: Enter steers it, Ctrl+Enter queues
-                  // the message for after it. The button is the stop button until something is typed.
-                  running={Boolean(session?.busy)}
-                  working={busy || subagentRows.some((row) => row.status === "running")}
-                  placeholder={session?.busy ? t(runningMode === "queue" ? "queuePlaceholder" : "steerPlaceholder") : undefined}
-                  onStop={() => sessionId && void api.interrupt(sessionId)}
-                  onSubmit={(value) => send(value)}
-                  // The `/` panel above the input replaces the composer's own command list: it
-                  // groups commands and skills, and narrows both by what was typed.
-                  commands={[]}
-                  leadingAction={
-                    // The row under the input: what can be added to the prompt, then the mode, on the
-                    // left; the context meter is pushed to the right, where beUI's own model menu
-                    // follows it and the send button closes.
+            <ComposerToolbar>
+                    {/* The row under the input: what can be added to the prompt, then the mode, on
+                        the left; the context meter is pushed to the right, where beUI's own model
+                        menu follows it and the send button closes. */}
                     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
                       <TooltipButton
                         label={pendingItems.length > 0 ? `${t("addContext")} (${pendingItems.length})` : t("addContext")}
@@ -4835,15 +4356,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
                         </ModelPickerButton>
                       </div>
                     </div>
-                  }
-                  labels={{
-                    placeholder: t("composerPlaceholder"),
-                    send: t("send"),
-                    stop: t("stop"),
-                  }}
-                />
-              </div>
-            </div>
+            </ComposerToolbar>
+            </ConversationComposer>
             {!sessionId ? (
               <div className="mx-auto mt-2 flex w-full max-w-[var(--conversation-width)] items-center justify-between gap-3 px-1 text-caption" data-testid="composer-directory">
                 <DropdownMenu>
@@ -5729,15 +5243,6 @@ const BUILTIN_COMMAND_LABEL: Record<string, string> = {
   init: "cmdInit",
 };
 
-const BUILTIN_COMMAND_DESC: Record<string, string> = {
-  browser: "cmdBrowserDesc",
-  team: "cmdTeamDesc",
-  computer: "cmdComputerDesc",
-  goal: "cmdGoalDesc",
-  compact: "cmdCompactDesc",
-  init: "cmdInitDesc",
-};
-
 function UserMessageBody({ text }: { text: string }) {
   const { t } = useI18n();
   const catalog = useContext(InvocationCatalogContext);
@@ -5776,26 +5281,6 @@ function UserMessageBody({ text }: { text: string }) {
       {invocation.rest ? <span>{invocation.rest}</span> : null}
     </span>
   );
-}
-
-/** A command as the `/` panel lists it. */
-interface SlashCommand {
-  value: string;
-  label: string;
-  description?: string;
-  argumentHint?: string;
-  expandable?: boolean;
-  source?: string;
-}
-
-function commandItems(rows: ReadonlyArray<{
-  name: string; description?: string; argumentHint?: string; expandable?: boolean; source?: string;
-}>): SlashCommand[] {
-  return rows.map((row) => ({
-    value: row.name, label: row.name, description: row.description || row.argumentHint || "",
-    ...(row.argumentHint ? { argumentHint: row.argumentHint } : {}),
-    ...(row.expandable ? { expandable: row.expandable } : {}), source: row.source,
-  }));
 }
 
 /** A picture in the conversation: a press opens it centred, at its own size. */

@@ -59,13 +59,13 @@ test("changed files and review panel expose local open button, ThoughtRow thrott
 });
 
 test("mention panel drops stale rows, Escape dismisses the whole token, and the open buttons name the preference", () => {
-  const app = read("desktop/renderer/src/App.tsx");
+  const composer = read("desktop/renderer/src/components/agents/conversation-composer.tsx");
   // Escape has to keep the panel closed for the rest of the token, so the dismissal is keyed by
   // where the token starts rather than by the query typed since.
-  assert.match(app, /const mentionKey = mentionMatch \? String\(mentionMatch\.start\) : null;/);
+  assert.match(composer, /const mentionKey = mentionMatch \? String\(mentionMatch\.start\) : null;/);
   // The rows must belong to the query in the header: the previous answer is dropped before the new
   // one is asked for, or Enter inserts a path the person never typed.
-  assert.match(app, /setMentionFiles\(\[\]\);\s*setMentionNote\(null\);\s*setMentionLoading\(true\)/);
+  assert.match(composer, /setMentionFiles\(\[\]\);\s*setMentionNote\(null\);\s*setMentionLoading\(true\)/);
 
   const strings = read("desktop/renderer/src/panels/strings.ts");
   assert.equal(strings.split("filesOpenPreferred:").length - 1, 6, "filesOpenPreferred present in all 6 locales");

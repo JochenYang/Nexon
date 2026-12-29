@@ -1,0 +1,174 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  caretHasCommandToken,
+  displayedCaretAfterEdit,
+  leadingChipPrefixOf,
+  resolveComposerPublication,
+  smoothCaretRect,
+} from "../desktop/renderer/src/lib/composer-input.ts";
+
+const RENDERER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "desktop", "renderer", "src");
+
+function read(relative: string): string {
+  return fs.readFileSync(path.join(RENDERER, relative), "utf8");
+}
+
+test("composer input: composition never publishes intermediate text, the final text publishes once", () => {
+  let state = { lastPublished: "", pendingComposition: false };
+  for (const nextText of ["n", "ni", "nihao"]) {
+    const result = resolveComposerPublication({ composing: true, nextText, state });
+    assert.equal(result.publish, null, "intermediate composing text is not published");
+    assert.equal(result.state.pendingComposition, true, "a composition is pending");
+    assert.equal(result.state.lastPublished, "", "the published text is unchanged");
+    state = result.state;
+  }
+  const committed = resolveComposerPublication({ composing: false, nextText: "你好", state });
+  assert.equal(committed.publish, "你好", "the final composed text is published once");
+  assert.equal(committed.state.pendingComposition, false);
+  assert.equal(committed.state.lastPublished, "你好");
+
+  const repeat = resolveComposerPublication({ composing: false, nextText: "你好", state: committed.state });
+  assert.equal(repeat.publish, null, "an identical text does not publish again");
+});
+
+test("composer input: ordinary edits publish each change", () => {
+  let state = { lastPublished: "", pendingComposition: false };
+  const first = resolveComposerPublication({ composing: false, nextText: "a", state });
+  assert.equal(first.publish, "a");
+  state = first.state;
+  const second = resolveComposerPublication({ composing: false, nextText: "ab", state });
+  assert.equal(second.publish, "ab");
+});
+
+test("composer input: a composition that ends without changing the text does not publish", () => {
+  const result = resolveComposerPublication({
+    composing: false,
+    nextText: "",
+    state: { lastPublished: "", pendingComposition: true },
+  });
+  assert.equal(result.publish, null);
+  assert.equal(result.state.pendingComposition, false, "the pending flag clears");
+});
+
+test("composer input: only caret positions inside or leaving a command/mention/skill token need reporting", () => {
+  assert.equal(caretHasCommandToken("hello", 5), false, "plain text");
+  assert.equal(caretHasCommandToken("/", 1), true, "slash at start");
+  assert.equal(caretHasCommandToken("hi /go", 6), true, "slash after a space");
+  assert.equal(caretHasCommandToken("hi /go there", 6), true, "caret inside the slash word");
+  assert.equal(caretHasCommandToken("hi /go there", 9), false, "caret after the slash word ended");
+  assert.equal(caretHasCommandToken("http://x", 8), false, "a slash inside a path is not a command");
+  assert.equal(caretHasCommandToken("mail @jo", 8), true, "mention token");
+  assert.equal(caretHasCommandToken("@dir/sub ", 5), true, "a path segment inside a mention");
+  assert.equal(caretHasCommandToken("@文档", 2), true, "a non-ASCII mention name");
+  assert.equal(caretHasCommandToken("$sk", 3), true, "skill token");
+  assert.equal(caretHasCommandToken("abc", -1), false, "negative caret clamps");
+  assert.equal(caretHasCommandToken("abc", 99), false, "oversized caret clamps");
+});
+
+test("composer input: displayed caret subtracts the chip prefix and stays in range", () => {
+  // Typing the trailing space of `/goal `: textarea held "/goal " (caret 6) with no chip before.
+  assert.equal(
+    displayedCaretAfterEdit({ previousPrefixLength: 0, selectionStart: 6, nextPrefixLength: 6, nextDisplayedLength: 0 }),
+    0,
+    "caret at the end of the stripped display text",
+  );
+  assert.equal(
+    displayedCaretAfterEdit({ previousPrefixLength: 6, selectionStart: 10, nextPrefixLength: 6, nextDisplayedLength: 5 }),
+    5,
+    "clamps to the displayed text length",
+  );
+  assert.equal(
+    displayedCaretAfterEdit({ previousPrefixLength: 6, selectionStart: 3, nextPrefixLength: 6, nextDisplayedLength: 5 }),
+    3,
+    "an active chip keeps the caret inside the displayed text",
+  );
+  assert.equal(
+    displayedCaretAfterEdit({ previousPrefixLength: 0, selectionStart: 2, nextPrefixLength: 6, nextDisplayedLength: 0 }),
+    0,
+    "never goes negative",
+  );
+  assert.equal(leadingChipPrefixOf("/goal hi", "/goal "), "/goal ");
+  assert.equal(leadingChipPrefixOf("/goal", "/goal "), "");
+  assert.equal(leadingChipPrefixOf("/goal hi", undefined), "");
+});
+
+test("composer input: the smooth caret sits inside the field and falls back to the native caret outside it", () => {
+  const inside = smoothCaretRect(
+    { left: 120, top: 40, bottom: 58, height: 18 },
+    { left: 100, top: 30, bottom: 78 },
+  );
+  assert.deepEqual(inside, { left: 20, top: 10, height: 18 }, "offset relative to the container");
+  assert.equal(
+    smoothCaretRect({ left: 120, top: 10, bottom: 28, height: 18 }, { left: 100, top: 30, bottom: 78 }),
+    null,
+    "a caret scrolled above the field keeps the native caret",
+  );
+  assert.equal(
+    smoothCaretRect({ left: 120, top: 70, bottom: 88, height: 18 }, { left: 100, top: 30, bottom: 78 }),
+    null,
+    "a caret scrolled below the field keeps the native caret",
+  );
+  assert.equal(
+    smoothCaretRect({ left: 0, top: 40, bottom: 40, height: 0 }, { left: 0, top: 0, bottom: 100 }),
+    null,
+    "an empty rectangle is unusable",
+  );
+  assert.equal(
+    smoothCaretRect(
+      { left: 90, right: 92, top: 40, bottom: 58, height: 18 },
+      { left: 100, right: 300, top: 30, bottom: 78 },
+    ),
+    null,
+    "a caret scrolled to the left of the field keeps the native caret",
+  );
+  assert.equal(
+    smoothCaretRect(
+      { left: 320, right: 322, top: 40, bottom: 58, height: 18 },
+      { left: 100, right: 300, top: 30, bottom: 78 },
+    ),
+    null,
+    "a caret scrolled to the right of the field keeps the native caret",
+  );
+});
+
+test("composer input: the textarea is uncontrolled locally and keeps composing text in the DOM", () => {
+  const source = read("components/agents/prompt-input.tsx");
+  assert.match(source, /from "@\/lib\/composer-input"/, "uses the shared publication helper");
+  assert.match(source, /resolveComposerPublication\(/, "merges publication through the helper");
+  assert.doesNotMatch(source, /value=\{displayValue\}/, "the textarea is no longer a controlled value");
+  assert.match(source, /defaultValue=\{initialDisplay\}/, "the textarea starts from an initial value");
+  assert.match(source, /onCompositionStart=\{/, "tracks composition start");
+  assert.match(source, /onCompositionEnd=\{/, "tracks composition end");
+  assert.match(source, /composingRef\.current/, "guards the hot path with composition state");
+});
+
+test("composer input: keyboard handling ignores keys during IME composition", () => {
+  const prompt = read("components/agents/prompt-input.tsx");
+  assert.match(prompt, /if \(composingRef\.current \|\| event\.nativeEvent\.isComposing\) return;/, "PromptInput returns early while composing");
+  assert.match(prompt, /!composingRef\.current && !event\.nativeEvent\.isComposing && chipActive/, "chip backspace is skipped while composing");
+
+  const composer = read("components/agents/conversation-composer.tsx");
+  const guards = composer.match(/const handle\w+KeyDownCapture = \(event: KeyboardEvent<HTMLDivElement>\) => \{\s*\n\s*if \(event\.nativeEvent\.isComposing\) return;/g) ?? [];
+  assert.equal(guards.length, 2, "both composer key capture layers return early while composing");
+});
+
+test("composer input: the live draft lives in the composer, not the page root", () => {
+  const app = read("App.tsx");
+  const composer = read("components/agents/conversation-composer.tsx");
+  assert.doesNotMatch(app, /const \[draft, setDraft\] = useState/, "the page root does not hold the live draft");
+  assert.match(app, /<ConversationComposer/, "the composer is mounted from the page");
+  assert.match(composer, /const \[draft, setDraft\] = useState/, "the composer owns the live draft");
+  assert.match(composer, /onDraftChange\(next\)/, "edits reach the page through the draft callback");
+  assert.match(composer, /useImperativeHandle\(ref/, "external replacements go through the composer handle");
+});
+
+test("composer input: caret reports only around tokens and scroll state only tracks the ghost", () => {
+  const source = read("components/agents/prompt-input.tsx");
+  assert.match(source, /caretHasCommandToken\(/, "uses the token check");
+  assert.match(source, /lastCaretHadTokenRef/, "remembers whether the previous caret was inside a token");
+  assert.match(source, /onScroll=\{\(event\) => \{[\s\S]{0,180}ghost[\s\S]{0,180}setInputScrollTop/, "scroll state only updates while a prediction is shown");
+});

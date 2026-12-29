@@ -4,10 +4,12 @@
 import { ArrowUp, ChevronDown, Plus, Square } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
+  type ChangeEvent,
   type ComponentProps,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
+  type SyntheticEvent,
   type TextareaHTMLAttributes,
   useCallback,
   useEffect,
@@ -28,6 +30,13 @@ import {
 } from "@/components/motion/dropdown-menu";
 import { MENU_ITEM_CLASS, MenuItemHighlight } from "@/components/motion/menu/menu-item-highlight";
 import { Tooltip } from "@/components/motion/tooltip";
+import {
+  caretHasCommandToken,
+  displayedCaretAfterEdit,
+  leadingChipPrefixOf,
+  resolveComposerPublication,
+  smoothCaretRect,
+} from "@/lib/composer-input";
 import { EASE_OUT, SPRING_LAYOUT, SPRING_SWAP } from "@/lib/ease";
 import { useRowCursor } from "@/lib/hooks/use-row-cursor";
 import { useMessages } from "@/lib/i18n";
@@ -35,6 +44,11 @@ import { cn } from "@/lib/utils";
 
 /** One identity for the default, so the filtered list stays stable. */
 const NO_COMMANDS: PromptCommand[] = [];
+
+// The drawn caret glides between positions and blinks after a pause, the way a native caret does;
+// the timings mirror the native one so it does not read as a custom animation.
+const CARET_GLIDE_MS = 75;
+const CARET_GLIDE_EASE = "cubic-bezier(.22,1,.36,1)";
 
 // The slash list rises in and drops away faster; rows fade in and out as the
 // filter changes, and the rest slide into place.
@@ -208,18 +222,37 @@ export function PromptInput({
   const blocked = loading && !running;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const measurementRef = useRef<HTMLDivElement>(null);
-  const [internalValue, setInternalValue] = useState(defaultValue);
+  // The textarea DOM is the source of truth while typing: the text below mirrors it for the
+  // chip, ghost and button states, while the parent draft is only published after ordinary
+  // edits and at the end of an IME composition, never for intermediate composing text.
+  const initialText = value ?? defaultValue;
+  const initialDisplay = initialText.slice(
+    leadingChipPrefixOf(initialText, leadingChip ? leadingChipPrefix : undefined).length,
+  );
+  const [draftText, setDraftText] = useState(initialText);
+  const draftTextRef = useRef(initialText);
+  const composingRef = useRef(false);
+  const [composing, setComposing] = useState(false);
+  const publicationRef = useRef({
+    lastPublished: initialText,
+    pendingComposition: false,
+  });
+  const lastCaretHadTokenRef = useRef(false);
+  // The last parent value this field saw, and an external replacement that arrived while a
+  // composition owned the textarea. The replacement wins when the composition ends.
+  const lastExternalValueRef = useRef(initialText);
+  const pendingExternalRef = useRef<string | null>(null);
   const [internalModel, setInternalModel] = useState(
     defaultModel ?? models[0]?.value,
   );
   const [actionsOpen, setActionsOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
-  const currentValue = value ?? internalValue;
+  const currentValue = draftText;
   // The chip stands in for the draft's head (`/goal `, `$beui `): it is drawn before the
   // textarea and the textarea holds only what follows it, so the caret and the text after the
   // chip are ordinary textarea text. Sending joins the head back on.
-  const chipActive = Boolean(leadingChip && leadingChipPrefix && currentValue.startsWith(leadingChipPrefix));
-  const chipPrefix = chipActive ? (leadingChipPrefix as string) : "";
+  const chipPrefix = leadingChipPrefixOf(currentValue, leadingChip ? leadingChipPrefix : undefined);
+  const chipActive = chipPrefix !== "";
   const displayValue = chipActive ? currentValue.slice(chipPrefix.length) : currentValue;
   const currentModelValue = model ?? internalModel;
   const currentModel = models.find(
@@ -231,10 +264,11 @@ export function PromptInput({
   // typed; from then on it is the send button alone, so the next message is the one thing it does.
   const showStop = blocked || (running && !hasText);
   // Slash commands: the word before the caret, when it starts with `/`.
-  const [caret, setCaret] = useState(currentValue.length);
+  const [caret, setCaret] = useState(initialText.length);
   // Ghost prediction: shown only while the draft is still a prefix of what was predicted, the
-  // caret sits at the end (where Tab accepts it), and never over a chip or while disabled.
-  const predicted = !disabled && !chipActive ? prediction.trim() : "";
+  // caret sits at the end (where Tab accepts it), and never over a chip, while disabled or
+  // while an IME composition owns the textarea.
+  const predicted = !disabled && !composing && !chipActive ? prediction.trim() : "";
   const atDraftEnd = caret >= displayValue.length;
   const ghost = atDraftEnd && predicted
     && (!displayValue || predicted.toLowerCase().startsWith(displayValue.toLowerCase()))
@@ -269,6 +303,62 @@ export function PromptInput({
   // only trail behind fast arrowing.
   const [glide, setGlide] = useState(false);
 
+  const prefixFor = (text: string) =>
+    leadingChipPrefixOf(text, leadingChip ? leadingChipPrefix : undefined);
+
+  // Caret moves only reach the parent when the text changes or the caret enters or leaves a
+  // command/mention/skill token; plain arrow-key movement stays local to this field.
+  const reportCaret = (caretShown: number, text: string, force: boolean) => {
+    setCaret(caretShown);
+    if (composingRef.current) return;
+    const hasToken = caretHasCommandToken(text, caretShown);
+    if (force || hasToken || lastCaretHadTokenRef.current) {
+      lastCaretHadTokenRef.current = hasToken;
+      onCaretChange?.(caretShown);
+    }
+  };
+
+  const publishText = (next: string) => {
+    draftTextRef.current = next;
+    setDraftText(next);
+    const publication = resolveComposerPublication({
+      composing: composingRef.current,
+      nextText: next,
+      state: publicationRef.current,
+    });
+    publicationRef.current = publication.state;
+    if (publication.publish !== null) onValueChange?.(publication.publish);
+  };
+
+  // The parent may replace the draft (send clear, session switch, menu pick, plugin fill);
+  // adopt it before this render commits so the DOM sync and selection request below see the
+  // same text. A composition owns the textarea until it ends; an external value that arrives
+  // meanwhile is remembered and applied when the composition ends.
+  if (value !== undefined && !composingRef.current && value !== draftTextRef.current) {
+    draftTextRef.current = value;
+    setDraftText(value);
+    publicationRef.current = { lastPublished: value, pendingComposition: false };
+    lastCaretHadTokenRef.current = false;
+  }
+  if (value !== undefined && composingRef.current && value !== lastExternalValueRef.current) {
+    pendingExternalRef.current = value;
+  }
+  if (value !== undefined) lastExternalValueRef.current = value;
+
+  // The textarea is uncontrolled while typing, so React must not write its value back on every
+  // render. Only a changed displayed text (chip prefix entering/leaving, an external draft) is
+  // written here, and never during a composition.
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea || composingRef.current) return;
+    if (textarea.value === displayValue) return;
+    textarea.value = displayValue;
+    const end = displayValue.length;
+    if (document.activeElement === textarea) textarea.setSelectionRange(end, end);
+    reportCaret(end, displayValue, true);
+    caretScheduleRef.current();
+  }, [displayValue]);
+
   const pickCommand = (command: PromptCommand) => {
     const inserted = `/${command.value} `;
     const next =
@@ -277,7 +367,7 @@ export function PromptInput({
     // After the pick the chip (when the pick leads the draft) hides [/name ] from the textarea,
     // so the caret the textarea shows counts text after that head only.
     const shownPrefix = slashAt === 0 ? inserted.length : chipPrefix.length;
-    setValue(next);
+    publishText(next);
     setCaret(nextCaret - shownPrefix);
     onCommand?.(command.value);
     requestAnimationFrame(() => {
@@ -309,6 +399,8 @@ export function PromptInput({
   const appliedSelectionRef = useRef(0);
   useLayoutEffect(() => {
     if (!selectionRequest || appliedSelectionRef.current === selectionRequest.nonce) return;
+    // A composition owns the caret until it ends; the request waits for the next render.
+    if (composingRef.current) return;
     appliedSelectionRef.current = selectionRequest.nonce;
     const textarea = textareaRef.current;
     if (!textarea) return;
@@ -318,7 +410,10 @@ export function PromptInput({
     textarea.focus({ preventScroll: true });
     textarea.setSelectionRange(start, end);
     setCaret(end);
-  }, [selectionRequest, chipPrefix.length]);
+    // The parent's caret follows the placed position, not the end of the field.
+    reportCaret(end, textarea.value, true);
+    caretScheduleRef.current();
+  }, [selectionRequest, chipPrefix.length, composing]);
 
   useEffect(() => {
     const textarea = textareaRef.current;
@@ -328,10 +423,120 @@ export function PromptInput({
     return () => observer.disconnect();
   }, [resizeTextarea]);
 
-  const setValue = (next: string) => {
-    if (value === undefined) setInternalValue(next);
-    onValueChange?.(next);
-  };
+  // The drawn caret: the native caret is hidden while this one is shown, and a mirror built from
+  // the textarea's own text style measures where the caret sits. The element glides between
+  // positions instead of jumping and blinks after a pause like the native caret. Reduced motion
+  // and forced colours keep the native caret untouched.
+  const caretRef = useRef<HTMLSpanElement>(null);
+  const caretMirrorRef = useRef<HTMLDivElement>(null);
+  const caretFrameRef = useRef(0);
+  const caretAnimationRef = useRef<Animation | null>(null);
+  const caretInstantRef = useRef(true);
+  const caretScheduleRef = useRef<() => void>(() => undefined);
+  const caretStateRef = useRef({ left: -1, top: -1, height: -1 });
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    const caret = caretRef.current;
+    const mirror = caretMirrorRef.current;
+    if (!textarea || !caret || !mirror) return;
+    const doc = textarea.ownerDocument;
+    const reduced = doc.defaultView?.matchMedia("(prefers-reduced-motion: reduce), (forced-colors: active)") ?? null;
+
+    const hide = () => {
+      textarea.classList.remove("caret-transparent");
+      caret.hidden = true;
+      caretAnimationRef.current?.cancel();
+      caretInstantRef.current = true;
+      caretFrameRef.current = 0;
+      caretStateRef.current = { left: -1, top: -1, height: -1 };
+    };
+    const measure = () => {
+      caretFrameRef.current = 0;
+      // A textarea exposes its own caret range; the document selection points at the browser's
+      // internal editor inside it, so the field's selection state is the reliable check.
+      if (reduced?.matches || doc.activeElement !== textarea
+        || textarea.selectionStart === null || textarea.selectionStart !== textarea.selectionEnd) {
+        hide();
+        return;
+      }
+      // Where the caret would be drawn: the mirror holds the full text with a marker at the
+      // caret, so line wrapping sees the same whole words the textarea lays out.
+      const text = textarea.value;
+      const at = textarea.selectionStart ?? 0;
+      const marker = doc.createElement("span");
+      marker.textContent = "\u200b";
+      mirror.textContent = text.slice(0, at);
+      mirror.appendChild(marker);
+      mirror.appendChild(doc.createTextNode(text.slice(at)));
+      const rect = marker.getBoundingClientRect();
+      const container = textarea.parentElement?.getBoundingClientRect();
+      // The marker is laid out unscrolled; shift it into the textarea's visible content box.
+      const visible = {
+        left: rect.left - textarea.scrollLeft,
+        right: rect.right - textarea.scrollLeft,
+        top: rect.top - textarea.scrollTop,
+        bottom: rect.bottom - textarea.scrollTop,
+        height: rect.height,
+      };
+      const box = container ? smoothCaretRect(visible, container) : null;
+      if (!box) {
+        hide();
+        return;
+      }
+      const nextLeft = Math.round(box.left * 100) / 100;
+      const nextTop = Math.round(box.top * 100) / 100;
+      const nextHeight = Math.round(box.height * 100) / 100;
+      const moved = caretStateRef.current.left !== nextLeft
+        || caretStateRef.current.top !== nextTop
+        || caretStateRef.current.height !== nextHeight;
+      if (moved) {
+        caretStateRef.current = { left: nextLeft, top: nextTop, height: nextHeight };
+        caret.style.transition = caretInstantRef.current ? "none" : `transform ${CARET_GLIDE_MS}ms ${CARET_GLIDE_EASE}`;
+        caret.style.transform = `translate3d(${nextLeft}px,${nextTop}px,0)`;
+        caret.style.height = `${nextHeight}px`;
+      }
+      if (caret.hidden) caret.hidden = false;
+      if (!textarea.classList.contains("caret-transparent")) textarea.classList.add("caret-transparent");
+      if (moved || !caretAnimationRef.current) {
+        caretInstantRef.current = false;
+        caretAnimationRef.current?.cancel();
+        caretAnimationRef.current = caret.animate(
+          [{ opacity: 1 }, { opacity: 0 }],
+          { delay: 420, duration: 1050, iterations: Infinity, easing: "steps(2, jump-none)" },
+        );
+      }
+    };
+    const schedule = () => {
+      if (!caretFrameRef.current && (doc.activeElement === textarea || !caret.hidden)) {
+        caretFrameRef.current = requestAnimationFrame(measure);
+      }
+    };
+    caretScheduleRef.current = schedule;
+    const jump = () => {
+      caretInstantRef.current = true;
+      schedule();
+    };
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    textarea.addEventListener("compositionupdate", schedule, options);
+    textarea.addEventListener("compositionend", schedule, options);
+    textarea.addEventListener("blur", hide, options);
+    textarea.addEventListener("focus", jump, options);
+    textarea.addEventListener("scroll", jump, options);
+    doc.addEventListener("selectionchange", schedule, options);
+    reduced?.addEventListener("change", jump, options);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(jump);
+    observer?.observe(textarea);
+    jump();
+    return () => {
+      observer?.disconnect();
+      controller.abort();
+      cancelAnimationFrame(caretFrameRef.current);
+      caretAnimationRef.current?.cancel();
+      caretScheduleRef.current = () => undefined;
+      hide();
+    };
+  }, []);
 
   const setModel = (next: string) => {
     if (model === undefined) setInternalModel(next);
@@ -344,14 +549,14 @@ export function PromptInput({
     if (!prompt || disabled || blocked) return;
 
     onSubmit?.(prompt, currentModelValue);
-    if (value === undefined) setInternalValue("");
+    if (value === undefined) publishText("");
     textareaRef.current?.focus({ preventScroll: true });
   };
 
   const acceptPrediction = () => {
     if (!ghost) return;
     const nextShown = displayValue + ghost;
-    setValue(chipPrefix + nextShown);
+    publishText(chipPrefix + nextShown);
     setCaret(nextShown.length);
     onCaretChange?.(nextShown.length);
     onPredictionAccept?.();
@@ -361,9 +566,84 @@ export function PromptInput({
     });
   };
 
+  const handleInput = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    const textarea = event.currentTarget;
+    const shown = textarea.value;
+    const full = chipPrefix + shown;
+    const nextPrefix = prefixFor(full);
+    const nextDisplayed = full.slice(nextPrefix.length);
+    const caretShown = displayedCaretAfterEdit({
+      previousPrefixLength: chipPrefix.length,
+      selectionStart: textarea.selectionStart ?? shown.length,
+      nextPrefixLength: nextPrefix.length,
+      nextDisplayedLength: nextDisplayed.length,
+    });
+    const composingNow = composingRef.current || Boolean((event.nativeEvent as InputEvent).isComposing);
+    draftTextRef.current = full;
+    setDraftText(full);
+    const publication = resolveComposerPublication({
+      composing: composingNow,
+      nextText: full,
+      state: publicationRef.current,
+    });
+    publicationRef.current = publication.state;
+    if (composingNow) {
+      setCaret(caretShown);
+      return;
+    }
+    if (publication.publish !== null) onValueChange?.(publication.publish);
+    reportCaret(caretShown, nextDisplayed, true);
+  };
+
+  const handleSelect = (event: SyntheticEvent<HTMLTextAreaElement>) => {
+    if (composingRef.current) return;
+    const textarea = event.currentTarget;
+    reportCaret(textarea.selectionStart ?? 0, textarea.value, false);
+  };
+
+  const handleCompositionStart = () => {
+    composingRef.current = true;
+    setComposing(true);
+  };
+
+  const handleCompositionEnd = (event: SyntheticEvent<HTMLTextAreaElement>) => {
+    composingRef.current = false;
+    setComposing(false);
+    // The textarea that owns the text while typing only receives what the browser composed.
+    const pending = pendingExternalRef.current;
+    pendingExternalRef.current = null;
+    const textarea = event.currentTarget;
+    const full = pending ?? (chipPrefix + textarea.value);
+    const nextPrefix = prefixFor(full);
+    const nextDisplayed = full.slice(nextPrefix.length);
+    const shown = nextDisplayed;
+    if (pending !== null) {
+      textarea.value = shown;
+      textarea.setSelectionRange(shown.length, shown.length);
+    }
+    const caretShown = displayedCaretAfterEdit({
+      previousPrefixLength: chipPrefix.length,
+      selectionStart: textarea.selectionStart ?? shown.length,
+      nextPrefixLength: nextPrefix.length,
+      nextDisplayedLength: nextDisplayed.length,
+    });
+    draftTextRef.current = full;
+    setDraftText(full);
+    const publication = resolveComposerPublication({
+      composing: false,
+      nextText: full,
+      state: publicationRef.current,
+    });
+    publicationRef.current = publication.state;
+    if (publication.publish !== null) onValueChange?.(publication.publish);
+    reportCaret(caretShown, nextDisplayed, true);
+    caretScheduleRef.current();
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     onKeyDown?.(event);
-    if (slashOpen && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+    if (composingRef.current || event.nativeEvent.isComposing) return;
+    if (slashOpen && !event.defaultPrevented) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         setGlide(false);
@@ -383,7 +663,6 @@ export function PromptInput({
     }
     if (
       !event.defaultPrevented &&
-      !event.nativeEvent.isComposing &&
       event.key === "Tab" &&
       !event.shiftKey &&
       ghost &&
@@ -397,8 +676,7 @@ export function PromptInput({
     if (
       event.defaultPrevented ||
       event.key !== "Enter" ||
-      event.shiftKey ||
-      event.nativeEvent.isComposing
+      event.shiftKey
     ) {
       return;
     }
@@ -431,9 +709,23 @@ export function PromptInput({
           >
             {`${displayValue}\u200b`}
           </div>
+          {/* The mirror measures where the drawn caret sits: the text before the caret with a
+              marker after it, in the textarea's own text style so the marker lands on the caret. */}
+          <div
+            ref={caretMirrorRef}
+            aria-hidden="true"
+            className="pointer-events-none invisible absolute inset-x-0 top-0 whitespace-pre-wrap px-0 pt-1.5 text-sm leading-6 [overflow-wrap:break-word]"
+          />
+          <span
+            ref={caretRef}
+            hidden
+            aria-hidden="true"
+            data-smooth-caret=""
+            className="pointer-events-none absolute left-0 top-0 w-px rounded-full bg-foreground"
+          />
           <textarea
             ref={textareaRef}
-            value={displayValue}
+            defaultValue={initialDisplay}
             disabled={disabled}
             placeholder={ghost ? "" : (placeholder ?? t("placeholder"))}
             aria-label={ariaLabel ?? t("label")}
@@ -442,22 +734,21 @@ export function PromptInput({
             aria-autocomplete={commands.length ? "list" : undefined}
             aria-controls={slashOpen ? listId : undefined}
             aria-activedescendant={activeCommand ? optionId(activeCommand.value) : undefined}
-            onChange={(event) => {
-              setValue(chipPrefix + event.target.value);
-              setCaret(event.target.selectionStart);
-              onCaretChange?.(event.target.selectionStart);
+            onChange={handleInput}
+            onCompositionStart={handleCompositionStart}
+            onCompositionEnd={handleCompositionEnd}
+            onSelect={handleSelect}
+            onScroll={(event) => {
+              if (!ghost) return;
+              const top = event.currentTarget.scrollTop;
+              if (top !== inputScrollTop) setInputScrollTop(top);
             }}
-            onSelect={(event) => {
-              setCaret(event.currentTarget.selectionStart);
-              onCaretChange?.(event.currentTarget.selectionStart);
-            }}
-            onScroll={(event) => setInputScrollTop(event.currentTarget.scrollTop)}
             onKeyDown={(event) => {
               // Backspace at the head of the text after the chip takes the whole chip with it:
               // the command leaves at once, instead of shrinking back into typed letters.
-              if (chipActive && event.key === "Backspace" && displayValue === "" && event.currentTarget.selectionStart === 0) {
+              if (!composingRef.current && !event.nativeEvent.isComposing && chipActive && event.key === "Backspace" && displayValue === "" && event.currentTarget.selectionStart === 0) {
                 event.preventDefault();
-                setValue("");
+                publishText("");
                 setCaret(0);
                 return;
               }
