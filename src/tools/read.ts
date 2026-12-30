@@ -20,6 +20,7 @@ import { sniffMime } from "../attachments.js";
 import { isInlineImageMime } from "../media.js";
 import type { ContentPart } from "../types.js";
 import { cleanControls, errorText, isCredentialTarget, resolvePath } from "./paths.js";
+import { detectOfficeFormat, readOfficeDocument } from "../office/index.js";
 
 export const DEFAULT_READ_LINES = 1000;
 export const MAX_READ_LINES = 2000;
@@ -205,7 +206,7 @@ function readText(
 }
 
 /** Run `read`; every failure is readable text, never an exception. */
-export function runRead(rawArgs: unknown, options: ReadOptions): ReadOutcome {
+export async function runRead(rawArgs: unknown, options: ReadOptions): Promise<ReadOutcome> {
   const args = asRecord(rawArgs);
   try {
     if (options.signal?.aborted) {
@@ -267,6 +268,17 @@ export function runRead(rawArgs: unknown, options: ReadOptions): ReadOutcome {
           { type: "image_url", image_url: { url: `data:${mime};base64,${payload.toString("base64")}`, detail: "auto" } },
         ],
       };
+    }
+
+    // Office documents are binary but readable as text: send them through the shared office
+    // reader instead of refusing them as binary.
+    const officeFormat = detectOfficeFormat(resolved.absolute);
+    if (officeFormat) {
+      const extracted = await readOfficeDocument(resolved.absolute);
+      const header = headerFor(resolved.relative, `${officeFormat}, ${stat.size} bytes`);
+      if (!extracted.ok) return { ok: false, text: `${header}\n${extracted.text}` };
+      const truncated = extracted.truncated ? "\n[truncated: the document text hit a size limit.]" : "";
+      return { ok: true, text: `${header}\n${extracted.text}${truncated}` };
     }
 
     const offset = positiveInteger(args.offset, 1, Number.MAX_SAFE_INTEGER);

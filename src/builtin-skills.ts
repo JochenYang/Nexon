@@ -234,11 +234,11 @@ Answer questions about Nexon's own configuration from the running files, not fro
 When diagnosing, read the file or call the status endpoint and quote the actual value; do not invent setting names.`,
   },
   {
-    name: "skill-writer",
+    name: "skill-creator",
     description:
       "创建、修改或整理可复用的 Nexon 技能（SKILL.md）时使用（Create or edit a SKILL.md skill）：写清何时触发、正文只写判断与流程，依赖放脚本或工具。",
     whenToUse: "编写或修改 SKILL.md · skill authoring",
-    searchKeywords: ["技能", "skill", "skill.md", "创建技能", "写技能", "技能创建器", "skill-writer"],
+    searchKeywords: ["技能", "skill", "skill.md", "创建技能", "写技能", "技能创建器", "skill-creator"],
     body: `# Skill creator
 
 A skill is a folder with \`SKILL.md\`; all other files in it can be read by the model with the file tools when the skill's body names them.
@@ -269,6 +269,61 @@ keywords: [<extra search terms>]
 - Put long reference tables in sibling files (e.g. \`references/\`) and point to them from the body; do not inline them.
 - Scripts may live under \`scripts/\`; they must be deterministic and work on Windows and POSIX shells, or state the platform requirement.
 - Never put secrets or credentials in a skill. Test the skill by naming it with \`$<name>\` in a prompt or by a phrasing that matches its description.`,
+  },
+  {
+    name: "pptx",
+    description: "生成或读取演示文稿（PPTX）时使用（Create or read slides with the office tool）：用 office create/read，先列提纲，每页一个论点。",
+    whenToUse: "做演示文稿/PPT · slides",
+    searchKeywords: ["ppt", "pptx", "演示文稿", "幻灯片", "slides", "deck", "汇报"],
+    body: `# Slides (PPTX)
+
+Use the \`office\` tool with \`action: "create"\` (format \`pptx\`) and \`action: "read"\` for existing files.
+
+1. **Outline first**: title + one message per slide, 3-5 bullets at most. State the storyline in one sentence before creating.
+2. **Create**: \`office {"action":"create","format":"pptx","path":"deck.pptx","spec":{"title":"...","slides":[{"title":"...","bullets":["..."],"notes":"..."}]}}\`. Layouts: \`title\`, \`titleBullets\`, \`section\`. Keep text short; put detail in \`notes\`.
+3. **Verify**: read it back with \`office {"action":"read","path":"deck.pptx"}\` (or \`read\`) and report the path, slide count and any truncation.
+4. Report the saved path and a short outline; do not claim rendering without opening the file.`,
+  },
+  {
+    name: "docx",
+    description: "生成或读取 Word 文档（DOCX）时使用（Create or read Word documents with the office tool）：用 office create/read，标题、段落、要点与表格。",
+    whenToUse: "Word 文档 / 报告 / 合同 · docx",
+    searchKeywords: ["word", "docx", "文档", "报告", "合同", "doc"],
+    body: `# Word documents (DOCX)
+
+Use the \`office\` tool with \`action: "create"\` (format \`docx\`) and \`action: "read"\` for existing files.
+
+1. **Structure**: title, sections with headings, paragraphs, bullet lists and tables where they help.
+2. **Create**: \`office {"action":"create","format":"docx","path":"report.docx","spec":{"title":"...","sections":[{"heading":"...","paragraphs":["..."],"bullets":["..."],"table":{"headers":["..."],"rows":[["..."]]}}]}}\`.
+3. **Verify**: read it back with \`office {"action":"read","path":"report.docx"}\` and report path, bytes and section count.
+4. Keep headings plain and content complete; do not invent facts the person did not provide.`,
+  },
+  {
+    name: "xlsx",
+    description: "生成或读取电子表格（XLSX）时使用（Create or read spreadsheets with the office tool）：用 office create/read，表头、多工作表与数值。",
+    whenToUse: "电子表格/Excel · spreadsheets",
+    searchKeywords: ["excel", "xlsx", "表格", "工作表", "csv", "sheet"],
+    body: `# Spreadsheets (XLSX)
+
+Use the \`office\` tool with \`action: "create"\` (format \`xlsx\`) and \`action: "read"\` for existing files.
+
+1. **Plan sheets**: one sheet per table; a header row, then data rows with consistent types (numbers as numbers, not strings).
+2. **Create**: \`office {"action":"create","format":"xlsx","path":"data.xlsx","spec":{"sheets":[{"name":"Sheet1","header":["..."],"rows":[["..."]]}]}}\`. Sheet names: max 31 chars, no \\ / ? * [ ] :.
+3. **Verify**: read back with \`office {"action":"read","path":"data.xlsx"}\` and check row counts and headers.
+4. Report path, sheet names and row counts.`,
+  },
+  {
+    name: "pdf",
+    description: "生成或读取 PDF 文档时使用（Create or read PDFs with the office tool）：用 office create/read，中文自动嵌入系统字体，失败时明确报因。",
+    whenToUse: "PDF 生成/提取文本 · pdf",
+    searchKeywords: ["pdf", "报告", "导出", "提取", "字体"],
+    body: `# PDF documents
+
+Use the \`office\` tool with \`action: "create"\` (format \`pdf\`) and \`action: "read"\` for existing files.
+
+1. **Create**: \`office {"action":"create","format":"pdf","path":"summary.pdf","spec":{"title":"...","sections":[{"heading":"...","paragraphs":["..."],"bullets":["..."]}]}}\`. Chinese text needs a CJK font; on this machine the tool embeds one automatically and refuses with a clear error when none is found (set \`NEXON_CJK_FONT\` to a .ttf/.otf path).
+2. **Read**: \`office {"action":"read","path":"file.pdf"}\` extracts page text; a scanned PDF with no text layer says so (no OCR).
+3. **Verify**: read the new PDF back and check Chinese text is copied correctly; report path, pages and bytes.`,
   },
 ];
 

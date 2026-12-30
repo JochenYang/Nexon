@@ -3928,6 +3928,7 @@ const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
   "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
   "ask", "render_widget", "present_plan", "ssh_read", "ssh_write", "ssh_exec", "plugin", "update_steps", "nexon_config",
+  "office", "mail",
   "code_index_status", "code_index_lookup", "code_index_map",
   // The assistant's configuration tool: its reads are allowed in every mode, a write follows the
   // mode's rule, and an unknown action is refused.
@@ -4070,6 +4071,31 @@ export function decideBuiltinTool(
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
+  if (name === "office") {
+    // Reading a document changes nothing; creating one writes inside the workdir and follows the
+    // write rule. A credential-shaped path is refused in every mode.
+    const action = typeof row.action === "string" ? row.action : "";
+    if (typeof row.path === "string" && row.path !== "" && resolvesToCredential(row.path, cwd)) {
+      return { action: "deny", reason: "credential" };
+    }
+    if (action === "read") return { action: "allow" };
+    if (action !== "create") return { action: "deny" };
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
+  if (name === "mail") {
+    // Reading mail changes nothing; sending leaves the machine and is the one mail action that
+    // asks: plan refuses it, confirm asks, and even autonomous/full ask for it (the mail tool also
+    // requires an explicit confirmation of the final recipients and body before SMTP is called).
+    const action = typeof row.action === "string" ? row.action : "";
+    if (action === "accounts" || action === "mailboxes" || action === "search" || action === "read") {
+      return { action: "allow" };
+    }
+    if (action !== "send") return { action: "deny" };
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    return { action: "ask", reason: "confirm" };
+  }
   if (name === "nexon_config") {
     // A read of the person's own configuration changes nothing, so it is allowed in every mode.
     // A write follows the write rule below; an action this build does not know is refused rather
@@ -4145,6 +4171,18 @@ export function isReadOnlyToolCall(name: string, args?: unknown): boolean {
       ? args as Record<string, unknown>
       : {};
     return row.action === "validate" || row.action === "preview";
+  }
+  if (name === "office") {
+    const row = args && typeof args === "object" && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : {};
+    return row.action === "read";
+  }
+  if (name === "mail") {
+    const row = args && typeof args === "object" && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : {};
+    return row.action !== "send";
   }
   return READ_ONLY_TOOL_NAMES.has(name);
 }

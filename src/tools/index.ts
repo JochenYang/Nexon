@@ -645,7 +645,11 @@ export async function runBuiltinTool(
     if (!options.mail) {
       return { ok: false, text: "[mail] 邮箱工具只在运行中的服务里可用。" };
     }
-    const outcome = await runMailTool(args, { home: options.mail.home });
+    const outcome = await runMailTool(args, {
+      home: options.mail.home,
+      ...(options.workdir ? { workdir: options.workdir } : {}),
+      ...(options.extraDirs ? { extraDirs: options.extraDirs } : {}),
+    });
     return { ok: outcome.ok, text: outcome.text };
   }
   if (name === "plugin") {

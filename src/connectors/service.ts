@@ -10,6 +10,7 @@ import { connectorEntry, CONNECTOR_CATALOG, type ConnectorCatalogEntry } from ".
 import {
   deleteConnectorGrant,
   readConnectorGrant,
+  revokeConnectorGrant,
   startConnectorAuthorization,
 } from "./oauth.js";
 import {
@@ -80,7 +81,9 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       category: entry.category,
       carrier: entry.carrier,
       state: "needs-auth",
-      enabled: instance?.enabled ?? false,
+      // A catalog entry that was never connected is available to connect: `enabled` only turns
+      // false once the person explicitly disables an instance.
+      enabled: instance?.enabled ?? true,
     };
     if (instance?.label) row.label = instance.label;
     if (entry.carrier === "mcp-oauth") {
@@ -88,9 +91,9 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       row.serverName = serverName;
       const grant = instance ? readConnectorGrant(home, instance.id) : null;
       const status = registry?.status().find((item) => item.name === serverName);
-      if (!instance || !instance.enabled) {
+      if (instance && !instance.enabled) {
         row.state = "disabled";
-      } else if (!grant?.tokens) {
+      } else if (!instance || !grant?.tokens) {
         row.state = "needs-auth";
       } else if (status?.state === "ready") {
         row.state = "connected";
@@ -103,10 +106,11 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       }
     } else if (entry.carrier === "cli") {
       // A CLI connector is connected when the vendor CLI reports a signed-in account.
-      if (!instance || !instance.enabled) row.state = "disabled";
+      if (instance && !instance.enabled) row.state = "disabled";
       else row.state = cliStateOf(home, entry.id);
     } else if (entry.carrier === "mail") {
-      if (!instance || !instance.enabled) row.state = "disabled";
+      if (instance && !instance.enabled) row.state = "disabled";
+      else if (!instance) row.state = "needs-auth";
       else {
         const hasSecret = instance.credentialRef !== undefined && getStoredSecret(home, instance.credentialRef) !== null;
         row.state = hasSecret && instance.config?.address ? "connected" : "needs-auth";
@@ -120,12 +124,14 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
 /** Last CLI status check result, cached per home+connector so listing stays synchronous. */
 const cliStateCache = new Map<string, { state: ConnectorState; at: number }>();
 const CLI_STATE_TTL_MS = 15_000;
+/** In-flight checks per home+connector so repeated GETs do not spawn parallel CLI probes. */
+const cliRefreshing = new Map<string, Promise<CliAuthState>>();
 
 function cliStateOf(home: string, connectorId: string): ConnectorState {
-  const key = `${home}\u0000${connectorId}`;
-  const cached = cliStateCache.get(key);
-  if (cached && Date.now() - cached.at < CLI_STATE_TTL_MS) return cached.state;
-  return "needs-auth";
+  const cached = cliStateCache.get(`${home}\u0000${connectorId}`);
+  // Keep the last known state when the TTL expired: a stale answer beats flickering to needs-auth
+  // while the background refresh is on its way.
+  return cached?.state ?? "needs-auth";
 }
 
 /** Refresh the CLI status for one connector (async) and update the row cache. */
@@ -134,20 +140,39 @@ export async function refreshCliState(
   connectorId: string,
   exec?: CliExec,
 ): Promise<CliAuthState> {
-  const spec = cliSpecOf(connectorId);
-  if (!spec) return "unconfigured";
-  const probe = await probeCli(spec, exec);
-  if (!probe.ok || !probe.installed) {
-    cliStateCache.set(`${home}\u0000${connectorId}`, { state: "dependency-missing", at: Date.now() });
-    return "unconfigured";
+  const key = `${home}\u0000${connectorId}`;
+  const cached = cliStateCache.get(key);
+  if (exec === undefined && cached && Date.now() - cached.at < CLI_STATE_TTL_MS) {
+    return cached.state === "connected" ? "connected" : "signed-out";
   }
-  const status = await checkCliStatus(spec, exec);
-  const mapped: ConnectorState =
-    status.state === "connected" ? "connected"
-      : status.state === "signed-out" || status.state === "unconfigured" ? "needs-auth"
-        : status.state === "error" ? "error" : "needs-reauth";
-  cliStateCache.set(`${home}\u0000${connectorId}`, { state: mapped, at: Date.now() });
-  return status.state;
+  const inFlight = cliRefreshing.get(key);
+  if (inFlight) return await inFlight;
+  const run = (async (): Promise<CliAuthState> => {
+    const spec = cliSpecOf(connectorId);
+    if (!spec) return "unconfigured";
+    const probe = await probeCli(spec, exec);
+    if (!probe.ok || !probe.installed) {
+      cliStateCache.set(key, { state: "dependency-missing", at: Date.now() });
+      return "unconfigured";
+    }
+    if (probe.meetsMin === false) {
+      cliStateCache.set(key, { state: "dependency-missing", at: Date.now() });
+      return "unconfigured";
+    }
+    const status = await checkCliStatus(spec, exec);
+    const mapped: ConnectorState =
+      status.state === "connected" ? "connected"
+        : status.state === "signed-out" || status.state === "unconfigured" ? "needs-auth"
+          : status.state === "error" ? "error" : "needs-reauth";
+    cliStateCache.set(key, { state: mapped, at: Date.now() });
+    return status.state;
+  })();
+  cliRefreshing.set(key, run);
+  try {
+    return await run;
+  } finally {
+    cliRefreshing.delete(key);
+  }
 }
 
 function cliSpecOf(connectorId: string) {
@@ -173,22 +198,26 @@ export function setConnectorEnabled(
   return listConnectorRows(home).find((row) => row.connectorId === connectorId);
 }
 
-export async function disconnectConnector(home: string, connectorId: string, exec?: CliExec): Promise<boolean> {
+export async function disconnectConnector(home: string, connectorId: string, exec?: CliExec): Promise<{ ok: boolean; error?: string }> {
   const instance = getConnectorInstance(connectorId, home)
     ?? listConnectorInstances(home).find((item) => item.connectorId === connectorId);
-  if (!instance) return false;
+  if (!instance) return { ok: false, error: "没有这个连接器实例。" };
   const entry = connectorEntry(instance.connectorId);
   if (entry?.carrier === "cli") {
     const spec = cliSpecOf(entry.id);
-    if (spec) await logoutCli(spec, exec);
+    if (spec) {
+      const result = await logoutCli(spec, exec);
+      if (!result.ok) return { ok: false, error: result.error ?? "退出登录失败" };
+    }
     cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
   } else if (entry?.carrier === "mail") {
     deleteStoredSecret(home, connectorCredentialRef(instance.id));
     if (instance.credentialRef) deleteStoredSecret(home, instance.credentialRef);
   } else {
-    deleteConnectorGrant(home, instance.id);
+    // Bumps the generation so any in-flight refresh or authorization write becomes a no-op.
+    revokeConnectorGrant(home, instance.id);
   }
-  return true;
+  return { ok: true };
 }
 
 /** Connect a mail connector: store the address and authorization code, then test the login. */
@@ -217,8 +246,10 @@ export async function connectMailConnector(
   instance.label = address;
   instance.config = { ...(instance.config ?? {}), address };
   instance.credentialRef = connectorCredentialRef(instance.id);
-  upsertConnectorInstance(home, instance);
+  // Write the secret first: if it is refused (e.g. too long), no enabled instance is left behind
+  // without a working credential.
   putStoredSecret(home, instance.credentialRef, secret);
+  upsertConnectorInstance(home, instance);
   return { ok: true, address };
 }
 
@@ -252,6 +283,7 @@ export async function connectConnector(
   home: string,
   connectorId: string,
   openUrl?: (url: string) => void,
+  onAuthorized?: () => void,
 ): Promise<{ state: "waiting"; authorizationUrl: string; cancel: () => void }> {
   const entry = connectorEntry(connectorId);
   if (!entry) throw new Error(`未知的连接器: ${connectorId}`);
@@ -276,12 +308,13 @@ export async function connectConnector(
     clientId: entry.clientId,
     scope: entry.scopes,
     openUrl,
+    ...(onAuthorized ? { onAuthorized } : {}),
   });
 }
 
 export function removeConnector(home: string, connectorId: string): boolean {
   const instance = listConnectorInstances(home).find((item) => item.connectorId === connectorId);
   if (!instance) return false;
-  deleteConnectorGrant(home, instance.id);
+  revokeConnectorGrant(home, instance.id);
   return removeConnectorInstance(instance.id, home);
 }

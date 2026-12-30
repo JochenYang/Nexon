@@ -139,6 +139,10 @@ export function approvalGrantKey(command: string, tool: ApprovalDescriptionInput
 }
 
 function targetFor(toolName: string | null, args: Record<string, unknown>, command: string, app: ApprovalDescriptionInput["app"]): ApprovalTargetLabel {
+  if (toolName === "mail" && text(args.subject)) {
+    const to = Array.isArray(args.to) ? args.to.filter((value): value is string => typeof value === "string").join(", ") : "";
+    return { kind: "name", label: clipped(`to ${to || "(no recipient)"} — ${text(args.subject)}`, 200) };
+  }
   const pathValue = text(args.path) || text(args.file_path);
   if (pathValue) return { kind: "path", label: clipped(pathValue, 200) };
   const url = text(args.url);
@@ -217,6 +221,16 @@ export function describeApproval(input: ApprovalDescriptionInput): ApprovalDescr
     action = "read";
     capabilities = ["read-only"];
     summary = "Read a file on a remote host";
+  } else if (name === "office") {
+    const create = text(args.action) === "create";
+    action = create ? "write" : "read";
+    capabilities = [create ? "writes-files" : "read-only"];
+    summary = create ? "Create an office document" : "Read an office document";
+  } else if (name === "mail") {
+    const send = text(args.action) === "send";
+    action = send ? "network" : "read";
+    capabilities = [send ? "network" : "read-only"];
+    summary = send ? "Send an email" : "Read mail";
   } else if (name) {
     action = "mcp";
     capabilities = ["external-tool"];
@@ -234,6 +248,7 @@ export function describeApproval(input: ApprovalDescriptionInput): ApprovalDescr
   // remembers `allow-once` for the reasons `rememberableReason` names.
   const rememberable = reason !== "" && rememberableReason(reason);
   const blockedByScope = name === "browser" || name === "nexon_config" || name === "plugin"
+    || name === "mail"
     || name === "computer" || name === "code" || name === "schedule"
     || name === "ssh_exec" || name === "ssh_write" || name === "ssh_read"
     || (name !== null && TEAM_TOOLS.has(name));

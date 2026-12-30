@@ -392,7 +392,11 @@ const BUILTIN_SKILL_ROUTES: ReadonlyArray<{ name: string; when: string }> = [
   { name: "plugin-creator", when: "创建/修改插件 plugin creation" },
   { name: "github", when: "GitHub PR/Issue gh" },
   { name: "nexon-guide", when: "Nexon 配置排错" },
-  { name: "skill-writer", when: "写 SKILL.md" },
+  { name: "skill-creator", when: "写 SKILL.md" },
+  { name: "pptx", when: "演示文稿 PPT" },
+  { name: "docx", when: "Word 文档" },
+  { name: "xlsx", when: "电子表格 Excel" },
+  { name: "pdf", when: "PDF 文档" },
 ];
 
 function skillRoutingLine(skills: readonly Skill[]): string {
@@ -496,15 +500,15 @@ const DEFAULT_SKILL_MAX_CHARS = 8000;
  * skills with their descriptions, when-to-use lines, the read-body instruction and the degraded
  * note/marker; it never grows past the ceiling, so the block cannot crowd out the conversation on
  * a very large window. The floor was 2,000 before when-to-use lines and the read-body sentence
- * were added; 3,000 held the six original built-ins, and 3,800 holds the nine built-ins (github,
- * nexon-guide and skill-writer joined in the connectors/work-mode batch) with their full lines.
+ * were added; 3,000 held the six original built-ins, 3,800 the nine, and 4,800 holds the thirteen
+ * (github, nexon-guide, skill-creator and the four office skills) with their full lines.
  */
-const SKILL_BUDGET_FLOOR = 3800;
+const SKILL_BUDGET_FLOOR = 4800;
 const SKILL_BUDGET_CEILING = 64000;
 
 /**
  * The character cap for one prompt block, from an explicit cap or a share of the window.
- * Window form: `min(64000, max(3800, floor(tokens × 4 chars/token × ratio)))`.
+ * Window form: `min(64000, max(4800, floor(tokens × 4 chars/token × ratio)))`.
  * At 200k tokens that is 24,000 characters; at 8k it is the floor.
  */
 function skillBudget(opts?: SkillPromptOptions): number {

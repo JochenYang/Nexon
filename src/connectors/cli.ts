@@ -148,7 +148,7 @@ export function extractAuthUrl(text: string, allowedHosts: string[]): string | u
       } catch {
         continue;
       }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (parsed.protocol !== "https:") continue;
       if (parsed.username || parsed.password) continue;
       if (!allowed.has(parsed.hostname.toLowerCase())) continue;
       return candidate;
@@ -228,18 +228,24 @@ export async function startCliAuth(
   spec: CliConnectorSpec,
   opts: StartCliAuthOptions = {},
 ): Promise<StartCliAuthResult> {
-  const exec = opts.exec ?? defaultCliExec;
+  const allowedHosts = opts.allowedHosts ?? LARK_AUTH_HOSTS;
+  // With a real CLI the login command usually keeps running while waiting for the browser: read
+  // its output as it streams and resolve the moment a whitelisted authorization URL appears,
+  // leaving the process running (a test-injected exec keeps the wait-for-exit path).
+  if (opts.exec === undefined) {
+    return await streamCliAuth(spec, allowedHosts, opts);
+  }
   const execOpts: CliExecOptions = {};
   if (opts.timeoutMs !== undefined) execOpts.timeoutMs = opts.timeoutMs;
   if (opts.cwd !== undefined) execOpts.cwd = opts.cwd;
-  const result = await safeExec(exec, spec.program, spec.authArgs, execOpts);
-  const allowedHosts = opts.allowedHosts ?? LARK_AUTH_HOSTS;
+  const result = await safeExec(opts.exec, spec.program, spec.authArgs, execOpts);
   // Extract the URL from raw output before redaction: it is meant to be opened in a browser.
   const authorizationUrl = extractAuthUrl(
     `${result.stdout}\n${result.stderr}`,
     allowedHosts,
   );
-  if (authorizationUrl) return { ok: true, authorizationUrl };
+  // A non-zero exit is an error even if old output happened to contain a whitelisted link.
+  if (authorizationUrl && result.code === 0) return { ok: true, authorizationUrl };
   const rawSummary = result.stderr.trim() || result.stdout.trim();
   const summary = summarize(rawSummary);
   if (result.code === 0) {
@@ -259,6 +265,98 @@ export async function startCliAuth(
     ok: false,
     error: `${spec.program} 授权失败（退出码 ${result.code}）${summary ? `：${summary}` : ""}`,
   };
+}
+
+/** How long a login process may keep waiting after its URL was handed to the browser. */
+const STREAM_KEEPALIVE_MS = 5 * 60 * 1000;
+
+/**
+ * Spawn the login command and watch its output: the first whitelisted authorization URL resolves
+ * the promise while the child keeps running for the browser callbacks; a child that exits before
+ * printing a URL resolves with the exit-code error.
+ */
+function streamCliAuth(
+  spec: CliConnectorSpec,
+  allowedHosts: string[],
+  opts: StartCliAuthOptions,
+): Promise<StartCliAuthResult> {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+  return new Promise<StartCliAuthResult>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let keepTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (result: StartCliAuthResult): void => {
+      if (settled) return;
+      settled = true;
+      if (keepTimer) clearTimeout(keepTimer);
+      resolve(result);
+    };
+    let child: ReturnType<typeof spawn> | undefined;
+    try {
+      child = spawn(spec.program, spec.authArgs, {
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      });
+    } catch (err) {
+      finish({ ok: false, error: `${spec.program} 启动失败：${summarize(errorMessage(err))}` });
+      return;
+    }
+    const running = child;
+    const onChunk = (chunk: Buffer | string, stream: "stdout" | "stderr"): void => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (stream === "stdout") stdout += text;
+      else stderr += text;
+      if (settled) return;
+      const url = extractAuthUrl(`${stdout}\n${stderr}`, allowedHosts);
+      if (url) {
+        finish({ ok: true, authorizationUrl: url });
+        // The child stays alive for the browser sign-in; bound its lifetime anyway.
+        keepTimer = setTimeout(() => {
+          try {
+            running.kill();
+          } catch {
+            // already exited
+          }
+        }, STREAM_KEEPALIVE_MS);
+      }
+    };
+    running.stdout?.on("data", (chunk: Buffer | string) => onChunk(chunk, "stdout"));
+    running.stderr?.on("data", (chunk: Buffer | string) => onChunk(chunk, "stderr"));
+    running.on("error", (err: Error) => {
+      finish({ ok: false, error: `${spec.program} 启动失败：${summarize(errorMessage(err))}` });
+    });
+    running.on("close", (code: number | null) => {
+      if (settled) return;
+      const rawSummary = stderr.trim() || stdout.trim();
+      const summary = summarize(rawSummary);
+      if (code === 0) {
+        finish({
+          ok: false,
+          error: `未从 ${spec.program} 的输出中找到授权链接${summary ? `：${summary}` : ""}`,
+        });
+        return;
+      }
+      finish({
+        ok: false,
+        error:
+          code === null
+            ? `${spec.program} 启动失败${summary ? `：${summary}` : ""}`
+            : `${spec.program} 授权失败（退出码 ${code}）${summary ? `：${summary}` : ""}`,
+      });
+    });
+    keepTimer = setTimeout(() => {
+      if (settled) return;
+      try {
+        running.kill();
+      } catch {
+        // already exited
+      }
+      finish({ ok: false, error: `${spec.program} 授权超时（${timeoutMs}ms 内未输出授权链接）` });
+    }, timeoutMs);
+  });
 }
 
 export type CliAuthState =

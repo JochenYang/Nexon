@@ -9,7 +9,7 @@ import { listSkills, searchSkills, skillListPayload, skillPrompt, skillPromptRes
 import { startServer, type RunningServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 
-const BUILTIN_NAMES = ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator", "github", "nexon-guide", "skill-writer"] as const;
+const BUILTIN_NAMES = ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator", "github", "nexon-guide", "skill-creator", "pptx", "docx", "xlsx", "pdf"] as const;
 const NEW_SETTINGS_KEYS = [
   "skillPresentation",
   "skillPresentationDescription",
@@ -85,11 +85,11 @@ test("D1: the built-ins stay with descriptions under a tight budget; cut skills 
   const builtins = builtinSkills();
   const users = Array.from({ length: 10 }, (_, index) => userSkill(index));
   // A catalogue line no longer repeats its absolute path, so the budget that once cut these ten at
-  // 2,400 characters now keeps them by name; 2,750 is tight enough to leave every one of them out
-  // while the nine built-ins (with their routing line) keep their full lines.
-  const result = skillPromptResult([...users, ...builtins], { maxChars: 2750 });
+  // 2,400 characters now keeps them by name; 3,400 is tight enough to leave every one of them out
+  // while the thirteen built-ins (with their routing line) keep their full lines.
+  const result = skillPromptResult([...users, ...builtins], { maxChars: 3400 });
 
-  assert.ok(result.text.length <= 2750, `tight block length=${result.text.length}`);
+  assert.ok(result.text.length <= 3400, `tight block length=${result.text.length}`);
   assert.equal(result.truncated, true);
   assertBuiltinsDescribed(result.text);
   for (const name of BUILTIN_NAMES) assert.ok(result.text.includes(name));
@@ -103,7 +103,7 @@ test("D1: the built-ins stay with descriptions under a tight budget; cut skills 
   // none is left out; the built-ins still carry descriptions.
   const many = Array.from({ length: 40 }, (_, index) => userSkill(index));
   const degraded = skillPromptResult([...many, ...builtins], { contextWindowTokens: 8_000 });
-  assert.ok(degraded.text.length <= 3800);
+  assert.ok(degraded.text.length <= 4800);
   assert.equal(degraded.degraded, true);
   assert.equal(degraded.truncated, true);
   assert.deepEqual(degraded.omitted, [], "degradation does not drop any skill");
@@ -212,6 +212,11 @@ test("skill routes expose presentation, truncation state and search keywords", a
   const cwd = path.join(root, "project");
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(cwd, { recursive: true });
+  // Isolate the user home so a skill installed under ~/.agents/skills on this machine cannot
+  // replace a built-in with the same name and change what this test sees.
+  const savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
   const running: RunningServer = await startServer({ store: new SessionStore(home), cwd, mcp: false });
   const url = new URL(running.url);
   const headers = { Authorization: `Bearer ${url.searchParams.get("token")}` };
@@ -234,6 +239,10 @@ test("skill routes expose presentation, truncation state and search keywords", a
     assert.equal(typeof body.prompt.degraded, "boolean");
     assert.ok(Array.isArray(body.prompt.omitted));
   } finally {
+    if (savedHome.HOME === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome.HOME;
+    if (savedHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedHome.USERPROFILE;
     running.hub.close();
     await new Promise<void>((resolve) => running.http.close(() => resolve()));
   }

@@ -26,7 +26,8 @@ import { loadSettings, withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 import { readManagedConnectorConfigs } from "./connectors/runtime.js";
-import { ConnectorOAuthProvider, readConnectorGrant } from "./connectors/oauth.js";
+import { ConnectorOAuthProvider, connectorAuthProvider, readConnectorGrant } from "./connectors/oauth.js";
+import { listConnectorInstances } from "./connectors/store.js";
 
 /** Where a server entry came from; project entries are a trust boundary. */
 export type McpScope = "user" | "project";
@@ -357,6 +358,12 @@ export function readMcpConfig(opts?: {
   const trusted = opts?.trusted === true;
   const order: string[] = [];
   const byName = new Map<string, McpServerConfig>();
+  // Managed connectors are derived at runtime from `connectors.json`, never written into `mcp.json`.
+  // They own their `connector:<id>` names: a user, plugin or project entry with one of those names is
+  // ignored instead of started alongside or replacing the managed config.
+  const managedConfigs = readManagedConnectorConfigs(home);
+  const managedNames = new Set(managedConfigs.map((config) => config.name));
+  const isManagedName = (name: string): boolean => managedNames.has(name) || name.startsWith("connector:");
 
   /** Parse one file's entries; a non-strict file drops an entry that does not parse. */
   const entriesOf = (
@@ -385,6 +392,7 @@ export function readMcpConfig(opts?: {
 
   const userFile = path.join(home, "mcp.json");
   for (const [name, config] of entriesOf(readConfigFile(userFile), userFile, "user", true)) {
+    if (isManagedName(name)) continue;
     order.push(name);
     byName.set(name, config);
   }
@@ -393,7 +401,7 @@ export function readMcpConfig(opts?: {
   // manifest's config is the same shape as an `mcp.json` entry and is validated by the same parser.
   const plugins = opts?.plugins ?? listPluginsSafe({ cwd, home, trusted });
   for (const entry of pluginContributions(plugins).mcpServers) {
-    if (byName.has(entry.name)) continue;
+    if (byName.has(entry.name) || isManagedName(entry.name)) continue;
     const owner = plugins.find((plugin) => plugin.name === entry.plugin);
     const source = path.join(owner?.dir ?? path.join(home, "plugins", entry.plugin), "plugin.json");
     try {
@@ -434,15 +442,10 @@ export function readMcpConfig(opts?: {
   } catch (err) {
     if (trusted) throw err;
   }
-  // Managed connectors are derived at runtime from `connectors.json`, never written into `mcp.json`.
-  // They use their own server names (`connector:<id>`); knowing them here keeps a project entry
-  // with the same name from being added twice or replacing the managed config.
-  const managedConfigs = readManagedConnectorConfigs(home);
-  const managedNames = new Set(managedConfigs.map((config) => config.name));
   for (const [name, config] of entriesOf(projectRoot, projectFile, "project", trusted)) {
     // A managed connector owns its server name: neither an untrusted folder nor a trusted project
     // file can swap the account or switch the connector off behind the connector page's back.
-    if (managedNames.has(name)) continue;
+    if (isManagedName(name)) continue;
     if (!trusted) {
       // An untrusted folder must not start anything, and must not be able to swap out or switch
       // off a server someone already configured.
@@ -611,6 +614,7 @@ export function serverConfigEntry(config: McpServerConfig): Record<string, unkno
     ...(config.cwd !== undefined ? { cwd: config.cwd } : {}),
     ...(config.url !== undefined ? { url: config.url } : {}),
     ...(config.headers !== undefined ? { headers: { ...config.headers } } : {}),
+    ...(config.versionNegotiation !== undefined ? { versionNegotiation: config.versionNegotiation } : {}),
     enabled: config.enabled,
   };
 }
@@ -627,6 +631,7 @@ export function maskedServerConfig(config: McpServerConfig): Record<string, unkn
     ...(config.cwd !== undefined ? { cwd: config.cwd } : {}),
     ...(config.url !== undefined ? { url: maskedUrl(config.url) } : {}),
     ...(headers !== undefined ? { headers } : {}),
+    ...(config.versionNegotiation !== undefined ? { versionNegotiation: config.versionNegotiation } : {}),
     enabled: config.enabled,
   };
 }
@@ -1256,12 +1261,21 @@ function stdioNegotiation(config: McpServerConfig): VersionNegotiationMode {
   return config.versionNegotiation === "auto" ? "auto" : "legacy";
 }
 
+/** Whether a managed connector instance is still enabled with a grant that carries tokens. */
+function managedConnectorStillAuthorized(instanceId: string): boolean {
+  const home = resolveNexonHome();
+  const instance = listConnectorInstances(home).find((item) => item.id === instanceId);
+  if (!instance || !instance.enabled) return false;
+  const grant = readConnectorGrant(home, instanceId);
+  return grant?.tokens !== undefined;
+}
+
 /** OAuth provider for a managed connector: reads the stored grant bound to this endpoint. */
-function managedConnectorAuthProvider(config: McpServerConfig, url: URL): ConnectorOAuthProvider {
+function managedConnectorAuthProvider(config: McpServerConfig, url: URL) {
   const instanceId = config.managedConnectorId as string;
   const home = resolveNexonHome();
   const grant = readConnectorGrant(home, instanceId);
-  return new ConnectorOAuthProvider({
+  const provider = new ConnectorOAuthProvider({
     home,
     instanceId,
     connectorId: grant?.connectorId ?? instanceId,
@@ -1271,6 +1285,8 @@ function managedConnectorAuthProvider(config: McpServerConfig, url: URL): Connec
     // start a new flow, so this is only the provider's metadata default.
     redirectUrl: "http://127.0.0.1:0/callback",
   });
+  // Refreshes go through the per-instance lock: the SDK's own 401 path would fire un-serialized.
+  return connectorAuthProvider(home, provider);
 }
 
 /** 认证/授权/安全类失败不能再降级到另一种传输重试。 */
@@ -1357,6 +1373,11 @@ export class McpRegistry {
     if (runtime.state !== "ready" || !runtime.client) {
       const detail = runtime.error ? `: ${runtime.error}` : "";
       return fail(`MCP 服务器 "${runtime.config.name}" 当前不可用（state=${runtime.state}）${detail}`);
+    }
+    // A managed connector that was disconnected (or disabled) since this runtime started must stop
+    // serving its tools immediately, even while an old registry is still held by a running turn.
+    if (runtime.config.managedConnectorId !== undefined && !managedConnectorStillAuthorized(runtime.config.managedConnectorId)) {
+      return fail(`连接器已断开或已停用，请先在连接器页面重新连接（${runtime.config.name}）。`);
     }
 
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;

@@ -5,8 +5,9 @@
  * what must survive across restarts and what must not leak:
  * - the grant (tokens, client registration, PKCE verifier, discovery) is stored in the credential
  *   store under a per-instance namespace and bound to the instance, its endpoint and client id;
- * - a refresh is serialized per instance so two concurrent calls cannot race on a rotating
- *   refresh token, and a refresh that lost to a disconnect never writes the token back;
+ * - every write of a grant is gated on the instance still existing: a disconnect deletes the grant
+ *   and bumps a per-instance generation, so a refresh or authorization that finishes afterwards
+ *   can no longer write a token back (the old code silently recreated the grant);
  * - the callback runs on a temporary 127.0.0.1 listener (never the app's own web service, which
  *   has a random port and SameSite=Strict cookies).
  */
@@ -14,8 +15,9 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { auth } from "@modelcontextprotocol/client";
+import { UnauthorizedError, auth, extractWWWAuthenticateParams } from "@modelcontextprotocol/client";
 import type {
+  AuthProvider,
   OAuthClientInformationContext,
   OAuthClientMetadata,
   OAuthClientProvider,
@@ -38,17 +40,6 @@ export interface ConnectorGrant {
   clientInformation?: StoredOAuthClientInformation;
   codeVerifier?: string;
   issuer?: string;
-}
-
-export interface PendingConnectorAuthorization {
-  instanceId: string;
-  state: string;
-  authorizationUrl: string;
-  redirectUri: string;
-  expiresAt: number;
-  server: http.Server;
-  finish: (code: string) => Promise<void>;
-  cancel: () => void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -77,21 +68,69 @@ export function deleteConnectorGrant(home: string, instanceId: string): boolean 
   return deleteStoredSecret(home, connectorCredentialRef(instanceId));
 }
 
-/** Serializes refreshes per instance; a refresh checks the grant still exists before writing. */
+/** Serializes refreshes per instance so a rotating refresh token is not raced by two 401s. */
 const refreshLocks = new Map<string, Promise<void>>();
 
-export function withConnectorRefreshLock<T>(instanceId: string, fn: () => Promise<T>): Promise<T> {
-  const previous = refreshLocks.get(instanceId) ?? Promise.resolve();
+export function withConnectorRefreshLock<T>(instanceId: string, fn: () => Promise<T>, home?: string): Promise<T> {
+  const key = home === undefined ? instanceId : `${home}\u0000${instanceId}`;
+  const previous = refreshLocks.get(key) ?? Promise.resolve();
   const run = previous.catch(() => undefined).then(fn);
   const tail = run.then(
     () => undefined,
     () => undefined,
   );
-  refreshLocks.set(instanceId, tail);
+  refreshLocks.set(key, tail);
   void tail.finally(() => {
-    if (refreshLocks.get(instanceId) === tail) refreshLocks.delete(instanceId);
+    if (refreshLocks.get(key) === tail) refreshLocks.delete(key);
   });
   return run;
+}
+
+/**
+ * A transport-facing AuthProvider that refreshes through `auth()` under the per-instance lock.
+ * Passing the raw OAuthClientProvider lets the SDK run its own un-serialized refresh on 401.
+ */
+export function connectorAuthProvider(home: string, provider: ConnectorOAuthProvider): AuthProvider {
+  return {
+    token: async () => provider.tokens()?.access_token,
+    onUnauthorized: async (ctx) => {
+      await withConnectorRefreshLock(
+        provider.connectorInstanceId,
+        async () => {
+          const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(ctx.response);
+          const result = await auth(provider, {
+            serverUrl: ctx.serverUrl,
+            resourceMetadataUrl,
+            scope,
+            fetchFn: ctx.fetchFn,
+          });
+          if (result !== "AUTHORIZED") throw new UnauthorizedError();
+        },
+        home,
+      );
+    },
+  };
+}
+
+/**
+ * Per-instance generation. A disconnect or a new authorization increments it; a provider created
+ * before that point remembers the generation it started with and refuses every later write. This
+ * is what stops a late refresh or a cancelled callback from re-creating a deleted grant.
+ */
+const instanceGenerations = new Map<string, number>();
+
+function generationKey(home: string, instanceId: string): string {
+  return `${home}\u0000${instanceId}`;
+}
+
+export function connectorGeneration(home: string, instanceId: string): number {
+  return instanceGenerations.get(generationKey(home, instanceId)) ?? 0;
+}
+
+/** Invalidates every provider created before this call and deletes the stored grant. */
+export function revokeConnectorGrant(home: string, instanceId: string): boolean {
+  instanceGenerations.set(generationKey(home, instanceId), connectorGeneration(home, instanceId) + 1);
+  return deleteConnectorGrant(home, instanceId);
 }
 
 /** Loopback listener that accepts one authorization code; state is checked before the code. */
@@ -99,8 +138,8 @@ function waitForCallback(
   server: http.Server,
   state: string,
   signal: AbortSignal,
-): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
+): Promise<{ code: string; iss?: string }> {
+  return new Promise<{ code: string; iss?: string }>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => done(new Error("连接授权超时")), FLOW_TIMEOUT_MS);
     const onAbort = (): void => done(new Error("连接授权已取消"));
@@ -109,12 +148,12 @@ function waitForCallback(
       signal.removeEventListener("abort", onAbort);
       server.removeListener("request", onRequest);
     };
-    const done = (err: Error | null, code?: string): void => {
+    const done = (err: Error | null, result?: { code: string; iss?: string }): void => {
       if (settled) return;
       settled = true;
       cleanup();
       if (err) reject(err);
-      else resolve(code ?? "");
+      else resolve(result ?? { code: "" });
     };
     const reply = (res: http.ServerResponse, ok: boolean, status: number): void => {
       res.writeHead(status, { "content-type": "text/html; charset=utf-8" });
@@ -146,7 +185,8 @@ function waitForCallback(
         return;
       }
       reply(res, true, 200);
-      done(null, code);
+      const iss = url.searchParams.get("iss") ?? undefined;
+      done(null, { code, ...(iss ? { iss } : {}) });
     };
     if (signal.aborted) {
       onAbort();
@@ -169,6 +209,8 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
   private readonly clientId?: string;
   private readonly scope?: string;
   private readonly stateValue: string;
+  /** Generation at construction; a later disconnect makes every save a no-op. */
+  private readonly startGeneration: number;
   private pendingVerifier?: string;
   private authorizationUrl?: string;
 
@@ -189,6 +231,7 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
     this.scope = opts.scope;
     this.stateValue = crypto.randomBytes(16).toString("hex");
     this.redirectUri = opts.redirectUrl;
+    this.startGeneration = connectorGeneration(opts.home, opts.instanceId);
   }
 
   private readonly redirectUri: string;
@@ -200,6 +243,15 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
 
   setRedirectUrl(value: string): void {
     this.redirectUrlValue = value;
+  }
+
+  /** True while no disconnect happened since this provider was created. */
+  private stillValid(): boolean {
+    return connectorGeneration(this.home, this.instanceId) === this.startGeneration;
+  }
+
+  get connectorInstanceId(): string {
+    return this.instanceId;
   }
 
   get clientMetadata(): OAuthClientMetadata {
@@ -218,6 +270,7 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
   }
 
   private grant(): ConnectorGrant | null {
+    if (!this.stillValid()) return null;
     const grant = readConnectorGrant(this.home, this.instanceId);
     if (!grant) return null;
     // A grant issued for another endpoint/client is not reusable: that is a credential mix-up.
@@ -227,13 +280,18 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
   }
 
   clientInformation(_ctx?: OAuthClientInformationContext): StoredOAuthClientInformation | undefined {
+    // A pre-registered client id still uses the stored registration for its secret/issuer.
+    const stored = this.grant()?.clientInformation;
     if (this.clientId) {
-      return { client_id: this.clientId } as StoredOAuthClientInformation;
+      return stored && stored.client_id === this.clientId
+        ? stored
+        : ({ client_id: this.clientId } as StoredOAuthClientInformation);
     }
-    return this.grant()?.clientInformation;
+    return stored;
   }
 
   saveClientInformation(info: StoredOAuthClientInformation, _ctx?: OAuthClientInformationContext): void {
+    if (!this.stillValid()) return;
     const grant = this.grant() ?? this.emptyGrant();
     grant.clientInformation = info;
     writeConnectorGrant(this.home, grant);
@@ -244,6 +302,7 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
   }
 
   saveTokens(tokens: StoredOAuthTokens): void {
+    if (!this.stillValid()) return;
     const grant = this.grant() ?? this.emptyGrant();
     grant.tokens = tokens;
     if (tokens.issuer) grant.issuer = tokens.issuer;
@@ -255,6 +314,7 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
   }
 
   saveCodeVerifier(codeVerifier: string): void {
+    if (!this.stillValid()) return;
     this.pendingVerifier = codeVerifier;
     const grant = this.grant() ?? this.emptyGrant();
     grant.codeVerifier = codeVerifier;
@@ -266,10 +326,11 @@ export class ConnectorOAuthProvider implements OAuthClientProvider {
   }
 
   invalidateCredentials(scope: "all" | "client" | "tokens" | "verifier" | "discovery"): void {
+    if (!this.stillValid()) return;
     const grant = this.grant();
     if (!grant) return;
     if (scope === "all") {
-      deleteConnectorGrant(this.home, this.instanceId);
+      revokeConnectorGrant(this.home, this.instanceId);
       return;
     }
     if (scope === "client") delete grant.clientInformation;
@@ -307,24 +368,34 @@ export interface StartConnectorOAuthOptions {
   scope?: string;
   /** Called with the authorization URL so the page can open it in a browser. */
   openUrl?: (url: string) => void;
+  /** Called once the callback's code was exchanged and the grant was saved. */
+  onAuthorized?: () => void;
 }
 
 /**
  * Run one authorization round trip on a temporary loopback listener: `auth()` runs discovery and
  * dynamic client registration and yields the authorization URL; the callback's code is exchanged
- * by a second `auth()` call, which saves the tokens into the instance's grant.
+ * by a second `auth()` call, which saves the tokens into the instance's grant. The listener is
+ * closed on any failure, and the returned `cancel` aborts a pending callback and invalidates the
+ * provider so no late token write can land.
  */
 export async function startConnectorAuthorization(
   opts: StartConnectorOAuthOptions,
 ): Promise<{ state: "waiting"; authorizationUrl: string; cancel: () => void }> {
   const server = http.createServer();
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address() as AddressInfo | null;
-      resolve(address?.port ?? 0);
+  let port = 0;
+  try {
+    port = await new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address() as AddressInfo | null;
+        resolve(address?.port ?? 0);
+      });
     });
-  });
+  } catch (err) {
+    server.close();
+    throw err;
+  }
   const redirectUri = `http://127.0.0.1:${port}/callback`;
   const provider = new ConnectorOAuthProvider({
     home: opts.home,
@@ -336,29 +407,49 @@ export async function startConnectorAuthorization(
     redirectUrl: redirectUri,
   });
   const controller = new AbortController();
-  const cancel = (): void => {
+  const closeServer = (): void => {
     controller.abort();
     server.closeAllConnections?.();
     server.close();
   };
   // Discovery + client registration + the redirect URL (the provider records it).
-  await auth(provider, { serverUrl: opts.endpoint, scope: opts.scope });
+  try {
+    await auth(provider, { serverUrl: opts.endpoint, scope: opts.scope });
+  } catch (err) {
+    closeServer();
+    throw err;
+  }
   const authorizationUrl = provider.takeAuthorizationUrl();
   if (!authorizationUrl) {
-    cancel();
+    closeServer();
     throw new Error("该服务没有返回授权地址");
   }
   opts.openUrl?.(authorizationUrl);
   void (async () => {
     try {
-      const code = await waitForCallback(server, provider.state(), controller.signal);
-      await auth(provider, { serverUrl: opts.endpoint, authorizationCode: code });
+      const callback = await waitForCallback(server, provider.state(), controller.signal);
+      // The exchange writes tokens only while the instance generation is unchanged; a disconnect
+      // or cancel bumps it and the provider's save calls become no-ops.
+      await auth(provider, {
+        serverUrl: opts.endpoint,
+        authorizationCode: callback.code,
+        ...(callback.iss ? { iss: callback.iss } : {}),
+      });
+      if (readConnectorGrant(opts.home, opts.instanceId)?.tokens !== undefined) {
+        opts.onAuthorized?.();
+      }
     } catch {
       // The caller reads state from the credential store; a cancelled or refused flow writes nothing.
     } finally {
-      cancel();
+      closeServer();
     }
   })();
-  return { state: "waiting", authorizationUrl, cancel };
+  return {
+    state: "waiting",
+    authorizationUrl,
+    cancel: () => {
+      closeServer();
+      revokeConnectorGrant(opts.home, opts.instanceId);
+    },
+  };
 }
-

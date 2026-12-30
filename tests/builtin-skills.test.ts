@@ -19,7 +19,7 @@ test("builtin skills: listed when opted in, searchable, expandable, and overridd
 
     const withBuiltin = listSkills({ home, cwd, includeBuiltin: true });
     const names = withBuiltin.map((s) => s.name);
-    for (const expected of ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator", "github", "nexon-guide", "skill-writer"]) {
+    for (const expected of ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator", "github", "nexon-guide", "skill-creator", "pptx", "docx", "xlsx", "pdf"]) {
       assert.ok(names.includes(expected), `missing builtin skill ${expected}`);
     }
     const ui = withBuiltin.find((s) => s.name === "ui-design");
@@ -78,6 +78,6 @@ test("github builtin skill keeps the gh preflight and write-confirmation rules",
     .find((skill) => skill.name === "nexon-guide");
   assert.ok(guide && guide.body.includes("connector:"), "nexon-guide names the connector namespace");
   const writer = listSkills({ home: tmpDir("nexon-writer-home"), cwd: tmpDir("nexon-writer-cwd"), includeBuiltin: true })
-    .find((skill) => skill.name === "skill-writer");
-  assert.ok(writer && writer.body.includes("SKILL.md"), "skill-writer explains the SKILL.md shape");
+    .find((skill) => skill.name === "skill-creator");
+  assert.ok(writer && writer.body.includes("SKILL.md"), "skill-creator explains the SKILL.md shape");
 });

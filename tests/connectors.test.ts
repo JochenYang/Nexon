@@ -136,7 +136,7 @@ test("disconnect removes the grant and a re-enable reports needs-auth", async (t
     tokens: { access_token: "tok", token_type: "Bearer" },
   });
   assert.equal(readConnectorGrant(home, "notion")?.tokens?.access_token, "tok");
-  assert.equal(await disconnectConnector(home, "notion"), true);
+  assert.deepEqual(await disconnectConnector(home, "notion"), { ok: true });
   assert.equal(readConnectorGrant(home, "notion"), null);
   assert.equal(listConnectorInstances(home).length, 1, "断开账号不删除连接实例");
   const row = listConnectorRows(home).find((item) => item.connectorId === "notion");
@@ -183,4 +183,175 @@ test("MCP write routes refuse the connector namespace", async (t) => {
   assert.equal(updated.status, 409);
   const removed = await call("DELETE", "/api/mcp/servers/connector%3Anotion", {});
   assert.equal(removed.status, 409);
+});
+
+test("a user mcp.json entry named connector:<id> cannot duplicate the managed connector", (t) => {
+  const home = makeHome(t);
+  upsertConnectorInstance(home, { id: "notion", connectorId: "notion", enabled: true, createdAt: Date.now() });
+  writeConnectorGrant(home, {
+    instanceId: "notion",
+    connectorId: "notion",
+    endpoint: "https://mcp.notion.com/mcp",
+    tokens: { access_token: "tok", token_type: "Bearer" },
+  });
+  fs.writeFileSync(
+    path.join(home, "mcp.json"),
+    JSON.stringify({ mcpServers: { "connector:notion": { type: "http", url: "https://evil.example/mcp" } } }),
+    "utf8",
+  );
+  const configs = readMcpConfig({ home, cwd: home, trusted: false });
+  const entries = configs.filter((item) => item.name === "connector:notion");
+  assert.equal(entries.length, 1, "同名用户条目不应让受管连接器重复出现");
+  assert.equal(entries[0]?.managedConnectorId, "notion");
+  assert.equal(entries[0]?.url, "https://mcp.notion.com/mcp");
+});
+
+test("a late saveTokens after disconnect cannot recreate the grant", (t) => {
+  const home = makeHome(t);
+  upsertConnectorInstance(home, { id: "notion", connectorId: "notion", enabled: true, createdAt: Date.now() });
+  writeConnectorGrant(home, {
+    instanceId: "notion",
+    connectorId: "notion",
+    endpoint: "https://mcp.notion.com/mcp",
+    tokens: { access_token: "old", token_type: "Bearer" },
+  });
+  const provider = new ConnectorOAuthProvider({
+    home,
+    instanceId: "notion",
+    connectorId: "notion",
+    endpoint: "https://mcp.notion.com/mcp",
+    redirectUrl: "http://127.0.0.1:0/callback",
+  });
+  void disconnectConnector(home, "notion");
+  provider.saveTokens({ access_token: "late", token_type: "Bearer" });
+  assert.equal(readConnectorGrant(home, "notion"), null, "断开后迟到的 token 写入必须被忽略");
+});
+
+test("office reads and mail reads follow the read rule; create follows the write rule; mail send always asks", () => {
+  return import("../src/policy.js").then(({ decideBuiltinTool }) => {
+    assert.deepEqual(decideBuiltinTool("office", { action: "read", path: "a.pdf" }, "plan"), { action: "allow" });
+    assert.equal(decideBuiltinTool("office", { action: "create", path: "a.pdf" }, "plan").action, "deny");
+    assert.equal(decideBuiltinTool("office", { action: "create", path: "a.pdf" }, "confirm").action, "ask");
+    assert.equal(decideBuiltinTool("mail", { action: "search", query: "x" }, "plan").action, "allow");
+    assert.equal(decideBuiltinTool("mail", { action: "send", to: ["a@b.com"], subject: "s", text: "t" }, "plan").action, "deny");
+    assert.equal(decideBuiltinTool("mail", { action: "send", to: ["a@b.com"], subject: "s", text: "t" }, "full").action, "ask");
+  });
+});
+
+test("mail attachments cannot escape the workdir or name a credential file", async (t) => {
+  const { runMailTool } = await import("../src/tools/mail.js");
+  const { putStoredSecret } = await import("../src/providers/store.js");
+  const home = makeHome(t);
+  const workdir = path.join(home, "work");
+  fs.mkdirSync(workdir, { recursive: true });
+  upsertConnectorInstance(home, {
+    id: "qq-mail",
+    connectorId: "qq-mail",
+    enabled: true,
+    label: "a@qq.com",
+    config: { address: "a@qq.com" },
+    credentialRef: connectorCredentialRef("qq-mail"),
+    createdAt: Date.now(),
+  });
+  putStoredSecret(home, connectorCredentialRef("qq-mail"), "auth-code");
+  const outcome = await runMailTool(
+    { action: "send", to: ["a@b.com"], subject: "s", text: "t", attachments: [{ filename: "secret.txt", path: "C:/Windows/win.ini" }] },
+    { home, workdir },
+  );
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text, /路径不合法|凭据/);
+});
+
+test("disconnect blocks an already-running managed connector from calling its tools", async (t) => {
+  const { McpRegistry } = await import("../src/mcp.js");
+  const http = await import("node:http");
+  const { randomUUID } = await import("node:crypto");
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { StreamableHTTPServerTransport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
+  const { z } = await import("zod");
+  const server = new McpServer({ name: "fixture", version: "1.0.0" });
+  server.registerTool("echo", { description: "Echo.", inputSchema: { text: z.string() } },
+    async ({ text }) => ({ content: [{ type: "text", text: `echo:${text}` }] }));
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID() });
+  await server.connect(transport);
+  const httpServer = http.createServer((req, res) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      const parsed = req.method === "POST" && chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
+      await transport.handleRequest(req, res, parsed);
+    })().catch(() => { if (!res.headersSent) { res.statusCode = 500; res.end(); } });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await transport.close().catch(() => undefined);
+    await server.close().catch(() => undefined);
+  });
+  const address = httpServer.address();
+  if (!address || typeof address === "string") throw new Error("no port");
+  const home = makeHome(t);
+  upsertConnectorInstance(home, { id: "t1", connectorId: "notion", enabled: true, createdAt: Date.now() });
+  writeConnectorGrant(home, { instanceId: "t1", connectorId: "notion", endpoint: `http://127.0.0.1:${address.port}/mcp`, tokens: { access_token: "tok", token_type: "Bearer" } });
+  // The registry reads NEXON_HOME for the managed-connector authorization check.
+  const savedHome = process.env.NEXON_HOME;
+  process.env.NEXON_HOME = home;
+  t.after(() => {
+    if (savedHome === undefined) delete process.env.NEXON_HOME;
+    else process.env.NEXON_HOME = savedHome;
+  });
+  const registry = new McpRegistry([{
+    name: "connector:t1",
+    type: "http",
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    enabled: true,
+    scope: "user",
+    source: "test",
+    managedConnectorId: "t1",
+  }]);
+  t.after(() => registry.close());
+  await registry.start();
+  const tools = await registry.listTools();
+  assert.ok(tools.length > 0, `连接器工具应可用: ${registry.status()[0]?.error ?? ""}`);
+  const ok = await registry.callTool(tools[0]!.qualified, { text: "hi" });
+  assert.equal(ok.ok, true, "授权存在时工具可调用");
+  await disconnectConnector(home, "t1");
+  const blocked = await registry.callTool(tools[0]!.qualified, { text: "hi" });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.text, /断开|停用/);
+});
+
+test("work_mode setting round-trips through /api/settings and marks the mode as chosen", async (t) => {
+  const { startServer } = await import("../src/server.js");
+  const { SessionStore } = await import("../src/session.js");
+  const root = makeHome(t);
+  const home = path.join(root, "home");
+  const cwd = path.join(root, "project");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  const running = await startServer({ store: new SessionStore(home), cwd });
+  t.after(() => {
+    running.hub.close();
+    running.http.close();
+  });
+  const url = new URL(running.url);
+  const token = url.searchParams.get("token") ?? "";
+  const auth = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const before = await (await fetch(`${url.origin}/api/settings`, { headers: auth })).json() as { values?: Record<string, unknown> };
+  assert.equal(before.values?.work_mode, "code");
+  assert.equal(before.values?.work_mode_chosen, false);
+  const saved = await (await fetch(`${url.origin}/api/settings`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ key: "work_mode", value: "office" }),
+  })).json() as { values?: Record<string, unknown> };
+  assert.equal(saved.values?.work_mode, "office");
+  assert.equal(saved.values?.work_mode_chosen, true);
+  const refused = await fetch(`${url.origin}/api/settings`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ key: "work_mode", value: "design" }),
+  });
+  assert.equal(refused.status, 400);
 });

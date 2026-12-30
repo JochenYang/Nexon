@@ -265,21 +265,22 @@ test("skillPrompt: the budget follows a share of the context window", () => {
 
   // An 8k-token window's share would be 960 characters; the floor keeps the block usable.
   const small = skillPromptResult(skills, { contextWindowTokens: 8_000 });
-  assert.ok(small.text.length <= 3800, `floor length=${small.text.length}`);
+  assert.ok(small.text.length <= 4800, `floor length=${small.text.length}`);
   assert.ok(small.text.length < legacy.text.length, "the injected length changes with the window");
   assert.equal(small.degraded, true, "a small window keeps skills by name only");
 
   // The share is bounded at both ends: a tiny window still gets the floor, a huge one the ceiling.
-  assert.ok(skillPrompt(skills, { contextWindowTokens: 1_000 }).length <= 3800);
+  assert.ok(skillPrompt(skills, { contextWindowTokens: 1_000 }).length <= 4800);
   // The ceiling is the cap, not a target: the whole library fits in a 200k window, so a window
   // beyond it changes nothing.
   const huge = skillPrompt(skills, { contextWindowTokens: 10_000_000 });
   assert.ok(huge.length <= 64000, `huge window length=${huge.length}`);
   assert.equal(huge, wide.text, "a huge window keeps the same block as a 200k one");
 
-  // An explicit cap wins over a window, and the ratio is adjustable.
+  // An explicit cap wins over a window, and the ratio is adjustable (1% of 100k = 1,000 tokens ×
+  // 4 chars = 4,000 stays under the 4,800 floor, so the floor bounds the block).
   assert.ok(skillPrompt(skills, { maxChars: 300, contextWindowTokens: 200_000 }).length <= 300);
-  assert.ok(skillPrompt(skills, { contextWindowTokens: 100_000, ratio: 0.01 }).length <= 4000);
+  assert.ok(skillPrompt(skills, { contextWindowTokens: 100_000, ratio: 0.01 }).length <= 4800);
   // A nonsensical window falls back to the fixed cap instead of producing an empty block.
   assert.ok(skillPrompt(skills, { contextWindowTokens: 0 }).length <= 8000);
   // Only when even the names do not fit are skills left out, the last ones first, named in the marker.

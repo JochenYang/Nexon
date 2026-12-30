@@ -65,9 +65,27 @@ export function ConnectorsPage() {
         : undefined;
       const flow = await api.connectConnector(row.connectorId, mail);
       if (flow.authorizationUrl) openExternalUrl(flow.authorizationUrl);
-      // The browser callback completes asynchronously; re-read after a short wait.
-      window.setTimeout(() => { void load(); }, 2500);
-      if (row.carrier === "mail") await load();
+      if (row.carrier === "mail") {
+        await load();
+        return;
+      }
+      // The browser callback completes asynchronously: poll until the row reports connected or
+      // error, for up to three minutes, instead of a single 2.5s read that usually misses it.
+      const deadline = Date.now() + 3 * 60 * 1000;
+      const poll = async (): Promise<void> => {
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => window.setTimeout(resolve, 2500));
+          try {
+            const result = await api.connectors();
+            setRows(result.connectors);
+            const current = result.connectors.find((item) => item.connectorId === row.connectorId);
+            if (current && (current.state === "connected" || current.state === "error")) return;
+          } catch {
+            // keep polling: a transient failure is not the end of the flow
+          }
+        }
+      };
+      void poll();
     } catch (err) {
       setError(t("connectorConnectFailed", { reason: err instanceof Error ? err.message : String(err) }));
     } finally {
@@ -114,8 +132,15 @@ export function ConnectorsPage() {
                       ? t("connectorConnected") + (row.tools ? ` · ${t("connectorToolsCount", { count: row.tools })}` : "")
                       : row.state === "disabled"
                         ? t("connectorDisabled")
-                        : t("connectorNeedsAuth")}
+                        : row.state === "needs-reauth"
+                          ? t("connectorNeedsReauth")
+                          : row.state === "dependency-missing"
+                            ? t("connectorDependencyMissing")
+                            : row.state === "error"
+                              ? t("connectorError")
+                              : t("connectorNeedsAuth")}
                   </span>
+                  {row.error ? <span className="text-xs text-destructive">{row.error}</span> : null}
                 </div>
                 <p className="truncate text-xs text-muted-foreground">{descriptionOf(row, locale)}</p>
                 {row.carrier === "mail" && row.state !== "connected" ? (

@@ -4998,7 +4998,10 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, { state: "waiting", authorizationUrl: result.authorizationUrl });
       }
       try {
-        const flow = await connectConnector(hub.store.home, connectorId);
+        const flow = await connectConnector(hub.store.home, connectorId, undefined, () => {
+          // The callback saved tokens: start the managed MCP server so its tools appear at once.
+          hub.startMcpInBackground();
+        });
         return json(res, 200, { state: flow.state, authorizationUrl: flow.authorizationUrl });
       } catch (err) {
         return json(res, 400, { error: errorText(err) });
@@ -5018,8 +5021,8 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { connector: row });
     }
     if (data.action === "disconnect") {
-      const ok = await disconnectConnector(hub.store.home, connectorId);
-      if (!ok) return json(res, 404, { error: "No such connector." });
+      const result = await disconnectConnector(hub.store.home, connectorId);
+      if (!result.ok) return json(res, result.error === "没有这个连接器实例。" ? 404 : 400, { error: result.error ?? "No such connector." });
       hub.startMcpInBackground();
       return json(res, 200, { ok: true });
     }

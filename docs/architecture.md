@@ -879,11 +879,12 @@ against accidents, not a security boundary; run untrusted work in a container.
   trigger wording for the built-ins), and the model first calls `skill_search` with the exact name to
   load the full body before following it. A route line beside the catalogue points common cases to
   skills: fixed routes for the present built-in skills (`ui-design`, `svg-diagram`, `gui-drawing`,
-  `verify-work`, `simplify`, `plugin-creator`, `github`, `nexon-guide`, `skill-writer`), then the short triggers other skills declare in their
+  `verify-work`, `simplify`, `plugin-creator`, `github`, `nexon-guide`, `skill-creator`, `pptx`, `docx`,
+  `xlsx`, `pdf`), then the short triggers other skills declare in their
   frontmatter `routes` (a YAML list or a comma-separated string, at most 8, each one line of at most
   40 characters), so a matching Chinese or English request does not depend on inferring a skill from
   its name alone.
-  The block's budget is 3% of the model's context window in characters, floored at 3,800 and
+  The block's budget is 3% of the model's context window in characters, floored at 4,800 and
   capped at 64,000 (8,000 when the window is unknown). Under that budget the list first degrades non-built-in skills to name-only (never
   reordering or dropping them), keeping built-in skills' descriptions; only if even name-only lines
   do not fit are trailing non-built-in skills left out and named in the truncation marker. The
@@ -973,17 +974,27 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   `~/.nexon/connectors.json` (never in `mcp.json`), secrets in the credential store under
   `connector:<id>`; an OAuth grant is stored there too and is bound to the instance, its endpoint
   and client id. `runtime.ts` turns an authorized instance into a `connector:<id>` MCP server at
-  startup; those names are unshadowable and MCP write routes refuse them. OAuth (`oauth.ts`) uses a
-  temporary `127.0.0.1` loopback callback with PKCE and dynamic client registration from the SDK, a
-  per-instance refresh lock, and deletes the grant on disconnect. The CLI carrier (`cli.ts`) probes
-  the program, extracts an authorization URL from an allow-listed host, checks status and logs out.
-  `/api/connectors` lists the catalog with derived state (connected, needs auth, disabled, error),
-  and `connect`/`disconnect`/`enabled`/`refresh` actions drive the carriers.
+  startup; those names are unshadowable (user, plugin and project entries with a `connector:` name
+  are ignored) and MCP write routes refuse them. OAuth (`oauth.ts`) uses a temporary `127.0.0.1`
+  loopback callback with PKCE and dynamic client registration from the SDK; a per-instance
+  generation makes every write from an in-flight refresh or a cancelled callback a no-op after a
+  disconnect, refreshes run under a per-instance lock, and `callTool` refuses a managed connector
+  whose grant was deleted or whose instance was disabled. The CLI carrier (`cli.ts`) probes the
+  program, streams the login output and returns the authorization URL the moment an allow-listed
+  HTTPS link appears (the login process keeps running for the browser callback), checks status and
+  logs out. `/api/connectors` lists the catalog with derived state (connected, needs auth,
+  needs-reauth, disabled, dependency-missing, error), and `connect`/`disconnect`/`enabled`/`refresh`
+  actions drive the carriers.
 - **Office documents** (`src/office/`) are one tool, `office` (`action: read | create`), over
-  pdf/docx/xlsx/pptx with size, page and zip-entry limits; PDF generation embeds a CJK font found on
-  the machine (or `NEXON_CJK_FONT`) and refuses rather than producing garbled text. **Mail** is the
-  `mail` tool (`src/tools/mail.ts` + `src/mail/`): accounts, mailboxes, search, read and send over
-  IMAP/SMTP using the connected instance's stored authorization code.
+  pdf/docx/xlsx/pptx with size, page and zip-entry limits; the public `read` tool also routes
+  pdf/docx/xlsx/pptx through the same reader. PDF generation embeds a CJK font found on the machine
+  (or `NEXON_CJK_FONT`) and refuses rather than producing garbled text; the `pptx`, `docx`, `xlsx`
+  and `pdf` built-in skills guide when to use it. **Mail** is the `mail` tool (`src/tools/mail.ts` +
+  `src/mail/`): accounts, mailboxes, search, read and send over IMAP/SMTP using the connected
+  instance's stored authorization code. Sending always asks (plan denies; an approval is allow-once,
+  never remembered), attachment paths go through the file tools' boundary and credential check, and
+  `office`/`mail` have their own policy verdicts (reads allowed, writes follow the write rule, mail
+  send always asks).
 - **Work mode** is the `work_mode` setting (`office` | `code`, default `code`, not project
   overridable). It is read through `settings.json` in `Hub.settings()` (with `work_mode_chosen` for
   the onboarding decision), reflected in the Settings → Work mode page, added to the prompt suffix

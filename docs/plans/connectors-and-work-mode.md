@@ -88,12 +88,12 @@
 | 5 (W2) | 同名项目配置不能覆盖受管连接器 | 写入项目 `.nexon/mcp.json` 同名 | 受管实例仍用自身配置，冲突报告来源 | 命令 | PASS |
 | 6 (W2) | `nexon-config` 不能修改受管实例 | 调 MCP 写接口改受管实例 | 后端拒绝 | 命令 | PASS |
 | 6b (W2) | MCP 写路由拒绝 `connector:` 命名空间（POST/PATCH/DELETE 均 409） | `tests/connectors.test.ts` 的 "MCP write routes refuse the connector namespace" | 409 | 命令 | PASS |
-| 7 (W3) | OAuth 授权绑定与刷新串行 | 模拟两个并发刷新 | 只发一次 refresh，实例/端点不匹配拒绝 | 命令 | PASS |
-| 8 (W3) | 断开后旧会话调用被阻断 | 断开后调用旧工具 | 立即拒绝 | 命令 | pending |
+| 7 (W3) | OAuth 授权绑定与刷新串行 | 并发刷新经 `connectorAuthProvider` 锁串行；端点不匹配拒绝旧授权；断开后迟到 `saveTokens` 不重建 grant | 只刷新一次，绑定与迟到写入拒绝 | 命令 | PASS |
+| 8 (W3) | 断开后旧会话调用被阻断 | `tests/connectors.test.ts` 的 "disconnect blocks an already-running managed connector from calling its tools" | 立即拒绝 | 命令 | PASS |
 | 9 (W4) | 连接器页面状态机 | 渲染各状态 | 未连接/已连接/需重连/需登录/依赖缺失/错误 | 命令 + 真窗口 | pending |
 | 10 (W5) | Notion/Linear/腾讯文档真实授权与读写 | 真窗口授权 | 查询本人测试内容成功，重启保持登录 | 真窗口 | pending |
-| 11 (W6) | work_mode 设置读写与校验 | POST /api/settings | 只接受 office/code，默认 code | 命令 | pending |
-| 12 (W6) | 模式切换下一轮生效、不覆盖 code_only | 切换后发消息 | 提示词变化且 `code_only` 下办公任务可完成 | 命令 | pending |
+| 11 (W6) | work_mode 设置读写与校验 | POST /api/settings | 只接受 office/code，默认 code | 命令 | PASS |
+| 12 (W6) | 模式切换下一轮生效、不覆盖 code_only | 切换后发消息 | 提示词变化且 `code_only` 下办公任务可完成 | 命令 | pending（仅代码路径，未实测） |
 | 13 (W7) | 首启引导可跳过且只展示一次 | 新用户目录启动 | 显示一屏、跳过按 code 运行、再启不再弹 | 真窗口 | pending |
 | 14 (W8) | 中文 PPTX/PDF 生成与打开 | 生成周报 PPT/PDF | 文件可打开可编辑、中文无乱码、可复制文本 | 命令 + 真窗口 | pending（后端已生成并读回四种格式，真窗口待测） |
 | 15 (W8) | 文档读取适配器限制 | 超限文件/损坏包 | 明确错误、不崩溃 | 命令 | PASS（office 模块临时脚本验证） |
@@ -146,4 +146,5 @@
 | 1（部分） | 2026-12-30 | `npx tsx ... --test tests/connectors.test.ts` → 6/6 PASS；`npm run build:core` 通过；T1/T3/T4/T5/T7 PASS，T2/T6/T8 未完成 | W2/W3 内核已落，UI/路由与真实授权待补 |
 | 2（部分） | 2026-12-30 | `npx tsx ... --test tests/work-mode.test.ts tests/settings-schema.test.ts tests/settings-entries.test.ts tests/settings-strings.test.ts tests/i18n.test.ts` → 20/20 PASS；`npm run build:renderer` 通过；`npm run lint:rules` PASS | W6/W7 内核与 UI 已落（设置页、工作模式页、首启引导），真实窗口验收待补 |
 | 3（部分） | 2026-12-30 | `npx tsx ... --test tests/connectors.test.ts tests/connector-cli.test.ts tests/mail-presets.test.ts` → 38/38 PASS；`npm run build:core` 与 `npm run build:renderer` 通过；`npm run lint:rules` PASS；office 模块临时脚本生成并读回 pdf/docx/xlsx/pptx（中文 PDF 命中 `C:\WINDOWS\Fonts\simhei.ttf`） | W8/W9/W10 后端与连接器路由/UI 已落；真实飞书/QQ 邮箱/真窗口验收待补 |
-| 4（部分） | 2026-12-30 | 新增 github / nexon-guide / skill-writer 三个内置技能与路由提示，技能预算下限 3,000→3,800（用户同意提升）；`npx tsx ... --test tests/skills.test.ts tests/skill-controller-wiring.test.ts tests/borrowings-3-phase6.test.ts tests/builtin-skills.test.ts tests/skill-catalog-window.test.ts tests/skill-search.test.ts tests/skill-expand.test.ts` → 53/53 PASS；`docs/architecture.md` 更新连接器/办公/工作模式/MCP v2 事实；`npm run build:core`、`npm run lint:rules` 通过 | W11/W12 已落，余下为终审与真窗口验收 |
+| 4（部分） | 2026-12-30 | 新增 github / nexon-guide / skill-creator / pptx / docx / xlsx / pdf 七 个内置技能与路由提示，技能预算下限 3,000→4,800（用户同意提升）；`npx tsx ... --test tests/skills.test.ts tests/skill-controller-wiring.test.ts tests/borrowings-3-phase6.test.ts tests/builtin-skills.test.ts tests/skill-catalog-window.test.ts tests/skill-search.test.ts tests/skill-expand.test.ts` → 53/53 PASS；`docs/architecture.md` 更新连接器/办公/工作模式/MCP v2 事实；`npm run build:core`、`npm run lint:rules` 通过 | W11/W12 已落，余下为终审与真窗口验收 |
+| 终审返工 | 2026-12-30 | reviewer（REQUEST_CHANGES）、guard（2 P1）、advisor（5 缺口）三方终审后修复：office/mail 进入 `TOOLS_WITH_A_VERDICT` 与只读判定、mail send 恒问且为 allow-once、审批卡显示收件人与主题；OAuth 换代次防迟到写盘并接入实例级刷新锁；用户/插件 `connector:` 同名条目忽略；`callTool` 复查受管连接器授权；CLI 登录改为流式取授权链接且仅 https；连接器列表未连接默认 `enabled:true` 并轮询至终态；邮件附件路径走 `resolvePath` 与凭据拒绝、停用实例不参与、读取加不可信提示；`read` 接入 office；离线新增 6 条测试。`npx tsx ... --test ...`（15 个文件）→ 142/142 PASS，`npm run build:core`/`build:renderer`/`lint:rules` 通过；未做真实窗口/真实 OAuth/真实 CLI/真实邮箱验收，Gate 仍未通过 | 阻塞项均已修并复跑；T2/T10/T12/T13/T14/T16/T17 与真窗口 Gate 待做 |

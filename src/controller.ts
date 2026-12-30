@@ -17,7 +17,7 @@ import { runBash, filterEnv } from "./bash.js";
 import { BackgroundTaskManager, formatTaskNotice, noticeOwed, type BackgroundTaskRecord } from "./tasks.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 import {
-  ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, inspectCommand, rememberableReason,
+  ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, inspectCommand, isReadOnlyToolCall, rememberableReason,
   type PermissionMode,
 } from "./policy.js";
 import { approvalOutcomeAllows, normalizeApprovalOutcome, type ApprovalOutcome } from "./harness-contracts.js";
@@ -5681,7 +5681,8 @@ export class SessionController {
     const savedPolicy = storedToolPolicies(this.store.home);
     if (savedPolicy.error) return { deny: `the saved tool policies could not be read (${savedPolicy.error})` };
     const toolPolicy = toolPolicyFor(savedPolicy.policies, toolName);
-    const readOnlyTool = toolName === "read" || toolName === "grep" || toolName === "find" || toolName === "session_search";
+    const readOnlyTool = toolName === "read" || toolName === "grep" || toolName === "find" || toolName === "session_search"
+      || isReadOnlyToolCall(toolName, tool?.args);
     let ruled = resolveGateAction({
       verdict,
       ...(decided ? { rule: decided } : {}),
