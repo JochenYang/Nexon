@@ -268,15 +268,15 @@ test("controller.retract: a message still matches when a mentioned file changes 
   }
 });
 
-test("mentions wiring: api wrapper, App mutual exclusion and all 6 locales are present", () => {
+test("mentions wiring: api wrapper, composer mutual exclusion and all 6 locales are present", () => {
   const api = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/api.ts"), "utf8");
   assert.match(api, /mentionFiles:\s*\(cwd: string, q = "", limit = 30\)/);
   assert.match(api, /\/api\/files\?cwd=/);
 
-  const app = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/App.tsx"), "utf8");
-  assert.match(app, /import \{ MentionPanel \} from "\.\/components\/mention-panel"/);
-  assert.match(app, /slashMatch \? null : findMentionMatch\(draft, fullDraftCaret\)/);
-  assert.match(app, /setMentionDismissed\(mentionKey\)/);
+  const composer = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/components/agents/conversation-composer.tsx"), "utf8");
+  assert.match(composer, /import \{ MentionPanel \} from "@\/components\/mention-panel"/);
+  assert.match(composer, /slashMatch \? null : findMentionMatch\(draft, fullDraftCaret\)/);
+  assert.match(composer, /setMentionDismissed\(mentionKey\)/);
 
   const i18n = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/i18n.tsx"), "utf8");
   for (const key of ["mentionFiles:", "mentionFolders:", "mentionSubagents:", "mentionNoMatches:", "mentionLoading:", "mentionNoWorkspace:", "mentionHint:"]) {

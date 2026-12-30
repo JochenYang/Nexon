@@ -40,6 +40,7 @@
 | [chromium-extension-bridge.md](chromium-extension-bridge.md) | Chrome / Edge 扩展桥接（默认不安装） | done |
 | [code-task-results.md](code-task-results.md) | CodeMode 后台任务、顾问复核预算与长会话缓存 | done |
 | [command-policy-reads.md](command-policy-reads.md) | 命令策略：重定向、只读的 git config、关键字后面的命令 | done |
+| [composer-input-smooth.md](composer-input-smooth.md) | 输入框光标平滑与中文组合输入可见 | done |
 | [conversation-turns.md](conversation-turns.md) | 会话区按轮组装、显示真实推理、已归档会话的管理 | in-review |
 | [conversation-ui-polish.md](conversation-ui-polish.md) | 主会话展示与 UI 规范一致性打磨（两批） | done |
 | [cua-code-polish.md](cua-code-polish.md) | CUA 与 code 工具增强（相对位移、暂停态、SDK 提示词与结构化结果） | done |
