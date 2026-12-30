@@ -46,6 +46,8 @@ import {
   ComboboxValue,
 } from "@/components/motion/combobox";
 import { Textarea } from "@/components/motion/textarea";
+import { Input as MotionInput } from "@/components/motion/input";
+import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { ResizeHandle } from "@/components/motion/resize-handle";
 import { TooltipButton } from "@/components/tooltip-button";
 import { useCopy } from "@/lib/hooks/use-copy";
@@ -147,6 +149,8 @@ const codeReviewMessages = {
   noComments: "No comments yet.",
   reviews: "Reviews",
   noReviews: "No reviews yet.",
+  commentsTruncated: "Showing the first page of comments; later comments were not loaded.",
+  reviewsTruncated: "Showing the first page of reviews; later reviews were not loaded.",
   openOnPlatform: "Open on {platform}",
   aiTitle: "AI review",
   aiRun: "Run AI review",
@@ -155,6 +159,9 @@ const codeReviewMessages = {
   aiSentTo: "Reviewed by {model}",
   aiBeforeSend: "The PR title, body and diffs are sent to your reviewer model ({model}).",
   aiNoFindings: "No actionable findings.",
+  aiEmptyReply: "The reviewer model returned an empty reply. Try again.",
+  aiUnparseableReply: "The reviewer model's reply could not be parsed as findings. Run the review again.",
+  aiRawReply: "Model reply",
   aiStale: "This review is stale because the pull request changed. Run the review again before publishing.",
   aiCopy: "Copy review",
   aiCopied: "Copied",
@@ -173,6 +180,7 @@ const codeReviewMessages = {
   confirmTitle: "Publish to {platform}?",
   confirmDetail: "This posts to {repo} #{number}. Anyone watching the pull request will see it.",
   confirmPublish: "Publish",
+  confirmInlineCount: "Posts {count} inline comment(s) from the findings.",
   cancel: "Cancel",
   publishing: "Publishing…",
   published: "Published",
@@ -181,7 +189,6 @@ const codeReviewMessages = {
   chatTitle: "Talk about this pull request",
   chatPlaceholder: "Ask about this pull request…",
   chatSend: "Send",
-  chatOpen: "Open conversation",
   chatFailed: "Could not start the conversation",
   chatContext: "Reviewing {repo} #{number}",
   chatPrivatePrompt: "Review this privately: Look for bugs and regressions.",
@@ -265,7 +272,6 @@ const codeReviewMessages = {
   fixMergeFailed: "Merge failed: {error}",
   fixBranch: "Worktree branch {branch}",
   fixFailed: "Could not start the fix: {error}",
-  fixNoLocalRepo: "No local checkout of {repo} was found. Open the repository as a project first.",
   issueFix: "Fix in a worktree",
   issueFixHint: "Creates a separate worktree and opens a conversation there.",
   issueFixSent: "Started a conversation in a worktree",
@@ -393,6 +399,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [repoListTruncated, setRepoListTruncated] = useState<Partial<Record<CodeReviewPlatform, boolean>>>({});
   const [connecting, setConnecting] = useState<{ platform: CodeReviewPlatform; start: CodeReviewConnectStart } | null>(null);
   const pollRef = useRef<{ timer: number | null; active: boolean; platform: CodeReviewPlatform | null }>({ timer: null, active: false, platform: null });
+  // Monotonic id of the current sign-in attempt; an older start/poll result is ignored.
+  const connectRef = useRef(0);
 
   const [platformFilter, setPlatformFilter] = useState<"all" | CodeReviewPlatform>("all");
   const [repoFilter, setRepoFilter] = useState("all");
@@ -421,12 +429,20 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [aiBusy, setAiBusy] = useState(false);
   const [aiResult, setAiResult] = useState<CodeReviewAiResult | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [aiRaw, setAiRaw] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const [reviewEvent, setReviewEvent] = useState<ReviewEvent>("comment");
   const [reviewBody, setReviewBody] = useState("");
   const [commentBody, setCommentBody] = useState("");
-  const [confirm, setConfirm] = useState<{ kind: "comment" } | { kind: "review"; event: ReviewEvent } | { kind: "merge" } | { kind: "close" } | { kind: "reply"; commentId: string; body: string; quote: string } | null>(null);
+  const [confirm, setConfirm] = useState<
+    | { kind: "comment"; body: string; headSha: string }
+    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number }
+    | { kind: "merge"; headSha: string | undefined }
+    | { kind: "close" }
+    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string }
+    | null
+  >(null);
   const [replyTarget, setReplyTarget] = useState<{ id: string; author: string; quote: string } | null>(null);
   // One draft per comment, so switching reply targets or reopening the box keeps what was typed.
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
@@ -448,7 +464,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   // `providerId::model` pick, or "" to leave the conversation on its own default.
   const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
   const [chatModel, setChatModel] = useState("");
-  const [chatEffort, setChatEffort] = useState("");
+  // null = not chosen for this conversation; "" = the person chose the model default explicitly.
+  const [chatEffort, setChatEffort] = useState<string | null>(null);
   const [chatMode, setChatMode] = useState<"default" | ChatPermissionMode>("default");
   const [issueChatText, setIssueChatText] = useState("");
   const [issueChatBusy, setIssueChatBusy] = useState(false);
@@ -539,7 +556,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     const options: CodeReviewChatOptions = {};
     if (pickedModel !== null) options.model = pickedModel;
     if (chatMode !== "default") options.mode = chatMode;
-    if (chatEffort !== "") options.effort = chatEffort;
+    if (chatEffort !== null) options.effort = chatEffort;
     return Object.keys(options).length > 0 ? options : undefined;
   }, [chatEffort, chatMode, pickedModel]);
 
@@ -654,7 +671,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const selectedKeyRef = useRef(selectedKey);
   selectedKeyRef.current = selectedKey;
   // The detail currently shown belongs to this key; anything else is a stale response or not loaded.
-  const detailForSelected = detail !== null && selected !== null && pullKey(detail.pull) === selectedKey ? detail : null;
+  const detailForSelected = detail !== null && detail.pull && selected !== null && pullKey(detail.pull) === selectedKey ? detail : null;
 
   useEffect(() => {
     if (!selected) {
@@ -686,6 +703,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   // Switching pull requests starts from a clean review and writeback draft.
   useEffect(() => {
     setAiResult(null);
+    setAiRaw(null);
     setAiError(null);
     setCopied(false);
     setReviewEvent("comment");
@@ -870,14 +888,15 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   }, [issueDetailForSelected, issueWriteBusy, selectedIssue, selectedIssueKey, t]);
 
   /** Merge or close the selected pull request on the platform after confirmation. */
-  const runPullAction = useCallback(async (kind: "merge" | "close") => {
+  const runPullAction = useCallback(async (pending: { kind: "merge"; headSha: string | undefined } | { kind: "close" }) => {
     if (!selected || pullBusy) return;
+    const kind = pending.kind;
     const targetKey = selectedKey;
     setPullBusy(kind);
     setPullNotice(null);
     try {
       const res = kind === "merge"
-        ? await api.codeReviewPullMerge(selected.platform, selected.repo, selected.number, true, detailForSelected?.pull.headSha)
+        ? await api.codeReviewPullMerge(selected.platform, selected.repo, selected.number, true, pending.headSha)
         : await api.codeReviewPullClose(selected.platform, selected.repo, selected.number, true);
       if (selectedKeyRef.current !== targetKey) { setConfirm(null); return; }
       setConfirm(null);
@@ -1030,20 +1049,30 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
 
   const startConnect = useCallback(async (platform: CodeReviewPlatform) => {
     stopPolling();
+    // Each attempt gets its own id: a start that returns after a newer attempt (or after the
+    // dialog was cancelled) must not hijack the polling loop.
+    const attempt = (connectRef.current + 1);
+    connectRef.current = attempt;
+    const mine = (): boolean => connectRef.current === attempt;
     setPlatformError((current) => ({ ...current, [platform]: undefined }));
     setConnecting(null);
     try {
       const start = await api.codeReviewConnectStart(platform);
+      if (!mine()) {
+        // Cancelled or replaced while the start request was in flight: stop the service-side flow.
+        void api.codeReviewConnectCancel(platform).catch(() => undefined);
+        return;
+      }
       setConnecting({ platform, start });
       if (start.kind === "browser") openExternalUrl(start.authorizeUrl);
       pollRef.current.active = true;
       pollRef.current.platform = platform;
       let interval = start.kind === "device" ? Math.max(1500, start.intervalMs ?? 5000) : 1500;
       const tick = async (): Promise<void> => {
-        if (!pollRef.current.active) return;
+        if (!pollRef.current.active || !mine()) return;
         try {
           const res = await api.codeReviewConnectPoll(platform);
-          if (!pollRef.current.active) return;
+          if (!pollRef.current.active || !mine()) return;
           if (res.status === "success") {
             stopPolling();
             setConnecting(null);
@@ -1060,20 +1089,24 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
           if (res.intervalMs !== undefined) interval = Math.max(1500, res.intervalMs);
           pollRef.current.timer = window.setTimeout(() => { void tick(); }, interval);
         } catch (error) {
-          stopPolling();
-          setConnecting(null);
-          setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
+          if (mine()) {
+            stopPolling();
+            setConnecting(null);
+            setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
+          }
         }
       };
       pollRef.current.timer = window.setTimeout(() => { void tick(); }, interval);
     } catch (error) {
-      setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
+      if (mine()) setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
     }
   }, [reloadState, stopPolling, t]);
 
   const cancelConnect = useCallback(() => {
     // Closing the dialog must also stop the service-side flow (device poll or the Gitee callback
-    // listener), not just the page's own timer.
+    // listener), not just the page's own timer. Bumping the attempt id makes any in-flight start
+    // or poll result from this attempt irrelevant.
+    connectRef.current += 1;
     const platform = pollRef.current.platform ?? connecting?.platform ?? null;
     stopPolling();
     pollRef.current.platform = null;
@@ -1161,10 +1194,17 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       }
       if (res.ok && res.draft) {
         setAiResult(res);
+        setAiRaw(null);
         setReviewBody(res.draft.summary);
       } else {
         setAiResult(null);
-        setAiError(res.reason === "no_reviewer" ? t("aiNoReviewer") : (res.error || t("aiFailed")));
+        setAiRaw(res.raw ?? null);
+        setAiError(
+          res.reason === "no_reviewer" ? t("aiNoReviewer")
+            : res.reason === "empty_reply" ? t("aiEmptyReply")
+              : res.reason === "unparseable_reply" ? t("aiUnparseableReply")
+                : (res.error || t("aiFailed")),
+        );
       }
     } catch (error) {
       if (selectedKeyRef.current === targetKey) setAiError(errorText(error));
@@ -1192,17 +1232,11 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     }
   }, [aiResult, t]);
 
-  const runWriteback = useCallback(async (target: { kind: "comment" } | { kind: "review"; event: ReviewEvent } | { kind: "reply"; commentId: string; body: string; quote: string }) => {
+  const runWriteback = useCallback(async (target: Extract<NonNullable<typeof confirm>, { kind: "comment" | "review" | "reply" }>) => {
     if (!selected || busyKind) return;
     const targetKey = selectedKey;
-    const headSha = detailForSelected?.snapshot?.headSha;
-    if (target.kind !== "review" && !headSha) {
-      // Comments are written against the head the page showed; without a snapshot there is no
-      // version to confirm against.
-      setConfirm(null);
-      setNotice({ tone: "error", text: t("staleRefused") });
-      return;
-    }
+    // Everything sent comes from the frozen confirmation, so an AI reply arriving while the
+    // dialog was open cannot change what the person confirmed.
     setBusyKind(target.kind === "review" ? "review" : "comment");
     setNotice(null);
     try {
@@ -1210,23 +1244,12 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       let res;
       if (target.kind === "reply") {
         res = await api.codeReviewWriteback({
-          ...base, kind: "comment", body: target.body, replyTo: target.commentId, replyQuote: target.quote, headSha: headSha ?? "",
+          ...base, kind: "comment", body: target.body, replyTo: target.commentId, replyQuote: target.quote, headSha: target.headSha,
         });
       } else if (target.kind === "comment") {
-        res = await api.codeReviewWriteback({ ...base, kind: "comment", body: commentBody.trim(), headSha: headSha ?? "" });
+        res = await api.codeReviewWriteback({ ...base, kind: "comment", body: target.body, headSha: target.headSha });
       } else {
-        const body = reviewBody.trim() || aiResult?.draft?.summary || "";
-        // Publishing without an AI draft still checks the current head: the snapshot travels as a
-        // findings-free draft so the service compares it before posting.
-        const draft: CodeReviewDraft | undefined = aiResult?.draft ?? (detail?.snapshot
-          ? { snapshot: detail.snapshot, findings: [], summary: body, stale: false, createdAt: Date.now() }
-          : undefined);
-        if (!draft) {
-          setConfirm(null);
-          setNotice({ tone: "error", text: t("staleRefused") });
-          return;
-        }
-        res = await api.codeReviewWriteback({ ...base, kind: "review", event: target.event, body, draft });
+        res = await api.codeReviewWriteback({ ...base, kind: "review", event: target.event, body: target.body, draft: target.draft });
       }
       if (selectedKeyRef.current !== targetKey) { setConfirm(null); return; }
       setConfirm(null);
@@ -1337,9 +1360,9 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     onModel: (value) => {
       setChatModel(value);
       // An effort chosen for another model may not exist on this one; reset so the menu starts clean.
-      setChatEffort("");
+      setChatEffort(null);
     },
-    effort: chatEffort,
+    effort: chatEffort ?? "",
     onEffort: setChatEffort,
     ...(chatEfforts !== undefined ? { efforts: chatEfforts } : {}),
     reasoningOff: chatReasoningOff,
@@ -1455,28 +1478,31 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
             </Select>
           </div>
           <div className="flex shrink-0 items-center gap-1 border-b border-border px-2.5 py-1.5">
-            <div className="relative flex min-w-0 flex-1 items-center">
-              <Search className="pointer-events-none absolute left-2 size-3.5 text-tertiary" aria-hidden="true" />
-              <input
-                value={search}
-                onChange={(event) => {
-                  setSearch(event.target.value);
-                  setLinkNotice(null);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter") return;
-                  const link = parseReviewLink(search);
-                  if (link) {
-                    event.preventDefault();
-                    openPastedLink(link);
-                  }
-                }}
-                placeholder={t("searchPulls")}
-                aria-label={t("searchPulls")}
-                data-testid="code-review-search"
-                className="h-8 w-full min-w-0 rounded-lg border border-border bg-background pl-7 pr-2 text-caption text-foreground outline-none placeholder:text-tertiary focus-visible:border-border-hover"
-              />
-            </div>
+            <MotionInput
+              value={search}
+              onChange={(next) => {
+                setSearch(next);
+                setLinkNotice(null);
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") return;
+                const link = parseReviewLink(search);
+                if (link) {
+                  event.preventDefault();
+                  openPastedLink(link);
+                }
+              }}
+              placeholder={t("searchPulls")}
+              aria-label={t("searchPulls")}
+              data-testid="code-review-search"
+              leftIcon={<Search aria-hidden="true" />}
+              className="min-w-0 flex-1"
+              classNames={{
+                field: "h-8 rounded-lg",
+                input: "text-caption",
+                leftIcon: "left-2 [&_svg]:size-3.5",
+              }}
+            />
           </div>
           {linkNotice ? (
             <p role="alert" className="shrink-0 border-b border-border px-2.5 py-1.5 text-caption text-destructive" data-testid="code-review-link-notice">
@@ -1697,6 +1723,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               aiBusy={aiBusy}
               aiResult={aiResult}
               aiError={aiError}
+              aiRaw={aiRaw}
               reviewerModel={state?.review.model ?? ""}
               draftStale={draftStale}
               copied={copied}
@@ -1719,7 +1746,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onToggleChatFolded={() => setChatFolded((value) => !value)}
               pullBusy={pullBusy}
               pullNotice={pullNotice}
-              onAskMerge={() => { setPullNotice(null); setConfirm({ kind: "merge" }); }}
+              onAskMerge={() => { setPullNotice(null); setConfirm({ kind: "merge", headSha: detailForSelected.pull.headSha }); }}
               onAskClose={() => { setPullNotice(null); setConfirm({ kind: "close" }); }}
               onDetailTab={setDetailTab}
               onCheckoutFix={() => void checkoutFix()}
@@ -1731,18 +1758,34 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onReviewBody={setReviewBody}
               onCommentBody={setCommentBody}
               onAskPublishReview={() => {
-                if (!detailForSelected.snapshot) { setNotice({ tone: "error", text: t("staleRefused") }); return; }
+                if (aiBusy) return;
+                const snapshot = detailForSelected.snapshot;
+                if (!snapshot) { setNotice({ tone: "error", text: t("staleRefused") }); return; }
                 if (!reviewBody.trim() && !aiResult?.draft?.findings?.length && !aiResult?.draft?.summary.trim()) {
                   setNotice({ tone: "error", text: t("publishFailed", { error: t("reviewBodyLabel") }) });
                   return;
                 }
+                // Freeze the exact payload now: an AI reply or an edit arriving while the dialog
+                // is open must not change what the person confirmed.
+                const body = reviewBody.trim() || aiResult?.draft?.summary || "";
+                const draft: CodeReviewDraft = aiResult?.draft ? structuredClone(aiResult.draft) : {
+                  snapshot, findings: [], summary: body, stale: false, createdAt: Date.now(),
+                };
                 setNotice(null);
-                setConfirm({ kind: "review", event: reviewEvent });
+                setConfirm({
+                  kind: "review",
+                  event: reviewEvent,
+                  body,
+                  draft,
+                  headSha: snapshot.headSha,
+                  inlineCount: draft.findings.filter((finding) => Boolean(finding.path && finding.line)).length,
+                });
               }}
               onAskPostComment={() => {
-                if (!commentBody.trim()) return;
+                const headSha = detailForSelected.snapshot?.headSha;
+                if (!commentBody.trim() || !headSha) return;
                 setNotice(null);
-                setConfirm({ kind: "comment" });
+                setConfirm({ kind: "comment", body: commentBody.trim(), headSha });
               }}
               onChatText={setChatText}
               onQuote={(text) => setChatText((current) => `${current}${text}`)}
@@ -1756,9 +1799,10 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onReplyText={setReplyText}
               onReplyCancel={() => setReplyTarget(null)}
               onAskReply={(commentId, body) => {
-                if (!body.trim() || !replyTarget) return;
+                const headSha = detailForSelected.snapshot?.headSha;
+                if (!body.trim() || !replyTarget || !headSha) return;
                 setNotice(null);
-                setConfirm({ kind: "reply", commentId, body: body.trim(), quote: replyTarget.quote });
+                setConfirm({ kind: "reply", commentId, author: replyTarget.author, body: body.trim(), quote: replyTarget.quote, headSha });
               }}
               onSendChat={() => void sendChat()}
               onOpenSession={(sessionId) => onOpenSession(sessionId)}
@@ -1774,7 +1818,6 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
           repo={selected.repo}
           number={selected.number}
           target={confirm}
-          replyAuthor={confirm.kind === "reply" ? (replyTarget?.author ?? "") : undefined}
           busy={busyKind !== null}
           onCancel={() => { if (!busyKind) setConfirm(null); }}
           onConfirm={() => void runWriteback(confirm)}
@@ -1782,74 +1825,88 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       ) : null}
 
       {confirm && selected && (confirm.kind === "merge" || confirm.kind === "close") ? (
-        <div
-          className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-          data-testid="code-review-pull-confirm"
-          onMouseDown={(event) => { if (event.target === event.currentTarget && !pullBusy) setConfirm(null); }}
+        <CenterMorphModal
+          open
+          onOpenChange={(next) => { if (!next && pullBusy === null) setConfirm(null); }}
         >
-          <div role="dialog" aria-modal="true" aria-labelledby="code-review-pull-confirm-title" className="w-full max-w-md rounded-xl border border-border bg-background p-4 shadow-lg">
-            <h3 id="code-review-pull-confirm-title" className="text-body font-semibold text-foreground">
-              {confirm.kind === "merge" ? t("mergeConfirmTitle") : t("closeConfirmTitle")}
-            </h3>
-            <p className="mt-1 text-caption text-muted-foreground">
-              {confirm.kind === "merge"
-                ? t("mergeConfirmDetail", { repo: selected.repo, number: selected.number, platform: PLATFORM_LABEL[selected.platform] })
-                : t("closeConfirmDetail", { repo: selected.repo, number: selected.number, platform: PLATFORM_LABEL[selected.platform] })}
-            </p>
-            {confirm.kind === "merge" && state?.platforms[selected.platform]?.capabilities.mergeHeadGuard === false ? (
-              <p className="mt-1 text-caption text-tertiary" data-testid="code-review-merge-head-note">{t("mergeHeadGuardNote")}</p>
-            ) : null}
-            <div className="mt-3 flex items-center justify-end gap-2">
-              <Button variant="ghost" size="sm" data-testid="code-review-pull-confirm-cancel" disabled={pullBusy !== null} onClick={() => setConfirm(null)}>
-                {t("cancel")}
-              </Button>
-              <Button
-                size="sm"
-                data-testid="code-review-pull-confirm-ok"
-                disabled={pullBusy !== null}
-                onClick={() => void runPullAction(confirm.kind)}
-              >
-                {pullBusy ? t("publishing") : confirm.kind === "merge" ? t("mergePull") : t("closePull")}
-              </Button>
+          <CenterMorphModalContent
+            ariaLabel={confirm.kind === "merge" ? t("mergeConfirmTitle") : t("closeConfirmTitle")}
+            dismissible={pullBusy === null}
+            showCloseButton={pullBusy === null}
+            closeButtonLabel={t("cancel")}
+            className="w-full max-w-md border border-border bg-card p-5 shadow-elevation-high"
+          >
+            <div data-testid="code-review-pull-confirm">
+              <h3 className="text-body font-semibold text-foreground">
+                {confirm.kind === "merge" ? t("mergeConfirmTitle") : t("closeConfirmTitle")}
+              </h3>
+              <p className="mt-1 text-caption text-muted-foreground">
+                {confirm.kind === "merge"
+                  ? t("mergeConfirmDetail", { repo: selected.repo, number: selected.number, platform: PLATFORM_LABEL[selected.platform] })
+                  : t("closeConfirmDetail", { repo: selected.repo, number: selected.number, platform: PLATFORM_LABEL[selected.platform] })}
+              </p>
+              {confirm.kind === "merge" && state?.platforms[selected.platform]?.capabilities.mergeHeadGuard === false ? (
+                <p className="mt-1 text-caption text-tertiary" data-testid="code-review-merge-head-note">{t("mergeHeadGuardNote")}</p>
+              ) : null}
+              <div className="mt-3 flex items-center justify-end gap-2">
+                <Button variant="ghost" size="sm" data-testid="code-review-pull-confirm-cancel" disabled={pullBusy !== null} onClick={() => setConfirm(null)}>
+                  {t("cancel")}
+                </Button>
+                <Button
+                  size="sm"
+                  data-testid="code-review-pull-confirm-ok"
+                  disabled={pullBusy !== null}
+                  onClick={() => void runPullAction(confirm.kind === "merge" ? { kind: "merge", headSha: confirm.headSha } : { kind: "close" })}
+                >
+                  {pullBusy ? t("publishing") : confirm.kind === "merge" ? t("mergePull") : t("closePull")}
+                </Button>
+              </div>
             </div>
-          </div>
-        </div>
+          </CenterMorphModalContent>
+        </CenterMorphModal>
       ) : null}
 
       {issueConfirm && selectedIssue ? (
-        <div
-          className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-          data-testid="code-review-issue-confirm"
-          onMouseDown={(event) => { if (event.target === event.currentTarget && !issueWriteBusy) setIssueConfirm(null); }}
+        <CenterMorphModal
+          open
+          onOpenChange={(next) => { if (!next && !issueWriteBusy) setIssueConfirm(null); }}
         >
-          <div role="dialog" aria-modal="true" aria-labelledby="code-review-issue-confirm-title" className="w-full max-w-md rounded-xl border border-border bg-background p-4 shadow-lg">
-            <h3 id="code-review-issue-confirm-title" className="text-body font-semibold text-foreground">
-              {t("confirmTitle", { platform: PLATFORM_LABEL[selectedIssue.platform] })}
-            </h3>
-            <p className="mt-1 text-caption text-muted-foreground">
-              {t("confirmDetail", { repo: selectedIssue.repo, number: selectedIssue.number })}
-            </p>
-            <p className="mt-1 text-caption text-tertiary">
-              {issueConfirm.kind === "comment" ? t("postIssueComment") : issueConfirm.state === "closed" ? t("closeIssue") : t("reopenIssue")}
-            </p>
-            <div className="mt-3 flex items-center justify-end gap-2">
-              <Button variant="ghost" size="sm" data-testid="code-review-issue-confirm-cancel" disabled={issueWriteBusy} onClick={() => setIssueConfirm(null)}>
-                {t("cancel")}
-              </Button>
-              <Button
-                size="sm"
-                data-testid="code-review-issue-confirm-publish"
-                disabled={issueWriteBusy}
-                onClick={() => {
-                  if (issueConfirm.kind === "comment") void runIssueComment();
-                  else void runIssueState(issueConfirm.state);
-                }}
-              >
-                {issueWriteBusy ? t("publishing") : t("confirmPublish")}
-              </Button>
+          <CenterMorphModalContent
+            ariaLabel={t("confirmTitle", { platform: PLATFORM_LABEL[selectedIssue.platform] })}
+            dismissible={!issueWriteBusy}
+            showCloseButton={!issueWriteBusy}
+            closeButtonLabel={t("cancel")}
+            className="w-full max-w-md border border-border bg-card p-5 shadow-elevation-high"
+          >
+            <div data-testid="code-review-issue-confirm">
+              <h3 className="text-body font-semibold text-foreground">
+                {t("confirmTitle", { platform: PLATFORM_LABEL[selectedIssue.platform] })}
+              </h3>
+              <p className="mt-1 text-caption text-muted-foreground">
+                {t("confirmDetail", { repo: selectedIssue.repo, number: selectedIssue.number })}
+              </p>
+              <p className="mt-1 text-caption text-tertiary">
+                {issueConfirm.kind === "comment" ? t("postIssueComment") : issueConfirm.state === "closed" ? t("closeIssue") : t("reopenIssue")}
+              </p>
+              <div className="mt-3 flex items-center justify-end gap-2">
+                <Button variant="ghost" size="sm" data-testid="code-review-issue-confirm-cancel" disabled={issueWriteBusy} onClick={() => setIssueConfirm(null)}>
+                  {t("cancel")}
+                </Button>
+                <Button
+                  size="sm"
+                  data-testid="code-review-issue-confirm-publish"
+                  disabled={issueWriteBusy}
+                  onClick={() => {
+                    if (issueConfirm.kind === "comment") void runIssueComment();
+                    else void runIssueState(issueConfirm.state);
+                  }}
+                >
+                  {issueWriteBusy ? t("publishing") : t("confirmPublish")}
+                </Button>
+              </div>
             </div>
-          </div>
-        </div>
+          </CenterMorphModalContent>
+        </CenterMorphModal>
       ) : null}
     </div>
   );
@@ -2757,6 +2814,7 @@ function PullDetail({
   aiBusy,
   aiResult,
   aiError,
+  aiRaw,
   reviewerModel,
   draftStale,
   copied,
@@ -2811,6 +2869,7 @@ function PullDetail({
   aiBusy: boolean;
   aiResult: CodeReviewAiResult | null;
   aiError: string | null;
+  aiRaw: string | null;
   reviewerModel: string;
   draftStale: boolean;
   copied: boolean;
@@ -2864,7 +2923,7 @@ function PullDetail({
   const railWidthStart = useRef(railWidth);
   const snapshot = detail.snapshot;
   const draft = aiResult?.draft ?? null;
-  const canPublishReview = Boolean(snapshot) && !draftStale && !busyKind;
+  const canPublishReview = Boolean(snapshot) && !draftStale && !busyKind && !aiBusy;
   const fileAdditions = detail.files.reduce((sum, file) => sum + (file.additions || 0), 0);
   const fileDeletions = detail.files.reduce((sum, file) => sum + (file.deletions || 0), 0);
   const changesAdd = pull.additions ?? fileAdditions;
@@ -3061,6 +3120,12 @@ function PullDetail({
         </p>
         {aiError ? (
           <p role="alert" className="text-caption text-destructive" data-testid="code-review-ai-error">{aiError}</p>
+        ) : null}
+        {aiError && aiRaw && aiRaw.trim() !== "" ? (
+          <div className="flex min-w-0 flex-col gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2" data-testid="code-review-ai-raw">
+            <span className="text-caption font-medium text-tertiary">{t("aiRawReply")}</span>
+            <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-caption text-muted-foreground scrollbar-visible">{aiRaw}</p>
+          </div>
         ) : null}
         {draftStale ? (
           <p role="alert" className="rounded-md border border-pen-orange/40 bg-pen-orange/10 px-3 py-2 text-caption text-pen-orange" data-testid="code-review-ai-stale">
@@ -3306,6 +3371,9 @@ function PullDetail({
             })}
           </ul>
         )}
+        {detail.commentsTruncated ? (
+          <p className="text-caption text-tertiary" data-testid="code-review-comments-truncated">{t("commentsTruncated")}</p>
+        ) : null}
         {detail.reviews.supported ? (
           <>
             <h4 className="text-caption font-semibold text-foreground">{t("reviews")}</h4>
@@ -3338,6 +3406,9 @@ function PullDetail({
                 ))}
               </ul>
             )}
+            {detail.reviews.truncated ? (
+              <p className="text-caption text-tertiary" data-testid="code-review-reviews-truncated">{t("reviewsTruncated")}</p>
+            ) : null}
           </>
         ) : null}
       </section>
@@ -3821,7 +3892,6 @@ function ConfirmPublish({
   repo,
   number,
   target,
-  replyAuthor,
   busy,
   onCancel,
   onConfirm,
@@ -3829,42 +3899,65 @@ function ConfirmPublish({
   platform: string;
   repo: string;
   number: number;
-  target: { kind: "comment" } | { kind: "review"; event: ReviewEvent } | { kind: "reply"; commentId: string; body: string };
-  replyAuthor?: string;
+  target:
+    | { kind: "comment"; body: string; headSha: string }
+    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number }
+    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string };
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
   const t = useMessages("codeReview", codeReviewMessages);
+  const body = target.body.trim();
   return (
-    <div
-      className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-      data-testid="code-review-confirm"
-      onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onCancel(); }}
+    <CenterMorphModal
+      open
+      onOpenChange={(next) => { if (!next && !busy) onCancel(); }}
     >
-      <div role="dialog" aria-modal="true" aria-labelledby="code-review-confirm-title" className="w-full max-w-md rounded-xl border border-border bg-background p-4 shadow-lg">
-        <h3 id="code-review-confirm-title" className="text-body font-semibold text-foreground">
-          {t("confirmTitle", { platform })}
-        </h3>
-        <p className="mt-1 text-caption text-muted-foreground">
-          {t("confirmDetail", { repo, number })}
-        </p>
-        <p className="mt-1 text-caption text-tertiary">
-          {target.kind === "review"
-            ? (target.event === "approve" ? t("eventApprove") : target.event === "request_changes" ? t("eventRequestChanges") : t("eventComment"))
-            : target.kind === "reply"
-              ? t("replyConfirm", { author: replyAuthor || "comment" })
-              : t("postComment")}
-        </p>
-        <div className="mt-3 flex items-center justify-end gap-2">
-          <Button variant="ghost" size="sm" data-testid="code-review-confirm-cancel" disabled={busy} onClick={onCancel}>
-            {t("cancel")}
-          </Button>
-          <Button size="sm" data-testid="code-review-confirm-publish" disabled={busy} onClick={onConfirm}>
-            {busy ? t("publishing") : t("confirmPublish")}
-          </Button>
+      <CenterMorphModalContent
+        ariaLabel={t("confirmTitle", { platform })}
+        dismissible={!busy}
+        showCloseButton={!busy}
+        closeButtonLabel={t("cancel")}
+        className="w-full max-w-md border border-border bg-card p-5 shadow-elevation-high"
+      >
+        <div data-testid="code-review-confirm">
+          <h3 className="text-body font-semibold text-foreground">
+            {t("confirmTitle", { platform })}
+          </h3>
+          <p className="mt-1 text-caption text-muted-foreground">
+            {t("confirmDetail", { repo, number })}
+          </p>
+          <p className="mt-1 text-caption text-tertiary">
+            {target.kind === "review"
+              ? (target.event === "approve" ? t("eventApprove") : target.event === "request_changes" ? t("eventRequestChanges") : t("eventComment"))
+              : target.kind === "reply"
+                ? t("replyConfirm", { author: target.author || "comment" })
+                : t("postComment")}
+          </p>
+          {body !== "" ? (
+            <p
+              className="mt-2 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 px-3 py-2 text-caption text-foreground scrollbar-visible"
+              data-testid="code-review-confirm-body"
+            >
+              {body}
+            </p>
+          ) : null}
+          {target.kind === "review" ? (
+            <p className="mt-1.5 text-caption text-tertiary" data-testid="code-review-confirm-inline">
+              {t("confirmInlineCount", { count: target.inlineCount })}
+            </p>
+          ) : null}
+          <div className="mt-4 flex items-center justify-end gap-2">
+            <Button variant="ghost" size="sm" data-testid="code-review-confirm-cancel" disabled={busy} onClick={onCancel}>
+              {t("cancel")}
+            </Button>
+            <Button size="sm" data-testid="code-review-confirm-publish" disabled={busy} onClick={onConfirm}>
+              {busy ? t("publishing") : t("confirmPublish")}
+            </Button>
+          </div>
         </div>
-      </div>
-    </div>
+      </CenterMorphModalContent>
+    </CenterMorphModal>
   );
 }

@@ -5,6 +5,7 @@ import {
   buildReviewRequest,
   isDraftStale,
   parseReviewFindings,
+  parseReviewReply,
   UNTRUSTED_DATA_END,
   UNTRUSTED_DATA_START,
 } from "../src/code-review/review-prompt.js";
@@ -193,6 +194,29 @@ test("parseReviewFindings returns no findings for NO_FINDINGS or empty output", 
   assert.deepEqual(parseReviewFindings("  NO_FINDINGS  \n"), []);
   assert.deepEqual(parseReviewFindings(""), []);
   assert.deepEqual(parseReviewFindings("Some prose without any headings."), []);
+});
+
+test("parseReviewReply distinguishes findings, NO_FINDINGS, empty and unparseable replies", () => {
+  const parsed = parseReviewReply("Here is the review.\n[P1] Missing check — src/a.ts:2\nAdd a guard.");
+  assert.equal(parsed.status, "findings");
+  assert.equal(parsed.findings.length, 1);
+  assert.deepEqual(parsed.findings[0], {
+    priority: "P1",
+    title: "Missing check",
+    path: "src/a.ts",
+    line: 2,
+    body: "Add a guard.",
+  });
+  assert.equal(parsed.summary, "Here is the review.");
+
+  assert.deepEqual(parseReviewReply("  NO_FINDINGS \n"), { status: "no_findings", findings: [], summary: "" });
+  assert.deepEqual(parseReviewReply("   "), { status: "empty", findings: [], summary: "" });
+  assert.deepEqual(parseReviewReply(""), { status: "empty", findings: [], summary: "" });
+  assert.deepEqual(parseReviewReply("Looks good to me."), {
+    status: "unparseable",
+    findings: [],
+    summary: "Looks good to me.",
+  });
 });
 
 test("parseReviewFindings keeps multi-paragraph bodies and ends an entry only at the next heading or marker", () => {

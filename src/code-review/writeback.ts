@@ -32,6 +32,11 @@ export interface PrepareWritebackInput {
    * comments by position (Gitee) when the finding itself does not carry one.
    */
   files?: ChangedFile[];
+  /**
+   * Called right before the external write request is sent. Returning false aborts the write
+   * (the caller reports its own reason); throwing also aborts.
+   */
+  beforeSend?: () => boolean | void;
 }
 
 export type WritebackFailureReason = "unconfirmed" | "stale" | "unsupported" | "invalid" | "error";
@@ -153,6 +158,7 @@ export async function prepareWriteback(input: PrepareWritebackInput): Promise<Wr
       if (typeof body !== "string" || body.trim() === "") {
         return fail("invalid", "Comment body must not be empty");
       }
+      if (input.beforeSend?.() === false) return fail("stale", "The sign-in changed while the request was in flight; retry.");
       const created = await provider.postComment(snapshot.repo, snapshot.number, body);
       return { ok: true, kind: "comment", inlineCount: 0, result: created };
     }
@@ -202,6 +208,7 @@ export async function prepareWriteback(input: PrepareWritebackInput): Promise<Wr
       return fail("invalid", "Review must include a summary or at least one locatable finding");
     }
 
+    if (input.beforeSend?.() === false) return fail("stale", "The sign-in changed while the request was in flight; retry.");
     const submitted = await provider.submitReview(snapshot.repo, snapshot.number, {
       event,
       body,

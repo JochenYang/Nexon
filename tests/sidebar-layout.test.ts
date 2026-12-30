@@ -133,6 +133,12 @@ test("sidebar_layout is validated, persisted across service restarts, and separa
         }),
       })).json() as { values: Record<string, unknown> };
       assert.deepEqual(saved.values.sidebar_layout, { order: ["folder", "new"], hidden: ["new"] });
+      // Every destination the page knows is accepted by the service, so the two id lists cannot drift.
+      const all = [...SIDEBAR_NAV_IDS].reverse();
+      const kept = await (await fetch(`${base}api/settings`, {
+        method: "POST", headers, body: JSON.stringify({ key: "sidebar_layout", value: { order: all, hidden: [] } }),
+      })).json() as { values: Record<string, unknown> };
+      assert.deepEqual(kept.values.sidebar_layout, { order: all, hidden: [] });
       // An empty order reads back as the default layout rather than an empty sidebar.
       const emptied = await (await fetch(`${base}api/settings`, {
         method: "POST", headers, body: JSON.stringify({ key: "sidebar_layout", value: { order: [] } }),

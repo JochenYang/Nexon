@@ -416,6 +416,42 @@ test("writeback preserves the draft and provider error on failure", async () => 
   assert.ok(!getFailed.ok && getFailed.error instanceof CodeReviewError);
 });
 
+test("writeback aborts without sending when beforeSend reports the sign-in changed", async () => {
+  const snapshot = makeSnapshot();
+  const commentState = emptyState();
+  const commentResult = await prepareWriteback({
+    provider: spyProvider("github", commentState),
+    snapshot,
+    draft: makeDraft({ snapshot }),
+    kind: "comment",
+    comment: "hello",
+    confirm: true,
+    beforeSend: () => false,
+  });
+  assert.deepEqual(commentResult, {
+    ok: false,
+    reason: "stale",
+    message: "The sign-in changed while the request was in flight; retry.",
+  });
+  assert.equal(commentState.getCalls.length, 1);
+  assert.equal(commentState.comments.length, 0, "no comment was posted");
+
+  const reviewState = emptyState();
+  const reviewResult = await prepareWriteback({
+    provider: spyProvider("github", reviewState),
+    snapshot,
+    draft: makeDraft({ snapshot }),
+    kind: "review",
+    event: "approve",
+    comment: "ok",
+    confirm: true,
+    beforeSend: () => false,
+  });
+  assert.equal(reviewResult.ok, false);
+  assert.equal(!reviewResult.ok && reviewResult.reason, "stale");
+  assert.equal(reviewState.reviews.length, 0, "no review was submitted");
+});
+
 test("formatFinding includes priority, title and body", () => {
   assert.equal(
     formatFinding({ priority: "P0", title: "Critical", path: "a.ts", line: 1, body: "detail" }),

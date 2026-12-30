@@ -451,6 +451,9 @@ test("issue comment and state writes hit each platform's documented endpoint and
 
 test("issue comment and state routes require confirmation and send the right request", async () => {
   const fake = recordingFetch((call) => {
+    if (call.method === "GET" && call.url === "https://api.github.com/repos/acme/one/issues/1") {
+      return json({ number: 1, title: "Issue 1", user: { login: "octocat" }, state: "open", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", html_url: "https://github.com/acme/one/issues/1", body: "body" });
+    }
     if (call.method === "POST" && call.url === "https://api.github.com/repos/acme/one/issues/1/comments") {
       return json({ id: 55, user: { login: "octocat" }, body: "hello", created_at: "2026-01-03T00:00:00Z" }, 201);
     }
@@ -494,7 +497,10 @@ test("issue comment and state routes require confirmation and send the right req
     assert.equal(posted.status, 200, posted.text);
     assert.equal(posted.json.ok, true);
     assert.equal((posted.json.comment as Record<string, unknown>).body, "hello");
-    assert.deepEqual(JSON.parse(fake.calls[0].body), { body: "hello" });
+    const postedComment = fake.calls.find((call) => call.method === "POST");
+    assert.ok(postedComment);
+    assert.deepEqual(JSON.parse(postedComment.body), { body: "hello" });
+    assert.equal(fake.calls[0].method, "GET", "GitHub issue writes confirm the target is an issue first");
 
     const badState = await request("POST", "api/code-review/issue-state", {
       platform: "github", repo: "acme/one", number: 1, state: "merged", confirm: true,
@@ -508,7 +514,7 @@ test("issue comment and state routes require confirmation and send the right req
     assert.equal(stateUnconfirmed.status, 200);
     assert.equal(stateUnconfirmed.json.ok, false);
     assert.equal(stateUnconfirmed.json.reason, "unconfirmed");
-    assert.equal(fake.calls.length, 1, "nothing sent before confirmation");
+    assert.equal(fake.calls.length, 2, "nothing sent before confirmation");
 
     const closed = await request("POST", "api/code-review/issue-state", {
       platform: "github", repo: "acme/one", number: 1, state: "closed", confirm: true,
@@ -516,8 +522,8 @@ test("issue comment and state routes require confirmation and send the right req
     assert.equal(closed.status, 200, closed.text);
     assert.equal(closed.json.ok, true);
     assert.equal(closed.json.state, "closed");
-    const patch = fake.calls[1];
-    assert.equal(patch.method, "PATCH");
+    const patch = fake.calls.find((call) => call.method === "PATCH");
+    assert.ok(patch);
     assert.equal(patch.url, "https://api.github.com/repos/acme/one/issues/1");
     assert.deepEqual(JSON.parse(patch.body), { state: "closed" });
   });

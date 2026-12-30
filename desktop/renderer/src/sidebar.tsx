@@ -95,6 +95,7 @@ import {
 import {
   defaultSidebarLayout,
   fromSavedLayout,
+  isNavHidden,
   moveNav,
   setNavHidden,
   toSavedLayout,
@@ -868,8 +869,8 @@ export function Sidebar({
 
   const activeLayout = draft ?? layout;
   const availableNav = activeLayout.order.filter((id) => Boolean(navItems[id]));
-  const shownNav = availableNav.filter((id) => !activeLayout.hidden.includes(id));
-  const moreNavIds = availableNav.filter((id) => activeLayout.hidden.includes(id));
+  const shownNav = availableNav.filter((id) => !isNavHidden(activeLayout, id));
+  const moreNavIds = availableNav.filter((id) => isNavHidden(activeLayout, id));
 
   return (
     <AnimatedSidebar

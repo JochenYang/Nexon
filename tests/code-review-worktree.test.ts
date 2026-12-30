@@ -242,6 +242,90 @@ test("mergeWorktreeSession refuses to overwrite an ignored local file in the pro
   }
 });
 
+test("mergeWorktreeSession refuses to merge when the ignored-file precheck cannot run", { skip: GIT_SKIP }, () => {
+  const root = tmp("nexon-worktree-precheck-");
+  const home = tmp("nexon-worktree-precheck-home-");
+  const hub = makeHub(home);
+  try {
+    const fixture = makeRepoFixture(root);
+    trustProject(home, fixture.local);
+    const session = hub.createPrWorktreeSession(fixture.local, {
+      platform: "github",
+      repo: "acme/app",
+      number: 7,
+      headSha: fixture.prSha,
+      headRef: "pr",
+    });
+    fs.writeFileSync(path.join(session.cwd, "fix.txt"), "fixed\n");
+    git(session.cwd, ["add", "fix.txt"]);
+    git(session.cwd, ["commit", "-q", "-m", "fix"]);
+    const headBefore = git(fixture.local, ["rev-parse", "HEAD"]);
+
+    // Make the branch's diff fail while its name still resolves: a broken ref object makes
+    // `git diff target...branch` fail, so the precheck cannot complete.
+    const refPath = path.join(fixture.local, ".git", "refs", "heads", ...session.branch.split("/"));
+    fs.mkdirSync(path.dirname(refPath), { recursive: true });
+    fs.writeFileSync(refPath, "1111111111111111111111111111111111111111\n", "utf8");
+
+    const merged = hub.mergeWorktreeSession(session.id);
+    assert.equal(merged.ok, false, JSON.stringify(merged));
+    if (!merged.ok) {
+      assert.equal(merged.status, 409);
+      assert.equal(merged.code, "merge_precheck_failed");
+    }
+    assert.equal(git(fixture.local, ["rev-parse", "HEAD"]), headBefore, "the merge was not attempted");
+    assert.equal(fs.existsSync(path.join(fixture.local, "fix.txt")), false);
+  } finally {
+    hub.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("mergeWorktreeSession treats an ignored file and a directory prefix as a collision", { skip: GIT_SKIP }, () => {
+  const root = tmp("nexon-worktree-prefix-");
+  const home = tmp("nexon-worktree-prefix-home-");
+  const hub = makeHub(home);
+  try {
+    const fixture = makeRepoFixture(root);
+    trustProject(home, fixture.local);
+    // The project ignores a path named `notes` and keeps a local file there.
+    fs.writeFileSync(path.join(fixture.local, ".gitignore"), "notes\n");
+    git(fixture.local, ["add", ".gitignore"]);
+    git(fixture.local, ["commit", "-q", "-m", "ignore notes"]);
+    fs.writeFileSync(path.join(fixture.local, "notes"), "keep me\n");
+
+    const session = hub.createPrWorktreeSession(fixture.local, {
+      platform: "github",
+      repo: "acme/app",
+      number: 7,
+      headSha: fixture.prSha,
+      headRef: "pr",
+    });
+    // The branch adds a directory whose path collides with the ignored file.
+    fs.mkdirSync(path.join(session.cwd, "notes"));
+    fs.writeFileSync(path.join(session.cwd, "notes", "out.txt"), "from branch\n");
+    git(session.cwd, ["add", "notes/out.txt"]);
+    git(session.cwd, ["commit", "-q", "-m", "add notes directory"]);
+    const headBefore = git(fixture.local, ["rev-parse", "HEAD"]);
+
+    const merged = hub.mergeWorktreeSession(session.id);
+    assert.equal(merged.ok, false, JSON.stringify(merged));
+    if (!merged.ok) {
+      assert.equal(merged.status, 409);
+      assert.equal(merged.code, "ignored_files");
+      assert.match(merged.error, /notes/);
+    }
+    assert.equal(fs.readFileSync(path.join(fixture.local, "notes"), "utf8"), "keep me\n");
+    assert.equal(git(fixture.local, ["rev-parse", "HEAD"]), headBefore);
+    assert.equal(git(fixture.local, ["status", "--porcelain"]), "");
+  } finally {
+    hub.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("createPrWorktreeSession refuses a remote origin rewritten by local git configuration", { skip: GIT_SKIP }, () => {
   const root = tmp("nexon-worktree-rewrite-");
   const home = tmp("nexon-worktree-home-");
@@ -1300,5 +1384,84 @@ test("resolveLocalRepo matches an origin URL without cwd and returns multiple ca
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("checkoutForFix refuses a new fix worktree at the binding limit and still re-enters an existing key", async () => {
+  const home = tmp("nexon-worktree-limit-home-");
+  const local = makeLocalRepo();
+  try {
+    const worktrees = (count: number, extra: Record<string, Record<string, unknown>> = {}): Record<string, Record<string, unknown>> => {
+      const out: Record<string, Record<string, unknown>> = {};
+      for (let index = 0; index < count; index += 1) {
+        out[`github:acme/app#${1000 + index}`] = {
+          sessionId: `sess-${1000 + index}`,
+          projectCwd: local,
+          branch: `nexon/pr-github-${1000 + index}`,
+        };
+      }
+      return { ...out, ...extra };
+    };
+
+    // At the limit, a brand-new binding is refused and no worktree is created.
+    putStoredSecret(home, "code-review:github", JSON.stringify({ accessToken: "gh-token", account: "octocat" }));
+    saveSettings({
+      code_review: {
+        connections: { github: { account: "octocat", repos: ["acme/app"] } },
+        chats: {},
+        worktrees: worktrees(200),
+      },
+    }, home);
+    let created = 0;
+    const full = new CodeReviewService({
+      home,
+      fetchImpl: pullFetch(),
+      sessionExists: () => true,
+      getProjects: () => [local],
+      createPrWorktreeSession: () => {
+        created += 1;
+        return { id: "sess-new-7", cwd: "/worktrees/new-7", branch: "nexon/pr-github-7-new" };
+      },
+    });
+    await assert.rejects(
+      () => full.checkoutForFix("github", "acme/app", 7, { cwd: local }),
+      (error: unknown) => (error as { status?: number }).status === 409
+        && (error as { code?: string }).code === "worktree_binding_limit",
+    );
+    assert.equal(created, 0, "no worktree was created past the limit");
+    const afterLimit = (loadSettings(home).code_review as { worktrees?: Record<string, unknown> }).worktrees ?? {};
+    assert.equal(Object.keys(afterLimit).length, 200);
+    assert.equal(afterLimit["github:acme/app#7"], undefined);
+
+    // An existing key whose session is gone may be re-entered even at the limit.
+    saveSettings({
+      code_review: {
+        connections: { github: { account: "octocat", repos: ["acme/app"] } },
+        chats: {},
+        worktrees: worktrees(199, {
+          "github:acme/app#7": { sessionId: "sess-dead", projectCwd: local, branch: "nexon/pr-github-7-dead" },
+        }),
+      },
+    }, home);
+    const reentered = new CodeReviewService({
+      home,
+      fetchImpl: pullFetch(),
+      sessionExists: (id) => id !== "sess-dead",
+      getProjects: () => [local],
+      createPrWorktreeSession: () => {
+        created += 1;
+        return { id: "sess-fix-7", cwd: "/worktrees/fix-7", branch: "nexon/pr-github-7-fix" };
+      },
+    });
+    const result = await reentered.checkoutForFix("github", "acme/app", 7, { cwd: local });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.sessionId, "sess-fix-7");
+    assert.equal(created, 1);
+    const afterReentry = (loadSettings(home).code_review as { worktrees?: Record<string, Record<string, unknown>> }).worktrees ?? {};
+    assert.equal(Object.keys(afterReentry).length, 200);
+    assert.equal(afterReentry["github:acme/app#7"]?.sessionId, "sess-fix-7");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(local, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

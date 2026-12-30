@@ -1623,7 +1623,9 @@ export interface CodeReviewPullResponse {
   snapshot: CodeReviewSnapshot | null;
   files: CodeReviewFile[];
   comments: CodeReviewComment[];
-  reviews: { supported: boolean; items: CodeReviewReview[] };
+  reviews: { supported: boolean; items: CodeReviewReview[]; truncated?: boolean; omissions?: string[] };
+  /** True when the comment list reached the platform's page size and later comments were not read. */
+  commentsTruncated?: boolean;
   stale: boolean;
   errors: string[];
   chatSessionId?: string | null;
@@ -2596,14 +2598,14 @@ export const api = {
       platform, repo, number, text,
       ...(options?.model ? { model: options.model } : {}),
       ...(options?.mode ? { mode: options.mode } : {}),
-      ...(options?.effort ? { effort: options.effort } : {}),
+      ...(options?.effort !== undefined ? { effort: options.effort } : {}),
     }),
   codeReviewIssueChat: (platform: CodeReviewPlatform, repo: string, number: string, text: string, options?: CodeReviewChatOptions) =>
     request<{ ok: boolean; sessionId: string; created: boolean }>("/api/code-review/issue-chat", {
       platform, repo, number, text,
       ...(options?.model ? { model: options.model } : {}),
       ...(options?.mode ? { mode: options.mode } : {}),
-      ...(options?.effort ? { effort: options.effort } : {}),
+      ...(options?.effort !== undefined ? { effort: options.effort } : {}),
     }),
   codeReviewIssues: (options: { platform?: CodeReviewPlatform; repo?: string; state?: string; page?: number } = {}) => {
     const query = new URLSearchParams();

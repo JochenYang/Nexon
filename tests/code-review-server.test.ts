@@ -1300,6 +1300,16 @@ test("chat accepts a reasoning effort and rejects an unknown one", async () => {
       const session = await request("GET", `api/sessions/${sessionId}`);
       const state = session.json.state as Record<string, unknown>;
       assert.equal(state.reasoning_effort, "high");
+
+      // An explicit empty effort is a real choice: it clears the earlier level on the session.
+      await waitForIdle(request, sessionId);
+      const cleared = await request("POST", "api/code-review/chat", {
+        platform: "github", repo: "acme/one", number: 7, text: "hello again", effort: "",
+      });
+      assert.equal(cleared.status, 200, cleared.text);
+      assert.equal(cleared.json.sessionId, sessionId);
+      const sessionAfter = await request("GET", `api/sessions/${sessionId}`);
+      assert.equal((sessionAfter.json.state as Record<string, unknown>).reasoning_effort, "");
     }, { provider });
   });
 });

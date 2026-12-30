@@ -41,7 +41,7 @@ import {
 import { PLATFORM_CAPABILITIES, type FetchLike, type PlatformId, type PullRequestDetail, type ReviewComment, type ReviewDraft, type ReviewEvent, type ViewerPermissions } from "./types.js";
 import { createProvider, type CodeReviewProvider } from "./providers/index.js";
 import { fetchSnapshot } from "./snapshot.js";
-import { buildReviewRequest, parseReviewFindings } from "./review-prompt.js";
+import { buildReviewRequest, parseReviewReply } from "./review-prompt.js";
 import { prepareWriteback } from "./writeback.js";
 
 const PLATFORMS: readonly PlatformId[] = ["github", "gitee", "cnb"];
@@ -127,9 +127,10 @@ const GITEE_FLOW_TTL_MS = 10 * 60_000;
 const MAX_FINDINGS = 200;
 const MAX_COMMENT_LENGTH = 65_536;
 const MAX_CHAT_TEXT_LENGTH = 20_000;
-const MAX_SUMMARY_LENGTH = 4_000;
 const MAX_PULL_REPOS = 20;
 const PULL_CONCURRENCY = 3;
+/** Page size the adapters use for comment lists; reaching it means later comments exist. */
+const COMMENT_PAGE_SIZE = 100;
 const REFRESH_WINDOW_MS = 5 * 60_000;
 /** How long a cross-repository authored-PR search result stays usable for non-added repos. */
 const AUTHORED_CACHE_TTL_MS = 60_000;
@@ -202,9 +203,11 @@ function parseChatOptions(raw: unknown): ChatOptions | undefined {
   }
   const record = raw as { model?: unknown; mode?: unknown; effort?: unknown };
   const out: ChatOptions = {};
-  if (record.effort !== undefined && record.effort !== null && record.effort !== "") {
-    if (typeof record.effort !== "string" || !isReasoningChoice(record.effort)) {
-      throw new CodeReviewRequestError(400, 'effort must be "off", minimal, low, medium, high, xhigh or max.', "invalid_effort");
+  // An explicit empty string means "go back to the model default": keep it distinct from an
+  // absent field so the session's earlier effort can actually be cleared.
+  if (record.effort !== undefined && record.effort !== null) {
+    if (typeof record.effort !== "string" || (record.effort !== "" && !isReasoningChoice(record.effort))) {
+      throw new CodeReviewRequestError(400, 'effort must be "", "off", minimal, low, medium, high, xhigh or max.', "invalid_effort");
     }
     out.effort = record.effort;
   }
@@ -432,27 +435,6 @@ function readStoredSettings(raw: unknown): StoredConnectionSettings {
     }
   }
   return out;
-}
-
-/** Strip finding blocks from a model reply and keep the remaining prose as the draft summary. */
-function summaryFromReply(raw: string): string {
-  if (typeof raw !== "string") return "";
-  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
-  const kept: string[] = [];
-  let inFinding = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (/^\[P[0-3]\]\s+/.test(trimmed)) {
-      inFinding = true;
-      continue;
-    }
-    if (inFinding) {
-      if (trimmed === "") inFinding = false;
-      continue;
-    }
-    kept.push(line);
-  }
-  return kept.join("\n").trim().slice(0, MAX_SUMMARY_LENGTH);
 }
 
 /** Validate the draft shape accepted by writeback, returning a clean copy or an error string. */
@@ -811,6 +793,11 @@ export class CodeReviewService {
     }
   }
 
+  /** The boolean form of `assertSameSignIn` for callbacks that report the decision instead of throwing. */
+  private sameSignIn(platform: PlatformId, generation: number): boolean {
+    return this.generationOf(platform) === generation;
+  }
+
   private async providerFor(platform: PlatformId): Promise<CodeReviewProvider> {
     const token = await this.credentialFor(platform);
     if (!token) throw new CodeReviewRequestError(400, `${platformName(platform)} is not connected.`, "not_connected");
@@ -913,6 +900,42 @@ export class CodeReviewService {
     return this.isCachedAuthoredPr(platform, repo, number) || this.isAuthoredPinned(platform, repo, number);
   }
 
+  /**
+   * Drop bindings whose conversation no longer exists, then refuse when the bounded store is
+   * still full. Without this, adding a binding past the read cap would succeed in memory and be
+   * silently dropped on the next read.
+   */
+  private ensureBindingRoom(kind: "chat" | "worktree", key: string): void {
+    const settings = this.readSettings();
+    const already = kind === "chat" ? key in settings.chats : key in settings.worktrees;
+    if (already) return;
+    const alive = (id: string): boolean => (this.sessionExists ? this.sessionExists(id) : true);
+    let pruned = false;
+    if (kind === "chat") {
+      for (const [entryKey, sessionId] of Object.entries(settings.chats)) {
+        if (!alive(sessionId)) {
+          delete settings.chats[entryKey];
+          pruned = true;
+        }
+      }
+      if (pruned) this.writeSettings(settings);
+      if (Object.keys(settings.chats).length >= MAX_CHATS) {
+        throw new CodeReviewRequestError(409, `At most ${MAX_CHATS} bound conversations can be kept; remove an old conversation first.`, "chat_binding_limit");
+      }
+    } else {
+      for (const [entryKey, binding] of Object.entries(settings.worktrees)) {
+        if (!alive(binding.sessionId)) {
+          delete settings.worktrees[entryKey];
+          pruned = true;
+        }
+      }
+      if (pruned) this.writeSettings(settings);
+      if (Object.keys(settings.worktrees).length >= MAX_WORKTREES) {
+        throw new CodeReviewRequestError(409, `At most ${MAX_WORKTREES} fix worktrees can be bound; remove an old fix session first.`, "worktree_binding_limit");
+      }
+    }
+  }
+
   /** Remove this platform's chat and worktree bindings while keeping the conversations. */
   private clearPlatformBindings(platform: PlatformId): void {
     const settings = this.readSettings();
@@ -952,7 +975,11 @@ export class CodeReviewService {
     repos: Set<string>;
   } | null> {
     if (typeof provider.listAuthoredPullRequests !== "function") return null;
+    const generation = this.generationOf(platform);
     const list = await provider.listAuthoredPullRequests({ state });
+    // The search may finish after a disconnect or a new sign-in: its result belongs to the old
+    // account and must not enter the cache or be pinned for the new one.
+    if (this.generationOf(platform) !== generation) return null;
     const keys = new Set<string>();
     const repos = new Set<string>();
     const rows: Array<Record<string, unknown>> = [];
@@ -998,8 +1025,11 @@ export class CodeReviewService {
   private async viewerLogin(platform: PlatformId, provider: CodeReviewProvider): Promise<string | undefined> {
     const cached = this.viewers.get(platform);
     if (cached !== undefined) return cached;
+    const generation = this.generationOf(platform);
     try {
       const viewer = await provider.getViewer();
+      // A slow lookup from the previous account must not become the new account's identity.
+      if (this.generationOf(platform) !== generation) return undefined;
       this.rememberViewer(platform, viewer.username);
       return this.viewers.get(platform);
     } catch {
@@ -1305,7 +1335,7 @@ export class CodeReviewService {
     } catch (error) {
       if (this.pending.get(platform) === pending) this.pending.delete(platform);
       const secrets = [pending.oauth.clientSecret, pending.deviceCode];
-      const message = error instanceof CodeReviewError ? safeMessage(error, secrets) : safeMessage(error, secrets);
+      const message = safeMessage(error, secrets);
       return { status: "error", error: message };
     }
   }
@@ -1471,6 +1501,10 @@ export class CodeReviewService {
     const audience = platformFilter !== undefined
       ? [platformFilter]
       : PLATFORMS.filter((platform) => this.rawCredential(platform) !== null);
+    // The sign-in each platform had when this list request started; results and pins of a
+    // platform whose sign-in changed mid-request are dropped below.
+    const audienceGenerations = new Map<PlatformId, number>(audience.map((platform) => [platform, this.generationOf(platform)]));
+    const audienceGeneration = (platform: PlatformId): number | undefined => audienceGenerations.get(platform);
     const authoredPromise = (async (): Promise<{
       rows: Array<Record<string, unknown>>;
       truncated: boolean;
@@ -1486,7 +1520,7 @@ export class CodeReviewService {
         try {
           const provider = await this.providerFor(platform);
           const login = await this.viewerLogin(platform, provider);
-          if (login !== undefined) viewer[platform] = login;
+          if (login !== undefined && this.generationOf(platform) === audienceGeneration(platform)) viewer[platform] = login;
         } catch {
           // A missing identity leaves `isMine` absent rather than wrong.
         }
@@ -1521,6 +1555,8 @@ export class CodeReviewService {
           // A repo filter narrows authored entries to that exact repository; without one, every
           // authored PR of the selected platform(s) and state is included.
           if (repoFilter !== undefined && repo !== repoFilter) continue;
+          // The sign-in that produced this row must still be the current one.
+          if (this.generationOf(platform) !== audienceGeneration(platform)) continue;
           // Remember the authored PRs a search returned so an already-started conversation or
           // detail keeps working after a restart or once the 60s cache TTL passes.
           if (this.rawCredential(platform) !== null) pinKeys.push(chatKey(platform, repo, number));
@@ -1762,7 +1798,11 @@ export class CodeReviewService {
         try {
           pullDetail = await provider.getPullRequest(repo, number);
         } catch (error) {
-          errors.push(error instanceof CodeReviewError ? error.message : safeMessage(error));
+          // A stale snapshot could not be replaced by a fresh detail: without a pull request
+          // the page has nothing to draw, so this request fails instead of returning `pull:
+          // undefined`.
+          const message = error instanceof CodeReviewError ? error.message : safeMessage(error);
+          throw new CodeReviewRequestError(502, `Could not read the pull request: ${message}`, "detail_unavailable");
         }
       } else {
         snapshot = result.snapshot ?? null;
@@ -1772,6 +1812,9 @@ export class CodeReviewService {
     } catch (error) {
       throw this.mapRequestError(error);
     }
+    if (pullDetail === undefined || pullDetail === null || typeof pullDetail !== "object") {
+      throw new CodeReviewRequestError(502, "The platform did not return the pull request detail.", "detail_unavailable");
+    }
     let comments: unknown[] = [];
     const settledComments = await commentsTask;
     if (settledComments.ok) {
@@ -1780,10 +1823,13 @@ export class CodeReviewService {
       const error = settledComments.error;
       errors.push(error instanceof CodeReviewError ? error.message : safeMessage(error));
     }
-    let reviews: { supported: boolean; items: unknown[] } = { supported: false, items: [] };
+    let reviews: { supported: boolean; items: unknown[]; truncated?: boolean; omissions?: string[] } = { supported: false, items: [] };
     const settledReviews = await reviewsTask;
     if (settledReviews.ok) {
-      reviews = { supported: settledReviews.listed.supported, items: settledReviews.listed.reviews };
+      const listed = settledReviews.listed;
+      reviews = { supported: listed.supported, items: listed.reviews };
+      if (listed.truncated === true) reviews.truncated = true;
+      if (Array.isArray(listed.omissions) && listed.omissions.length > 0) reviews.omissions = listed.omissions;
     } else {
       const error = settledReviews.error;
       if (error instanceof CodeReviewError && error.code === "unsupported") {
@@ -1792,6 +1838,9 @@ export class CodeReviewService {
         errors.push(error instanceof CodeReviewError ? error.message : safeMessage(error));
       }
     }
+    // Each platform returns at most one page of comments; reaching the page size means later
+    // comments were not read, which the page states instead of silently cutting the list.
+    const commentsTruncated = comments.length >= COMMENT_PAGE_SIZE;
     const settings = this.readSettings();
     const bound = settings.chats[chatKey(platform, repo, number)];
     let chatSessionId: string | null = null;
@@ -1808,17 +1857,14 @@ export class CodeReviewService {
         }
       : null;
     const [access, viewer] = await Promise.all([accessTask, viewerTask]);
-    const viewerPermissions: ViewerPermissions = pullDetail && typeof pullDetail === "object"
-      ? this.computePermissions(access, viewer, pullDetail as PullRequestDetail)
-      : { canMerge: null, canClose: null };
-    const pull = pullDetail && typeof pullDetail === "object"
-      ? { ...(pullDetail as Record<string, unknown>), viewerPermissions }
-      : pullDetail;
+    const viewerPermissions: ViewerPermissions = this.computePermissions(access, viewer, pullDetail as PullRequestDetail);
+    const pull = { ...(pullDetail as Record<string, unknown>), viewerPermissions };
     return {
       pull,
       snapshot,
       files,
       comments,
+      commentsTruncated,
       reviews,
       stale,
       errors,
@@ -1984,6 +2030,10 @@ export class CodeReviewService {
     if (this.fixBinding(chatKey(platform, repo, number))) {
       throw new CodeReviewRequestError(409, "This pull request already has a fix worktree; merge it back or remove that session first.", "fix_exists");
     }
+    // The sign-in must still be the same one right before the worktree is created: a disconnect
+    // that arrived while the detail was loading must not leave a worktree behind.
+    this.assertSameSignIn(platform, generation);
+    this.ensureBindingRoom("worktree", chatKey(platform, repo, number));
     let created: WorktreeSessionResult;
     try {
       created = this.createPrWorktreeSession(local.projectCwd, {
@@ -2122,6 +2172,8 @@ export class CodeReviewService {
     if (this.fixBinding(key)) {
       throw new CodeReviewRequestError(409, "This issue already has a fix worktree; merge it back or remove that session first.", "fix_exists");
     }
+    this.assertSameSignIn(platform, generation);
+    this.ensureBindingRoom("worktree", key);
     let created: WorktreeSessionResult;
     try {
       created = this.createWorktreeSession(local.projectCwd);
@@ -2272,12 +2324,22 @@ export class CodeReviewService {
     } finally {
       clearTimeout(timer);
     }
-    const findings = parseReviewFindings(raw);
-    const summary = summaryFromReply(raw);
+    const parsed = parseReviewReply(raw);
+    if (parsed.status === "empty") {
+      return { ok: false, reason: "empty_reply", error: "The review model returned an empty reply; try again.", raw };
+    }
+    if (parsed.status === "unparseable") {
+      return {
+        ok: false,
+        reason: "unparseable_reply",
+        error: "The review model's reply could not be parsed as findings; run the review again.",
+        raw,
+      };
+    }
     const draft: ReviewDraft = {
       snapshot: snapshotResult.snapshot,
-      findings,
-      summary,
+      findings: parsed.findings,
+      summary: parsed.summary,
       stale: false,
       createdAt: Date.now(),
     };
@@ -2365,6 +2427,7 @@ export class CodeReviewService {
       commentHeadSha = input.headSha.trim();
     }
     const provider = await this.providerForWrite(platform);
+    const generation = this.generationOf(platform);
     const secrets = [this.rawCredential(platform)?.accessToken];
     if (kind === "comment") {
       try {
@@ -2387,12 +2450,14 @@ export class CodeReviewService {
           if (replyQuote !== quote) {
             return { ok: false, reason: "stale", message: "The comment changed since it was shown; refresh before replying." };
           }
+          this.assertSameSignIn(platform, generation);
           const posted = typeof provider.postReply === "function"
             ? await provider.postReply(repo, number, { comment: target, body: body as string })
             : null;
           if (posted) {
             return { ok: true, kind: "comment", inlineCount: 0, result: posted, reply: { mode: "thread", commentId: target.id } };
-          }          const quoted = `${quote}${body as string}`;
+          }
+          const quoted = `${quote}${body as string}`;
           if (quoted.length > MAX_COMMENT_LENGTH) {
             return {
               ok: false,
@@ -2400,12 +2465,15 @@ export class CodeReviewService {
               message: "The quoted reply is too long to post; shorten the reply or reply with fewer quoted lines.",
             };
           }
+          this.assertSameSignIn(platform, generation);
           const result = await provider.postComment(repo, number, quoted);
           return { ok: true, kind: "comment", inlineCount: 0, result, reply: { mode: "quote", commentId: target.id } };
         }
+        this.assertSameSignIn(platform, generation);
         const result = await provider.postComment(repo, number, body as string);
         return { ok: true, kind: "comment", inlineCount: 0, result };
       } catch (error) {
+        if (error instanceof CodeReviewRequestError) throw error;
         if (error instanceof CodeReviewError) {
           return {
             ok: false,
@@ -2451,6 +2519,7 @@ export class CodeReviewService {
         event: event as ReviewEvent,
         comment: typeof body === "string" ? body : reviewDraft.summary,
         confirm: true,
+        beforeSend: () => this.sameSignIn(platform, generation),
       });
       if (result.ok) {
         return { ok: true, kind: "review", event, inlineCount: result.inlineCount, result: result.result };
@@ -2460,6 +2529,7 @@ export class CodeReviewService {
       if (result.error !== undefined) failure.error = safeMessage(result.error, secrets);
       return failure;
     } catch (error) {
+      if (error instanceof CodeReviewRequestError) throw error;
       return { ok: false, reason: "error", error: safeMessage(error, secrets) };
     }
   }
@@ -2478,15 +2548,22 @@ export class CodeReviewService {
       return { ok: false, reason: "unconfirmed", message: "Writeback requires explicit confirmation." };
     }
     const provider = await this.providerForWrite(platform);
+    const generation = this.generationOf(platform);
     const secrets = [this.rawCredential(platform)?.accessToken];
     try {
+      // GitHub serves pull requests through the issues endpoints too: writing by a pull request
+      // number would use the issue paths and skip the pull-request guards. Confirm the number
+      // names an issue before writing.
+      if (platform === "github") await provider.getIssue(repo, number);
+      this.assertSameSignIn(platform, generation);
       const comment = await provider.postIssueComment(repo, number, body);
       return { ok: true, comment };
     } catch (error) {
+      if (error instanceof CodeReviewRequestError) throw error;
       if (error instanceof CodeReviewError) {
         return {
           ok: false,
-          reason: error.code === "unsupported" ? "unsupported" : error.code === "stale" ? "stale" : "error",
+          reason: error.code === "unsupported" ? "unsupported" : error.code === "stale" ? "stale" : error.code === "not_found" ? "not_found" : "error",
           message: error.message,
           error: safeMessage(error, secrets),
         };
@@ -2506,15 +2583,22 @@ export class CodeReviewService {
       return { ok: false, reason: "unconfirmed", message: "Writeback requires explicit confirmation." };
     }
     const provider = await this.providerForWrite(platform);
+    const generation = this.generationOf(platform);
     const secrets = [this.rawCredential(platform)?.accessToken];
     try {
+      // GitHub serves pull requests through the issues endpoints too: writing by a pull request
+      // number would use the issue paths and skip the pull-request guards. Confirm the number
+      // names an issue before writing.
+      if (platform === "github") await provider.getIssue(repo, number);
+      this.assertSameSignIn(platform, generation);
       await provider.setIssueState(repo, number, state);
       return { ok: true, state };
     } catch (error) {
+      if (error instanceof CodeReviewRequestError) throw error;
       if (error instanceof CodeReviewError) {
         return {
           ok: false,
-          reason: error.code === "unsupported" ? "unsupported" : error.code === "stale" ? "stale" : "error",
+          reason: error.code === "unsupported" ? "unsupported" : error.code === "stale" ? "stale" : error.code === "not_found" ? "not_found" : "error",
           message: error.message,
           error: safeMessage(error, secrets),
         };
@@ -2628,6 +2712,7 @@ export class CodeReviewService {
       return { ok: false, reason: "unconfirmed", message: "Writeback requires explicit confirmation." };
     }
     const provider = await this.providerForWrite(platform);
+    const generation = this.generationOf(platform);
     const secrets = [this.rawCredential(platform)?.accessToken];
     try {
       const current = await provider.getPullRequest(repo, number);
@@ -2659,10 +2744,12 @@ export class CodeReviewService {
       if (current2.headSha !== reviewedHead) {
         return { ok: false, reason: "stale", message: "The pull request changed since it was read; refresh before merging." };
       }
+      this.assertSameSignIn(platform, generation);
       await provider.mergePullRequest(repo, number, current2.headSha ? current2.headSha : undefined);
       this.clearAuthoredCache(platform);
       return { ok: true, merged: true };
     } catch (error) {
+      if (error instanceof CodeReviewRequestError) throw error;
       if (error instanceof CodeReviewError) {
         return {
           ok: false,
@@ -2682,6 +2769,7 @@ export class CodeReviewService {
       return { ok: false, reason: "unconfirmed", message: "Writeback requires explicit confirmation." };
     }
     const provider = await this.providerForWrite(platform);
+    const generation = this.generationOf(platform);
     const secrets = [this.rawCredential(platform)?.accessToken];
     try {
       const current = await provider.getPullRequest(repo, number);
@@ -2689,15 +2777,17 @@ export class CodeReviewService {
         return { ok: false, reason: "not_open", message: "The pull request is already merged." };
       }
       if (current.state !== "open") {
-        return { ok: false, reason: "not_open", message: "The pull request is already closed." };
+        return { ok: false, reason: "not_open", message: "Only an open pull request can be closed." };
       }
       if (!(await this.pullActionAllowed(provider, platform, repo, current, "close"))) {
         return { ok: false, reason: "forbidden", message: "You do not have permission to close pull requests in this repository." };
       }
+      this.assertSameSignIn(platform, generation);
       await provider.closePullRequest(repo, number);
       this.clearAuthoredCache(platform);
       return { ok: true, state: "closed" };
     } catch (error) {
+      if (error instanceof CodeReviewRequestError) throw error;
       if (error instanceof CodeReviewError) {
         return {
           ok: false,
@@ -2858,6 +2948,8 @@ export class CodeReviewService {
         messageText = textRaw;
       } else {
         if (!this.createSession) throw new CodeReviewRequestError(500, "Session creation is unavailable.", "session_unavailable");
+        // Check the binding store has room before a conversation is created for it.
+        this.ensureBindingRoom("chat", key);
         let createdSession: { id: string };
         try {
           createdSession = this.createSession();

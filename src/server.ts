@@ -723,8 +723,6 @@ export class WebHub {
   readonly browserFetch?: typeof fetch;
   /** Remote code review: OAuth connection state, PR reads, AI review, writeback and PR chats. */
   readonly codeReview: CodeReviewService;
-  /** How the code-review platform and OAuth requests are sent; absent means the global fetch. */
-  readonly codeReviewFetch?: FetchLike;
   /** The update check running for this hub, shared by concurrent requests; null when none runs. */
   pluginCheck: Promise<PluginUpdateCheckPayload> | null = null;
   /** Scheduled prompts for this home folder; runs inside the service process. */
@@ -750,7 +748,6 @@ export class WebHub {
     this.catalogueFetch = opts.catalogueFetch;
     this.marketplaceCurated = opts.marketplaceCurated;
     this.browserFetch = opts.browserFetch;
-    this.codeReviewFetch = opts.codeReviewFetch;
     this.codeReview = new CodeReviewService({
       home: this.store.home,
       fetchImpl: opts.codeReviewFetch,
@@ -766,7 +763,9 @@ export class WebHub {
             model: options.model.model,
           });
         }
-        if (options.effort) controller.configure("reasoning_effort", options.effort);
+        // An empty effort is a real choice (the model default) and must reach the controller to
+        // clear an earlier level; only an absent value is left alone.
+        if (options.effort !== undefined) controller.configure("reasoning_effort", options.effort);
       },
       sendMessage: (sessionId, text) => {
         const controller = this.controller(sessionId);
@@ -2674,6 +2673,7 @@ export class WebHub {
     // Git's merge overwrites untracked ignored files with files from the merged branch (its
     // --no-overwrite-ignore is not honoured by every git version). Check the collision ourselves:
     // a local ignored file whose path the branch would write must not be replaced silently.
+    // A failed check must refuse the merge: not knowing is not the same as no collision.
     const ignoredRun = gitOps.gitRun(
       projectRoot,
       [...projectPrefix, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
@@ -2684,9 +2684,20 @@ export class WebHub {
       [...projectPrefix, "diff", "--name-only", "-z", `${targetBranch}...${branch}`],
       { env: projectEnv as Record<string, string> },
     );
-    if (ignoredRun.ok && changedRun.ok) {
-      const changed = new Set(changedRun.output.split("\0").filter((entry) => entry !== ""));
-      const collisions = ignoredRun.output.split("\0").filter((entry) => entry !== "" && changed.has(entry));
+    if (!ignoredRun.ok || !changedRun.ok) {
+      return {
+        ok: false,
+        status: 409,
+        code: "merge_precheck_failed",
+        error: "The ignored-file check before merging could not be completed; the merge was not attempted.",
+      };
+    }
+    {
+      const changed = changedRun.output.split("\0").filter((entry) => entry !== "");
+      const ignored = ignoredRun.output.split("\0").filter((entry) => entry !== "");
+      const collision = (a: string, b: string): boolean =>
+        a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+      const collisions = ignored.filter((entry) => changed.some((other) => collision(entry, other)));
       if (collisions.length > 0) {
         const shown = collisions.slice(0, 5).join(", ");
         return {

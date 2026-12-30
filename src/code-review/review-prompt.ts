@@ -135,11 +135,34 @@ export function buildReviewRequest(input: ReviewPromptInput): ReviewPromptReques
 
 const HEADING_RE = /^\[(P[0-3])\]\s+(.+)$/;
 const LOCATION_RE = /^(.+)\s+(?:—|–|-)\s+(.+):(\d+)$/;
+const MAX_SUMMARY_LENGTH = 4_000;
 
-export function parseReviewFindings(text: string): ReviewFinding[] {
-  if (typeof text !== "string" || text.trim() === "") return [];
+export type ReviewReplyStatus = "findings" | "no_findings" | "empty" | "unparseable";
+
+export interface ParsedReviewReply {
+  status: ReviewReplyStatus;
+  findings: ReviewFinding[];
+  /** The prose outside finding blocks (the draft summary). */
+  summary: string;
+}
+
+/**
+ * Split a review model reply into its findings and the surrounding summary in one pass. The
+ * prose before, between and after finding blocks is the summary; blank lines inside a finding
+ * belong to that finding and are not summary text. Only an explicit `NO_FINDINGS` means the
+ * model found nothing; an empty or format-less reply is reported as such instead of being read
+ * as "no findings".
+ */
+export function parseReviewReply(text: string): ParsedReviewReply {
+  if (typeof text !== "string" || text.trim() === "") {
+    return { status: "empty", findings: [], summary: "" };
+  }
+  if (text.trim() === "NO_FINDINGS") {
+    return { status: "no_findings", findings: [], summary: "" };
+  }
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const findings: ReviewFinding[] = [];
+  const summaryLines: string[] = [];
 
   interface Pending {
     priority: ReviewPriority;
@@ -196,13 +219,24 @@ export function parseReviewFindings(text: string): ReviewFinding[] {
       pending = undefined;
       continue;
     }
-    if (!pending) continue;
-    // Blank lines separate paragraphs within one finding; they never end it. Trailing blanks are
-    // trimmed when the entry is flushed.
-    pending.bodyLines.push(rawLine);
+    if (pending) {
+      // Blank lines separate paragraphs within one finding; they never end it.
+      pending.bodyLines.push(rawLine);
+      continue;
+    }
+    summaryLines.push(rawLine);
   }
   flush();
-  return findings;
+  const summary = summaryLines.join("\n").trim().slice(0, MAX_SUMMARY_LENGTH);
+  if (findings.length === 0) {
+    return { status: "unparseable", findings: [], summary };
+  }
+  return { status: "findings", findings, summary };
+}
+
+/** The findings of a review reply (the summary is available through `parseReviewReply`). */
+export function parseReviewFindings(text: string): ReviewFinding[] {
+  return parseReviewReply(text).findings;
 }
 
 export function isDraftStale(draft: ReviewDraft, current: { headSha: string; baseSha: string }): boolean {
