@@ -19,6 +19,7 @@ export const HARNESS_USER_PREFIXES = [
   "[nexon] message from another session",
   "[nexon] Reviewer",
   "[nexon] team notice:",
+  "[nexon] step finish:",
 ];
 
 /** The text of a message: its string, or its text parts joined. */

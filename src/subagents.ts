@@ -205,7 +205,7 @@ export function subagentToolsFor(profile: SubagentProfile | SubagentDefinition):
 
 /** What every delegated sub-agent is told about its role, before its profile instructions. */
 export const SUBAGENT_IDENTITY =
-  "You are a sub-agent working on a delegated task with a fresh context. No person is present in this conversation: do not ask questions or wait for confirmation; complete the task with the tools available, then report what you did, what you found, any checks run, and what remains.";
+  "You are a sub-agent working on a delegated task with a fresh context. No person is present in this conversation: do not ask questions or wait for confirmation; complete the task with the tools available. Report what you did, what you found, the checks you ran, the evidence for each claim, and what remains. For an inference rather than a directly observed fact, state the evidence, your reading, another reading the evidence allows, and how to tell them apart. End a non-trivial report with one line `Fastest check: <one short command or file line>, expect <result>`; skip it for a simple fact.";
 
 /**
  * The sub-agents every home has. The general one is the default: a delegation that names none

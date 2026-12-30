@@ -40,10 +40,11 @@ test("runtime prompt stays concise and names the tools", () => {
   // Plan paragraph carries the rules of the todo list the page draws (one list per task, statuses
   // that are true, an omitted block that keeps the list, an empty array that takes it off the
   // screen, a fence that is always closed). Shortening it means dropping a rule the page depends on.
-  // 450 rather than 400: the computer line is a real capability rule (the visible desktop with
-  // real input, yields on takeover, never bash for a GUI) that the page depends on, and it costs
-  // a few words.
-  assert.ok(words >= 150 && words <= 450, `prompt words=${words}`);
+  // 680 rather than 450: the Scope / Implementation / Validation / Communication /
+  // Independent judgment sections are behaviour rules the model acts on (read-only scope,
+  // independent evidence, stop conditions, failure-first reporting, no reflexive agreement).
+  // The 450 bound was already exceeded (483) before those sections were added.
+  assert.ok(words >= 150 && words <= 680, `prompt words=${words}`);
   assert.match(p, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, skill_search, session_search, plugin, update_steps, tool_search\./);
   assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);

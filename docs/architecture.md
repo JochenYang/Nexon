@@ -22,7 +22,7 @@ format lives in [plugins.md](plugins.md).
 
 ## The kernel
 
-- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts) and the tool specs. Conditional guidance names only tools offered in the current surface: `present_plan` for reviewable plan cards, `update_steps` for the live step checklist, public pages via `browser` versus loopback/private services via `bash`, `code` for batched reads/searches/edits, and the durable context snapshots plus goal/environment/status tail as harness-managed editable context. The ending states language and verification rules, including exercising real UI behaviour before claiming completion.
+- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts) and the tool specs. The behaviour contracts are separate pure sections (`Scope / Implementation / Validation / Communication / Independent judgment` plus a closing paragraph) so they can be reviewed and tested alone, and the default prompt stays within its 150–680 word budget. Conditional guidance names only tools offered in the current surface: single file-tool guidance is composed from the file tools actually present (read, search, write/edit), `present_plan` for reviewable plan cards, `update_steps` for the live step checklist, public pages via `browser` versus loopback/private services via `bash`, `code` for batched reads/searches/edits, and the durable context snapshots plus goal/environment/status tail as harness-managed editable context. The descriptions of `agent` and `bash` state background behaviour only when the session can deliver background reports or tasks, and `code` describes the resident worker whose documented state persists across calls. The ending states language and verification rules, including exercising real UI behaviour before claiming completion, independent evidence, stop conditions and independent judgment.
 - `src/tools/` — the built-in tools next to `bash`: `read` (text and images), `write`, `edit`
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
   `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` (GET, or POST
@@ -53,7 +53,10 @@ format lives in [plugins.md](plugins.md).
   top-level successful tool calls without an `update_steps` call, the next tool result carries a bounded
   `[nexon] step check` note with the current checklist; failed or denied results never carry it,
   and a successful update, a finished list, `syncTodos()` or a
-  new turn resets the count. It is read-only and allowed in
+  new turn resets the count. When a reply tries to finish the turn while steps are still open, the
+  harness sends one bounded `[nexon] step finish` reminder per unchanged checklist (skipped for a
+  stopped turn, a spent budget or completed goal, plan mode, a plan card, and a tool round the
+  policy or approval refused immediately before the reply; a new turn resets the key). It is read-only and allowed in
   every permission mode. The legacy assistant `todo` fence still parses for older transcripts;
   resume and retract recompute the plan from successful `update_steps` results (or legacy fences).
   A fold keeps the list at the fold in the summary's Host Checkpoint (up to 24 steps), and a
@@ -584,7 +587,7 @@ The composer's mode menu decides what happens before a bash command runs:
 | Plan | allowed | asks first | refused, with a note | refused |
 | Confirm changes (default) | allowed | asks first | asks first | refused |
 | Autonomous | allowed | asks first | runs on its own | refused |
-| Full access | allowed | runs on its own | runs on its own | refused |
+| Full access | allowed | runs on its own | runs on its own | runs on its own |
 
 Plan mode also locks the conversation itself: retract and the message edit it restores are refused
 with `code: "plan-locked"`, and a plan-mode turn that changes the step list (`update_steps`; a
@@ -598,9 +601,11 @@ text and the stop-and-report instruction).
 
 Full access is the mode that stops asking, and it asks nothing: a command whose write location
 cannot be read from its text — an interpreter, a package script, a build tool — runs there too, and
-may write anywhere the person's own account can. What the text itself shows stays refused: a change
-written outside the folder, a credential file, a host the allowlist does not name. A question is
-never shown in a window of its own: it is the card in the conversation.
+may write anywhere the person's own account can. A change written outside the folder runs there as
+well (the other modes refuse it); what no mode runs is an operation the policy refuses in every
+mode, such as a credential file, a host the allowlist does not name, Nexon's own store or a
+terminal category. A question is never shown in a window of its own: it is the card in the
+conversation.
 
 `src/permission-gate.ts` resolves the ordered decision in one pure function: a terminal refusal
 stays denied, a deny rule beats every mode, `tool_policy` can force a question or answer one, plan
@@ -928,7 +933,9 @@ The Lead's team prompt plans Workers from the roles the task actually needs (for
 design, developer, tester and reviewer) within the team's configured Worker limits when no saved
 template is used; a saved template's Workers stay exact unless the person asks to add roles.
 Persistent Workers report to their Lead through `send_to_lead` or the automatic final reply for
-their turn. The report is a conclusion stored in `teams.json` first, with its Worker, kind, role,
+their turn. The Lead's team identity and tool rules stay in the system prompt; the dynamic Worker
+roster and pending-report count (`teamStateText`) travel in the request tail, so a membership or
+status change never rewrites the system prompt or its cached prefix. The report is a conclusion stored in `teams.json` first, with its Worker, kind, role,
 label, review flag and text; it is not appended to the Lead's conversation or queued onto its
 controller until the Lead explicitly claims it. Storing one wakes the Lead with a
 `[nexon] team notice:` message that names the Worker and carries no conclusion text, so an idle

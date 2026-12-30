@@ -9,7 +9,7 @@ import { WebHub, startServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import { Agent } from "../src/agent.js";
 import { decideBuiltinTool, hasBuiltinVerdict } from "../src/policy.js";
-import { teamPromptText } from "../src/prompt.js";
+import { teamPromptText, teamStateText } from "../src/prompt.js";
 import { teamLeadToolDefinitions, teamWorkerToolDefinitions } from "../src/team-tools.js";
 import { TeamService } from "../src/team-service.js";
 import { BUILTIN_TEAM_TEMPLATES } from "../src/team-templates.js";
@@ -1225,4 +1225,37 @@ test("team templates: built-ins start disabled, enable explicitly, and resolve /
   } finally {
     hub.close();
   }
+});
+
+test("team state changes stay out of the system prompt and reach the request tail", async () => {
+  const cwd = tmpDir("team-state-cwd");
+  const sessionDir = tmpDir("team-state-session");
+  const provider = new Scripted();
+  const lead = { team_id: "team_1", role: "lead" as const };
+  const state1 = teamStateText(lead, {
+    members: [{ worker_id: "w1", role: "dev", label: "dev", status: "idle" }],
+    pendingReports: 1,
+  });
+  const state2 = teamStateText(lead, {
+    members: [{ worker_id: "w1", role: "dev", label: "dev", status: "busy" }],
+    pendingReports: 2,
+  });
+  const agent = new Agent({
+    sessionDir,
+    home: tmpDir("team-state-home"),
+    provider,
+    configOverride: { workdir: cwd },
+    team: { definitions: [], call: async () => ({ ok: true, text: "" }), prompt: teamPromptText(lead), state: state1 },
+  });
+  await agent.send("hello");
+  const before = String(agent.transcript.get()[0].content);
+  assert.match(before, /Agent Teams — Lead/);
+  assert.doesNotMatch(before, /Current Workers:/);
+
+  agent.setTeamState(state2);
+  assert.equal(String(agent.transcript.get()[0].content), before, "dynamic state does not rebuild the system prompt");
+  await agent.send("again");
+  const last = provider.calls[provider.calls.length - 1].messages;
+  assert.match(JSON.stringify(last), /Pending conclusions: 2/);
+  assert.match(JSON.stringify(last), /status=busy/);
 });

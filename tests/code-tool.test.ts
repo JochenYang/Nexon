@@ -249,6 +249,37 @@ test("code: reads run concurrently with a cap, while writes run alone and block 
   assert.equal(readDuringWrite, false, "a write blocks later reads until it ends");
 });
 
+test("code: a read enqueued while a write is already running waits for the write", async () => {
+  let writesStarted = 0;
+  let writesFinished = 0;
+  let readDuringWrite = false;
+  const outcome = await runCodeProgram(`
+    const w = tools.write({ path: "w", content: "a" });
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    const r1 = tools.read({ path: "r1" });
+    const r2 = tools.read({ path: "r2" });
+    const out = await Promise.all([w, r1, r2]);
+    result = out.length;
+  `, {
+    workdir: os.tmpdir(),
+    timeoutMs: 5000,
+    runTool: async (name) => {
+      if (name === "read") {
+        if (writesStarted > 0 && writesFinished === 0) readDuringWrite = true;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { ok: true, text: "read" };
+      }
+      writesStarted += 1;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      writesFinished += 1;
+      return { ok: true, text: "written" };
+    },
+  });
+  assert.equal(outcome.ok, true, outcome.text);
+  assert.match(outcome.text, /\[result\]\n3/);
+  assert.equal(readDuringWrite, false, "a running write blocks reads enqueued after it started");
+});
+
 test("code: time spent waiting for approval does not count against the program", async () => {
   const outcome = await runCodeProgram(`result = await tools.read({ path: "a.txt" });`, {
     workdir: os.tmpdir(),

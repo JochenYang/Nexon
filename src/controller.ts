@@ -267,6 +267,8 @@ export interface TeamContext {
   definitions: unknown[];
   call: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
   prompt: string;
+  /** Dynamic state (Worker roster, pending report count); sent in the request tail, not the system prompt. */
+  state?: string;
   link: TeamLink;
   describe?: (name: string, args: unknown) => string | undefined;
 }
@@ -1133,6 +1135,7 @@ export class SessionController {
         definitions: this.teamCtx.definitions,
         call: this.teamCtx.call,
         prompt: this.teamCtx.prompt,
+        ...(this.teamCtx.state !== undefined ? { state: this.teamCtx.state } : {}),
         signature: this.teamSignature(this.teamCtx),
       } : undefined,
       sessionDir: dir,
@@ -3789,15 +3792,23 @@ export class SessionController {
   setTeamContext(ctx: TeamContext | null): void {
     const nextSig = ctx ? this.teamSignature(ctx) : null;
     const prevSig = this.teamCtx ? this.teamSignature(this.teamCtx) : null;
-    if (nextSig === prevSig) return;
+    if (nextSig !== prevSig) {
+      this.teamCtx = ctx;
+      this.agent.setTeam(ctx ? {
+        definitions: ctx.definitions,
+        call: ctx.call,
+        prompt: ctx.prompt,
+        ...(ctx.state !== undefined ? { state: ctx.state } : {}),
+        ...(ctx.describe ? { describe: ctx.describe } : {}),
+        signature: nextSig ?? undefined,
+      } : null);
+      return;
+    }
+    // Same role and tools: only the dynamic state may have moved. Update it in the request tail
+    // without rewriting the system prompt, so the cached prefix stays valid.
+    if ((ctx?.state ?? "") === (this.teamCtx?.state ?? "")) return;
     this.teamCtx = ctx;
-    this.agent.setTeam(ctx ? {
-      definitions: ctx.definitions,
-      call: ctx.call,
-      prompt: ctx.prompt,
-      ...(ctx.describe ? { describe: ctx.describe } : {}),
-      signature: nextSig ?? undefined,
-    } : null);
+    this.agent.setTeamState(ctx?.state);
   }
 
   private teamSignature(ctx: TeamContext): string {

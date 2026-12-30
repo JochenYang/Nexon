@@ -86,7 +86,7 @@ import { SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL } from "./tools/ssh.js";
 import type { NexonConfigBridge } from "./tools/nexon-config.js";
 import {
   TODO_MAX_ITEMS, TODO_STATUSES, TODO_TITLE_MAX, UPDATE_STEPS_CHECK_EVERY, hasOpenSteps,
-  isUpdateStepsAppliedText, runUpdateSteps, stepCheckReminder, type TodoItem,
+  isUpdateStepsAppliedText, runUpdateSteps, stepCheckReminder, stepFinishReminder, type TodoItem,
 } from "./tools/steps.js";
 export type { TodoItem } from "./tools/steps.js";
 import { classifyToolFailure, runToolPipeline } from "./harness-contracts.js";
@@ -148,6 +148,8 @@ export interface TeamToolBridge {
   definitions: unknown[];
   call: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
   prompt: string;
+  /** Dynamic state (Worker roster, pending report count); sent in the request tail, not the system prompt. */
+  state?: string;
   /** A human summary for the approval card, when the bridge knows how to read its arguments. */
   describe?: (name: string, args: unknown) => string | undefined;
   /** Changes whenever the team prompt or tool set changes, so the system prompt is rebuilt. */
@@ -1378,6 +1380,8 @@ export class Agent {
   private currentTodos: TodoItem[] = [];
   /** Top-level tool calls since the model last updated a still-open checklist. */
   private toolCallsSinceStepUpdate = 0;
+  /** The checklist key that already received a finish reminder; cleared when the list changes or a new turn starts. */
+  private stepFinishReminderKey: string | null = null;
   /**
    * The transcript's local estimate after the last due step-fold pass (0 = none yet). Only an
    * unknown context window measures growth from it; a known window places passes by how full the
@@ -1596,6 +1600,7 @@ export class Agent {
         definitions: Array.isArray(team.definitions) ? [...team.definitions] : [],
         call: team.call,
         prompt: typeof team.prompt === "string" ? team.prompt : "",
+        ...(typeof team.state === "string" ? { state: team.state } : {}),
         ...(team.signature !== undefined ? { signature: team.signature } : {}),
       }
       : null;
@@ -1618,6 +1623,17 @@ export class Agent {
   private teamKey(): string | null {
     if (!this.team) return null;
     return this.team.signature ?? `${this.team.prompt}\u0000${this.team.definitions.map((def) => toolDefinitionName(def) ?? "?").join(",")}`;
+  }
+
+  /**
+   * Update the team's dynamic state (Worker roster, pending report count) without rebuilding the
+   * system prompt or tool window: it travels in the request tail, so the cached prefix stays put.
+   */
+  setTeamState(state: string | undefined): void {
+    if (!this.team) return;
+    const next = typeof state === "string" ? state : "";
+    if ((this.team.state ?? "") === next) return;
+    this.team.state = next;
   }
 
   /** The global instructions as the system prompt states them; empty when there is no file. */
@@ -2637,8 +2653,8 @@ export class Agent {
     // Read once per session: the same names are described for the whole conversation, while a
     // settings change between sessions is picked up by the next one. A plugin switched on
     // meanwhile is picked up by `refreshSubagents`.
-    this.bashTool = BASH_TOOL();
-    this.agentTool = AGENT_TOOL(listSubagents(this.home));
+    this.bashTool = BASH_TOOL({ background: Boolean(opts.tasks) });
+    this.agentTool = AGENT_TOOL(listSubagents(this.home), { background: this.onBackgroundAgentDone !== null });
     this.memoryScope = opts.memoryScope ?? "project";
     this.sessionKind = opts.sessionKind;
     this.scheduler = opts.scheduler;
@@ -2686,6 +2702,7 @@ export class Agent {
         definitions: Array.isArray(opts.team.definitions) ? [...opts.team.definitions] : [],
         call: opts.team.call,
         prompt: typeof opts.team.prompt === "string" ? opts.team.prompt : "",
+        ...(typeof opts.team.state === "string" ? { state: opts.team.state } : {}),
         ...(opts.team.signature !== undefined ? { signature: opts.team.signature } : {}),
       }
       : null;
@@ -3169,6 +3186,7 @@ export class Agent {
   private applyTodos(todos: TodoItem[]): boolean {
     const changed = JSON.stringify(todos) !== JSON.stringify(this.currentTodos);
     this.currentTodos = todos;
+    if (changed) this.stepFinishReminderKey = null;
     // Repeating the same list changes nothing on screen and must not undo a person's own edit.
     if (changed) this.observe("todo", { todos });
     return changed;
@@ -3205,6 +3223,30 @@ export class Agent {
     return { ...result, content: suffix.trimStart() };
   }
 
+  /** Whether the tool round immediately before the current reply was refused by policy or approval. */
+  private lastToolResultDenied(): boolean {
+    const items = this.transcript.get();
+    let reply = -1;
+    for (let at = items.length - 1; at >= 0; at -= 1) {
+      if (items[at].role === "assistant" && !items[at].tool_calls?.length) {
+        reply = at;
+        break;
+      }
+    }
+    if (reply < 0) return false;
+    for (let back = reply - 1; back >= 0; back -= 1) {
+      const item = items[back];
+      if (item.role === "tool") {
+        if (/\[nexon\][^\n]{0,80}\bnot run:/i.test(chatContentText(item.content))) return true;
+        continue;
+      }
+      // Harness status lines and context snapshots sit between the tool results and the reply.
+      if (item.role === "user" && (isStatusLine(item) || item.contextSnapshot !== undefined)) continue;
+      return false;
+    }
+    return false;
+  }
+
   /** Whether the session is in plan mode right now. */
   private inPlanMode(): boolean {
     try {
@@ -3220,6 +3262,7 @@ export class Agent {
    */
   syncTodos(): void {
     this.toolCallsSinceStepUpdate = 0;
+    this.stepFinishReminderKey = null;
     const plan = lastPlanIn(this.transcript.get());
     if (JSON.stringify(plan) === JSON.stringify(this.currentTodos)) return;
     this.currentTodos = plan;
@@ -3249,8 +3292,8 @@ export class Agent {
    * the names for itself, so this is what tells the model they exist.
    */
   refreshSubagents(): void {
-    const bash = BASH_TOOL();
-    const agentTool = AGENT_TOOL(listSubagents(this.home));
+    const bash = BASH_TOOL({ background: Boolean(this.backgroundTasks) });
+    const agentTool = AGENT_TOOL(listSubagents(this.home), { background: this.onBackgroundAgentDone !== null });
     // Called around tool events: only a different tool list invalidates the cached one, so an
     // unchanged list keeps the same array (and its request fingerprint).
     if (JSON.stringify(bash) !== JSON.stringify(this.bashTool) || JSON.stringify(agentTool) !== JSON.stringify(this.agentTool)) {
@@ -4991,6 +5034,8 @@ export class Agent {
     const parts: string[] = [];
     const goal = readGoal(this.sessionDir);
     if (goal) parts.push(goalBlock(goal));
+    const teamState = this.team?.state?.trim();
+    if (teamState) parts.push(teamState);
     if (this.branchSummaryText) {
       const branch = this.branchSummaryText.startsWith(BRANCH_SUMMARY_PREFIX)
         ? this.branchSummaryText
@@ -7750,6 +7795,7 @@ export class Agent {
     this.clearInjectionBaseline();
     this.currentTodos = [];
     this.toolCallsSinceStepUpdate = 0;
+    this.stepFinishReminderKey = null;
     this.recentFiles = [];
     this.changedFiles = [];
     this.loadedTools.clear();
@@ -7848,6 +7894,7 @@ export class Agent {
     this.progress.reset();
     this.activeSkillReminder = null;
     this.toolCallsSinceStepUpdate = 0;
+    this.stepFinishReminderKey = null;
     this.meta.emptyReplies = 0;
     this.planChangedThisTurn = false;
     this.presentPlanCalledThisTurn = false;
@@ -8518,6 +8565,27 @@ export class Agent {
             this.meta.turn++;
             this.transcript.save();
             continue;
+          }
+          // One bounded nudge when a reply tries to finish while steps are still open. Skipped
+          // for a stopped turn, a spent budget or completed goal, plan mode and a plan card, and
+          // sent at most once per unchanged checklist.
+          if (!controller.signal.aborted && roomForAnotherCall() && !goalBudgetBlocked()
+            && !this.inPlanMode() && !this.presentPlanCalledThisTurn
+            && readGoal(this.sessionDir)?.status !== "complete"
+            && !this.lastToolResultDenied()
+            && hasOpenSteps(this.currentTodos)) {
+            const key = JSON.stringify(this.currentTodos);
+            if (this.stepFinishReminderKey !== key) {
+              const reminder = stepFinishReminder(this.currentTodos);
+              if (reminder) {
+                this.stepFinishReminderKey = key;
+                if (reply.content) lastReply = reply.content;
+                this.transcript.append({ role: "user", content: reminder });
+                this.meta.turn++;
+                this.transcript.save();
+                continue;
+              }
+            }
           }
           // Proactive advisor: the final reply is a boundary too. A periodic check still running
           // is aborted before the final check runs; one that already settled is applied here, and

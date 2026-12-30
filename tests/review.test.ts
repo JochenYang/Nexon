@@ -432,7 +432,7 @@ test("real assembled prompt: pruning the SDK and legacy bare skill list leaves t
     },
   ];
   const instruction = instructionPrompt([{ path: path.join(work, "AGENTS.md"), scope: work, bytes: 123 }]);
-  const team = teamPromptText({ team_id: "team-1", role: "lead" }, { members: [] });
+  const team = teamPromptText({ team_id: "team-1", role: "lead" });
   const provider = new ScriptProvider([reply("Done.")]);
   try {
     const agent = new Agent({

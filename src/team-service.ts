@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { oneLine } from "./text.js";
-import { teamPromptText } from "./prompt.js";
+import { teamPromptText, teamStateText } from "./prompt.js";
 import type { SessionController } from "./controller.js";
 import type { SessionRecord, SessionStore } from "./session.js";
 import { isTrusted } from "./session.js";
@@ -363,6 +363,7 @@ export class TeamService {
     definitions: unknown[];
     call: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
     prompt: string;
+    state?: string;
     link: TeamLink;
     describe?: (name: string, args: unknown) => string | undefined;
   } | null {
@@ -377,8 +378,8 @@ export class TeamService {
       if (team.lead_session_id !== sessionId) return null;
       const leadLink: TeamLink = { team_id: team.id, role: "lead" };
       const pendingReports = read.data.reports.filter((report) => report.team_id === team.id && report.status === "pending").length;
-      const prompt = teamPromptText(leadLink, {
-        leadTitle: record.title,
+      const prompt = teamPromptText(leadLink);
+      const state = teamStateText(leadLink, {
         members: team.workers.map((worker) => ({
           worker_id: worker.id, role: worker.role, label: worker.label, status: worker.status,
         })),
@@ -387,6 +388,7 @@ export class TeamService {
       return {
         link: leadLink,
         prompt,
+        ...(state ? { state } : {}),
         definitions: teamLeadToolDefinitions(),
         call: (name, args, signal) => this.callLeadTool(sessionId, name, args, signal),
         describe: (name, args) => this.describeLeadTool(name, args),

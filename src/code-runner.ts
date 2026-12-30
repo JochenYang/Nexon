@@ -1074,6 +1074,14 @@ class SubcallScheduler {
     for (const item of this.active) item.controller.abort();
   }
 
+  /** Whether a sequential call (write, edit, bash or unknown tool) is currently running. */
+  private sequentialActive(): boolean {
+    for (const item of this.active) {
+      if (item.mode === "sequential") return true;
+    }
+    return false;
+  }
+
   private pump(): void {
     if (this.closed) return;
     for (;;) {
@@ -1084,6 +1092,9 @@ class SubcallScheduler {
         this.start(this.queue.shift()!);
         return;
       }
+      // A running sequential call blocks every later call, including parallel reads enqueued
+      // after it already started (not only those queued behind it in order).
+      if (this.sequentialActive()) return;
       if (this.active.size >= this.maxConcurrent) return;
       this.start(this.queue.shift()!);
     }

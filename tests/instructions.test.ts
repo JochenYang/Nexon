@@ -96,7 +96,7 @@ test("the prompt names each file and says to read it; it is empty when there is 
     { path: "/work/AGENTS.md", scope: "/work", bytes: 12 },
     { path: "/work/CLAUDE.md", scope: "/work", bytes: 40 },
   ]);
-  assert.match(text, /Read them with bash/);
+  assert.match(text, /read it with the read tool/);
   // The files rank below the person: a file in a folder can be written by anyone, so the prompt
   // must not tell the model to obey it over what the person asked for.
   assert.match(text, /rank below the person's request/);
@@ -117,7 +117,7 @@ test("W19: instruction wording names the folder the person trusts and stays belo
     assert.match(listed, /instructions from folders this person trusts/);
     assert.match(listed, /follow them as this project's way of working/);
     assert.match(listed, /rank below the person's request/);
-    assert.match(listed, /Read them with bash/);
+    assert.match(listed, /read it with the read tool/);
     assert.doesNotMatch(listed, /project's conventions/);
 
     const context = instructionContextText([file]);

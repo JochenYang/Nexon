@@ -43,7 +43,6 @@ export const UPDATE_STEPS_TOOL = {
       + "- Send it in the same reply as the step's first tool call, with update_steps as the first call in that reply, so it adds no extra turn: once at the start (first step in_progress), then each time you move on (mark the finished step done and the next one in_progress in the same call).\n"
       + "- Before your final reply, call it once more: finished steps are \"done\", anything you did not do or could not finish is \"skipped\" or \"failed\" (say why in your reply), and no step is left \"in_progress\" or \"pending\" unless you stopped early. Only mark a step \"done\" when its work actually succeeded; never mark unfinished or failed work done.\n"
       + "- When the user asks to close, dismiss or clear the checklist, or the work ends with skipped/failed steps and the list should go away, call update_steps with an empty steps array (`steps: []`); saying it in text alone leaves the list on screen.\n"
-      + "- Each time you mark a step done, tell the user in one or two sentences what you did and what comes next, in your message alongside that call.\n"
       + "- A tool result that includes a `[nexon] step check` note means this list is overdue: call update_steps with the full list alongside your next tool call.\n\n"
       + "Titles:\n"
       + "- Short and imperative (2-6 words), in plain words the user would use, e.g. \"Merge branch into main\".\n"
@@ -194,4 +193,17 @@ export function stepCheckReminder(todos: readonly TodoItem[], toolCalls: number)
   const list = ordered.map((step) => `${mark(step)} ${step.title}`).join(" · ");
   const shown = list.length > 480 ? `${list.slice(0, 480)}…` : list;
   return `[nexon] step check: ${toolCalls} tool calls since the last update_steps; ${open.length} of ${todos.length} ${todos.length === 1 ? "step is" : "steps are"} unfinished: ${shown}. If a step ended, call update_steps with the full list (mark it done, next step in_progress) alongside your next tool call.`;
+}
+
+/**
+ * The one bounded nudge for a model that tries to finish a turn while steps are still open. It
+ * names only the unfinished steps and leaves the choice (continue or say what is left) to the
+ * model; the caller sends it at most once per unchanged list.
+ */
+export function stepFinishReminder(todos: readonly TodoItem[]): string {
+  const open = todos.filter((step) => step.status === "pending" || step.status === "in-progress");
+  if (open.length === 0) return "";
+  const list = open.map((step) => `${step.status === "in-progress" ? "[~]" : "[ ]"} ${step.title}`).join(" · ");
+  const shown = list.length > 360 ? `${list.slice(0, 360)}…` : list;
+  return `[nexon] step finish: your reply ended with ${open.length} unfinished ${open.length === 1 ? "step" : "steps"}: ${shown}. If work remains, continue it and call update_steps with the full list; if you are stopping early, say what is left and why.`;
 }

@@ -255,7 +255,7 @@ test("C5: a review task's conclusion is gated on stored then claimed", async () 
       false,
       "only a notice, never the conclusion, reaches the Lead before the claim",
     );
-    assert.match(hub.teams.teamContextFor(lead)!.prompt, /Pending conclusions: 1/);
+    assert.match(hub.teams.teamContextFor(lead)!.state ?? "", /Pending conclusions: 1/);
 
     const claimed = hub.teams.claimReports(lead);
     assert.equal(claimed.claimed.length, 1);

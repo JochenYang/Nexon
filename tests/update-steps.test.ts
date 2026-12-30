@@ -188,8 +188,10 @@ test("update_steps refuses malformed calls without changing the previous plan, a
   const f = fixture([
     toolReply("steps-1", [{ title: "Keep me", status: "pending" }]),
     textReply("ok"),
+    textReply("still open"),
     toolReply("steps-bad", Array.from({ length: 25 }, (_, index) => ({ title: `Step ${index}`, status: "pending" }))),
     textReply("still ok"),
+    textReply("still open again"),
     toolReply("steps-clear", []),
     textReply("cleared"),
   ]);
@@ -216,8 +218,10 @@ test("a person can mark steps done or dismiss the list, and the next update_step
       { title: "Play the song", status: "pending" },
     ]),
     textReply("ready"),
+    textReply("holding"),
     toolReply("steps-2", [{ title: "Search the song", status: "pending" }]),
     textReply("done"),
+    textReply("waiting"),
   ]);
   try {
     await turn(f, "start");
@@ -483,8 +487,10 @@ test("taking a turn back removes a step list that turn created", async () => {
   const f = fixture([
     toolReply("steps-1", [{ title: "First plan", status: "in_progress" }]),
     textReply("first done"),
+    textReply("first waiting"),
     toolReply("steps-2", [{ title: "Second plan", status: "pending" }]),
     textReply("second done"),
+    textReply("second waiting"),
   ]);
   try {
     await turn(f, "one");
@@ -641,6 +647,143 @@ test("failed or denied tool results do not carry a step check reminder behind th
       if (!String(message.tool_call_id).startsWith("fail-")) continue;
       assert.doesNotMatch(String(message.content), /\[nexon\] step check/, "failed reads never carry a step reminder");
     }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("finishing with unfinished steps gets one reminder per unchanged list and resets on a new turn", async () => {
+  const f = fixture([
+    toolReply("steps-1", [
+      { title: "Read the code", status: "in_progress" },
+      { title: "Fix the bug", status: "pending" },
+    ]),
+    textReply("stopping early"),
+    textReply("still stopping"),
+    textReply("new turn"),
+    textReply("final"),
+  ]);
+  try {
+    await turn(f, "fix the bug");
+    const remindersOf = () =>
+      f.controller.agent.transcript.get()
+        .filter((message) => message.role === "user" && String(message.content).includes("[nexon] step finish"));
+    const firstTurn = remindersOf();
+    assert.equal(firstTurn.length, 1, "one reminder in the first turn");
+    assert.match(String(firstTurn[0]?.content), /Fix the bug/);
+
+    await turn(f, "again");
+    assert.equal(remindersOf().length, 2, "a new turn can remind once more for the same open list");
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("finishing with open steps does not remind in plan mode", async () => {
+  const f = fixture([
+    toolReply("steps-1", [{ title: "Plan the work", status: "in_progress" }]),
+    textReply("here is the plan"),
+  ]);
+  try {
+    f.store.patch(f.controller.id, { mode: "plan" });
+    await turn(f, "plan it");
+    const reminders = f.controller.agent.transcript.get()
+      .filter((message) => message.role === "user" && String(message.content).includes("[nexon] step finish"));
+    assert.equal(reminders.length, 0, "plan mode does not push the model to continue");
+  } finally {
+    cleanup(f);
+  }
+});
+
+function bashReply(id: string, command: string): ModelReply {
+  return {
+    content: null,
+    toolCalls: [{ id, name: "bash", arguments: { command, description: "run a command" } }],
+    usage,
+  };
+}
+
+function codeReply(id: string, code: string): ModelReply {
+  return {
+    content: null,
+    toolCalls: [{ id, name: "code", arguments: { rationale: "batch reads", code } }],
+    usage,
+  };
+}
+
+function finishReminders(f: Fixture): Array<{ content?: unknown }> {
+  return f.controller.agent.transcript.get()
+    .filter((message) => message.role === "user" && String(message.content).includes("[nexon] step finish")) as Array<{ content?: unknown }>;
+}
+
+test("a permission refusal before the reply does not trigger the finish reminder", async () => {
+  const f = fixture([
+    toolReply("steps-1", [{ title: "Write outside", status: "in_progress" }]),
+    bashReply("deny-1", "echo x > ../outside-deny.txt"),
+    textReply("The write was refused, so I am stopping here."),
+  ]);
+  try {
+    await turn(f, "write outside");
+    const items = f.controller.agent.transcript.get();
+    const denied = items.some((message) => message.role === "tool" && String(message.content).includes("not run:"));
+    assert.equal(denied, true, "the bash call was refused by policy");
+    assert.equal(finishReminders(f).length, 0, "a refused tool round suppresses the reminder");
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("an old refusal does not suppress the reminder on a later turn", async () => {
+  const f = fixture([
+    toolReply("steps-1", [{ title: "Write outside", status: "in_progress" }]),
+    bashReply("deny-1", "echo x > ../outside-deny.txt"),
+    textReply("refused"),
+    textReply("continuing later"),
+    textReply("after reminder"),
+  ]);
+  try {
+    await turn(f, "write outside");
+    assert.equal(finishReminders(f).length, 0);
+    await turn(f, "try another way");
+    assert.equal(finishReminders(f).length, 1, "a later text-only turn with no fresh refusal reminds once");
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("an ordinary tool failure does not suppress the finish reminder", async () => {
+  const f = fixture([
+    toolReply("steps-1", [{ title: "Read the file", status: "in_progress" }]),
+    readReply("fail-1"),
+    textReply("the read failed"),
+    textReply("after reminder"),
+  ]);
+  try {
+    await turn(f, "read it");
+    assert.equal(finishReminders(f).length, 1, "a normal failure is not a permission refusal");
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("code sub-calls do not advance the step-check counter", async () => {
+  const f = fixture([
+    toolReply("steps-1", [{ title: "Read files", status: "in_progress" }]),
+    codeReply("code-1", "const out = await Promise.all(Array.from({ length: 10 }, () => tools.read({ path: 'note.txt' }))); result = out.length;"),
+    textReply("still working"),
+    textReply("after reminder"),
+  ]);
+  try {
+    f.store.patch(f.controller.id, { mode: "full" });
+    fs.writeFileSync(path.join(f.dir, "work", "note.txt"), "hello\n", "utf8");
+    await turn(f, "read many times");
+    const items = f.controller.agent.transcript.get();
+    const codeResult = items.find((message) => message.role === "tool" && message.tool_call_id === "code-1");
+    assert.ok(codeResult, "the code call returned a result");
+    assert.match(String(codeResult.content), /\[code\] done/);
+    assert.match(String(codeResult.content), /\[result\]\n10/);
+    assert.doesNotMatch(String(codeResult.content), /\[nexon\] step check/);
+    assert.equal(finishReminders(f).length, 1, "the finish reminder still fires at the end");
   } finally {
     cleanup(f);
   }

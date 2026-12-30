@@ -46,6 +46,7 @@
 | [desktop-harness-followup.md](desktop-harness-followup.md) | 桌面体验与 Harness 后续优化（压缩状态、缓存、旁路提问、性能） | in-review |
 | [desktop-layout-terminal.md](desktop-layout-terminal.md) | 桌面布局：设置页铺满、终端重设计、区域可拖拽 | active |
 | [finished-turn-fold.md](finished-turn-fold.md) | 最终回复后的过程折叠 | in-review |
+| [harness-behavior-contracts.md](harness-behavior-contracts.md) | Harness 行为契约、提示词分层与工具组合协议 | done |
 | [harness-chain-gaps.md](harness-chain-gaps.md) | Harness 链路差距：顾问不阻塞、技能目录预算、压缩显示一致、子智能体协同、助手入口 | done |
 | [harness-polish.md](harness-polish.md) | 会话 UI 三处缺陷与 harness 性能优化 | done |
 | [harness-tuning.md](harness-tuning.md) | Agent loop 调优：提示词、环境上下文与目标成功标准 | done |

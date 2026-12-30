@@ -123,7 +123,7 @@ test("personalization API: creates, reads, clears and bounds the global AGENTS.m
     const wrongType = await post(42);
     assert.equal(wrongType.status, 400);
     fs.writeFileSync(path.join(home, "AGENTS.md"), "y".repeat(GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS + 10));
-    assert.match(globalInstructionsPrompt(home), /the rest of .* is longer; read it with bash/, "a long file is cut with a pointer to the rest");
+    assert.match(globalInstructionsPrompt(home), /the rest of .* is longer; read it with the read tool/, "a long file is cut with a pointer to the rest");
     // A file already over the limit cannot be saved from this page: its loaded text is only the head.
     const oversized = `${"z".repeat(GLOBAL_INSTRUCTIONS_MAX_CHARS + 10)}TAIL`;
     fs.writeFileSync(path.join(home, "AGENTS.md"), oversized, "utf8");
