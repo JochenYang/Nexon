@@ -73,6 +73,7 @@ test("the service reads the two built-ins and an empty installed list", async ()
     assert.deepEqual(builtins[1].tools, [
       "goal", "task", "render_widget", "present_plan", "update_steps", "bash", "code", "read", "grep", "find",
       "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "review", "tool_search",
+      "code_index_status", "code_index_lookup", "code_index_map",
     ]);
     assert.ok(typeof builtins[0].description === "string" && builtins[0].description.length > 0);
   } finally {

@@ -411,9 +411,9 @@ test("C4: role ceilings are deterministic and shared by both assembly paths", ()
   }
   assert.ok(explore.includes("bash"), "exploration still holds the command line");
   assert.deepEqual([...explore].sort(), [
-    "bash", "code", "fetch", "find", "goal", "grep", "memory", "present_plan", "read",
-    "render_widget", "review", "schedule", "session_search", "skill_search", "task", "tool_search",
-    "update_steps", "websearch",
+    "bash", "code", "code_index_lookup", "code_index_map", "code_index_status", "fetch", "find", "goal",
+    "grep", "memory", "present_plan", "read", "render_widget", "review", "schedule", "session_search",
+    "skill_search", "task", "tool_search", "update_steps", "websearch",
   ]);
   const home = tmp("nexon-c4-");
   try {

@@ -73,6 +73,7 @@ test("malformed installed sub-agents are dropped, duplicates keep the first, and
     assert.deepEqual(resolveSubagent(dir, "explore")?.tools, [
       "goal", "task", "render_widget", "present_plan", "update_steps", "bash", "code", "read", "grep", "find",
       "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "review", "tool_search",
+      "code_index_status", "code_index_lookup", "code_index_map",
     ]);
     assert.equal(resolveSubagent(dir, "general-purpose")?.tools, null, "the general sub-agent may use every tool");
   } finally {
@@ -114,6 +115,7 @@ test("a built-in name resolves regardless of case", () => {
     assert.deepEqual(upper?.tools, [
       "goal", "task", "render_widget", "present_plan", "update_steps", "bash", "code", "read", "grep", "find",
       "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "review", "tool_search",
+      "code_index_status", "code_index_lookup", "code_index_map",
     ]);
     assert.equal(resolveSubagent(dir, "GENERAL-PURPOSE")?.name, "general-purpose");
     assert.equal(resolveSubagent(dir, "no-such-agent"), null, "installed names stay case-sensitive");
