@@ -9,7 +9,7 @@ import { listSkills, searchSkills, skillListPayload, skillPrompt, skillPromptRes
 import { startServer, type RunningServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 
-const BUILTIN_NAMES = ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator"] as const;
+const BUILTIN_NAMES = ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator", "github", "nexon-guide", "skill-writer"] as const;
 const NEW_SETTINGS_KEYS = [
   "skillPresentation",
   "skillPresentationDescription",
@@ -81,14 +81,15 @@ function assertBuiltinsDescribed(prompt: string): void {
   }
 }
 
-test("D1: the six built-ins stay with descriptions under a tight budget; cut skills are named; user order holds", () => {
+test("D1: the built-ins stay with descriptions under a tight budget; cut skills are named; user order holds", () => {
   const builtins = builtinSkills();
   const users = Array.from({ length: 10 }, (_, index) => userSkill(index));
   // A catalogue line no longer repeats its absolute path, so the budget that once cut these ten at
-  // 2,400 characters now keeps them by name; 2,200 is tight enough to leave every one of them out.
-  const result = skillPromptResult([...users, ...builtins], { maxChars: 2200 });
+  // 2,400 characters now keeps them by name; 2,800 is tight enough to leave every one of them out
+  // while the nine built-ins (2,534 characters) keep their full lines.
+  const result = skillPromptResult([...users, ...builtins], { maxChars: 2800 });
 
-  assert.ok(result.text.length <= 2200, `tight block length=${result.text.length}`);
+  assert.ok(result.text.length <= 2800, `tight block length=${result.text.length}`);
   assert.equal(result.truncated, true);
   assertBuiltinsDescribed(result.text);
   for (const name of BUILTIN_NAMES) assert.ok(result.text.includes(name));
@@ -102,7 +103,7 @@ test("D1: the six built-ins stay with descriptions under a tight budget; cut ski
   // none is left out; the built-ins still carry descriptions.
   const many = Array.from({ length: 40 }, (_, index) => userSkill(index));
   const degraded = skillPromptResult([...many, ...builtins], { contextWindowTokens: 8_000 });
-  assert.ok(degraded.text.length <= 3000);
+  assert.ok(degraded.text.length <= 3800);
   assert.equal(degraded.degraded, true);
   assert.equal(degraded.truncated, true);
   assert.deepEqual(degraded.omitted, [], "degradation does not drop any skill");

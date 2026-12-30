@@ -493,14 +493,15 @@ const DEFAULT_SKILL_MAX_CHARS = 8000;
  * skills with their descriptions, when-to-use lines, the read-body instruction and the degraded
  * note/marker; it never grows past the ceiling, so the block cannot crowd out the conversation on
  * a very large window. The floor was 2,000 before when-to-use lines and the read-body sentence
- * were added; those additions alone need more room than 2,000 left after the built-ins.
+ * were added; 3,000 held the six original built-ins, and 3,800 holds the nine built-ins (github,
+ * nexon-guide and skill-writer joined in the connectors/work-mode batch) with their full lines.
  */
-const SKILL_BUDGET_FLOOR = 3000;
+const SKILL_BUDGET_FLOOR = 3800;
 const SKILL_BUDGET_CEILING = 64000;
 
 /**
  * The character cap for one prompt block, from an explicit cap or a share of the window.
- * Window form: `min(64000, max(3000, floor(tokens × 4 chars/token × ratio)))`.
+ * Window form: `min(64000, max(3800, floor(tokens × 4 chars/token × ratio)))`.
  * At 200k tokens that is 24,000 characters; at 8k it is the floor.
  */
 function skillBudget(opts?: SkillPromptOptions): number {

@@ -52,7 +52,7 @@
 | W8 | P0 | 办公文档底座：共享文档处理模块（大小/页数/解压限制的格式适配器，公共 `read` 识别 pdf/docx/xlsx/pptx）+ 4 个独立技能（PPTX/PDF/DOCX/XLSX）+ 纯 JS 依赖随应用分发；PDF 生成/文本提取、PPTX 生成、DOCX 生成/提取、XLSX 读写；中文与可编辑性验收 | [~] |
 | W9 | P0 | 飞书连接器：`lark-cli` 按需安装到 Nexon 管理目录（不默认全局安装）、授权链接白名单提取、status 检查、退出登录、技能吸收（dry-run/写操作确认/退出码+JSON 校验），技能改名避免 `cli`/`setup` 撞名 | [~] |
 | W10 | P0 | 邮箱适配器：IMAP/SMTP 预设（QQ/Foxmail/163 含 IMAP ID）、搜索/列出/阅读/下载附件/生成待发送内容；发送需可信确认并绑定最终内容，结果未知不自动重发；外部内容防注入；凭据存 `credentials.json` | [~] |
-| W11 | P1 | 扩展技能包：自有 GitHub 纯 `gh` 技能包（1 主技能 + references，写操作先摘要确认）、Nexon 使用指南（配置自诊断）、技能创建器；设计/交互视图复用现有技能与 `render_widget` | [ ] |
+| W11 | P1 | 扩展技能包：自有 GitHub 纯 `gh` 技能包（1 主技能 + references，写操作先摘要确认）、Nexon 使用指南（配置自诊断）、技能创建器；设计/交互视图复用现有技能与 `render_widget` | [~] |
 | W12 | P1 | 文档与设置同步：`docs/plugins.md` / `docs/architecture.md` / `docs/development.md` / `docs/plans/README.md` 更新；设置页与 entries/strings 同步测试；`electron-builder.yml` 资源白名单（字体等）核对 | [ ] |
 
 ## Phases
@@ -99,7 +99,7 @@
 | 15 (W8) | 文档读取适配器限制 | 超限文件/损坏包 | 明确错误、不崩溃 | 命令 | PASS（office 模块临时脚本验证） |
 | 16 (W9) | 飞书 CLI 授权/状态/退出 | 真实 `lark-cli` | 连接、读测试文档、退出后显示未登录 | 真窗口 | pending |
 | 17 (W10) | QQ 邮箱登录/搜索/阅读/待发送 | 受控测试邮箱 | 成功；发送需确认且绑定内容；结果未知不重发 | 真窗口 | pending |
-| 18 (W11) | GitHub 技能包 gh 预检与写确认 | 技能文本与写操作路径 | 先摘要确认，不自动执行 | 命令 | pending |
+| 18 (W11) | GitHub 技能包 gh 预检与写确认 | 技能文本与写操作路径 | 先摘要确认，不自动执行 | 命令 | PASS |
 | 19 (W12) | 设置 entries 与页面同步 | `npx tsx --test tests/settings-entries.test.ts` | 通过 | 命令 | pending |
 
 ## Verification commands

@@ -265,12 +265,12 @@ test("skillPrompt: the budget follows a share of the context window", () => {
 
   // An 8k-token window's share would be 960 characters; the floor keeps the block usable.
   const small = skillPromptResult(skills, { contextWindowTokens: 8_000 });
-  assert.ok(small.text.length <= 3000, `floor length=${small.text.length}`);
+  assert.ok(small.text.length <= 3800, `floor length=${small.text.length}`);
   assert.ok(small.text.length < legacy.text.length, "the injected length changes with the window");
   assert.equal(small.degraded, true, "a small window keeps skills by name only");
 
   // The share is bounded at both ends: a tiny window still gets the floor, a huge one the ceiling.
-  assert.ok(skillPrompt(skills, { contextWindowTokens: 1_000 }).length <= 3000);
+  assert.ok(skillPrompt(skills, { contextWindowTokens: 1_000 }).length <= 3800);
   // The ceiling is the cap, not a target: the whole library fits in a 200k window, so a window
   // beyond it changes nothing.
   const huge = skillPrompt(skills, { contextWindowTokens: 10_000_000 });

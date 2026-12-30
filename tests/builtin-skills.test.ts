@@ -19,7 +19,7 @@ test("builtin skills: listed when opted in, searchable, expandable, and overridd
 
     const withBuiltin = listSkills({ home, cwd, includeBuiltin: true });
     const names = withBuiltin.map((s) => s.name);
-    for (const expected of ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator"]) {
+    for (const expected of ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator", "github", "nexon-guide", "skill-writer"]) {
       assert.ok(names.includes(expected), `missing builtin skill ${expected}`);
     }
     const ui = withBuiltin.find((s) => s.name === "ui-design");
@@ -65,4 +65,19 @@ test("computer: parseComputerBatch validates stroke paths cleanly", () => {
     actions: [{ kind: "stroke", points: [{ x: 10, y: 20 }, { x: -5, y: 30 }] }],
   });
   assert.equal(negative.ok, false);
+});
+
+test("github builtin skill keeps the gh preflight and write-confirmation rules", () => {
+  const github = listSkills({ home: tmpDir("nexon-github-home"), cwd: tmpDir("nexon-github-cwd"), includeBuiltin: true })
+    .find((skill) => skill.name === "github");
+  assert.ok(github, "github built-in skill exists");
+  assert.match(github.body, /gh auth status/, "preflight checks the gh login");
+  assert.match(github.body, /confirmation/, "write actions wait for confirmation");
+  assert.match(github.body, /gh pr create/, "names the common PR command");
+  const guide = listSkills({ home: tmpDir("nexon-guide-home"), cwd: tmpDir("nexon-guide-cwd"), includeBuiltin: true })
+    .find((skill) => skill.name === "nexon-guide");
+  assert.ok(guide && guide.body.includes("connector:"), "nexon-guide names the connector namespace");
+  const writer = listSkills({ home: tmpDir("nexon-writer-home"), cwd: tmpDir("nexon-writer-cwd"), includeBuiltin: true })
+    .find((skill) => skill.name === "skill-writer");
+  assert.ok(writer && writer.body.includes("SKILL.md"), "skill-writer explains the SKILL.md shape");
 });
