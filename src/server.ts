@@ -50,7 +50,8 @@ import { insideRoot } from "./boundary.js";
 import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
-import { listConnectorRows, setConnectorEnabled, disconnectConnector, connectConnector } from "./connectors/service.js";
+import { listConnectorRows, setConnectorEnabled, disconnectConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState } from "./connectors/service.js";
+import { connectorEntry as connectorEntryOf } from "./connectors/catalog.js";
 import { networkAllowlist } from "./policy.js";
 import { SUBAGENT_ID, readRuns, summaryOf, type SubagentSummary } from "./subagent-runs.js";
 import { searchSessions } from "./search.js";
@@ -3305,6 +3306,8 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // the servers, the skills and the hooks are read from the files, and nothing is started.
   if (parts.join("/") === "api/mcp") return json(res, 200, mcpPayloadWithoutSession(hub));
   if (parts.join("/") === "api/connectors") {
+    // Refresh the CLI status for enabled CLI connectors in the background so the next read is current.
+    void refreshCliState(hub.store.home, "feishu").catch(() => undefined);
     return json(res, 200, { connectors: listConnectorRows(hub.store.home, hub.mcp?.registry ?? null) });
   }
   // What other agents' config folders on this machine hold, for the data page's import card.
@@ -4979,13 +4982,34 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   if (parts.join("/") === "api/connectors") {
     const connectorId = typeof data.connectorId === "string" ? data.connectorId : "";
     if (!connectorId) return json(res, 400, { error: "connectorId is required." });
+    const carrier = connectorEntryOf(connectorId)?.carrier;
     if (data.action === "connect") {
+      if (carrier === "mail") {
+        const result = await connectMailConnector(hub.store.home, connectorId, {
+          address: typeof data.address === "string" ? data.address : undefined,
+          secret: typeof data.secret === "string" ? data.secret : undefined,
+        });
+        if (!result.ok) return json(res, 400, { error: result.error });
+        return json(res, 200, { state: "connected", address: result.address });
+      }
+      if (carrier === "cli") {
+        const result = await connectCliConnector(connectorId);
+        if (!result.ok) return json(res, 400, { error: result.error });
+        return json(res, 200, { state: "waiting", authorizationUrl: result.authorizationUrl });
+      }
       try {
         const flow = await connectConnector(hub.store.home, connectorId);
         return json(res, 200, { state: flow.state, authorizationUrl: flow.authorizationUrl });
       } catch (err) {
         return json(res, 400, { error: errorText(err) });
       }
+    }
+    if (data.action === "refresh") {
+      if (carrier === "cli") {
+        const state = await refreshCliState(hub.store.home, connectorId);
+        return json(res, 200, { state });
+      }
+      return json(res, 200, { state: "unknown" });
     }
     if (typeof data.enabled === "boolean") {
       const row = setConnectorEnabled(hub.store.home, connectorId, data.enabled);
@@ -4994,12 +5018,12 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { connector: row });
     }
     if (data.action === "disconnect") {
-      const ok = disconnectConnector(hub.store.home, connectorId);
+      const ok = await disconnectConnector(hub.store.home, connectorId);
       if (!ok) return json(res, 404, { error: "No such connector." });
       hub.startMcpInBackground();
       return json(res, 200, { ok: true });
     }
-    return json(res, 400, { error: "expected enabled or action=disconnect." });
+    return json(res, 400, { error: "expected enabled, connect, refresh or action=disconnect." });
   }
   // Starts the servers again from the files as they are now, for a page with no conversation open.
   if (parts.join("/") === "api/mcp/reload") {

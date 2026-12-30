@@ -11,7 +11,6 @@ import {
   deleteConnectorGrant,
   readConnectorGrant,
   startConnectorAuthorization,
-  type ConnectorOAuthProvider,
 } from "./oauth.js";
 import {
   connectorCredentialRef,
@@ -23,6 +22,18 @@ import {
 } from "./store.js";
 import type { McpRegistry } from "../mcp.js";
 import { connectorServerName } from "./runtime.js";
+import {
+  LARK_AUTH_HOSTS,
+  LARK_CLI_SPEC,
+  checkCliStatus,
+  logoutCli,
+  probeCli,
+  startCliAuth,
+  type CliAuthState,
+  type CliExec,
+} from "./cli.js";
+import { getMailPreset, testConnection, type MailPresetId } from "../mail/index.js";
+import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "../providers/store.js";
 
 export type ConnectorState =
   | "connected"
@@ -90,12 +101,57 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       } else {
         row.state = "connected";
       }
-    } else if (entry.carrier === "cli" || entry.carrier === "mail") {
-      row.state = instance?.enabled ? "needs-auth" : "disabled";
+    } else if (entry.carrier === "cli") {
+      // A CLI connector is connected when the vendor CLI reports a signed-in account.
+      if (!instance || !instance.enabled) row.state = "disabled";
+      else row.state = cliStateOf(home, entry.id);
+    } else if (entry.carrier === "mail") {
+      if (!instance || !instance.enabled) row.state = "disabled";
+      else {
+        const hasSecret = instance.credentialRef !== undefined && getStoredSecret(home, instance.credentialRef) !== null;
+        row.state = hasSecret && instance.config?.address ? "connected" : "needs-auth";
+      }
     }
     rows.push(row);
   }
   return rows;
+}
+
+/** Last CLI status check result, cached per home+connector so listing stays synchronous. */
+const cliStateCache = new Map<string, { state: ConnectorState; at: number }>();
+const CLI_STATE_TTL_MS = 15_000;
+
+function cliStateOf(home: string, connectorId: string): ConnectorState {
+  const key = `${home}\u0000${connectorId}`;
+  const cached = cliStateCache.get(key);
+  if (cached && Date.now() - cached.at < CLI_STATE_TTL_MS) return cached.state;
+  return "needs-auth";
+}
+
+/** Refresh the CLI status for one connector (async) and update the row cache. */
+export async function refreshCliState(
+  home: string,
+  connectorId: string,
+  exec?: CliExec,
+): Promise<CliAuthState> {
+  const spec = cliSpecOf(connectorId);
+  if (!spec) return "unconfigured";
+  const probe = await probeCli(spec, exec);
+  if (!probe.ok || !probe.installed) {
+    cliStateCache.set(`${home}\u0000${connectorId}`, { state: "dependency-missing", at: Date.now() });
+    return "unconfigured";
+  }
+  const status = await checkCliStatus(spec, exec);
+  const mapped: ConnectorState =
+    status.state === "connected" ? "connected"
+      : status.state === "signed-out" || status.state === "unconfigured" ? "needs-auth"
+        : status.state === "error" ? "error" : "needs-reauth";
+  cliStateCache.set(`${home}\u0000${connectorId}`, { state: mapped, at: Date.now() });
+  return status.state;
+}
+
+function cliSpecOf(connectorId: string) {
+  return connectorId === "feishu" ? LARK_CLI_SPEC : undefined;
 }
 
 export function setConnectorEnabled(
@@ -117,12 +173,79 @@ export function setConnectorEnabled(
   return listConnectorRows(home).find((row) => row.connectorId === connectorId);
 }
 
-export function disconnectConnector(home: string, connectorId: string): boolean {
+export async function disconnectConnector(home: string, connectorId: string, exec?: CliExec): Promise<boolean> {
   const instance = getConnectorInstance(connectorId, home)
     ?? listConnectorInstances(home).find((item) => item.connectorId === connectorId);
   if (!instance) return false;
-  deleteConnectorGrant(home, instance.id);
+  const entry = connectorEntry(instance.connectorId);
+  if (entry?.carrier === "cli") {
+    const spec = cliSpecOf(entry.id);
+    if (spec) await logoutCli(spec, exec);
+    cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
+  } else if (entry?.carrier === "mail") {
+    deleteStoredSecret(home, connectorCredentialRef(instance.id));
+    if (instance.credentialRef) deleteStoredSecret(home, instance.credentialRef);
+  } else {
+    deleteConnectorGrant(home, instance.id);
+  }
   return true;
+}
+
+/** Connect a mail connector: store the address and authorization code, then test the login. */
+export async function connectMailConnector(
+  home: string,
+  connectorId: string,
+  input: { address?: string; secret?: string },
+): Promise<{ ok: true; address: string } | { ok: false; error: string }> {
+  const entry = connectorEntry(connectorId);
+  if (!entry || entry.carrier !== "mail") return { ok: false, error: `连接器 "${connectorId}" 不是邮箱。` };
+  const preset = mailPresetOf(connectorId);
+  if (!preset) return { ok: false, error: `连接器 "${connectorId}" 没有邮箱预设。` };
+  const address = typeof input.address === "string" ? input.address.trim() : "";
+  const secret = typeof input.secret === "string" ? input.secret.trim() : "";
+  if (!address || !secret) return { ok: false, error: "需要填写邮箱地址和授权码。" };
+  const tested = await testConnection({ preset, address, secret });
+  if (!tested.ok) return { ok: false, error: tested.error };
+  const existing = listConnectorInstances(home).find((item) => item.connectorId === connectorId);
+  const instance: ConnectorInstance = existing ?? {
+    id: connectorId,
+    connectorId,
+    enabled: true,
+    createdAt: Date.now(),
+  };
+  instance.enabled = true;
+  instance.label = address;
+  instance.config = { ...(instance.config ?? {}), address };
+  instance.credentialRef = connectorCredentialRef(instance.id);
+  upsertConnectorInstance(home, instance);
+  putStoredSecret(home, instance.credentialRef, secret);
+  return { ok: true, address };
+}
+
+export function mailPresetOf(connectorId: string): MailPresetId | undefined {
+  if (connectorId === "qq-mail") return "qq";
+  if (connectorId === "foxmail") return "foxmail";
+  if (connectorId === "mail-163") return "163";
+  return undefined;
+}
+
+/** Start a CLI connector's sign-in and return the authorization link for the page to open. */
+export async function connectCliConnector(
+  connectorId: string,
+  exec?: CliExec,
+): Promise<{ ok: true; authorizationUrl: string } | { ok: false; error: string }> {
+  const spec = cliSpecOf(connectorId);
+  if (!spec) return { ok: false, error: `连接器 "${connectorId}" 不是 CLI 连接器。` };
+  const probe = await probeCli(spec, exec);
+  if (!probe.ok || !probe.installed) {
+    return { ok: false, error: probe.error ?? `未安装 ${spec.program}，请先运行 npm install -g ${spec.packageName}。` };
+  }
+  if (probe.meetsMin === false) {
+    return { ok: false, error: `${spec.program} 版本过低，请升级：npm install -g ${spec.packageName}@latest。` };
+  }
+  const auth = await startCliAuth(spec, { allowedHosts: LARK_AUTH_HOSTS, exec });
+  if (!auth.ok) return { ok: false, error: auth.error };
+  return { ok: true, authorizationUrl: auth.authorizationUrl };
 }
 
 export async function connectConnector(

@@ -1663,8 +1663,11 @@ export const api = {
   connectors: () => request<{ connectors: ConnectorRow[] }>("/api/connectors"),
   setConnectorEnabled: (connectorId: string, enabled: boolean) =>
     request<{ connector: ConnectorRow }>("/api/connectors", { connectorId, enabled }),
-  connectConnector: (connectorId: string) =>
-    request<{ state: "waiting"; authorizationUrl: string }>("/api/connectors", { connectorId, action: "connect" }),
+  connectConnector: (connectorId: string, mail?: { address?: string; secret?: string }) =>
+    request<{ state: string; authorizationUrl?: string; address?: string }>(
+      "/api/connectors",
+      { connectorId, action: "connect", ...(mail ?? {}) },
+    ),
   disconnectConnector: (connectorId: string) =>
     request<{ ok: true }>("/api/connectors", { connectorId, action: "disconnect" }),
   clearComputerGrants: (filter: { session_id?: string; key?: string } = {}) =>

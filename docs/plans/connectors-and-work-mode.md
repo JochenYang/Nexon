@@ -49,9 +49,9 @@
 | W5 | P0 | 首批远程连接器：Notion、Linear、腾讯文档（含 on-demand 工具目录与 `tool_search` 联动、大型工具目录不撑爆上下文）；真实窗口端到端验收 | [ ] |
 | W6 | P0 | 工作模式：`work_mode` 设置（schema/session/server allowed/设置页/entries/strings）、侧栏轻量切换、空状态与提示词后缀（统一后缀组装入口，切换下一轮生效，运行中保持原行为）、不覆盖 `code_only` | [~] |
 | W7 | P0 | 首次启动引导：一屏两张卡片（办公/编程 + 各 3 个示例任务），可「稍后设置」跳过并按 code 运行并记住已展示；老用户升级保持 code 且一次非阻塞提示；CLI/无头不弹；无供应商时衔接现有「添加供应商」 | [~] |
-| W8 | P0 | 办公文档底座：共享文档处理模块（大小/页数/解压限制的格式适配器，公共 `read` 识别 pdf/docx/xlsx/pptx）+ 4 个独立技能（PPTX/PDF/DOCX/XLSX）+ 纯 JS 依赖随应用分发；PDF 生成/文本提取、PPTX 生成、DOCX 生成/提取、XLSX 读写；中文与可编辑性验收 | [ ] |
-| W9 | P0 | 飞书连接器：`lark-cli` 按需安装到 Nexon 管理目录（不默认全局安装）、授权链接白名单提取、status 检查、退出登录、技能吸收（dry-run/写操作确认/退出码+JSON 校验），技能改名避免 `cli`/`setup` 撞名 | [ ] |
-| W10 | P0 | 邮箱适配器：IMAP/SMTP 预设（QQ/Foxmail/163 含 IMAP ID）、搜索/列出/阅读/下载附件/生成待发送内容；发送需可信确认并绑定最终内容，结果未知不自动重发；外部内容防注入；凭据存 `credentials.json` | [ ] |
+| W8 | P0 | 办公文档底座：共享文档处理模块（大小/页数/解压限制的格式适配器，公共 `read` 识别 pdf/docx/xlsx/pptx）+ 4 个独立技能（PPTX/PDF/DOCX/XLSX）+ 纯 JS 依赖随应用分发；PDF 生成/文本提取、PPTX 生成、DOCX 生成/提取、XLSX 读写；中文与可编辑性验收 | [~] |
+| W9 | P0 | 飞书连接器：`lark-cli` 按需安装到 Nexon 管理目录（不默认全局安装）、授权链接白名单提取、status 检查、退出登录、技能吸收（dry-run/写操作确认/退出码+JSON 校验），技能改名避免 `cli`/`setup` 撞名 | [~] |
+| W10 | P0 | 邮箱适配器：IMAP/SMTP 预设（QQ/Foxmail/163 含 IMAP ID）、搜索/列出/阅读/下载附件/生成待发送内容；发送需可信确认并绑定最终内容，结果未知不自动重发；外部内容防注入；凭据存 `credentials.json` | [~] |
 | W11 | P1 | 扩展技能包：自有 GitHub 纯 `gh` 技能包（1 主技能 + references，写操作先摘要确认）、Nexon 使用指南（配置自诊断）、技能创建器；设计/交互视图复用现有技能与 `render_widget` | [ ] |
 | W12 | P1 | 文档与设置同步：`docs/plugins.md` / `docs/architecture.md` / `docs/development.md` / `docs/plans/README.md` 更新；设置页与 entries/strings 同步测试；`electron-builder.yml` 资源白名单（字体等）核对 | [ ] |
 
@@ -86,7 +86,8 @@
 | 3 (W1) | 存量 stdio 不额外启动探测进程 | 记录子进程启动次数 | 仍为一次 | 命令 | PASS |
 | 4 (W1) | 401/授权错误不降级 SSE | mock HTTP 返回 401 | 分类为 auth 错误，不触发 SSE 请求 | 命令 | PASS |
 | 5 (W2) | 同名项目配置不能覆盖受管连接器 | 写入项目 `.nexon/mcp.json` 同名 | 受管实例仍用自身配置，冲突报告来源 | 命令 | PASS |
-| 6 (W2) | `nexon-config` 不能修改受管实例 | 调 MCP 写接口改受管实例 | 后端拒绝 | 命令 | pending |
+| 6 (W2) | `nexon-config` 不能修改受管实例 | 调 MCP 写接口改受管实例 | 后端拒绝 | 命令 | PASS |
+| 6b (W2) | MCP 写路由拒绝 `connector:` 命名空间（POST/PATCH/DELETE 均 409） | `tests/connectors.test.ts` 的 "MCP write routes refuse the connector namespace" | 409 | 命令 | PASS |
 | 7 (W3) | OAuth 授权绑定与刷新串行 | 模拟两个并发刷新 | 只发一次 refresh，实例/端点不匹配拒绝 | 命令 | PASS |
 | 8 (W3) | 断开后旧会话调用被阻断 | 断开后调用旧工具 | 立即拒绝 | 命令 | pending |
 | 9 (W4) | 连接器页面状态机 | 渲染各状态 | 未连接/已连接/需重连/需登录/依赖缺失/错误 | 命令 + 真窗口 | pending |
@@ -94,8 +95,8 @@
 | 11 (W6) | work_mode 设置读写与校验 | POST /api/settings | 只接受 office/code，默认 code | 命令 | pending |
 | 12 (W6) | 模式切换下一轮生效、不覆盖 code_only | 切换后发消息 | 提示词变化且 `code_only` 下办公任务可完成 | 命令 | pending |
 | 13 (W7) | 首启引导可跳过且只展示一次 | 新用户目录启动 | 显示一屏、跳过按 code 运行、再启不再弹 | 真窗口 | pending |
-| 14 (W8) | 中文 PPTX/PDF 生成与打开 | 生成周报 PPT/PDF | 文件可打开可编辑、中文无乱码、可复制文本 | 命令 + 真窗口 | pending |
-| 15 (W8) | 文档读取适配器限制 | 超限文件/损坏包 | 明确错误、不崩溃 | 命令 | pending |
+| 14 (W8) | 中文 PPTX/PDF 生成与打开 | 生成周报 PPT/PDF | 文件可打开可编辑、中文无乱码、可复制文本 | 命令 + 真窗口 | pending（后端已生成并读回四种格式，真窗口待测） |
+| 15 (W8) | 文档读取适配器限制 | 超限文件/损坏包 | 明确错误、不崩溃 | 命令 | PASS（office 模块临时脚本验证） |
 | 16 (W9) | 飞书 CLI 授权/状态/退出 | 真实 `lark-cli` | 连接、读测试文档、退出后显示未登录 | 真窗口 | pending |
 | 17 (W10) | QQ 邮箱登录/搜索/阅读/待发送 | 受控测试邮箱 | 成功；发送需确认且绑定内容；结果未知不重发 | 真窗口 | pending |
 | 18 (W11) | GitHub 技能包 gh 预检与写确认 | 技能文本与写操作路径 | 先摘要确认，不自动执行 | 命令 | pending |
@@ -144,3 +145,4 @@
 | 0（部分） | 2026-12-30 | `npm run build:core` 通过；`npx tsx --import ./tests/fixtures/loopback-port.ts --import ./tests/fixtures/test-isolation.ts --test tests/mcp.test.ts tests/mcp-api.test.ts tests/mcp-disclosure.test.ts tests/mcp-v2.test.ts` → 39/39 PASS；新测试去修复后 T3/T4 按预期失败 | W1 已改待审，未过 Gate |
 | 1（部分） | 2026-12-30 | `npx tsx ... --test tests/connectors.test.ts` → 6/6 PASS；`npm run build:core` 通过；T1/T3/T4/T5/T7 PASS，T2/T6/T8 未完成 | W2/W3 内核已落，UI/路由与真实授权待补 |
 | 2（部分） | 2026-12-30 | `npx tsx ... --test tests/work-mode.test.ts tests/settings-schema.test.ts tests/settings-entries.test.ts tests/settings-strings.test.ts tests/i18n.test.ts` → 20/20 PASS；`npm run build:renderer` 通过；`npm run lint:rules` PASS | W6/W7 内核与 UI 已落（设置页、工作模式页、首启引导），真实窗口验收待补 |
+| 3（部分） | 2026-12-30 | `npx tsx ... --test tests/connectors.test.ts tests/connector-cli.test.ts tests/mail-presets.test.ts` → 38/38 PASS；`npm run build:core` 与 `npm run build:renderer` 通过；`npm run lint:rules` PASS；office 模块临时脚本生成并读回 pdf/docx/xlsx/pptx（中文 PDF 命中 `C:\WINDOWS\Fonts\simhei.ttf`） | W8/W9/W10 后端与连接器路由/UI 已落；真实飞书/QQ 邮箱/真窗口验收待补 |

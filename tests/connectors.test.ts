@@ -121,7 +121,7 @@ test("refreshes for one instance serialize", async () => {
   assert.deepEqual(order, [1, 2, 3]);
 });
 
-test("disconnect removes the grant and a re-enable reports needs-auth", (t) => {
+test("disconnect removes the grant and a re-enable reports needs-auth", async (t) => {
   const home = makeHome(t);
   upsertConnectorInstance(home, {
     id: "notion",
@@ -136,7 +136,7 @@ test("disconnect removes the grant and a re-enable reports needs-auth", (t) => {
     tokens: { access_token: "tok", token_type: "Bearer" },
   });
   assert.equal(readConnectorGrant(home, "notion")?.tokens?.access_token, "tok");
-  assert.equal(disconnectConnector(home, "notion"), true);
+  assert.equal(await disconnectConnector(home, "notion"), true);
   assert.equal(readConnectorGrant(home, "notion"), null);
   assert.equal(listConnectorInstances(home).length, 1, "断开账号不删除连接实例");
   const row = listConnectorRows(home).find((item) => item.connectorId === "notion");
@@ -149,4 +149,38 @@ test("enabling a connector instance persists enabled state", (t) => {
   assert.equal(row?.connectorId, "linear");
   assert.equal(listConnectorInstances(home)[0].enabled, true);
   assert.equal(connectorCredentialRef("linear"), "connector:linear");
+});
+
+test("MCP write routes refuse the connector namespace", async (t) => {
+  const { startServer } = await import("../src/server.js");
+  const { SessionStore } = await import("../src/session.js");
+  const root = makeHome(t);
+  const home = path.join(root, "home");
+  const cwd = path.join(root, "project");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  const running = await startServer({ store: new SessionStore(home), cwd });
+  t.after(() => {
+    running.hub.close();
+    running.http.close();
+  });
+  const url = new URL(running.url);
+  const token = url.searchParams.get("token") ?? "";
+  const call = async (method: string, route: string, body?: unknown) => {
+    const response = await fetch(`${url.origin}${route}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, body: (await response.json().catch(() => ({}))) as Record<string, unknown> };
+  };
+  const added = await call("POST", "/api/mcp/servers", {
+    name: "connector:notion",
+    config: { type: "http", url: "https://example.invalid/mcp" },
+  });
+  assert.equal(added.status, 409, "受管连接器命名空间不允许经 MCP 写路由创建");
+  const updated = await call("PATCH", "/api/mcp/servers/connector%3Anotion", { enabled: false });
+  assert.equal(updated.status, 409);
+  const removed = await call("DELETE", "/api/mcp/servers/connector%3Anotion", {});
+  assert.equal(removed.status, 409);
 });

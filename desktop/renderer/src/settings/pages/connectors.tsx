@@ -8,7 +8,7 @@
 
 import { useEffect, useState } from "react";
 import { api, type ConnectorRow } from "../../api";
-import { ActionButton, Card, Empty } from "../shared";
+import { ActionButton, Card, Empty, Input } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 function openExternalUrl(url: string): void {
@@ -33,6 +33,8 @@ export function ConnectorsPage() {
   const [rows, setRows] = useState<ConnectorRow[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string>("");
+  const [mailAddress, setMailAddress] = useState<Record<string, string>>({});
+  const [mailSecret, setMailSecret] = useState<Record<string, string>>({});
   const locale = typeof document !== "undefined" && document.documentElement.lang ? document.documentElement.lang : "zh-CN";
 
   const load = async (): Promise<void> => {
@@ -58,10 +60,14 @@ export function ConnectorsPage() {
   const connect = async (row: ConnectorRow): Promise<void> => {
     setBusy(row.connectorId);
     try {
-      const flow = await api.connectConnector(row.connectorId);
+      const mail = row.carrier === "mail"
+        ? { address: mailAddress[row.connectorId] ?? "", secret: mailSecret[row.connectorId] ?? "" }
+        : undefined;
+      const flow = await api.connectConnector(row.connectorId, mail);
       if (flow.authorizationUrl) openExternalUrl(flow.authorizationUrl);
       // The browser callback completes asynchronously; re-read after a short wait.
       window.setTimeout(() => { void load(); }, 2500);
+      if (row.carrier === "mail") await load();
     } catch (err) {
       setError(t("connectorConnectFailed", { reason: err instanceof Error ? err.message : String(err) }));
     } finally {
@@ -112,6 +118,21 @@ export function ConnectorsPage() {
                   </span>
                 </div>
                 <p className="truncate text-xs text-muted-foreground">{descriptionOf(row, locale)}</p>
+                {row.carrier === "mail" && row.state !== "connected" ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <Input
+                      value={mailAddress[row.connectorId] ?? ""}
+                      onChange={(value) => setMailAddress((prev) => ({ ...prev, [row.connectorId]: value }))}
+                      placeholder={t("connectorMailAddress")}
+                    />
+                    <Input
+                      type="password"
+                      value={mailSecret[row.connectorId] ?? ""}
+                      onChange={(value) => setMailSecret((prev) => ({ ...prev, [row.connectorId]: value }))}
+                      placeholder={t("connectorMailSecret")}
+                    />
+                  </div>
+                ) : null}
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {row.state === "connected" ? (
