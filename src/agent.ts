@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, onDemandToolNote, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, AVAILABLE_SKILLS_OPEN, AVAILABLE_SKILLS_CLOSE, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, onDemandToolNote, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, AVAILABLE_SKILLS_OPEN, AVAILABLE_SKILLS_CLOSE, codeIndexPromptTools, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
 import { toolsSdkText } from "./code-sdk.js";
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText, invalidateGitEnvironmentCache } from "./environment.js";
@@ -1944,16 +1944,26 @@ export class Agent {
     if (!view || view.status === null) return "";
     const state = view.status.state;
     if (state !== "ready" && state !== "building") return "";
+    // The advice may only name tools this call really offers: a switched-off, denied or
+    // sub-agent-excluded code index tool stays out of the note, the same gating as the prompt.
+    const codeIndexTools = codeIndexPromptTools(this.promptToolNames());
     if (state === "building") {
       const signature = `building:${view.status.filesTotal ?? 0}:${view.status.filesDone ?? 0}`;
       if (this.codeIndexAnnounced.startsWith("building:")) return "";
       this.codeIndexAnnounced = signature;
-      return `[nexon] code index is building for this project (${view.status.filesDone ?? 0} of ${view.status.filesTotal ?? 0} files); partial results are available now.`;
+      return `[nexon] code index is building for this project (${view.status.filesDone ?? 0} of ${view.status.filesTotal ?? 0} files)${codeIndexTools ? "; partial results are available now" : ""}.`;
     }
     const signature = `ready:${view.status.filesTotal}:${view.status.symbols}`;
     if (this.codeIndexAnnounced === signature) return "";
     this.codeIndexAnnounced = signature;
-    return `[nexon] code index ready for this project: ${view.status.filesTotal} files, ${view.status.symbols} symbols. For definitions, callers, impact or a repository map use code_index_lookup / code_index_map, then read only the ranges they name; plain text search still belongs to grep.`;
+    const base = `[nexon] code index ready for this project: ${view.status.filesTotal} files, ${view.status.symbols} symbols.`;
+    if (!codeIndexTools) return base;
+    const advice = codeIndexTools.lookup && codeIndexTools.map
+      ? `For definitions, callers, impact or a repository map use ${codeIndexTools.names}, then read only the ranges they name; plain text search still belongs to grep.`
+      : codeIndexTools.lookup
+        ? "For definitions, callers, impact or an outline use code_index_lookup, then read only the ranges it names; plain text search still belongs to grep."
+        : "For a repository map use code_index_map, then read only the ranges it names; plain text search still belongs to grep.";
+    return `${base} ${advice}${codeIndexTools.status ? " (or code_index_status for its state)" : ""}`;
   }
 
   /** The built-in definitions this session could offer, with the session's flags applied. */

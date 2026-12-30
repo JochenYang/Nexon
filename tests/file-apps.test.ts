@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { startServer, type RunningServer } from "../src/server.js";
+import { startServer, setSystemOpenLauncherForTests, type RunningServer, type SystemOpenSpec } from "../src/server.js";
 import { SessionStore, trustFolder } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ModelReply } from "../src/types.js";
@@ -149,6 +149,92 @@ test("file-apps HTTP routes enforce workspace trust, insideRoot, opaque id and e
     }
   } finally {
     setFileAppBackendForTests(null);
+  }
+});
+
+test("file-apps GET reports an enumeration failure instead of an empty list", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-file-apps-err-"));
+  tempDirs.push(root);
+  const home = path.join(root, "home");
+  const cwd = path.join(root, "served");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.writeFileSync(path.join(cwd, "pic.png"), "fakepng");
+  setFileAppBackendForTests({
+    async list() { throw new Error("enumeration failed"); },
+    async open() { return { ok: true }; },
+    async choose() { return { ok: true }; },
+  });
+  const running: RunningServer = await startServer({ store: new SessionStore(home), provider: quiet, mcp: false, cwd });
+  try {
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}` };
+    const res = await fetch(`${url.origin}/api/workbench/file-apps?cwd=${encodeURIComponent(cwd)}&path=pic.png`, { headers });
+    assert.equal(res.status, 502);
+    const body = await res.json() as Record<string, unknown>;
+    assert.equal(typeof body.error, "string");
+    assert.equal("apps" in body, false, "a failure is not reported as an empty app list");
+  } finally {
+    setFileAppBackendForTests(null);
+    await running.close();
+  }
+});
+
+test("macOS .app bundle directories require confirmation for system and custom-fallback opens and are revealed with -R", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-file-apps-mac-"));
+  tempDirs.push(root);
+  const home = path.join(root, "home");
+  const cwd = path.join(root, "served");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  // A `.app` bundle is a directory on disk; make one so the directory branch is exercised.
+  fs.mkdirSync(path.join(cwd, "Tool.app"), { recursive: true });
+  const launches: SystemOpenSpec[] = [];
+  setSystemOpenLauncherForTests(async (spec) => {
+    launches.push(spec);
+    return { ok: true };
+  });
+  const originalPlatform = process.platform;
+  const running: RunningServer = await startServer({ store: new SessionStore(home), provider: quiet, mcp: false, cwd });
+  try {
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+    const post = async (action: string, body: unknown) => {
+      const r = await fetch(`${url.origin}/api/workbench/${action}?cwd=${encodeURIComponent(cwd)}`, {
+        method: "POST", headers, body: JSON.stringify(body),
+      });
+      return { status: r.status, body: await r.json() as Record<string, unknown> };
+    };
+
+    // 1. system: unconfirmed must not launch, confirmed launches the bundle.
+    const sysAsk = await post("system", { path: "Tool.app" });
+    assert.equal(sysAsk.body.needsConfirmation, true);
+    assert.equal(launches.length, 0, "unconfirmed .app bundle must not launch");
+    const sysOk = await post("system", { path: "Tool.app", confirmed: true });
+    assert.equal(sysOk.body.ok, true);
+    assert.equal(launches.length, 1);
+    assert.deepEqual(launches[0]!.args, [path.join(cwd, "Tool.app")]);
+
+    // 2. editor custom without a configured app falls back to the system association and is gated.
+    const editorAsk = await post("editor", { editor: "custom", path: "Tool.app" });
+    assert.equal(editorAsk.body.needsConfirmation, true);
+    assert.equal(launches.length, 1, "unconfirmed custom fallback must not launch");
+    const editorOk = await post("editor", { editor: "custom", path: "Tool.app", confirmed: true });
+    assert.equal(editorOk.body.ok, true);
+    assert.equal(launches.length, 2);
+    assert.deepEqual(launches[1]!.args, [path.join(cwd, "Tool.app")]);
+
+    // 3. reveal locates the bundle in Finder without launching it.
+    const revealed = await post("reveal", { path: "Tool.app" });
+    assert.equal(revealed.body.ok, true);
+    assert.equal(launches.length, 3);
+    assert.equal(launches[2]!.command, "open");
+    assert.deepEqual(launches[2]!.args, ["-R", path.join(cwd, "Tool.app")]);
+  } finally {
+    Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+    setSystemOpenLauncherForTests(null);
+    await running.close();
   }
 });
 

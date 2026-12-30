@@ -45,6 +45,17 @@ export interface SubmitReviewInput {
   comments?: InlineCommentInput[];
   /** The reviewed head commit; platforms that accept a commit id bind the review to it. */
   headSha?: string;
+  /**
+   * Optional guard called before each write request a multi-request submit makes (Gitee sends
+   * approve, summary and each inline comment separately). A throw aborts the remaining requests.
+   */
+  beforeStep?: () => void;
+}
+
+export interface ListCommentsPageResult {
+  items: ReviewComment[];
+  /** True when either underlying comment list reached the platform page size. */
+  truncated: boolean;
 }
 
 export interface SubmitReviewResult {
@@ -124,6 +135,12 @@ export interface CodeReviewProvider {
   setIssueState(repo: string, id: string, state: "open" | "closed"): Promise<void>;
   listFiles(repo: string, number: number): Promise<ListFilesResult>;
   listComments(repo: string, number: number): Promise<ReviewComment[]>;
+  /**
+   * Comments plus accurate pagination truncation for platforms whose comment list is the merge
+   * of several independent lists (GitHub issue and review comments). Optional: callers fall back
+   * to `listComments` with the page-size heuristic.
+   */
+  listCommentsPage?(repo: string, number: number): Promise<ListCommentsPageResult>;
   listReviews(repo: string, number: number): Promise<ReviewListResult>;
   postComment(repo: string, number: number, body: string): Promise<ReviewComment>;
   submitReview(repo: string, number: number, review: SubmitReviewInput): Promise<SubmitReviewResult>;

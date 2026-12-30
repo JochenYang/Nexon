@@ -6,8 +6,10 @@ import {
   isDraftStale,
   parseReviewFindings,
   parseReviewReply,
+  snapshotCoverageNote,
   UNTRUSTED_DATA_END,
   UNTRUSTED_DATA_START,
+  withCoverageNote,
 } from "../src/code-review/review-prompt.js";
 import type { ChangedFile, PullRequestDetail, ReviewDraft, Snapshot } from "../src/code-review/types.js";
 
@@ -117,7 +119,7 @@ test("review request neutralizes boundary markers in any letter case", () => {
   assert.match(request.user, /ESCAPED_UNTRUSTED_PR_DATA_START/);
 });
 
-test("review request states incomplete coverage and forbids claiming completeness", () => {
+test("review request states incomplete coverage without asking the model to mention omissions", () => {
   const snapshot = makeSnapshot({
     complete: false,
     omissions: ["src/big.ts: patch omitted by platform (binary or too large)", "File list truncated"],
@@ -128,15 +130,28 @@ test("review request states incomplete coverage and forbids claiming completenes
     files: makeFiles([{ path: "src/big.ts", patch: undefined, omission: "patch omitted by platform (binary or too large)" }]),
   });
   assert.match(request.user, /INCOMPLETE/);
-  assert.match(request.user, /Do not claim the review is complete/i);
   assert.match(request.user, /src\/big\.ts/);
   assert.match(request.user, /File list truncated/);
   assert.equal(request.user.includes("Coverage: complete"), false);
-  assert.equal(request.system.includes("incomplete"), true);
+  // The model protocol stays findings or NO_FINDINGS only; the missing-coverage notice is
+  // appended by the service instead of being requested from the model.
+  assert.equal(request.system.includes("incomplete"), false);
+  assert.equal(/mention the (missing|omitted)/i.test(request.system), false);
+  assert.equal(/do not claim/i.test(request.user), false);
+  assert.match(request.system, /NO_FINDINGS/);
 
   const complete = buildReviewRequest({ snapshot: makeSnapshot(), pr: makePr(), files: makeFiles() });
   assert.match(complete.user, /Coverage: complete/);
   assert.equal(complete.user.includes("INCOMPLETE"), false);
+
+  // The deterministic note carries the omissions into the review summary.
+  assert.equal(snapshotCoverageNote(makeSnapshot()), "");
+  const note = snapshotCoverageNote(snapshot);
+  assert.match(note, /incomplete snapshot/i);
+  assert.match(note, /src\/big\.ts/);
+  assert.equal(withCoverageNote(snapshot, "Summary"), `Summary\n\n${note}`);
+  assert.equal(withCoverageNote(snapshot, ""), note);
+  assert.equal(withCoverageNote(makeSnapshot(), "Summary"), "Summary");
 });
 
 test("parseReviewFindings parses P0-P3 entries, optional locations and ignores invalid lines", () => {

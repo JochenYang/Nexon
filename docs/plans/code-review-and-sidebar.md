@@ -36,7 +36,7 @@
 | W7 | P0 | AI 评审：主动触发、独立请求（无会话历史、无工具）、结构化问题（P0–P3、文件与行）、草稿绑定快照、过期只读、复制结果、发送到哪些模型的界面提示 | [x] |
 | W8 | P0 | 写回：评论/正式 review/行内评论；发布前二次确认与 head 复核；失败保留草稿与原错误 | [x] |
 | W9 | P1 | 六语言文案（panel/settings/i18n）、设置页入口「代码评审」或视图内连接管理、文档与测试补齐 | [x] |
-| W10 | P1 | 真实窗口走查：三平台各连接真实仓库完成 Open PR → diff → AI 评审 → 写回 → 过期校验；布局恢复与隐藏导航验证 | [–]（本地视图/侧边栏与三平台假上游走查完成；真实联网需用户提供三平台 OAuth 应用凭据） |
+| W10 | P1 | 真实窗口走查：三平台各连接真实仓库完成 Open PR → diff → AI 评审 → 写回 → 过期校验；布局恢复与隐藏导航验证 | [ ]（本地模拟验收已完成：本地视图/侧边栏与三平台假上游走查；真实平台联网验收未执行（W10 未完成），需用户提供三平台 OAuth 应用凭据） |
 | W11 | P0 | 三平台 issue 只读：适配器 `listIssues/getIssue/listIssueComments`、服务 `listIssues/issue` 与路由、GitHub 过滤 PR 条目 | [x] |
 | W12 | P0 | 独立 worktree 修复：`git fetch/merge` 辅助、PR head 检出到 managed worktree 新会话、issue 从 HEAD 建 worktree 会话、合并回项目（干净校验/冲突中止）、绑定存储与 `fix` 字段 | [x] |
 | W13 | P0 | 前端 issue 与修复入口：代码评审视图 issue 列表/详情/「用会话修复」，PR 详情「在独立工作区修复 / 合并回项目」，六语言文案 | [x] |
@@ -54,10 +54,10 @@
 ## Phases
 | 阶段 | 包含条目 | Gate |
 |------|----------|------|
-| 1 侧边栏自定义与契约 | W4, W9 部分（文案/设置） | 条目全 [x]，Test plan T1–T3/T13 对应 PASS，审查无阻塞 |
+| 1 侧边栏自定义与契约 | W4, W9 部分（文案/设置） | 条目全 [x]，Test plan T1–T3 PASS，T13 本地模拟部分 PASS，审查无阻塞 |
 | 2 平台连接与只读 PR | W1, W2, W3, W5 | 条目全 [x]，T4–T7 PASS，审查无阻塞 |
 | 3 PR 内会话与 AI 评审 | W6, W7 | 条目全 [x]，T8–T10 PASS，审查无阻塞 |
-| 4 写回与真实走查 | W8, W9, W10 | 条目全 [x]，T11–T13 PASS，审查无阻塞 |
+| 4 写回与真实走查 | W8, W9, W10 | W8、W9 全 [x]；W10 本地模拟验收已完成，真实平台联网验收未执行（W10 未完成）；T11–T12 PASS，T13 本地模拟部分 PASS，审查无阻塞 |
 | 5 Issue 与独立 worktree 修复 | W11, W12, W13 | 条目全 [x]，T14–T16 PASS，审查无阻塞 |
 | 6 懒加载、差异树与会话侧栏 | W14–W18 | 条目全 [x]，T17–T20 PASS |
 | 7 列表状态筛选、议题精简与会话侧栏开关 | W20 | 条目全 [x]，T22 PASS |
@@ -93,7 +93,7 @@
 | 10 (W7) | 过期草稿 | 评审后 PR head 更新 | 草稿标记过期，禁止直接发布 | `tests/code-review-ai.test.ts` | PASS |
 | 11 (W8) | 写回前复核与确认 | 发布评论/review；期间 head 变化或缺确认 | 未确认不发送；head 变化拒绝并保留草稿 | `tests/code-review-writeback.test.ts` | PASS |
 | 12 (W8) | 行内评论位置 | 三平台字段映射（GitHub line/side、Gitee position、CNB 字段） | 每平台按能力发送，不支持的能力不显示操作 | `tests/code-review-writeback.test.ts` | PASS |
-| 13 (W9, W10) | 文案与真实窗口 | `panel-strings`/`settings-entries`；真实窗口走查 | 六语言齐全；视图/侧边栏真实窗口走查无异常；三平台真实联网走查待用户提供 OAuth 应用凭据 | `tests/i18n.test.ts` + `.devflow/code-review-and-sidebar/{code-review,sidebar}-probe.mjs` | PASS |
+| 13 (W9, W10) | 文案与真实窗口 | `panel-strings`/`settings-entries`；本地视图/侧边栏走查；三平台真实联网走查 | 六语言齐全；本地视图/侧边栏走查无异常；三平台真实平台联网验收未执行（W10 未完成，待用户提供 OAuth 应用凭据） | `tests/i18n.test.ts` + `.devflow/code-review-and-sidebar/{code-review,sidebar}-probe.mjs` | 本地模拟验收 PASS；真实平台联网验收未执行（W10 未完成） |
 | 14 (W11) | 三平台 issue 读取 | 录制样例（三平台 issue 列表/详情/评论，GitHub 含 PR 条目） | 字段映射正确；GitHub 过滤 PR；单仓库失败不整体失败 | `tests/code-review-issues.test.ts` | PASS |
 | 15 (W12) | PR head 检出到独立 worktree 并合并回项目 | 临时 git 仓库 + bare origin；head 匹配/不匹配、项目 dirty、合并冲突 | worktree 在 managed 根下且 HEAD=headSha，项目工作树不变；合并成功/冲突中止无残留 | `tests/code-review-worktree.test.ts` | PASS |
 | 16 (W12, W13) | issue 修复会话与前端入口 | issue-checkout 绑定/上下文；PR 详情 fix/merge 按钮 | 绑定写入与清除；Issues 标签页真实窗口走查无异常；有连接数据时 fix/merge 按钮待真实平台走查 | `tests/code-review-worktree.test.ts` + 走查记录 | PASS |
@@ -137,9 +137,9 @@
 ## Phase log
 | 阶段 | 日期 | 证据 | 结论 |
 |------|------|------|------|
-| 1–4 侧边栏、OAuth、PR、AI 评审、写回 | 2026-12-29 | tsc 0；`build:core`/`build:renderer` 0；定向测试 55/55（后扩为 96/96）；`run-gates` 7 passed；`sidebar-probe.mjs` 12/12、`code-review-probe.mjs` 9/9；审查记录 `.devflow/code-review-and-sidebar/review-phase1-core.md`（P1×5 + P2×7 已修并复验） | 工具面与本地走查完成；三平台真实联网待凭据 |
+| 1–4 侧边栏、OAuth、PR、AI 评审、写回 | 2026-12-29 | tsc 0；`build:core`/`build:renderer` 0；定向测试 55/55（后扩为 96/96）；`run-gates` 7 passed；`sidebar-probe.mjs` 12/12、`code-review-probe.mjs` 9/9；审查记录 `.devflow/code-review-and-sidebar/review-phase1-core.md`（P1×5 + P2×7 已修并复验） | 本地模拟验收已完成；真实平台联网验收未执行（W10 未完成，待凭据） |
 | 5 issue 与 worktree 修复 | 2026-12-29 | `tests/code-review-issues.test.ts` 5/5、`tests/code-review-worktree.test.ts` 13/13（真实临时 git 仓库：PR head 检出不改项目工作区、合并/冲突中止、篡改记录被拒、hooks 未执行、显式 cwd origin 不匹配被拒且不自动信任）；审查记录 `.devflow/code-review-and-sidebar/review-phase2-issues-worktree.md`（P1×5 + P2 已修并复验） | 完成 |
 | 6 懒加载、差异树与会话侧栏 | 2026-12-30 | 定向测试 107/107（`code-review-*`、`review-patch`、`i18n`）通过；真实窗口探针 `code-review-probe`、`pr-page-probe`、`pr-detail-probe`、`issue-page-probe`、`pr-session-probe` 全过；`build:core` 与 `build:renderer` 通过 | 完成 |
 | 7–9 列表筛选、权限回复、合并清理与稳定性 | 2026-12-30 | `tsc` 0；`build:core` 0；`build:renderer` 0；`lint:rules` PASS；`run-gates` 7 passed；定向测试 133/133（`code-review-*`、`review-patch`、`i18n`、`sidebar-layout`、`model-default`）与 17/17（`i18n`、`panel-strings`、`settings-entries`）；六探针与 `sidebar-probe` 全过；审查记录 `.devflow/code-review-and-sidebar/review-phase7-9-final.md` | 完成 |
 | 10 终审与安全审查修复 | 2026-12-30 | 独立 `reviewer` + `guard` 终审（P1×4 + P2×10 + P3 若干）全部修复并复验：`tsc`（内核/渲染层）0、`build:core`/`build:renderer` 0、`lint:rules` PASS、`run-gates` 7 passed、定向测试 153/153、i18n keys 201/201、六探针与 `sidebar-probe` 重跑通过（`pr-session-probe` 一次拖拽偶发失败后重跑 10/10）；新增回归测试均做过「去修复即失败」验证；记录 `.devflow/code-review-and-sidebar/review-phase7-9-final.md` | 完成 |
-| 11 Advisor 完整复审与修复 | 2026-12-30 | `advisor` 复审（P0×1 + P1×11 + P2×12）全部有效项修复并验证：`tsc`（内核/渲染层）0、`build:core`/`build:renderer` 0、`lint:rules` PASS、`run-gates` 7 passed、定向测试 162/162、i18n keys 204/204、六探针与 `sidebar-probe` 全过；关键回归测试逐条做「去修复即失败」验证；记录 `.devflow/code-review-and-sidebar/review-advisor-final.md` | 完成（真实三平台联网与同步 git 阻塞为记录在案的残余项） |
+| 11 Advisor 完整复审与修复 | 2026-12-30 | `advisor` 复审（P0×1 + P1×11 + P2×12）全部有效项修复并验证：`tsc`（内核/渲染层）0、`build:core`/`build:renderer` 0、`lint:rules` PASS、`run-gates` 7 passed、定向测试 162/162、i18n keys 204/204、六探针与 `sidebar-probe` 全过；关键回归测试逐条做「去修复即失败」验证；记录 `.devflow/code-review-and-sidebar/review-advisor-final.md` | 本地模拟验收完成；真实平台联网验收未执行（W10 未完成）；同步 git 阻塞为记录在案的残余项 |

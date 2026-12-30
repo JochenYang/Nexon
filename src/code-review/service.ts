@@ -41,8 +41,8 @@ import {
 import { PLATFORM_CAPABILITIES, type FetchLike, type PlatformId, type PullRequestDetail, type ReviewComment, type ReviewDraft, type ReviewEvent, type ViewerPermissions } from "./types.js";
 import { createProvider, type CodeReviewProvider } from "./providers/index.js";
 import { fetchSnapshot } from "./snapshot.js";
-import { buildReviewRequest, parseReviewReply } from "./review-prompt.js";
-import { prepareWriteback } from "./writeback.js";
+import { buildReviewRequest, parseReviewReply, withCoverageNote } from "./review-prompt.js";
+import { computeReviewPayload, prepareWriteback } from "./writeback.js";
 
 const PLATFORMS: readonly PlatformId[] = ["github", "gitee", "cnb"];
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -338,11 +338,7 @@ function chatKey(platform: PlatformId, repo: string, number: number | string): s
 /** Issue identifiers are platform-native: numeric on GitHub/CNB, short alphanumerics on Gitee. */
 const ISSUE_NUMBER_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
-function credentialAccount(token: OAuthToken | null): string | undefined {
-  return token?.account !== undefined && token.account !== "" ? token.account : undefined;
-}
-
-/** Validate one repository name in `owner/repo` (or deeper) form. */
+/** Validate one repository name in exactly two `owner/name` segments. */
 export function validateCodeReviewRepo(repo: unknown): string | null {
   if (typeof repo !== "string") return null;
   if (repo.length === 0 || repo.length > REPO_MAX_LENGTH) return null;
@@ -540,6 +536,11 @@ export class CodeReviewService {
   private readonly createWorktreeSession?: CodeReviewServiceOptions["createWorktreeSession"];
   private readonly mergeWorktreeSession?: CodeReviewServiceOptions["mergeWorktreeSession"];
   private readonly pending = new Map<PlatformId, PendingFlow>();
+  /**
+   * Incremented on every connect start and cancel. A start that finishes awaiting the platform
+   * after a newer start or a cancel must not install its flow or store its credential.
+   */
+  private readonly connectGenerations = new Map<PlatformId, number>();
   /** Per-platform viewer identity (`username`, case-folded), used to mark own PRs and review requests. */
   private readonly viewers = new Map<PlatformId, string>();
   /** Serializes first-message creation per PR so two quick sends bind one conversation. */
@@ -887,8 +888,12 @@ export class CodeReviewService {
       if (settings.authored.includes(key)) continue;
       while (settings.authored.length >= MAX_AUTHORED_PINS) {
         const unbound = settings.authored.findIndex((existing) => !(existing in settings.chats) && !(existing in settings.worktrees));
-        settings.authored.splice(unbound >= 0 ? unbound : 0, 1);
+        // Every pinned entry still has a bound conversation or worktree: keep them all and skip
+        // the new pin instead of dropping a live binding's reachability.
+        if (unbound < 0) break;
+        settings.authored.splice(unbound, 1);
       }
+      if (settings.authored.length >= MAX_AUTHORED_PINS) continue;
       settings.authored.push(key);
       changed = true;
     }
@@ -967,7 +972,8 @@ export class CodeReviewService {
   private async fetchAuthoredPulls(
     platform: PlatformId,
     provider: CodeReviewProvider,
-    state: "open" | "closed" | "all" = "open",
+    state: "open" | "closed" | "all",
+    generation: number,
   ): Promise<{
     list: Array<Record<string, unknown>>;
     truncated: boolean;
@@ -975,7 +981,7 @@ export class CodeReviewService {
     repos: Set<string>;
   } | null> {
     if (typeof provider.listAuthoredPullRequests !== "function") return null;
-    const generation = this.generationOf(platform);
+    if (this.generationOf(platform) !== generation) return null;
     const list = await provider.listAuthoredPullRequests({ state });
     // The search may finish after a disconnect or a new sign-in: its result belongs to the old
     // account and must not enter the cache or be pinned for the new one.
@@ -1005,15 +1011,17 @@ export class CodeReviewService {
     this.authoredCache.delete(platform);
   }
 
-  private bodyViewer(token: OAuthToken, provider: CodeReviewProvider): Promise<string> {
-    // The viewer call is only used for the display name; the account is never derived from the token.
-    return provider.getViewer().then((viewer) => {
-      this.rememberViewer(provider.platform, viewer.username);
-      const display = typeof viewer.displayName === "string" && viewer.displayName.trim() !== ""
-        ? viewer.displayName.trim()
-        : viewer.username;
-      return display.slice(0, 200);
-    });
+  /**
+   * Read the connected account's viewer identity for a sign-in that is being completed. The
+   * viewer is NOT cached here: the caller stores the credential first and then calls
+   * `rememberViewer`, so a late result can never become the identity of another account.
+   */
+  private async bodyViewer(provider: CodeReviewProvider): Promise<{ display: string; username: string }> {
+    const viewer = await provider.getViewer();
+    const display = typeof viewer.displayName === "string" && viewer.displayName.trim() !== ""
+      ? viewer.displayName.trim()
+      : viewer.username;
+    return { display: display.slice(0, 200), username: viewer.username };
   }
 
   private rememberViewer(platform: PlatformId, username: string): void {
@@ -1021,11 +1029,19 @@ export class CodeReviewService {
     if (name !== "") this.viewers.set(platform, name);
   }
 
-  /** The signed-in login/username for a platform, read once and cached until disconnect or reconnect. */
-  private async viewerLogin(platform: PlatformId, provider: CodeReviewProvider): Promise<string | undefined> {
+  /**
+   * The signed-in login/username for a platform, read once and cached until disconnect or reconnect.
+   * `generation` pins the lookup to the sign-in the caller started under: a stale caller (or a
+   * lookup that resolves after the sign-in changed) gets no identity and writes nothing.
+   */
+  private async viewerLogin(
+    platform: PlatformId,
+    provider: CodeReviewProvider,
+    generation = this.generationOf(platform),
+  ): Promise<string | undefined> {
+    if (this.generationOf(platform) !== generation) return undefined;
     const cached = this.viewers.get(platform);
     if (cached !== undefined) return cached;
-    const generation = this.generationOf(platform);
     try {
       const viewer = await provider.getViewer();
       // A slow lookup from the previous account must not become the new account's identity.
@@ -1084,6 +1100,24 @@ export class CodeReviewService {
     }
   }
 
+  private connectGenerationOf(platform: PlatformId): number {
+    return this.connectGenerations.get(platform) ?? 0;
+  }
+
+  private bumpConnectGeneration(platform: PlatformId): number {
+    const next = this.connectGenerationOf(platform) + 1;
+    this.connectGenerations.set(platform, next);
+    return next;
+  }
+
+  private connectCancelled(platform: PlatformId): CodeReviewRequestError {
+    return new CodeReviewRequestError(
+      409,
+      `${platformName(platform)} sign-in was cancelled or restarted. Start the connection again.`,
+      "cancelled",
+    );
+  }
+
   async connectStart(platformRaw: unknown): Promise<ConnectStartResult> {
     if (!isPlatformId(platformRaw)) throw new CodeReviewRequestError(400, "platform must be github, gitee or cnb.", "invalid_platform");
     const platform = platformRaw;
@@ -1091,7 +1125,8 @@ export class CodeReviewService {
     if (!config.configured) {
       throw new CodeReviewRequestError(400, `${platformName(platform)} OAuth app is not configured.`, "oauth_app_not_configured");
     }
-    // Replace any half-finished flow for this platform.
+    // A new start supersedes any in-flight start and any half-finished flow for this platform.
+    const generation = this.bumpConnectGeneration(platform);
     const previous = this.pending.get(platform);
     if (previous) {
       this.clearFlow(previous);
@@ -1105,10 +1140,13 @@ export class CodeReviewService {
       if (!config.hasClientSecret) {
         throw new CodeReviewRequestError(400, "Gitee OAuth app is not configured.", "oauth_app_not_configured");
       }
-      return this.startGiteeFlow(oauth);
+      return this.startGiteeFlow(oauth, generation);
     }
     try {
       const started = await startDeviceFlow(platform, this.fetchImpl, oauth);
+      // A newer start or a cancel while the device code was being requested wins: do not install
+      // this flow (it would overwrite the pending flow or revive a cancelled sign-in).
+      if (this.connectGenerationOf(platform) !== generation) throw this.connectCancelled(platform);
       const pending: DevicePending = {
         kind: "device",
         deviceCode: started.deviceCode,
@@ -1125,6 +1163,7 @@ export class CodeReviewService {
         intervalMs: started.intervalMs,
       };
     } catch (error) {
+      if (error instanceof CodeReviewRequestError) throw error;
       if (error instanceof CodeReviewError) {
         throw new CodeReviewRequestError(400, safeMessage(error, [oauth.clientSecret]), error.code);
       }
@@ -1132,7 +1171,7 @@ export class CodeReviewService {
     }
   }
 
-  private async startGiteeFlow(oauth: PlatformOAuthOptions): Promise<ConnectStartResult> {
+  private async startGiteeFlow(oauth: PlatformOAuthOptions, generation: number): Promise<ConnectStartResult> {
     const state = crypto.randomBytes(24).toString("hex");
     const expiresAt = Date.now() + GITEE_FLOW_TTL_MS;
     const server = http.createServer((req, res) => {
@@ -1155,6 +1194,11 @@ export class CodeReviewService {
         `The OAuth callback port ${DEFAULT_REDIRECT_PORT} is in use; close the other window trying to sign in and retry.`,
         "loopback_port_busy",
       );
+    }
+    // A cancel or a newer start while the listener was opening wins: close it and fail.
+    if (this.connectGenerationOf("gitee") !== generation) {
+      server.close();
+      throw this.connectCancelled("gitee");
     }
     const address = server.address() as AddressInfo | null;
     const port = address && typeof address === "object" ? address.port : 0;
@@ -1245,11 +1289,14 @@ export class CodeReviewService {
         connectionId: credentialId("gitee"),
         fetchImpl: this.fetchImpl,
       });
-      const account = await this.bodyViewer(token, provider);
+      const viewer = await this.bodyViewer(provider);
       if (this.pending.get("gitee") !== pending) return;
-      this.storeCredential("gitee", token, account);
+      this.storeCredential("gitee", token, viewer.display);
+      // Cache the identity only after the credential for this flow is stored: storeCredential
+      // clears any earlier viewer, and a late lookup must not land on a newer sign-in.
+      this.rememberViewer("gitee", viewer.username);
       pending.status = "success";
-      pending.account = account;
+      pending.account = viewer.display;
     } catch (error) {
       pending.status = "error";
       pending.error = safeMessage(error, [code, pending.oauth.clientSecret]);
@@ -1278,6 +1325,7 @@ export class CodeReviewService {
   async connectPoll(platformRaw: unknown): Promise<ConnectPollResult> {
     if (!isPlatformId(platformRaw)) throw new CodeReviewRequestError(400, "platform must be github, gitee or cnb.", "invalid_platform");
     const platform = platformRaw;
+    const generation = this.connectGenerationOf(platform);
     const pending = this.pending.get(platform);
     if (!pending) {
       return { status: "error", error: "No pending authorization. Start the connection again." };
@@ -1300,9 +1348,9 @@ export class CodeReviewService {
         ...pending.oauth,
         intervalMs: pending.intervalMs,
       });
-      // A disconnect or a new connect/start may have replaced this flow while polling: its
-      // result must not be stored or reported.
-      if (this.pending.get(platform) !== pending) {
+      // A disconnect, a cancel or a new connect/start may have replaced this flow while polling:
+      // its result must not be stored or reported.
+      if (this.pending.get(platform) !== pending || this.connectGenerationOf(platform) !== generation) {
         return { status: "error", error: "The sign-in was cancelled or restarted. Start the connection again." };
       }
       if (result.status === "pending") {
@@ -1319,19 +1367,20 @@ export class CodeReviewService {
         connectionId: credentialId(platform),
         fetchImpl: this.fetchImpl,
       });
-      let account: string;
+      let viewer: { display: string; username: string };
       try {
-        account = await this.bodyViewer(token, provider);
+        viewer = await this.bodyViewer(provider);
       } catch (error) {
         if (this.pending.get(platform) === pending) this.pending.delete(platform);
         return { status: "error", error: safeMessage(error, [token.accessToken, pending.oauth.clientSecret]) };
       }
-      if (this.pending.get(platform) !== pending) {
+      if (this.pending.get(platform) !== pending || this.connectGenerationOf(platform) !== generation) {
         return { status: "error", error: "The sign-in was cancelled or restarted. Start the connection again." };
       }
-      this.storeCredential(platform, token, account);
+      this.storeCredential(platform, token, viewer.display);
+      this.rememberViewer(platform, viewer.username);
       this.pending.delete(platform);
-      return { status: "success", account };
+      return { status: "success", account: viewer.display };
     } catch (error) {
       if (this.pending.get(platform) === pending) this.pending.delete(platform);
       const secrets = [pending.oauth.clientSecret, pending.deviceCode];
@@ -1343,11 +1392,14 @@ export class CodeReviewService {
   /** Abandon an unfinished sign-in (stops the device poll or the Gitee callback listener). */
   cancelConnect(platformRaw: unknown): { ok: true } {
     if (!isPlatformId(platformRaw)) throw new CodeReviewRequestError(400, "platform must be github, gitee or cnb.", "invalid_platform");
-    const pending = this.pending.get(platformRaw);
+    const platform = platformRaw;
+    const pending = this.pending.get(platform);
     if (pending) {
       this.clearFlow(pending);
-      this.pending.delete(platformRaw);
+      this.pending.delete(platform);
     }
+    // Invalidate any start still awaiting the platform so its late result is discarded.
+    this.bumpConnectGeneration(platform);
     return { ok: true };
   }
 
@@ -1366,6 +1418,8 @@ export class CodeReviewService {
       this.clearFlow(pending);
       this.pending.delete(platform);
     }
+    // A connect start still in flight must not install a flow for the disconnected account.
+    this.bumpConnectGeneration(platform);
     const settings = this.readSettings();
     delete settings.connections[platform];
     this.writeSettings(settings);
@@ -1449,6 +1503,9 @@ export class CodeReviewService {
       page = parsed;
     }
 
+    // The sign-in each platform had when this list request started. Rows, authored entries,
+    // viewer logins and pins from a platform whose sign-in changed mid-request are dropped.
+    const startGenerations = new Map<PlatformId, number>(PLATFORMS.map((platform) => [platform, this.generationOf(platform)]));
     const targets: Array<{ platform: PlatformId; repo: string }> = [];
     let truncated = false;
     if (platformFilter !== undefined && repoFilter !== undefined) {
@@ -1483,11 +1540,16 @@ export class CodeReviewService {
         cursor += 1;
         if (index >= targets.length) return;
         const target = targets[index];
+        const generation = startGenerations.get(target.platform) ?? this.generationOf(target.platform);
         try {
           const provider = await this.providerFor(target.platform);
           const list = await provider.listPullRequests(target.repo, { state: stateRaw, page, perPage: 50 });
+          // The rows belong to the account that produced them: if the sign-in changed while the
+          // request was in flight, drop them instead of showing another account's PRs.
+          if (this.generationOf(target.platform) !== generation) continue;
           results.push({ index, pulls: list, truncated: list.length >= 50 });
         } catch (error) {
+          if (this.generationOf(target.platform) !== generation) continue;
           const message = error instanceof CodeReviewError
             ? error.message
             : safeMessage(error);
@@ -1501,10 +1563,7 @@ export class CodeReviewService {
     const audience = platformFilter !== undefined
       ? [platformFilter]
       : PLATFORMS.filter((platform) => this.rawCredential(platform) !== null);
-    // The sign-in each platform had when this list request started; results and pins of a
-    // platform whose sign-in changed mid-request are dropped below.
-    const audienceGenerations = new Map<PlatformId, number>(audience.map((platform) => [platform, this.generationOf(platform)]));
-    const audienceGeneration = (platform: PlatformId): number | undefined => audienceGenerations.get(platform);
+    const audienceGeneration = (platform: PlatformId): number | undefined => startGenerations.get(platform);
     const authoredPromise = (async (): Promise<{
       rows: Array<Record<string, unknown>>;
       truncated: boolean;
@@ -1517,16 +1576,18 @@ export class CodeReviewService {
       const viewer: Partial<Record<PlatformId, string>> = {};
       const viewerRequest = Promise.all(audience.map(async (platform) => {
         if (this.rawCredential(platform) === null) return;
+        const generation = audienceGeneration(platform) ?? this.generationOf(platform);
         try {
           const provider = await this.providerFor(platform);
-          const login = await this.viewerLogin(platform, provider);
-          if (login !== undefined && this.generationOf(platform) === audienceGeneration(platform)) viewer[platform] = login;
+          const login = await this.viewerLogin(platform, provider, generation);
+          if (login !== undefined && this.generationOf(platform) === generation) viewer[platform] = login;
         } catch {
           // A missing identity leaves `isMine` absent rather than wrong.
         }
       }));
       const searchRequest = Promise.all(audience.map(async (platform) => {
         if (this.rawCredential(platform) === null) return null;
+        const generation = audienceGeneration(platform) ?? this.generationOf(platform);
         let provider: CodeReviewProvider;
         try {
           provider = await this.providerFor(platform);
@@ -1534,7 +1595,7 @@ export class CodeReviewService {
           return null;
         }
         try {
-          return await this.fetchAuthoredPulls(platform, provider, stateRaw);
+          return await this.fetchAuthoredPulls(platform, provider, stateRaw, generation);
         } catch {
           // Authored search is an enrichment on top of the added-repository lists; its
           // failure must not hide those lists or turn a clean read into an error.
@@ -1572,9 +1633,19 @@ export class CodeReviewService {
       Promise.all(Array.from({ length: Math.min(PULL_CONCURRENCY, Math.max(targets.length, 1)) }, () => worker())),
     ]);
     results.sort((a, b) => a.index - b.index);
+    // Final assembly runs after every read settled: drop any row, authored entry or viewer that
+    // belongs to a sign-in which changed at any point during this request, whatever the order in
+    // which the reads completed.
+    const sameGeneration = (platform: PlatformId): boolean =>
+      this.generationOf(platform) === (startGenerations.get(platform) ?? 0);
     for (const result of results) {
       if (result.error) errors.push(result.error);
-      if (result.pulls) pulls.push(...result.pulls);
+      if (result.pulls) {
+        for (const row of result.pulls as Array<Record<string, unknown>>) {
+          if (isPlatformId(row.platform) && !sameGeneration(row.platform)) continue;
+          pulls.push(row);
+        }
+      }
       if (result.truncated) truncated = true;
     }
 
@@ -1587,13 +1658,18 @@ export class CodeReviewService {
     const authoredKeys = new Set<string>();
     if (authored.truncated) truncated = true;
     for (const row of authored.rows) {
-      const key = `${row.platform as string}:${String(row.repo)}#${String(row.number)}`;
+      const rowPlatform = row.platform as string;
+      if (isPlatformId(rowPlatform) && !sameGeneration(rowPlatform)) continue;
+      const key = `${rowPlatform}:${String(row.repo)}#${String(row.number)}`;
       if (seenPullKeys.has(key)) continue;
       seenPullKeys.add(key);
       authoredKeys.add(key);
       pulls.push(row);
     }
     const viewer = authored.viewer;
+    for (const platform of Object.keys(viewer) as PlatformId[]) {
+      if (!sameGeneration(platform)) delete viewer[platform];
+    }
     for (const item of pulls as Array<Record<string, unknown>>) {
       const platform = item.platform;
       if (!isPlatformId(platform)) continue;
@@ -1767,6 +1843,7 @@ export class CodeReviewService {
 
   async pull(platformRaw: unknown, repoRaw: unknown, numberRaw: unknown): Promise<Record<string, unknown>> {
     const { platform, repo, number } = await this.requirePullTarget(platformRaw, repoRaw, numberRaw);
+    const generation = this.generationOf(platform);
     const provider = await this.providerFor(platform);
     const errors: string[] = [];
     let stale = false;
@@ -1775,10 +1852,15 @@ export class CodeReviewService {
     let pullDetail: unknown;
     // Comments and reviews do not depend on the snapshot's revision check, so they travel in
     // parallel with the detail/files/detail reads instead of adding round trips after them.
-    const commentsTask = provider.listComments(repo, number).then(
-      (items) => ({ ok: true as const, items }),
-      (error: unknown) => ({ ok: false as const, error }),
-    );
+    const commentsTask = (typeof provider.listCommentsPage === "function"
+      ? provider.listCommentsPage(repo, number).then(
+        (page) => ({ ok: true as const, items: page.items, truncated: page.truncated as boolean | undefined }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      : provider.listComments(repo, number).then(
+        (items) => ({ ok: true as const, items, truncated: undefined as boolean | undefined }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ));
     const reviewsTask = provider.listReviews(repo, number).then(
       (listed) => ({ ok: true as const, listed }),
       (error: unknown) => ({ ok: false as const, error }),
@@ -1789,7 +1871,7 @@ export class CodeReviewService {
       ? provider.getRepoAccess(repo)
       : Promise.resolve(null)
     ).then((access) => access, () => null);
-    const viewerTask = this.viewerLogin(platform, provider).catch(() => undefined);
+    const viewerTask = this.viewerLogin(platform, provider, generation).catch(() => undefined);
     try {
       const result = await fetchSnapshot(provider, repo, number);
       stale = result.stale;
@@ -1816,9 +1898,13 @@ export class CodeReviewService {
       throw new CodeReviewRequestError(502, "The platform did not return the pull request detail.", "detail_unavailable");
     }
     let comments: unknown[] = [];
+    let commentsTruncated = false;
     const settledComments = await commentsTask;
     if (settledComments.ok) {
       comments = settledComments.items;
+      // Prefer the provider's own per-list truncation flag (GitHub reads issue and review
+      // comments as separate 100-item lists); other providers fall back to the page-size check.
+      commentsTruncated = settledComments.truncated ?? comments.length >= COMMENT_PAGE_SIZE;
     } else {
       const error = settledComments.error;
       errors.push(error instanceof CodeReviewError ? error.message : safeMessage(error));
@@ -1838,9 +1924,6 @@ export class CodeReviewService {
         errors.push(error instanceof CodeReviewError ? error.message : safeMessage(error));
       }
     }
-    // Each platform returns at most one page of comments; reaching the page size means later
-    // comments were not read, which the page states instead of silently cutting the list.
-    const commentsTruncated = comments.length >= COMMENT_PAGE_SIZE;
     const settings = this.readSettings();
     const bound = settings.chats[chatKey(platform, repo, number)];
     let chatSessionId: string | null = null;
@@ -2074,9 +2157,15 @@ export class CodeReviewService {
     } else {
       try {
         const message = await this.buildPrContext(platform, repo, number, DEFAULT_FIX_INSTRUCTION, headSha);
-        const sent = this.sendMessage(session.id, message);
-        if (sent.result === "blocked" || sent.result === "empty") {
-          warning = sent.error ?? "The conversation did not accept the pull request context.";
+        // The worktree and its binding stay (they are local), but a sign-in change while the
+        // context was loading means the context must not be delivered to the conversation.
+        if (!this.sameSignIn(platform, generation)) {
+          warning = "The sign-in changed before the pull request context could be sent; the worktree is kept and the context was not delivered.";
+        } else {
+          const sent = this.sendMessage(session.id, message);
+          if (sent.result === "blocked" || sent.result === "empty") {
+            warning = sent.error ?? "The conversation did not accept the pull request context.";
+          }
         }
       } catch (error) {
         warning = `Could not send the pull request context: ${safeMessage(error)}`;
@@ -2233,6 +2322,9 @@ export class CodeReviewService {
 
   async aiReview(platformRaw: unknown, repoRaw: unknown, numberRaw: unknown): Promise<Record<string, unknown>> {
     const { platform, repo, number } = await this.requirePullTarget(platformRaw, repoRaw, numberRaw);
+    // The review belongs to the sign-in the request started under: a disconnect or re-login
+    // while the snapshot loads must stop before the model request is sent.
+    const generation = this.generationOf(platform);
     const settings = loadSettings(this.home);
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
     if (!model) {
@@ -2287,6 +2379,7 @@ export class CodeReviewService {
       pr: snapshotResult.detail,
       files: snapshotResult.files ?? [],
     });
+    this.assertSameSignIn(platform, generation);
     const base = { ...configDefaults(), ...loadHomeConfig(this.home) };
     const cfg: Config = {
       ...base,
@@ -2339,7 +2432,9 @@ export class CodeReviewService {
     const draft: ReviewDraft = {
       snapshot: snapshotResult.snapshot,
       findings: parsed.findings,
-      summary: parsed.summary,
+      // The model protocol is only findings or NO_FINDINGS; the missing-coverage notice is added
+      // here deterministically so the page and the published review still show partial coverage.
+      summary: withCoverageNote(snapshotResult.snapshot, parsed.summary),
       stale: false,
       createdAt: Date.now(),
     };
@@ -2414,7 +2509,11 @@ export class CodeReviewService {
     if (!this.addedRepos(platform).includes(repo) && !this.isAuthoredReachable(platform, repo, number)) {
       this.rejectUnaddedRepo(platform, repo);
     }
-    if (input.confirm !== true) {
+    if (input.preview !== undefined && typeof input.preview !== "boolean") {
+      throw new CodeReviewRequestError(400, "preview must be a boolean.", "invalid_preview");
+    }
+    const preview = input.preview === true;
+    if (!preview && input.confirm !== true) {
       return { ok: false, reason: "unconfirmed", message: "Writeback requires explicit confirmation." };
     }
     // A comment is bound to the head the page showed: the person confirmed writing against that
@@ -2425,6 +2524,23 @@ export class CodeReviewService {
         throw new CodeReviewRequestError(400, "headSha must be the head commit id the comment was written against.", "invalid_head_sha");
       }
       commentHeadSha = input.headSha.trim();
+    }
+    // The confirmed review content: when supplied, the computed body/inline count must match or
+    // the writeback is refused as stale before any write request is sent.
+    let expected: { body?: string; inlineCount?: number } | undefined;
+    if (kind === "review" && (input.expectedBody !== undefined || input.expectedInlineCount !== undefined)) {
+      if (input.expectedBody !== undefined && (typeof input.expectedBody !== "string" || input.expectedBody.length > MAX_COMMENT_LENGTH)) {
+        throw new CodeReviewRequestError(400, `expectedBody must be a string of at most ${MAX_COMMENT_LENGTH} characters.`, "invalid_expected");
+      }
+      if (
+        input.expectedInlineCount !== undefined
+        && (typeof input.expectedInlineCount !== "number" || !Number.isInteger(input.expectedInlineCount) || input.expectedInlineCount < 0 || input.expectedInlineCount > MAX_FINDINGS)
+      ) {
+        throw new CodeReviewRequestError(400, `expectedInlineCount must be an integer between 0 and ${MAX_FINDINGS}.`, "invalid_expected");
+      }
+      expected = {};
+      if (typeof input.expectedBody === "string") expected.body = input.expectedBody;
+      if (typeof input.expectedInlineCount === "number") expected.inlineCount = input.expectedInlineCount;
     }
     const provider = await this.providerForWrite(platform);
     const generation = this.generationOf(platform);
@@ -2450,6 +2566,22 @@ export class CodeReviewService {
           if (replyQuote !== quote) {
             return { ok: false, reason: "stale", message: "The comment changed since it was shown; refresh before replying." };
           }
+          // A native thread reply has no quoted body; a flat target falls back to the quote.
+          const nativeThread = typeof provider.postReply === "function" && target.kind === "review_comment" && target.id !== "";
+          const quoted = `${quote}${body as string}`;
+          if (!nativeThread && quoted.length > MAX_COMMENT_LENGTH) {
+            return {
+              ok: false,
+              reason: "error",
+              message: "The quoted reply is too long to post; shorten the reply or reply with fewer quoted lines.",
+            };
+          }
+          if (preview) {
+            this.assertSameSignIn(platform, generation);
+            const previewResult: Record<string, unknown> = { body: body as string, inlineCount: 0 };
+            if (!nativeThread) previewResult.replyBody = quoted;
+            return { ok: true, preview: previewResult };
+          }
           this.assertSameSignIn(platform, generation);
           const posted = typeof provider.postReply === "function"
             ? await provider.postReply(repo, number, { comment: target, body: body as string })
@@ -2457,17 +2589,13 @@ export class CodeReviewService {
           if (posted) {
             return { ok: true, kind: "comment", inlineCount: 0, result: posted, reply: { mode: "thread", commentId: target.id } };
           }
-          const quoted = `${quote}${body as string}`;
-          if (quoted.length > MAX_COMMENT_LENGTH) {
-            return {
-              ok: false,
-              reason: "error",
-              message: "The quoted reply is too long to post; shorten the reply or reply with fewer quoted lines.",
-            };
-          }
           this.assertSameSignIn(platform, generation);
           const result = await provider.postComment(repo, number, quoted);
           return { ok: true, kind: "comment", inlineCount: 0, result, reply: { mode: "quote", commentId: target.id } };
+        }
+        if (preview) {
+          this.assertSameSignIn(platform, generation);
+          return { ok: true, preview: { body: body as string, inlineCount: 0 } };
         }
         this.assertSameSignIn(platform, generation);
         const result = await provider.postComment(repo, number, body as string);
@@ -2509,6 +2637,33 @@ export class CodeReviewService {
         message: fresh.reason ?? "The pull request changed while reading its snapshot; try again.",
       };
     }
+    if (preview) {
+      // Preview runs the same draft/snapshot checks and the same payload computation as the real
+      // send, without any write request, so the confirmed body and inline count are what lands.
+      if (
+        reviewDraft.stale
+        || reviewDraft.snapshot.platform !== fresh.snapshot.platform
+        || reviewDraft.snapshot.repo !== fresh.snapshot.repo
+        || reviewDraft.snapshot.number !== fresh.snapshot.number
+        || reviewDraft.snapshot.headSha !== fresh.snapshot.headSha
+        || reviewDraft.snapshot.baseSha !== fresh.snapshot.baseSha
+      ) {
+        return { ok: false, reason: "stale", message: "Review draft is bound to a different snapshot" };
+      }
+      const computed = computeReviewPayload({
+        platform,
+        draft: reviewDraft,
+        event: event as ReviewEvent,
+        comment: typeof body === "string" ? body : reviewDraft.summary,
+        files: fresh.files ?? [],
+      });
+      if (!computed.ok) return { ok: false, reason: computed.reason, message: computed.message };
+      this.assertSameSignIn(platform, generation);
+      return {
+        ok: true,
+        preview: { body: computed.payload.body, inlineCount: computed.payload.inlineComments.length },
+      };
+    }
     try {
       const result = await prepareWriteback({
         provider,
@@ -2519,7 +2674,8 @@ export class CodeReviewService {
         event: event as ReviewEvent,
         comment: typeof body === "string" ? body : reviewDraft.summary,
         confirm: true,
-        beforeSend: () => this.sameSignIn(platform, generation),
+        beforeSend: () => this.assertSameSignIn(platform, generation),
+        ...(expected !== undefined ? { expected } : {}),
       });
       if (result.ok) {
         return { ok: true, kind: "review", event, inlineCount: result.inlineCount, result: result.result };
@@ -2692,6 +2848,7 @@ export class CodeReviewService {
     repo: string,
     detail: PullRequestDetail,
     kind: "merge" | "close",
+    generation: number,
   ): Promise<boolean> {
     if (typeof provider.getRepoAccess !== "function") return true;
     let access: Awaited<ReturnType<NonNullable<CodeReviewProvider["getRepoAccess"]>>> = null;
@@ -2700,7 +2857,11 @@ export class CodeReviewService {
     } catch {
       access = null;
     }
-    const viewer = await this.viewerLogin(platform, provider).catch(() => undefined);
+    // The permission lookup widened the gap: the viewer must be resolved under the same sign-in
+    // and must never be cached into a newer account's identity.
+    this.assertSameSignIn(platform, generation);
+    const viewer = await this.viewerLogin(platform, provider, generation).catch(() => undefined);
+    this.assertSameSignIn(platform, generation);
     const permissions = this.computePermissions(access, viewer, detail);
     return kind === "merge" ? permissions.canMerge === true : permissions.canClose === true;
   }
@@ -2729,7 +2890,7 @@ export class CodeReviewService {
       if (current.headSha !== reviewedHead) {
         return { ok: false, reason: "stale", message: "The pull request changed since it was read; refresh before merging." };
       }
-      if (!(await this.pullActionAllowed(provider, platform, repo, current, "merge"))) {
+      if (!(await this.pullActionAllowed(provider, platform, repo, current, "merge", generation))) {
         return { ok: false, reason: "forbidden", message: "You do not have permission to merge pull requests in this repository." };
       }
       // The permission lookup widened the gap since the first read: check the head again right
@@ -2779,7 +2940,7 @@ export class CodeReviewService {
       if (current.state !== "open") {
         return { ok: false, reason: "not_open", message: "Only an open pull request can be closed." };
       }
-      if (!(await this.pullActionAllowed(provider, platform, repo, current, "close"))) {
+      if (!(await this.pullActionAllowed(provider, platform, repo, current, "close", generation))) {
         return { ok: false, reason: "forbidden", message: "You do not have permission to close pull requests in this repository." };
       }
       this.assertSameSignIn(platform, generation);
@@ -2878,7 +3039,13 @@ export class CodeReviewService {
     const text = this.chatText(textRaw);
     const options = parseChatOptions(optionsRaw);
     const key = chatKey(platform, repo, number);
-    return this.lockedChat(key, () => this.chatOnce(platform, repo, number, key, text, options, "pull"));
+    // The sign-in the message was composed under: a queued message from an old account must
+    // not create a session, write a binding or send text after the sign-in changed.
+    const generation = this.generationOf(platform);
+    return this.lockedChat(key, () => {
+      this.assertSameSignIn(platform, generation);
+      return this.chatOnce(platform, repo, number, key, text, options, "pull", generation);
+    });
   }
 
   /** Chat about an issue: the same bound conversation mechanism, keyed by `issue:<platform>:<repo>#<id>`. */
@@ -2887,7 +3054,11 @@ export class CodeReviewService {
     const text = this.chatText(textRaw);
     const options = parseChatOptions(optionsRaw);
     const key = `issue:${chatKey(platform, repo, number)}`;
-    return this.lockedChat(key, () => this.chatOnce(platform, repo, number, key, text, options, "issue"));
+    const generation = this.generationOf(platform);
+    return this.lockedChat(key, () => {
+      this.assertSameSignIn(platform, generation);
+      return this.chatOnce(platform, repo, number, key, text, options, "issue", generation);
+    });
   }
 
   private async buildIssueChatContext(platform: PlatformId, repo: string, number: string, text: string): Promise<string> {
@@ -2918,9 +3089,10 @@ export class CodeReviewService {
     textRaw: string,
     options: ChatOptions | undefined,
     kind: "pull" | "issue",
+    generation: number,
   ): Promise<ChatBinding> {
+    this.assertSameSignIn(platform, generation);
     this.assertConnected(platform);
-    const generation = this.generationOf(platform);
     if (!this.addedRepos(platform).includes(repo)) {
       // Pull chats for a cross-repository authored PR are allowed through the authored cache or a
       // pin from an earlier authored search; issue chats only exist for added repositories.

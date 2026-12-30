@@ -8,7 +8,7 @@ import { test } from "node:test";
 
 import { CodeReviewService } from "../src/code-review/service.js";
 import type { FetchLike } from "../src/code-review/types.js";
-import { saveProvider, putStoredSecret, setKey } from "../src/providers/store.js";
+import { getStoredSecret, saveProvider, putStoredSecret, setKey } from "../src/providers/store.js";
 import { loadSettings, saveSettings } from "../src/session.js";
 
 interface RecordedCall {
@@ -104,10 +104,6 @@ function seedGithub(home: string, options: { repos?: string[]; chats?: Record<st
 
 function storedChats(home: string): Record<string, string> {
   return ((loadSettings(home).code_review ?? {}) as { chats?: Record<string, string> }).chats ?? {};
-}
-
-function storedWorktrees(home: string): Record<string, unknown> {
-  return ((loadSettings(home).code_review ?? {}) as { worktrees?: Record<string, unknown> }).worktrees ?? {};
 }
 
 function storedAuthored(home: string): string[] {
@@ -532,7 +528,16 @@ test("pull marks a full page of comments truncated and passes review truncation 
           created_at: "2026-01-01T00:00:00Z",
         })));
       }
-      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/comments")) return json([]);
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/comments")) {
+        return json(Array.from({ length: reviewCount }, (_, index) => ({
+          id: 1000 + index,
+          user: { login: "carol" },
+          body: `review comment ${index + 1}`,
+          path: "src/a.ts",
+          line: 1,
+          created_at: "2026-01-01T00:00:00Z",
+        })));
+      }
       if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/reviews")) {
         return json(Array.from({ length: reviewCount }, (_, index) => ({
           id: index + 1,
@@ -547,7 +552,7 @@ test("pull marks a full page of comments truncated and passes review truncation 
     const service = new CodeReviewService({ home, fetchImpl: fake.fetchImpl, sessionExists: () => true });
 
     const full = await service.pull("github", "acme/app", 7);
-    assert.equal((full.comments as unknown[]).length, 100);
+    assert.equal((full.comments as unknown[]).length, 200);
     assert.equal(full.commentsTruncated, true, "a full page of comments is marked truncated");
     const reviews = full.reviews as { supported: boolean; items: unknown[]; truncated?: boolean; omissions?: string[] };
     assert.equal(reviews.supported, true);
@@ -562,6 +567,14 @@ test("pull marks a full page of comments truncated and passes review truncation 
     const shortReviews = short.reviews as { truncated?: boolean; omissions?: string[] };
     assert.equal(shortReviews.truncated, undefined);
     assert.equal(shortReviews.omissions, undefined);
+
+    // 60 issue comments + 40 review comments merge to a 100-item page without either list being
+    // truncated: the combined size must not be reported as truncated.
+    commentCount = 60;
+    reviewCount = 40;
+    const mixed = await service.pull("github", "acme/app", 7);
+    assert.equal((mixed.comments as unknown[]).length, 100);
+    assert.equal(mixed.commentsTruncated, false);
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
@@ -643,6 +656,282 @@ test("chat passes an empty reasoning effort through to configureSession and reje
         && (error as { code?: string }).code === "invalid_effort",
     );
     assert.equal(configured.length, 1, "an invalid effort is rejected before configuring the session");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+/* --------------------------- third-round review --------------------------- */
+
+test("a connect start superseded while awaiting the device code is discarded", async () => {
+  const home = tmp("nexon-code-review-connect-race-");
+  try {
+    const gate = deferred();
+    let starts = 0;
+    let firstStarted: (() => void) | undefined;
+    const firstRequested = new Promise<void>((resolve) => { firstStarted = resolve; });
+    const fake = recordingFetch(async (call) => {
+      if (call.url === "https://github.com/login/device/code") {
+        starts += 1;
+        if (starts === 1) {
+          firstStarted?.();
+          await gate.promise;
+          return json({ device_code: "dev-first", user_code: "AAAA-1111", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5 });
+        }
+        return json({ device_code: "dev-second", user_code: "BBBB-2222", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5 });
+      }
+      if (call.url === "https://github.com/login/oauth/access_token") {
+        return json({ error: "authorization_pending" });
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const service = new CodeReviewService({ home, fetchImpl: fake.fetchImpl, sessionExists: () => true });
+    const first = service.connectStart("github");
+    await firstRequested;
+    const second = await service.connectStart("github");
+    assert.equal(second.kind, "device");
+    gate.resolve();
+    await assert.rejects(
+      () => first,
+      (error: unknown) => (error as { status?: number }).status === 409
+        && (error as { code?: string }).code === "cancelled",
+      "the superseded start fails instead of overwriting the newer pending flow",
+    );
+    const polled = await service.connectPoll("github");
+    assert.deepEqual(polled, { status: "pending" });
+    const tokenCalls = fake.calls.filter((call) => call.url === "https://github.com/login/oauth/access_token");
+    assert.equal(tokenCalls.length, 1);
+    assert.match(tokenCalls[0].body, /dev-second/);
+    assert.equal(getStoredSecret(home, "code-review:github"), null);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("authored pin eviction keeps every bound pin when the store is full", async () => {
+  const home = tmp("nexon-code-review-pin-full-");
+  try {
+    const authored: string[] = [];
+    const chats: Record<string, string> = {};
+    for (let index = 0; index < 200; index += 1) {
+      const key = `github:acme/repo${index}#1`;
+      authored.push(key);
+      chats[key] = `sess-${index}`;
+    }
+    seedGithub(home, { repos: [], chats });
+    saveSettings({
+      code_review: {
+        connections: { github: { account: "octocat", repos: [] } },
+        chats,
+        worktrees: {},
+        authored,
+      },
+    }, home);
+    const fake = recordingFetch((call) => {
+      if (call.url === "https://api.github.com/user") return json({ login: "octocat" });
+      if (call.url.startsWith("https://api.github.com/search/issues?")) {
+        return json({
+          total_count: 1,
+          incomplete_results: false,
+          items: [{
+            number: 5,
+            title: "New authored PR",
+            user: { login: "octocat" },
+            state: "open",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-02T00:00:00Z",
+            html_url: "https://github.com/acme/newrepo/pull/5",
+            repository_url: "https://api.github.com/repos/acme/newrepo",
+          }],
+        });
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const service = new CodeReviewService({ home, fetchImpl: fake.fetchImpl, sessionExists: () => true });
+    const listed = await service.listPulls({});
+    assert.equal((listed.pulls as unknown[]).length, 1, "the new authored PR is still listed");
+    const after = storedAuthored(home);
+    assert.equal(after.length, 200, "no bound pin was evicted");
+    assert.equal(after.includes("github:acme/newrepo#5"), false, "the new pin is skipped while every slot is bound");
+    for (const key of authored) {
+      assert.ok(after.includes(key), `bound pin ${key} is kept`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("aiReview refuses to call the model when the sign-in changes while the snapshot loads", async () => {
+  const home = tmp("nexon-code-review-ai-gen-");
+  let modelHits = 0;
+  const stub = http.createServer((req, res) => {
+    modelHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "NO_FINDINGS" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+  });
+  await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+  const port = (stub.address() as AddressInfo).port;
+  try {
+    const provider = saveProvider(home, {
+      name: "Reviewer",
+      protocol: "openai-chat",
+      apiBase: `http://127.0.0.1:${port}/v1`,
+      models: ["review-model-x"],
+    });
+    setKey(home, provider.id, "sk-test-review-key");
+    saveSettings({ review_model: "review-model-x", review_provider: provider.id, review_timeout_s: 30 }, home);
+    seedGithub(home);
+    let service!: CodeReviewService;
+    let filesRead = 0;
+    const fake = recordingFetch(async (call) => {
+      if (call.method === "GET" && call.url === "https://api.github.com/repos/acme/app/pulls/7") return json(githubPull());
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/files")) {
+        filesRead += 1;
+        if (filesRead === 1) await service.disconnect("github");
+        return json([{ filename: "src/a.ts", status: "modified", additions: 1, deletions: 0, patch: "@@" }]);
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    service = new CodeReviewService({ home, fetchImpl: fake.fetchImpl, sessionExists: () => true });
+    await assert.rejects(() => service.aiReview("github", "acme/app", 7), isAccountChanged);
+    assert.equal(modelHits, 0, "the model is never called after the sign-in changed");
+  } finally {
+    stub.closeAllConnections?.();
+    await new Promise<void>((resolve) => stub.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("queued chat messages from a previous sign-in fail before creating a session or sending", async () => {
+  const home = tmp("nexon-code-review-chat-gen-");
+  try {
+    seedGithub(home);
+    const gate = deferred();
+    let detailRequested: (() => void) | undefined;
+    const firstDetail = new Promise<void>((resolve) => { detailRequested = resolve; });
+    let service!: CodeReviewService;
+    let detailReads = 0;
+    const fake = recordingFetch(async (call) => {
+      if (call.method === "GET" && call.url === "https://api.github.com/repos/acme/app/pulls/7") {
+        detailReads += 1;
+        if (detailReads === 1) {
+          detailRequested?.();
+          await gate.promise;
+        }
+        return json(githubPull());
+      }
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/files")) return json([]);
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const sent: string[] = [];
+    let created = 0;
+    service = new CodeReviewService({
+      home,
+      fetchImpl: fake.fetchImpl,
+      sessionExists: () => true,
+      createSession: () => {
+        created += 1;
+        return { id: `sess-${created}` };
+      },
+      sendMessage: (_sessionId, text) => {
+        sent.push(text);
+        return { result: "ok" };
+      },
+    });
+    const first = service.chat("github", "acme/app", 7, "first message");
+    await firstDetail;
+    const second = service.chat("github", "acme/app", 7, "second message");
+    // Let the queued request capture the sign-in it was composed under before it changes.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await service.disconnect("github");
+    gate.resolve();
+    await assert.rejects(() => first, isAccountChanged);
+    await assert.rejects(() => second, isAccountChanged);
+    assert.equal(created, 0, "no session was created");
+    assert.equal(sent.length, 0, "no message was sent");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("writeback preview computes review, comment and reply content without sending writes", async () => {
+  const home = tmp("nexon-code-review-preview-");
+  try {
+    seedGithub(home);
+    const writes: RecordedCall[] = [];
+    const fake = recordingFetch((call) => {
+      if (call.method === "GET" && call.url === "https://api.github.com/repos/acme/app/pulls/7") return json(githubPull());
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/files")) {
+        return json([{ filename: "src/a.ts", status: "modified", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@" }]);
+      }
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/issues/7/comments")) {
+        return json([{ id: 11, user: { login: "alice" }, body: "note", created_at: "2026-01-01T00:00:00Z" }]);
+      }
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/comments")) return json([]);
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/reviews")) return json([]);
+      if (call.method !== "GET") {
+        writes.push(call);
+        throw new Error(`preview must not write: ${call.method} ${call.url}`);
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const service = new CodeReviewService({ home, fetchImpl: fake.fetchImpl, sessionExists: () => true });
+    const snapshot = {
+      platform: "github",
+      connectionId: "code-review:github",
+      repo: "acme/app",
+      number: 7,
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      complete: true,
+      omissions: [],
+    };
+    const draft = {
+      snapshot,
+      findings: [
+        { priority: "P1", title: "Null deref", path: "src/a.ts", line: 1, body: "Value can be null." },
+        { priority: "P2", title: "Missing test", body: "Add coverage." },
+      ],
+      summary: "Summary",
+      stale: false,
+      createdAt: 1,
+    };
+    const review = await service.writeback({
+      platform: "github", repo: "acme/app", number: 7, kind: "review", event: "comment",
+      draft, preview: true,
+    });
+    assert.equal(review.ok, true, JSON.stringify(review));
+    const preview = review.preview as { body: string; inlineCount: number };
+    assert.equal(preview.inlineCount, 1);
+    assert.equal(preview.body, "Summary\n\n[P2] Missing test\n\nAdd coverage.");
+    assert.equal(writes.length, 0);
+
+    const stale = await service.writeback({
+      platform: "github", repo: "acme/app", number: 7, kind: "review", event: "comment",
+      draft, confirm: true, expectedBody: "Summary", expectedInlineCount: 1,
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.reason, "stale");
+    assert.equal(writes.length, 0, "an unexpected review payload is refused before any write");
+
+    const comment = await service.writeback({
+      platform: "github", repo: "acme/app", number: 7, kind: "comment",
+      body: "hello", headSha: HEAD_SHA, preview: true,
+    });
+    assert.deepEqual(comment, { ok: true, preview: { body: "hello", inlineCount: 0 } });
+
+    const reply = await service.writeback({
+      platform: "github", repo: "acme/app", number: 7, kind: "comment",
+      body: "my reply", replyTo: "11", replyQuote: "> alice:\n> note\n\n", headSha: HEAD_SHA, preview: true,
+    });
+    assert.deepEqual(reply, {
+      ok: true,
+      preview: { body: "my reply", inlineCount: 0, replyBody: "> alice:\n> note\n\nmy reply" },
+    });
+    assert.equal(writes.length, 0, "no preview call wrote anything");
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

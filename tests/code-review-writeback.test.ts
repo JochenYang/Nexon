@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { CodeReviewError } from "../src/code-review/errors.js";
 import type { CodeReviewProvider, InlineCommentInput, SubmitReviewInput } from "../src/code-review/providers/types.js";
 import { parseReviewFindings } from "../src/code-review/review-prompt.js";
-import { formatFinding, prepareWriteback } from "../src/code-review/writeback.js";
+import { computeReviewPayload, formatFinding, prepareWriteback } from "../src/code-review/writeback.js";
 import {
   PLATFORM_CAPABILITIES,
   type ChangedFile,
@@ -450,6 +450,48 @@ test("writeback aborts without sending when beforeSend reports the sign-in chang
   assert.equal(reviewResult.ok, false);
   assert.equal(!reviewResult.ok && reviewResult.reason, "stale");
   assert.equal(reviewState.reviews.length, 0, "no review was submitted");
+});
+
+test("writeback refuses a review whose computed content differs from the confirmed expected payload", async () => {
+  const snapshot = makeSnapshot();
+  const draft = makeDraft({
+    snapshot,
+    summary: "Summary",
+    findings: [{ priority: "P1", title: "Null deref", path: "src/a.ts", line: 12, body: "Value can be null." }],
+  });
+  const computed = computeReviewPayload({ platform: "github", draft, event: "comment", comment: "Summary" });
+  assert.equal(computed.ok, true);
+  assert.equal(computed.ok && computed.payload.body, "Summary");
+  assert.equal(computed.ok && computed.payload.inlineComments.length, 1);
+
+  const mismatchState = emptyState();
+  const mismatch = await prepareWriteback({
+    provider: spyProvider("github", mismatchState),
+    snapshot,
+    draft,
+    kind: "review",
+    event: "comment",
+    comment: "Summary",
+    confirm: true,
+    expected: { body: "Summary", inlineCount: 0 },
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(!mismatch.ok && mismatch.reason, "stale");
+  assert.equal(mismatchState.reviews.length, 0, "nothing is sent when the expected payload differs");
+
+  const matchState = emptyState();
+  const match = await prepareWriteback({
+    provider: spyProvider("github", matchState),
+    snapshot,
+    draft,
+    kind: "review",
+    event: "comment",
+    comment: "Summary",
+    confirm: true,
+    expected: { body: "Summary", inlineCount: 1 },
+  });
+  assert.equal(match.ok, true);
+  assert.equal(matchState.reviews.length, 1);
 });
 
 test("formatFinding includes priority, title and body", () => {

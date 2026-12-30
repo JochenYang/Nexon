@@ -549,15 +549,22 @@ export class GiteeProvider implements CodeReviewProvider {
       return {
         submitted: true,
         partialFailure: {
-          message: `Gitee posted ${actions.join(", ") || "nothing"} and ${postedComments} of ${comments.length} inline comments before failing: ${message}`,
+          message: `Gitee posted ${actions.join(", ") || "nothing"} and ${postedComments} of ${comments.length} inline comments before failing: ${message}. Do not retry; check the pull request before publishing again.`,
           postedComments,
           failedComments: comments.length - postedComments,
           reviewEventApplied: actions.includes("approve"),
         },
       };
     };
+    // Run the caller's guard before every write request. A throw before the first write is
+    // rethrown as-is (nothing was sent); a throw after a write stops the rest of the review and
+    // reports the partial result so the caller does not retry the already-posted parts.
+    const guard = (): void => {
+      review.beforeStep?.();
+    };
     const step = async (label: string, run: () => Promise<unknown>): Promise<SubmitReviewResult | null> => {
       try {
+        guard();
         await run();
         actions.push(label);
         return null;
@@ -577,6 +584,7 @@ export class GiteeProvider implements CodeReviewProvider {
     }
     for (const comment of comments) {
       try {
+        guard();
         await this.postInlineComment(repo, number, comment);
         postedComments += 1;
       } catch (error) {

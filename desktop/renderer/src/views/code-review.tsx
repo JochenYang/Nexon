@@ -179,6 +179,8 @@ const codeReviewMessages = {
   commentPlaceholder: "Write a comment…",
   confirmTitle: "Publish to {platform}?",
   confirmDetail: "This posts to {repo} #{number}. Anyone watching the pull request will see it.",
+  issueConfirmTitle: "Publish to {platform}?",
+  issueConfirmDetail: "This posts to {repo} #{number}. Anyone watching the issue will see it.",
   confirmPublish: "Publish",
   confirmInlineCount: "Posts {count} inline comment(s) from the findings.",
   cancel: "Cancel",
@@ -398,9 +400,15 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [repoListError, setRepoListError] = useState<Partial<Record<CodeReviewPlatform, string>>>({});
   const [repoListTruncated, setRepoListTruncated] = useState<Partial<Record<CodeReviewPlatform, boolean>>>({});
   const [connecting, setConnecting] = useState<{ platform: CodeReviewPlatform; start: CodeReviewConnectStart } | null>(null);
+  // A connect request whose start call is still in flight; the button must already read as busy.
+  const [connectStarting, setConnectStarting] = useState<CodeReviewPlatform | null>(null);
   const pollRef = useRef<{ timer: number | null; active: boolean; platform: CodeReviewPlatform | null }>({ timer: null, active: false, platform: null });
   // Monotonic id of the current sign-in attempt; an older start/poll result is ignored.
   const connectRef = useRef(0);
+  // The platform of the current attempt, so cancelling while start is in flight still stops it.
+  const connectPlatformRef = useRef<CodeReviewPlatform | null>(null);
+  // Per-platform repository read ids: a read started before a disconnect must not write back.
+  const repoLoadRef = useRef<Partial<Record<CodeReviewPlatform, number>>>({});
 
   const [platformFilter, setPlatformFilter] = useState<"all" | CodeReviewPlatform>("all");
   const [repoFilter, setRepoFilter] = useState("all");
@@ -430,6 +438,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [aiResult, setAiResult] = useState<CodeReviewAiResult | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiRaw, setAiRaw] = useState<string | null>(null);
+  // The body the AI last filled in, so a failed retry clears only that text.
+  const aiFilledBodyRef = useRef<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const [reviewEvent, setReviewEvent] = useState<ReviewEvent>("comment");
@@ -437,10 +447,10 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [commentBody, setCommentBody] = useState("");
   const [confirm, setConfirm] = useState<
     | { kind: "comment"; body: string; headSha: string }
-    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number }
+    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number; previewBody: string; previewInline: number }
     | { kind: "merge"; headSha: string | undefined }
     | { kind: "close" }
-    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string }
+    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string; previewBody?: string; previewInline?: number }
     | null
   >(null);
   const [replyTarget, setReplyTarget] = useState<{ id: string; author: string; quote: string } | null>(null);
@@ -489,7 +499,11 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [issueCommentBody, setIssueCommentBody] = useState("");
   const [issueWriteBusy, setIssueWriteBusy] = useState(false);
   const [issueWriteNotice, setIssueWriteNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  const [issueConfirm, setIssueConfirm] = useState<{ kind: "comment" } | { kind: "state"; state: "open" | "closed" } | null>(null);
+  const [issueConfirm, setIssueConfirm] = useState<
+    | { kind: "comment"; platform: CodeReviewPlatform; repo: string; number: string; body: string }
+    | { kind: "state"; state: "open" | "closed"; platform: CodeReviewPlatform; repo: string; number: string }
+    | null
+  >(null);
 
   // Worktree fixing: one request at a time per pull request or issue.
   const [fixBusy, setFixBusy] = useState(false);
@@ -704,6 +718,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   useEffect(() => {
     setAiResult(null);
     setAiRaw(null);
+    aiFilledBodyRef.current = null;
     setAiError(null);
     setCopied(false);
     setReviewEvent("comment");
@@ -829,15 +844,13 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   }, [selectedIssueKey]);
 
   /** Post a comment on the selected issue after the person confirmed it. */
-  const runIssueComment = useCallback(async () => {
-    if (!selectedIssue || !issueDetailForSelected || issueWriteBusy) return;
+  const runIssueComment = useCallback(async (target: { platform: CodeReviewPlatform; repo: string; number: string; body: string }) => {
+    if (issueWriteBusy) return;
     const targetKey = selectedIssueKey;
-    const body = issueCommentBody.trim();
-    if (!body) return;
     setIssueWriteBusy(true);
     setIssueWriteNotice(null);
     try {
-      const res = await api.codeReviewIssueComment(selectedIssue.platform, selectedIssue.repo, selectedIssue.number, body, true);
+      const res = await api.codeReviewIssueComment(target.platform, target.repo, target.number, target.body, true);
       if (selectedIssueKeyRef.current !== targetKey) { setIssueConfirm(null); return; }
       setIssueConfirm(null);
       if (res.ok) {
@@ -857,16 +870,16 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     } finally {
       setIssueWriteBusy(false);
     }
-  }, [issueCommentBody, issueDetailForSelected, issueWriteBusy, selectedIssue, selectedIssueKey, t]);
+  }, [issueWriteBusy, selectedIssueKey, t]);
 
   /** Close or reopen the selected issue after the person confirmed it. */
-  const runIssueState = useCallback(async (state: "open" | "closed") => {
-    if (!selectedIssue || !issueDetailForSelected || issueWriteBusy) return;
+  const runIssueState = useCallback(async (target: { platform: CodeReviewPlatform; repo: string; number: string }, state: "open" | "closed") => {
+    if (issueWriteBusy) return;
     const targetKey = selectedIssueKey;
     setIssueWriteBusy(true);
     setIssueWriteNotice(null);
     try {
-      const res = await api.codeReviewIssueState(selectedIssue.platform, selectedIssue.repo, selectedIssue.number, state, true);
+      const res = await api.codeReviewIssueState(target.platform, target.repo, target.number, state, true);
       if (selectedIssueKeyRef.current !== targetKey) { setIssueConfirm(null); return; }
       setIssueConfirm(null);
       if (res.ok) {
@@ -885,7 +898,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     } finally {
       setIssueWriteBusy(false);
     }
-  }, [issueDetailForSelected, issueWriteBusy, selectedIssue, selectedIssueKey, t]);
+  }, [issueWriteBusy, selectedIssueKey, t]);
 
   /** Merge or close the selected pull request on the platform after confirmation. */
   const runPullAction = useCallback(async (pending: { kind: "merge"; headSha: string | undefined } | { kind: "close" }) => {
@@ -1050,19 +1063,19 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const startConnect = useCallback(async (platform: CodeReviewPlatform) => {
     stopPolling();
     // Each attempt gets its own id: a start that returns after a newer attempt (or after the
-    // dialog was cancelled) must not hijack the polling loop.
+    // dialog was cancelled) must not hijack the polling loop. A stale result is dropped here;
+    // the service drops its own flow too (a newer start or cancel bumps its generation).
     const attempt = (connectRef.current + 1);
     connectRef.current = attempt;
+    connectPlatformRef.current = platform;
     const mine = (): boolean => connectRef.current === attempt;
     setPlatformError((current) => ({ ...current, [platform]: undefined }));
     setConnecting(null);
+    setConnectStarting(platform);
     try {
       const start = await api.codeReviewConnectStart(platform);
-      if (!mine()) {
-        // Cancelled or replaced while the start request was in flight: stop the service-side flow.
-        void api.codeReviewConnectCancel(platform).catch(() => undefined);
-        return;
-      }
+      if (!mine()) return;
+      setConnectStarting(null);
       setConnecting({ platform, start });
       if (start.kind === "browser") openExternalUrl(start.authorizeUrl);
       pollRef.current.active = true;
@@ -1098,7 +1111,10 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       };
       pollRef.current.timer = window.setTimeout(() => { void tick(); }, interval);
     } catch (error) {
-      if (mine()) setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
+      if (mine()) {
+        setConnectStarting(null);
+        setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
+      }
     }
   }, [reloadState, stopPolling, t]);
 
@@ -1107,17 +1123,24 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     // listener), not just the page's own timer. Bumping the attempt id makes any in-flight start
     // or poll result from this attempt irrelevant.
     connectRef.current += 1;
-    const platform = pollRef.current.platform ?? connecting?.platform ?? null;
+    const platform = connectPlatformRef.current ?? pollRef.current.platform ?? connecting?.platform ?? null;
+    connectPlatformRef.current = null;
     stopPolling();
     pollRef.current.platform = null;
     setConnecting(null);
+    setConnectStarting(null);
     if (platform) void api.codeReviewConnectCancel(platform).catch(() => undefined);
   }, [connecting, stopPolling]);
 
   const disconnect = useCallback(async (platform: CodeReviewPlatform) => {
-    if (connecting?.platform === platform) cancelConnect();
+    if (connecting?.platform === platform || connectStarting === platform) cancelConnect();
     setPlatformError((current) => ({ ...current, [platform]: undefined }));
+    // Invalidate any in-flight repository read and clear everything it could have shown.
+    repoLoadRef.current[platform] = (repoLoadRef.current[platform] ?? 0) + 1;
     setRepoOptions((current) => ({ ...current, [platform]: undefined }));
+    setRepoListError((current) => ({ ...current, [platform]: undefined }));
+    setRepoListTruncated((current) => ({ ...current, [platform]: undefined }));
+    setRepoListBusy((current) => ({ ...current, [platform]: false }));
     try {
       await api.codeReviewDisconnect(platform);
       setSelected((current) => (current?.platform === platform ? null : current));
@@ -1126,20 +1149,24 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     } catch (error) {
       setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
     }
-  }, [cancelConnect, connecting, reloadState]);
+  }, [cancelConnect, connectStarting, connecting, reloadState]);
 
   /** Read the connected account's repositories for one platform; a failure stays beside that card. */
   const loadRepos = useCallback(async (platform: CodeReviewPlatform) => {
-    setRepoListBusy((current) => ({ ...current, [platform]: true }));
-    setRepoListError((current) => ({ ...current, [platform]: undefined }));
+    const seq = (repoLoadRef.current[platform] ?? 0) + 1;
+    repoLoadRef.current[platform] = seq;
+    const current = (): boolean => repoLoadRef.current[platform] === seq;
+    setRepoListBusy((prev) => ({ ...prev, [platform]: true }));
+    setRepoListError((prev) => ({ ...prev, [platform]: undefined }));
     try {
       const res = await api.codeReviewRepos(platform);
-      setRepoOptions((current) => ({ ...current, [platform]: res.repositories }));
-      setRepoListTruncated((current) => ({ ...current, [platform]: Boolean(res.truncated) }));
+      if (!current()) return;
+      setRepoOptions((prev) => ({ ...prev, [platform]: res.repositories }));
+      setRepoListTruncated((prev) => ({ ...prev, [platform]: Boolean(res.truncated) }));
     } catch (error) {
-      setRepoListError((current) => ({ ...current, [platform]: errorText(error) }));
+      if (current()) setRepoListError((prev) => ({ ...prev, [platform]: errorText(error) }));
     } finally {
-      setRepoListBusy((current) => ({ ...current, [platform]: false }));
+      if (current()) setRepoListBusy((prev) => ({ ...prev, [platform]: false }));
     }
   }, []);
 
@@ -1195,10 +1222,14 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       if (res.ok && res.draft) {
         setAiResult(res);
         setAiRaw(null);
+        aiFilledBodyRef.current = res.draft.summary;
         setReviewBody(res.draft.summary);
       } else {
-        setAiResult(null);
+        // Keep the earlier draft (it stays marked stale against a moved snapshot) and only
+        // clear body text the AI filled in itself, so a failed retry cannot leave an old
+        // AI summary looking like a hand-written body for the current snapshot.
         setAiRaw(res.raw ?? null);
+        if (reviewBody === aiFilledBodyRef.current) setReviewBody("");
         setAiError(
           res.reason === "no_reviewer" ? t("aiNoReviewer")
             : res.reason === "empty_reply" ? t("aiEmptyReply")
@@ -1249,7 +1280,10 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       } else if (target.kind === "comment") {
         res = await api.codeReviewWriteback({ ...base, kind: "comment", body: target.body, headSha: target.headSha });
       } else {
-        res = await api.codeReviewWriteback({ ...base, kind: "review", event: target.event, body: target.body, draft: target.draft });
+        res = await api.codeReviewWriteback({
+          ...base, kind: "review", event: target.event, body: target.body, draft: target.draft,
+          expectedBody: target.previewBody, expectedInlineCount: target.previewInline,
+        });
       }
       if (selectedKeyRef.current !== targetKey) { setConfirm(null); return; }
       setConfirm(null);
@@ -1411,6 +1445,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
         <ConnectionsPanel
           state={state}
           connecting={connecting}
+          connectStarting={connectStarting}
           platformError={platformError}
           repoOptions={repoOptions}
           repoListBusy={repoListBusy}
@@ -1697,8 +1732,17 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
                 writeBusy={issueWriteBusy}
                 writeNotice={issueWriteNotice}
                 onCommentBody={setIssueCommentBody}
-                onAskComment={() => { if (issueCommentBody.trim()) { setIssueWriteNotice(null); setIssueConfirm({ kind: "comment" }); } }}
-                onAskState={(state) => { setIssueWriteNotice(null); setIssueConfirm({ kind: "state", state }); }}
+                onAskComment={() => {
+                  const body = issueCommentBody.trim();
+                  if (!body || !selectedIssue) return;
+                  setIssueWriteNotice(null);
+                  setIssueConfirm({ kind: "comment", platform: selectedIssue.platform, repo: selectedIssue.repo, number: selectedIssue.number, body });
+                }}
+                onAskState={(state) => {
+                  if (!selectedIssue) return;
+                  setIssueWriteNotice(null);
+                  setIssueConfirm({ kind: "state", state, platform: selectedIssue.platform, repo: selectedIssue.repo, number: selectedIssue.number });
+                }}
                 onQuote={(text) => setIssueChatText((current) => `${current}${text}`)}
                 onFix={() => void startIssueFix()}
                 onChatText={setIssueChatText}
@@ -1758,28 +1802,45 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onReviewBody={setReviewBody}
               onCommentBody={setCommentBody}
               onAskPublishReview={() => {
-                if (aiBusy) return;
+                if (aiBusy || busyKind) return;
                 const snapshot = detailForSelected.snapshot;
-                if (!snapshot) { setNotice({ tone: "error", text: t("staleRefused") }); return; }
+                if (!snapshot || !snapshot.headSha || !snapshot.baseSha) { setNotice({ tone: "error", text: t("staleRefused") }); return; }
                 if (!reviewBody.trim() && !aiResult?.draft?.findings?.length && !aiResult?.draft?.summary.trim()) {
                   setNotice({ tone: "error", text: t("publishFailed", { error: t("reviewBodyLabel") }) });
                   return;
                 }
                 // Freeze the exact payload now: an AI reply or an edit arriving while the dialog
-                // is open must not change what the person confirmed.
+                // is open must not change what the person confirmed. The service computes the
+                // final body and inline count (unplaced findings are appended to the body), so
+                // the preview comes from the same computation the send uses.
                 const body = reviewBody.trim() || aiResult?.draft?.summary || "";
                 const draft: CodeReviewDraft = aiResult?.draft ? structuredClone(aiResult.draft) : {
                   snapshot, findings: [], summary: body, stale: false, createdAt: Date.now(),
                 };
+                const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: true };
                 setNotice(null);
-                setConfirm({
-                  kind: "review",
-                  event: reviewEvent,
-                  body,
-                  draft,
-                  headSha: snapshot.headSha,
-                  inlineCount: draft.findings.filter((finding) => Boolean(finding.path && finding.line)).length,
-                });
+                void (async () => {
+                  try {
+                    const preview = await api.codeReviewWriteback({ ...base, kind: "review", event: reviewEvent, body, draft, preview: true });
+                    if (selectedKeyRef.current !== selectedKey) return;
+                    if (!preview.ok || !preview.preview) {
+                      setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
+                      return;
+                    }
+                    setConfirm({
+                      kind: "review",
+                      event: reviewEvent,
+                      body,
+                      draft,
+                      headSha: snapshot.headSha,
+                      inlineCount: preview.preview.inlineCount,
+                      previewBody: preview.preview.body,
+                      previewInline: preview.preview.inlineCount,
+                    });
+                  } catch (error) {
+                    if (selectedKeyRef.current === selectedKey) setNotice({ tone: "error", text: t("publishFailed", { error: errorText(error) }) });
+                  }
+                })();
               }}
               onAskPostComment={() => {
                 const headSha = detailForSelected.snapshot?.headSha;
@@ -1800,9 +1861,32 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onReplyCancel={() => setReplyTarget(null)}
               onAskReply={(commentId, body) => {
                 const headSha = detailForSelected.snapshot?.headSha;
-                if (!body.trim() || !replyTarget || !headSha) return;
+                if (!body.trim() || !replyTarget || !headSha || busyKind) return;
+                const target = { commentId, author: replyTarget.author, body: body.trim(), quote: replyTarget.quote, headSha };
+                const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: true };
                 setNotice(null);
-                setConfirm({ kind: "reply", commentId, author: replyTarget.author, body: body.trim(), quote: replyTarget.quote, headSha });
+                // Preview the reply through the service: a quoted fallback appends the quote
+                // before the text, so the confirmation must show the exact body that will post.
+                void (async () => {
+                  try {
+                    const preview = await api.codeReviewWriteback({
+                      ...base, kind: "comment", body: target.body, replyTo: target.commentId, replyQuote: target.quote, headSha: target.headSha, preview: true,
+                    });
+                    if (selectedKeyRef.current !== selectedKey) return;
+                    if (!preview.ok || !preview.preview) {
+                      setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
+                      return;
+                    }
+                    setConfirm({
+                      ...target,
+                      kind: "reply",
+                      previewBody: preview.preview.replyBody ?? preview.preview.body,
+                      previewInline: preview.preview.inlineCount,
+                    });
+                  } catch (error) {
+                    if (selectedKeyRef.current === selectedKey) setNotice({ tone: "error", text: t("publishFailed", { error: errorText(error) }) });
+                  }
+                })();
               }}
               onSendChat={() => void sendChat()}
               onOpenSession={(sessionId) => onOpenSession(sessionId)}
@@ -1866,13 +1950,13 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
         </CenterMorphModal>
       ) : null}
 
-      {issueConfirm && selectedIssue ? (
+      {issueConfirm ? (
         <CenterMorphModal
           open
           onOpenChange={(next) => { if (!next && !issueWriteBusy) setIssueConfirm(null); }}
         >
           <CenterMorphModalContent
-            ariaLabel={t("confirmTitle", { platform: PLATFORM_LABEL[selectedIssue.platform] })}
+            ariaLabel={t("issueConfirmTitle", { platform: PLATFORM_LABEL[issueConfirm.platform] })}
             dismissible={!issueWriteBusy}
             showCloseButton={!issueWriteBusy}
             closeButtonLabel={t("cancel")}
@@ -1880,14 +1964,22 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
           >
             <div data-testid="code-review-issue-confirm">
               <h3 className="text-body font-semibold text-foreground">
-                {t("confirmTitle", { platform: PLATFORM_LABEL[selectedIssue.platform] })}
+                {t("issueConfirmTitle", { platform: PLATFORM_LABEL[issueConfirm.platform] })}
               </h3>
               <p className="mt-1 text-caption text-muted-foreground">
-                {t("confirmDetail", { repo: selectedIssue.repo, number: selectedIssue.number })}
+                {t("issueConfirmDetail", { repo: issueConfirm.repo, number: issueConfirm.number })}
               </p>
               <p className="mt-1 text-caption text-tertiary">
                 {issueConfirm.kind === "comment" ? t("postIssueComment") : issueConfirm.state === "closed" ? t("closeIssue") : t("reopenIssue")}
               </p>
+              {issueConfirm.kind === "comment" && issueConfirm.body !== "" ? (
+                <p
+                  className="mt-2 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 px-3 py-2 text-caption text-foreground scrollbar-visible"
+                  data-testid="code-review-issue-confirm-body"
+                >
+                  {issueConfirm.body}
+                </p>
+              ) : null}
               <div className="mt-3 flex items-center justify-end gap-2">
                 <Button variant="ghost" size="sm" data-testid="code-review-issue-confirm-cancel" disabled={issueWriteBusy} onClick={() => setIssueConfirm(null)}>
                   {t("cancel")}
@@ -1897,8 +1989,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
                   data-testid="code-review-issue-confirm-publish"
                   disabled={issueWriteBusy}
                   onClick={() => {
-                    if (issueConfirm.kind === "comment") void runIssueComment();
-                    else void runIssueState(issueConfirm.state);
+                    if (issueConfirm.kind === "comment") void runIssueComment(issueConfirm);
+                    else void runIssueState(issueConfirm, issueConfirm.state);
                   }}
                 >
                   {issueWriteBusy ? t("publishing") : t("confirmPublish")}
@@ -2570,6 +2662,7 @@ function ConnectionsPanel({
   repoListBusy,
   repoListError,
   repoListTruncated,
+  connectStarting,
   onConnect,
   onCancelConnect,
   onDisconnect,
@@ -2581,6 +2674,7 @@ function ConnectionsPanel({
 }: {
   state: CodeReviewState | null;
   connecting: { platform: CodeReviewPlatform; start: CodeReviewConnectStart } | null;
+  connectStarting: CodeReviewPlatform | null;
   platformError: Partial<Record<CodeReviewPlatform, string>>;
   repoOptions: Partial<Record<CodeReviewPlatform, CodeReviewRepository[]>>;
   repoListBusy: Partial<Record<CodeReviewPlatform, boolean>>;
@@ -2607,7 +2701,7 @@ function ConnectionsPanel({
       <div className="grid gap-3 px-4 py-3 md:grid-cols-3" data-testid="code-review-platforms">
         {PLATFORMS.map((platform) => {
           const row: CodeReviewPlatformState | undefined = state?.platforms[platform];
-          const busy = connecting?.platform === platform;
+          const busy = connecting?.platform === platform || connectStarting === platform;
           const error = platformError[platform];
           const needsSecret = platform === "gitee";
           return (
@@ -2923,7 +3017,8 @@ function PullDetail({
   const railWidthStart = useRef(railWidth);
   const snapshot = detail.snapshot;
   const draft = aiResult?.draft ?? null;
-  const canPublishReview = Boolean(snapshot) && !draftStale && !busyKind && !aiBusy;
+  const canPublishReview = Boolean(snapshot && snapshot.headSha && snapshot.baseSha) && !draftStale && !busyKind && !aiBusy;
+  const canPublishComment = Boolean(snapshot && snapshot.headSha);
   const fileAdditions = detail.files.reduce((sum, file) => sum + (file.additions || 0), 0);
   const fileDeletions = detail.files.reduce((sum, file) => sum + (file.deletions || 0), 0);
   const changesAdd = pull.additions ?? fileAdditions;
@@ -3259,7 +3354,7 @@ function PullDetail({
               variant="outline"
               size="sm"
               data-testid="code-review-post-comment"
-              disabled={!commentBody.trim() || busyKind !== null}
+              disabled={!commentBody.trim() || busyKind !== null || !canPublishComment}
               onClick={onAskPostComment}
               className="h-8 self-end"
             >
@@ -3347,7 +3442,7 @@ function PullDetail({
                         <Button
                           size="sm"
                           data-testid="code-review-reply-send"
-                          disabled={!replyText.trim() || busyKind !== null}
+                          disabled={!replyText.trim() || busyKind !== null || !canPublishComment}
                           onClick={() => onAskReply(commentKey, replyText)}
                           className="h-7 px-2 text-caption"
                         >
@@ -3901,14 +3996,14 @@ function ConfirmPublish({
   number: number;
   target:
     | { kind: "comment"; body: string; headSha: string }
-    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number }
-    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string };
+    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number; previewBody: string; previewInline: number }
+    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string; previewBody?: string; previewInline?: number };
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
   const t = useMessages("codeReview", codeReviewMessages);
-  const body = target.body.trim();
+  const body = target.kind === "reply" ? (target.previewBody ?? target.body) : target.kind === "review" ? target.previewBody : target.body;
   return (
     <CenterMorphModal
       open
@@ -3945,7 +4040,7 @@ function ConfirmPublish({
           ) : null}
           {target.kind === "review" ? (
             <p className="mt-1.5 text-caption text-tertiary" data-testid="code-review-confirm-inline">
-              {t("confirmInlineCount", { count: target.inlineCount })}
+              {t("confirmInlineCount", { count: target.previewInline })}
             </p>
           ) : null}
           <div className="mt-4 flex items-center justify-end gap-2">

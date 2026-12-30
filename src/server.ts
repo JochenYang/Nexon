@@ -49,7 +49,7 @@ import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./
 import * as gitOps from "./git.js";
 import { maybeAutoCleanTrash } from "./gc.js";
 import { insideRoot } from "./boundary.js";
-import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
+import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, isMacAppBundlePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
 import { networkAllowlist } from "./policy.js";
@@ -2692,12 +2692,61 @@ export class WebHub {
         error: "The ignored-file check before merging could not be completed; the merge was not attempted.",
       };
     }
+    // Whether two paths name the same file depends on the workspace's filesystem: Windows is
+    // always case-insensitive; macOS/Linux follow the repository's own `core.ignorecase` (git
+    // sets it from the filesystem when a repository is created). A failed probe refuses the merge
+    // rather than guessing, and an unset key follows git's own default (case-sensitive).
+    let ignoreCase = process.platform === "win32";
+    if (process.platform !== "win32") {
+      const caseRun = gitOps.gitRun(projectRoot, [...projectPrefix, "config", "--bool", "core.ignorecase"], {
+        env: projectEnv as Record<string, string>,
+      });
+      if (!caseRun.ok) {
+        // Exit code 1 from `git config --bool` means the key is unset (git's default: false).
+        if (caseRun.code !== 1) {
+          return {
+            ok: false,
+            status: 409,
+            code: "merge_precheck_failed",
+            error: "The ignored-file check before merging could not be completed; the merge was not attempted.",
+          };
+        }
+        ignoreCase = false;
+      } else {
+        ignoreCase = caseRun.output.trim().toLowerCase() === "true";
+      }
+    }
     {
+      const fold = (entry: string): string => (ignoreCase ? entry.toLowerCase() : entry);
       const changed = changedRun.output.split("\0").filter((entry) => entry !== "");
       const ignored = ignoredRun.output.split("\0").filter((entry) => entry !== "");
-      const collision = (a: string, b: string): boolean =>
-        a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-      const collisions = ignored.filter((entry) => changed.some((other) => collision(entry, other)));
+      // Linear check: changed paths and every ancestor directory they would create, so a local
+      // ignored file collides with a changed file of the same path, a changed directory of the
+      // same name, or a changed file inside a directory named like the ignored file (both
+      // directions). Original casing is kept for the error message.
+      const changedPaths = new Set<string>();
+      const changedAncestors = new Set<string>();
+      for (const entry of changed) {
+        const key = fold(entry);
+        changedPaths.add(key);
+        let slash = key.indexOf("/");
+        while (slash !== -1) {
+          changedAncestors.add(key.slice(0, slash));
+          slash = key.indexOf("/", slash + 1);
+        }
+      }
+      const collisions = ignored.filter((entry) => {
+        const key = fold(entry);
+        if (changedPaths.has(key) || changedAncestors.has(key)) return true;
+        // An ignored path may itself be an ancestor of a changed path (ignored file named `notes`
+        // vs. a branch adding `notes/out.txt`).
+        let slash = key.indexOf("/");
+        while (slash !== -1) {
+          if (changedPaths.has(key.slice(0, slash))) return true;
+          slash = key.indexOf("/", slash + 1);
+        }
+        return false;
+      });
       if (collisions.length > 0) {
         const shown = collisions.slice(0, 5).join(", ");
         return {
@@ -7869,15 +7918,15 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
   }
   if (action === "state") return json(res, 200, readUiState(hub.store.home));
   if (action === "file-apps") {
-    // A non-Windows platform or an unavailable helper degrades to an empty list; the page keeps
-    // the system-default open entry instead of failing the preview.
+    // An unavailable helper or an enumeration failure is reported, not presented as "no
+    // applications": the page still offers the system-default open entry when this request fails.
     const resolved = resolveWorkbenchFile(cwd, q.get("path") ?? "");
     if (!resolved.ok) return json(res, resolved.status, { error: resolved.error });
     let apps: FileAppCandidate[] = [];
     try {
       apps = await queryFileApps(resolved.path);
     } catch {
-      apps = [];
+      return json(res, 502, { error: "Applications could not be enumerated." });
     }
     return json(res, 200, { apps });
   }
@@ -8213,9 +8262,12 @@ export function buildSystemOpenSpec(
     };
   }
   if (platform === "darwin") {
+    // A `.app` bundle is a directory on disk, but revealing it must locate the bundle in Finder
+    // (`-R`) instead of `open` launching the application.
+    const revealTarget = mode === "reveal" && (!isDirectory || /\.app$/i.test(target));
     return {
       command: "open",
-      args: mode === "reveal" && !isDirectory ? ["-R", target] : [target],
+      args: revealTarget ? ["-R", target] : [target],
       windowsVerbatimArguments: false,
       windowsHide: false,
     };
@@ -8270,7 +8322,17 @@ export function buildCustomOpenSpec(
   };
 }
 
+let systemOpenLauncherForTests: ((spec: SystemOpenSpec) => Promise<{ ok: true } | { ok: false; error: string }>) | null = null;
+
+/** Test seam: intercepts the OS open launcher; `null` restores the real spawn. */
+export function setSystemOpenLauncherForTests(
+  launcher: ((spec: SystemOpenSpec) => Promise<{ ok: true } | { ok: false; error: string }>) | null,
+): void {
+  systemOpenLauncherForTests = launcher;
+}
+
 function launchSystemOpen(spec: SystemOpenSpec): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (systemOpenLauncherForTests) return systemOpenLauncherForTests(spec);
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result: { ok: true } | { ok: false; error: string }) => {
@@ -8495,7 +8557,7 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
     } catch {
       return json(res, 404, { error: "That file is not here." });
     }
-    if (!isDirectory && isExecutableFilePath(target) && data.confirmed !== true) {
+    if (isExecutableFilePath(target) && (!isDirectory || isMacAppBundlePath(target)) && data.confirmed !== true) {
       return json(res, 200, { ok: false, needsConfirmation: true });
     }
     const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "open", target, isDirectory));
@@ -8522,7 +8584,7 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
         } catch {
           return json(res, 404, { error: "That file is not here." });
         }
-        if (!isDirectory && isExecutableFilePath(target) && data.confirmed !== true) {
+        if (isExecutableFilePath(target) && (!isDirectory || isMacAppBundlePath(target)) && data.confirmed !== true) {
           return json(res, 200, { ok: false, needsConfirmation: true });
         }
         const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "open", target, isDirectory));

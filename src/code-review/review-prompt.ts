@@ -45,8 +45,8 @@ export const REVIEW_SYSTEM_PROMPT = [
   "Output format: one finding per entry, starting with a line such as:",
   "[P1] Short title — path/to/file:line",
   "Follow that line with a short paragraph explaining the defect, its impact and a suggested fix. Use P0 for critical, P1 for high, P2 for medium and P3 for low. Use a path and line from the supplied diff when possible.",
+  "Always answer with findings in that format or with exactly NO_FINDINGS, and nothing else.",
   "If you find no defects, output exactly NO_FINDINGS.",
-  "If the prompt says the snapshot is incomplete, do not claim the review is complete; mention the omitted files or limits.",
 ].join("\n");
 
 function escapeBoundary(text: string): string {
@@ -101,10 +101,12 @@ export function buildReviewRequest(input: ReviewPromptInput): ReviewPromptReques
   const incomplete = omissionCount > 0 || !snapshot.complete;
   if (incomplete) {
     // Only the count is trusted here. The omission text names files and originates from platform
-    // data, so it stays with the rest of the untrusted snapshot inside the boundary below.
+    // data, so it stays with the rest of the untrusted snapshot inside the boundary below. The
+    // model protocol stays limited to findings or NO_FINDINGS: the missing-coverage notice is
+    // appended to the review summary by the service, never requested from the model.
     sections.push(
       `Coverage warning: this snapshot is INCOMPLETE (${omissionCount} omission(s) listed in snapshot.omissions inside the untrusted data below).`,
-      "Files or content were not included in the review input. Do not claim the review is complete; mention the missing coverage in your summary.",
+      "Files or content were not included in the review input.",
     );
   } else {
     sections.push("Coverage: complete (no omissions reported).");
@@ -237,6 +239,36 @@ export function parseReviewReply(text: string): ParsedReviewReply {
 /** The findings of a review reply (the summary is available through `parseReviewReply`). */
 export function parseReviewFindings(text: string): ReviewFinding[] {
   return parseReviewReply(text).findings;
+}
+
+/**
+ * Deterministic missing-coverage note for a snapshot with omissions or an incomplete file list.
+ * The model is never asked to mention omissions (that would conflict with the strict
+ * findings/NO_FINDINGS reply protocol); the service appends this note to the review summary so
+ * the page and the published review still show that coverage was partial.
+ */
+export function snapshotCoverageNote(snapshot: Snapshot): string {
+  const omissions = Array.isArray(snapshot.omissions) ? snapshot.omissions : [];
+  if (snapshot.complete && omissions.length === 0) return "";
+  const lines = [
+    "Coverage note: this review is based on an incomplete snapshot; some changed files or patches were not included.",
+  ];
+  if (omissions.length > 0) {
+    lines.push("Omitted from the review input:");
+    for (const entry of omissions.slice(0, 20)) {
+      const text = String(entry).replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
+      if (text !== "") lines.push(`- ${text}`);
+    }
+    if (omissions.length > 20) lines.push(`- … and ${omissions.length - 20} more omission(s)`);
+  }
+  return lines.join("\n");
+}
+
+/** Append the deterministic coverage note (if any) to a review summary. */
+export function withCoverageNote(snapshot: Snapshot, summary: string): string {
+  const note = snapshotCoverageNote(snapshot);
+  if (note === "") return summary;
+  return summary.trim() === "" ? note : `${summary.trim()}\n\n${note}`;
 }
 
 export function isDraftStale(draft: ReviewDraft, current: { headSha: string; baseSha: string }): boolean {

@@ -1717,6 +1717,8 @@ export interface CodeReviewWritebackResult {
   inlineCount?: number;
   /** For a reply: whether it became a native thread reply or a quoted comment. */
   reply?: { mode: "thread" | "quote"; commentId: string };
+  /** For `preview: true`: the exact final payload the service would send. */
+  preview?: { body: string; inlineCount: number; replyBody?: string };
   /** Provider result; a review carries `partialFailure` when some actions landed and a later one failed. */
   result?: {
     partialFailure?: {
@@ -2591,6 +2593,12 @@ export const api = {
     replyQuote?: string;
     /** The head commit id the page showed; comments are refused if the pull request moved. */
     headSha?: string;
+    /** Ask for the exact final payload without sending anything. */
+    preview?: boolean;
+    /** When sending a review: the previewed body; a different result is refused as stale. */
+    expectedBody?: string;
+    /** When sending a review: the previewed inline comment count; a different result is refused as stale. */
+    expectedInlineCount?: number;
     confirm: boolean;
   }) => request<CodeReviewWritebackResult>("/api/code-review/writeback", payload),
   codeReviewChat: (platform: CodeReviewPlatform, repo: string, number: number, text: string, options?: CodeReviewChatOptions) =>

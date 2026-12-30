@@ -681,6 +681,95 @@ test("Gitee submitReview reports partial failure when an inline comment fails af
   assert.equal(inlinePosts, 2);
 });
 
+test("Gitee submitReview guards every write request and reports a partial result after one landed", async () => {
+  let posts = 0;
+  const provider = createProvider("gitee", {
+    token: "gitee_secret_token",
+    fetchImpl: recordingFetch((call) => {
+      if (call.url.endsWith("/pulls/5/review") && call.method === "POST") {
+        posts += 1;
+        return new Response("", { status: 201 });
+      }
+      if (call.url.endsWith("/pulls/5/comments") && call.method === "POST") {
+        posts += 1;
+        return json({ id: 2, user: { login: "bot" }, body: "summary" }, 201);
+      }
+      throw new Error(`unexpected Gitee request: ${call.method} ${call.url}`);
+    }).fetchImpl,
+  });
+  const guardError = (): never => {
+    throw Object.assign(new Error("sign-in changed"), { status: 409, code: "account_changed" });
+  };
+  // Guard throws before the first write: the error propagates and nothing is sent.
+  let steps = 0;
+  await assert.rejects(
+    () => provider.submitReview("acme/app", 5, {
+      event: "approve",
+      body: "summary",
+      comments: [{ path: "a.ts", line: 1, position: 2, body: "first" }],
+      beforeStep: () => {
+        steps += 1;
+        guardError();
+      },
+    }),
+    (error: unknown) => (error as { code?: string }).code === "account_changed",
+  );
+  assert.equal(steps, 1);
+  assert.equal(posts, 0, "nothing was sent before the guard failed");
+
+  // Guard throws after approve landed: stop the remaining requests and report the partial result.
+  let guardCalls = 0;
+  const result = await provider.submitReview("acme/app", 5, {
+    event: "approve",
+    body: "summary",
+    comments: [{ path: "a.ts", line: 1, position: 2, body: "first" }],
+    beforeStep: () => {
+      guardCalls += 1;
+      if (guardCalls === 2) guardError();
+    },
+  });
+  assert.equal(result.submitted, true);
+  assert.ok(result.partialFailure);
+  assert.equal(result.partialFailure?.reviewEventApplied, true);
+  assert.equal(result.partialFailure?.postedComments, 0);
+  assert.equal(guardCalls, 2);
+  assert.equal(posts, 1, "only the approve request was sent");
+});
+
+test("GitHub listCommentsPage marks truncation per underlying list, not by combined size", async () => {
+  const make = (issueCount: number, reviewCount: number) => createProvider("github", {
+    token: "gh-token",
+    fetchImpl: recordingFetch((call) => {
+      if (call.url.startsWith("https://api.github.com/repos/acme/app/issues/7/comments")) {
+        return json(Array.from({ length: issueCount }, (_, index) => ({
+          id: index + 1,
+          user: { login: "alice" },
+          body: "issue comment",
+          created_at: "2026-01-01T00:00:00Z",
+        })));
+      }
+      if (call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/comments")) {
+        return json(Array.from({ length: reviewCount }, (_, index) => ({
+          id: 1000 + index,
+          user: { login: "alice" },
+          body: "review comment",
+          path: "src/a.ts",
+          line: 1,
+          created_at: "2026-01-01T00:00:00Z",
+        })));
+      }
+      throw new Error(`unexpected GitHub request: ${call.method} ${call.url}`);
+    }).fetchImpl,
+  });
+  const mixed = await make(60, 40).listCommentsPage!("acme/app", 7);
+  assert.equal(mixed.items.length, 100);
+  assert.equal(mixed.truncated, false, "60 + 40 is not a truncated page");
+  const fullIssues = await make(100, 0).listCommentsPage!("acme/app", 7);
+  assert.equal(fullIssues.truncated, true);
+  const fullReviews = await make(0, 100).listCommentsPage!("acme/app", 7);
+  assert.equal(fullReviews.truncated, true);
+});
+
 test("Gitee error messages do not include the token from the query string", async () => {
   const token = "gitee_secret_value";
   const provider = createProvider("gitee", {

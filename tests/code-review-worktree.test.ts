@@ -326,6 +326,85 @@ test("mergeWorktreeSession treats an ignored file and a directory prefix as a co
   }
 });
 
+test("mergeWorktreeSession treats case-equivalent paths and both directory prefixes as collisions on a case-insensitive workspace", { skip: GIT_SKIP }, () => {
+  const root = tmp("nexon-worktree-case-");
+  const home = tmp("nexon-worktree-case-home-");
+  const hub = makeHub(home);
+  try {
+    const fixture = makeRepoFixture(root);
+    trustProject(home, fixture.local);
+    // Declare the workspace case-insensitive so the comparison semantics are exercised on any OS.
+    git(fixture.local, ["config", "core.ignorecase", "true"]);
+    fs.writeFileSync(path.join(fixture.local, ".gitignore"), "Config.local\nNotes\nCache/entry.txt\n");
+    git(fixture.local, ["add", ".gitignore"]);
+    git(fixture.local, ["commit", "-q", "-m", "ignore local paths"]);
+    fs.writeFileSync(path.join(fixture.local, "Config.local"), "keep config\n");
+    fs.writeFileSync(path.join(fixture.local, "Notes"), "keep notes\n");
+    fs.mkdirSync(path.join(fixture.local, "Cache"), { recursive: true });
+    fs.writeFileSync(path.join(fixture.local, "Cache", "entry.txt"), "keep nested\n");
+
+    const makeSession = (number: number) => hub.createPrWorktreeSession(fixture.local, {
+      platform: "github",
+      repo: "acme/app",
+      number,
+      headSha: fixture.prSha,
+      headRef: "pr",
+    });
+
+    // 1. Same path with different case: Config.local vs config.local.
+    const fileSession = makeSession(7);
+    fs.writeFileSync(path.join(fileSession.cwd, "config.local"), "from branch\n");
+    git(fileSession.cwd, ["add", "config.local"]);
+    git(fileSession.cwd, ["commit", "-q", "-m", "add lower-case config"]);
+    const headBeforeFile = git(fixture.local, ["rev-parse", "HEAD"]);
+    const fileMerge = hub.mergeWorktreeSession(fileSession.id);
+    assert.equal(fileMerge.ok, false, JSON.stringify(fileMerge));
+    if (!fileMerge.ok) {
+      assert.equal(fileMerge.status, 409);
+      assert.equal(fileMerge.code, "ignored_files");
+      assert.match(fileMerge.error, /Config\.local/);
+    }
+    assert.equal(fs.readFileSync(path.join(fixture.local, "Config.local"), "utf8"), "keep config\n");
+    assert.equal(git(fixture.local, ["rev-parse", "HEAD"]), headBeforeFile);
+    assert.equal(git(fixture.local, ["status", "--porcelain"]), "");
+
+    // 2. Changed directory prefix with different case: ignored file Notes vs. changed notes/out.txt.
+    const dirSession = makeSession(8);
+    fs.mkdirSync(path.join(dirSession.cwd, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(dirSession.cwd, "notes", "out.txt"), "from branch\n");
+    git(dirSession.cwd, ["add", "notes/out.txt"]);
+    git(dirSession.cwd, ["commit", "-q", "-m", "add nested file"]);
+    const dirMerge = hub.mergeWorktreeSession(dirSession.id);
+    assert.equal(dirMerge.ok, false, JSON.stringify(dirMerge));
+    if (!dirMerge.ok) {
+      assert.equal(dirMerge.status, 409);
+      assert.equal(dirMerge.code, "ignored_files");
+      assert.match(dirMerge.error, /Notes/);
+    }
+    assert.equal(fs.readFileSync(path.join(fixture.local, "Notes"), "utf8"), "keep notes\n");
+    assert.equal(git(fixture.local, ["rev-parse", "HEAD"]), headBeforeFile);
+
+    // 3. Reverse prefix: ignored Cache/entry.txt vs. a branch file named CACHE (changed ancestor).
+    const reverseSession = makeSession(9);
+    fs.writeFileSync(path.join(reverseSession.cwd, "CACHE"), "from branch\n");
+    git(reverseSession.cwd, ["add", "CACHE"]);
+    git(reverseSession.cwd, ["commit", "-q", "-m", "add file named like nested dir"]);
+    const reverseMerge = hub.mergeWorktreeSession(reverseSession.id);
+    assert.equal(reverseMerge.ok, false, JSON.stringify(reverseMerge));
+    if (!reverseMerge.ok) {
+      assert.equal(reverseMerge.status, 409);
+      assert.equal(reverseMerge.code, "ignored_files");
+      assert.match(reverseMerge.error, /Cache\/entry\.txt/);
+    }
+    assert.equal(fs.readFileSync(path.join(fixture.local, "Cache", "entry.txt"), "utf8"), "keep nested\n");
+    assert.equal(git(fixture.local, ["rev-parse", "HEAD"]), headBeforeFile);
+  } finally {
+    hub.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("createPrWorktreeSession refuses a remote origin rewritten by local git configuration", { skip: GIT_SKIP }, () => {
   const root = tmp("nexon-worktree-rewrite-");
   const home = tmp("nexon-worktree-home-");
@@ -1054,6 +1133,47 @@ test("checkoutForFix sends the pull request context and reports a warning when d
     assert.match(String(warned.warning), /controller busy/);
     const stored = loadSettings(home).code_review as { worktrees?: Record<string, Record<string, unknown>> };
     assert.equal(stored.worktrees?.["github:acme/app#7"]?.sessionId, "sess-fix-ctx-2");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(local, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("checkoutForFix keeps the worktree and warns when the sign-in changes before the context is sent", async () => {
+  const home = tmp("nexon-fix-gen-home-");
+  const local = makeLocalRepo();
+  try {
+    seedService(home);
+    const sent: Array<{ sessionId: string; text: string }> = [];
+    let pullReads = 0;
+    let service!: CodeReviewService;
+    const fake = recordingFetch(async (call) => {
+      if (call.method === "GET" && call.url === "https://api.github.com/repos/acme/app/pulls/7") {
+        pullReads += 1;
+        if (pullReads === 2) await service.disconnect("github");
+        return json(PR_DETAIL);
+      }
+      if (call.method === "GET" && call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/files")) {
+        return json([{ filename: "a.ts", status: "modified", additions: 1, deletions: 0, patch: "@@" }]);
+      }
+      throw new Error(`unexpected request: ${call.method} ${call.url}`);
+    });
+    service = new CodeReviewService({
+      home,
+      fetchImpl: fake.fetchImpl,
+      sessionExists: () => true,
+      sendMessage: (sessionId, text) => {
+        sent.push({ sessionId, text });
+        return { result: "ok" };
+      },
+      getProjects: () => [local],
+      createPrWorktreeSession: () => ({ id: "sess-fix-gen", cwd: "/worktrees/pr-7", branch: "nexon/pr-github-7-abc" }),
+    });
+    const result = await service.checkoutForFix("github", "acme/app", 7, { cwd: local });
+    assert.equal(result.ok, true);
+    assert.equal(result.sessionId, "sess-fix-gen");
+    assert.equal(sent.length, 0, "the context is not sent after the sign-in changed");
+    assert.match(String(result.warning), /sign-in changed/i);
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(local, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

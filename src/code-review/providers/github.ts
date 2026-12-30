@@ -28,6 +28,7 @@ import {
 import type {
   CodeReviewProvider,
   InlineCommentInput,
+  ListCommentsPageResult,
   ListIssuesOptions,
   ListPullRequestsOptions,
   ProviderRepository,
@@ -463,6 +464,11 @@ export class GitHubProvider implements CodeReviewProvider {
   }
 
   async listComments(repo: string, number: number): Promise<ReviewComment[]> {
+    const page = await this.listCommentsPage(repo, number);
+    return page.items;
+  }
+
+  async listCommentsPage(repo: string, number: number): Promise<ListCommentsPageResult> {
     const { encoded } = this.repoPath(repo);
     assertPullNumber(number, PLATFORM);
     // Issue and review comments are independent lists; read both in one round trip each.
@@ -478,7 +484,12 @@ export class GitHubProvider implements CodeReviewProvider {
     for (const item of reviewItems) {
       comments.push(mapReviewComment(expectRecord(item, PLATFORM, "review comment"), "review_comment"));
     }
-    return comments;
+    // Each list is paginated independently: a full page on either means later entries exist,
+    // while a combined count at the page size (for example 60 + 40) does not.
+    return {
+      items: comments,
+      truncated: issueItems.length >= PER_PAGE || reviewItems.length >= PER_PAGE,
+    };
   }
 
   async listReviews(repo: string, number: number): Promise<ReviewListResult> {

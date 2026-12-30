@@ -310,8 +310,9 @@ On macOS, `src/file-open-darwin.mjs` uses system `osascript` (JXA `NSWorkspace.U
 and `URLForApplicationToOpenURL`) to list associated `.app` bundles and the default app, renders icons
 from each bundle's `.icns` via system `sips`, and opens a chosen app via `open -a <bundle> <file>` with an
 argv array (candidate ids are SHA-256 of the bundle path and are re-verified against NSWorkspace on open).
-`choose` on macOS opens a native `NSOpenPanel` restricted to `.app` bundles. macOS executable-like suffixes
-(`.app`, `.command`, `.scpt`, `.workflow`, `.pkg`, etc.) require the same confirmation as Windows scripts.
+`choose` on macOS opens a native `NSOpenPanel` restricted to `.app` bundles. macOS executable application
+bundles (`.app`) and executable-like suffixes (`.command`, `.scpt`, `.workflow`, `.pkg`, etc.) require the
+same confirmation as Windows scripts.
 `file:save-as` (Electron IPC, `desktop/file-export.js`) streams the
 original bytes from `/api/workbench/download` (which streams with `Content-Length` and RFC 5987
 filename encoding) into the user's chosen Save-dialog path, and falls back to a browser download on
@@ -669,13 +670,16 @@ authorization failure reports that the sign-in must be reconnected; a network er
 rate limit is reported as a temporary failure and keeps the stored credential and bindings.
 Cancelling a sign-in (`POST /api/code-review/connect/cancel`) stops the device poll or the Gitee
 callback listener, and a flow that was cancelled or replaced while its token exchange was in
-flight stores nothing. Disconnecting a platform completes its local sign-out first (credential,
-bindings and authored-PR pins dropped; PR/issue chats, worktree bindings and authored-PR pins)
-and then asks CNB to revoke the token when the platform supports revocation.
-`code_review` in `settings.json` stores only account labels, each
-platform's added repositories (up to 50) and two id maps: `chats` (`<platform>:<repo>#<number>`
+flight stores nothing. Disconnecting a platform completes its local sign-out first — the stored
+credential, the platform's account entry, PR/issue chats, worktree bindings and authored-PR pins
+are dropped — and then asks CNB to revoke the token when the platform supports revocation.
+`code_review` in `settings.json` stores only account labels and each platform's added
+repositories (up to 50) under `connections`, two id maps — `chats` (`<platform>:<repo>#<number>`
 → conversation id for a pull request, `issue:<platform>:<repo>#<id>` for an issue) and `worktrees`
-(same key, or `issue:<platform>:<repo>#<number>` → worktree fix binding). The PR and issue
+(same key, or `issue:<platform>:<repo>#<number>` → worktree fix binding) — and `authored`, the
+list of pull-request keys (`<platform>:<repo>#<number>`) authorized through the authored search
+while their repository is not added, kept so an already-started PR conversation survives cache
+expiry. The PR and issue
 composers send the selected model (`providerId` + `model`), permission mode and reasoning effort with a chat message;
 the service applies them to the bound conversation before delivering it (`POST /api/code-review/chat`
 and `POST /api/code-review/issue-chat`). Every platform adapter is restricted to its official API

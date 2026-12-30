@@ -9,6 +9,7 @@
 import { CodeReviewError, platformName } from "./errors.js";
 import type {
   ChangedFile,
+  PlatformId,
   ReviewComment,
   ReviewDraft,
   ReviewEvent,
@@ -37,6 +38,11 @@ export interface PrepareWritebackInput {
    * (the caller reports its own reason); throwing also aborts.
    */
   beforeSend?: () => boolean | void;
+  /**
+   * The review body and inline count the caller confirmed. When given, a mismatch with the
+   * computed review is refused as stale before any write request is sent.
+   */
+  expected?: { body?: string; inlineCount?: number };
 }
 
 export type WritebackFailureReason = "unconfirmed" | "stale" | "unsupported" | "invalid" | "error";
@@ -113,6 +119,75 @@ function positionForFinding(finding: ReviewFinding, files: ChangedFile[] | undef
   return diffPositionForLine(file.patch, finding.line as number);
 }
 
+export interface ComputeReviewPayloadInput {
+  platform: PlatformId;
+  draft: ReviewDraft;
+  event: ReviewEvent;
+  /** Summary/body for the review. Defaults to draft.summary. */
+  comment?: string;
+  /** Snapshot files used to derive a Gitee diff position when a finding carries none. */
+  files?: ChangedFile[];
+}
+
+export interface ReviewPayload {
+  body: string;
+  inlineComments: InlineCommentInput[];
+}
+
+export type ComputeReviewPayloadResult =
+  | { ok: true; payload: ReviewPayload }
+  | { ok: false; reason: "invalid" | "unsupported"; message: string };
+
+/**
+ * Compute the final review body and inline comments for a draft. Pure: the preview and the
+ * actual writeback call this same function, so what the person confirms is what gets sent.
+ * Findings that cannot be anchored are appended to the body; Gitee findings need a diff position.
+ */
+export function computeReviewPayload(input: ComputeReviewPayloadInput): ComputeReviewPayloadResult {
+  const { platform, draft, event } = input;
+  if (event !== "approve" && event !== "request_changes" && event !== "comment") {
+    return { ok: false, reason: "invalid", message: "A review event is required" };
+  }
+  if (platform === "gitee" && event === "request_changes") {
+    return { ok: false, reason: "unsupported", message: "Gitee does not support requesting changes through its API" };
+  }
+  let body = input.comment ?? draft.summary;
+  if (typeof body !== "string") {
+    return { ok: false, reason: "invalid", message: "Review body must be a string" };
+  }
+  const inlineComments: InlineCommentInput[] = [];
+  // Findings that cannot be anchored to a diff line on this platform are kept in the review
+  // body instead of blocking the whole publish: a review with prose is still useful, and a
+  // finding the platform cannot place must not turn into a silent no-op.
+  const unplaced: ReviewFinding[] = [];
+  for (const finding of draft.findings) {
+    if (!isLocatable(finding)) {
+      unplaced.push(finding);
+      continue;
+    }
+    const path = finding.path as string;
+    const line = finding.line as number;
+    if (platform === "gitee") {
+      const position = positionForFinding(finding, input.files);
+      if (position === undefined) {
+        unplaced.push(finding);
+        continue;
+      }
+      inlineComments.push({ path, line, position, body: formatFinding(finding) });
+    } else {
+      inlineComments.push({ path, line, body: formatFinding(finding) });
+    }
+  }
+  if (unplaced.length > 0) {
+    const appended = unplaced.map(formatFinding).join("\n\n");
+    body = body.trim() === "" ? appended : `${body.trim()}\n\n${appended}`;
+  }
+  if (body.trim() === "" && inlineComments.length === 0) {
+    return { ok: false, reason: "invalid", message: "Review must include a summary or at least one locatable finding" };
+  }
+  return { ok: true, payload: { body, inlineComments } };
+}
+
 function fail(reason: WritebackFailureReason, message?: string, error?: CodeReviewError): WritebackFailure {
   const result: WritebackFailure = { ok: false, reason };
   if (message !== undefined) result.message = message;
@@ -167,45 +242,25 @@ export async function prepareWriteback(input: PrepareWritebackInput): Promise<Wr
     if (event !== "approve" && event !== "request_changes" && event !== "comment") {
       return fail("invalid", "A review event is required");
     }
-    if (provider.platform === "gitee" && event === "request_changes") {
-      return fail("unsupported", "Gitee does not support requesting changes through its API");
+    const computed = computeReviewPayload({
+      platform: provider.platform,
+      draft,
+      event,
+      ...(input.comment !== undefined ? { comment: input.comment } : {}),
+      ...(input.files !== undefined ? { files: input.files } : {}),
+    });
+    if (!computed.ok) {
+      // Gitee's request-changes refusal is reported as "unsupported"; everything else is invalid.
+      return fail(computed.reason, computed.message);
     }
-
-    let body = input.comment ?? draft.summary;
-    if (typeof body !== "string") {
-      return fail("invalid", "Review body must be a string");
-    }
-
-    const inlineComments: InlineCommentInput[] = [];
-    // Findings that cannot be anchored to a diff line on this platform are kept in the review
-    // body instead of blocking the whole publish: a review with prose is still useful, and a
-    // finding the platform cannot place must not turn into a silent no-op.
-    const unplaced: ReviewFinding[] = [];
-    for (const finding of draft.findings) {
-      if (!isLocatable(finding)) {
-        unplaced.push(finding);
-        continue;
+    const { body, inlineComments } = computed.payload;
+    if (input.expected !== undefined) {
+      if (input.expected.body !== undefined && input.expected.body !== body) {
+        return fail("stale", "The review content changed; confirm again.");
       }
-      const path = finding.path as string;
-      const line = finding.line as number;
-      if (provider.platform === "gitee") {
-        const position = positionForFinding(finding, input.files);
-        if (position === undefined) {
-          unplaced.push(finding);
-          continue;
-        }
-        inlineComments.push({ path, line, position, body: formatFinding(finding) });
-      } else {
-        inlineComments.push({ path, line, body: formatFinding(finding) });
+      if (input.expected.inlineCount !== undefined && input.expected.inlineCount !== inlineComments.length) {
+        return fail("stale", "The review content changed; confirm again.");
       }
-    }
-    if (unplaced.length > 0) {
-      const appended = unplaced.map(formatFinding).join("\n\n");
-      body = body.trim() === "" ? appended : `${body.trim()}\n\n${appended}`;
-    }
-
-    if (body.trim() === "" && inlineComments.length === 0) {
-      return fail("invalid", "Review must include a summary or at least one locatable finding");
     }
 
     if (input.beforeSend?.() === false) return fail("stale", "The sign-in changed while the request was in flight; retry.");
@@ -214,6 +269,7 @@ export async function prepareWriteback(input: PrepareWritebackInput): Promise<Wr
       body,
       comments: inlineComments.length > 0 ? inlineComments : undefined,
       ...(snapshot.headSha !== "" ? { headSha: snapshot.headSha } : {}),
+      ...(input.beforeSend !== undefined ? { beforeStep: input.beforeSend } : {}),
     });
     return {
       ok: true,
