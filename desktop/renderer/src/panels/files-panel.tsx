@@ -18,16 +18,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { estimateStringBytes, parseTupleKey, registerSessionCachePruner, storeWithCacheBudget } from "@/lib/cache-budget";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowLeft, Check, ChevronDown, Code2, Copy, Download, ExternalLink, Eye, Folder, FolderOpen, FolderUp, Maximize2, MessageCircleQuestion, Minimize2, RefreshCw } from "lucide-react";
+import { ArrowLeft, ChevronDown, Code2, Download, Eye, Folder, FolderOpen, FolderUp, Maximize2, MessageCircleQuestion, Minimize2, RefreshCw } from "lucide-react";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CodeBlock } from "@/components/agents/code-block";
 import { FileTypeIcon } from "@/lib/file-badge";
 import { openFileWithOpener, useFileOpener, type FileOpenerId } from "@/lib/file-opener";
+import { OpenFileRowMenuItems, OpenFileSplitButton } from "@/components/open-file-menu";
 import { createMarkdownComponents } from "@/lib/markdown";
 import { languageOf } from "@/lib/patch";
 import { Button, ButtonLink } from "@/components/motion/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/motion/dropdown-menu";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { TooltipButton } from "@/components/tooltip-button";
@@ -51,16 +51,6 @@ const MAX_PREVIEW_CHARS = 200_000;
 const MAX_ROWS = 500;
 const MAX_COLUMNS = 40;
 
-/** The applications a file can be opened with; the one picked last is the main button's. */
-const OPENERS = [
-  { id: "system", icon: ExternalLink },
-  { id: "explorer", icon: FolderOpen },
-  { id: "code", icon: Code2 },
-  { id: "cursor", icon: Code2 },
-  { id: "windsurf", icon: Code2 },
-  { id: "zed", icon: Code2 },
-] as const;
-
 type PanelTranslate = ReturnType<typeof usePanelStrings>["t"];
 
 /** The name of one application, in the panel's language. */
@@ -68,6 +58,7 @@ function openerLabel(id: string, t: PanelTranslate): string {
   switch (id) {
     case "system": return t("filesOpenSystem");
     case "explorer": return t("filesReveal");
+    case "custom": return t("filesOpenCustom");
     case "cursor": return "Cursor";
     case "windsurf": return "Windsurf";
     case "zed": return "Zed";
@@ -387,24 +378,31 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
                   open(entry);
                 }}>{entry.directory ? t("filesOpen") : t("filesPreview")}</ResourceMenuAction>
                 {entry.directory ? null : (
-                  <ResourceMenuAction
-                    icon={opener === "explorer" ? FolderOpen : opener === "system" ? ExternalLink : Code2}
-                    onSelect={() => {
-                      controls.close();
-                      openMenuEntry(entry.path, opener);
-                    }}
-                  >
-                    {openerLabel(opener, t)}
-                  </ResourceMenuAction>
+                  <>
+                    {opener !== "system" ? (
+                      <ResourceMenuAction
+                        icon={opener === "explorer" ? FolderOpen : Code2}
+                        onSelect={() => {
+                          controls.close();
+                          openMenuEntry(entry.path, opener);
+                        }}
+                      >
+                        {openerLabel(opener, t)}
+                      </ResourceMenuAction>
+                    ) : null}
+                    <OpenFileRowMenuItems
+                      cwd={cwd}
+                      path={entry.path}
+                      onClose={controls.close}
+                      includeReveal={opener !== "explorer"}
+                      includeSystemFallback={opener === "system"}
+                      onNotice={(kind, message) => {
+                        if (kind === "error") setMenuError(message);
+                        else setMenuError(null);
+                      }}
+                    />
+                  </>
                 )}
-                {entry.directory || opener !== "explorer" ? (
-                  <ResourceMenuAction icon={FolderOpen} onSelect={() => {
-                    controls.close();
-                    openMenuEntry(entry.path, "explorer");
-                  }}>
-                    {t("filesReveal")}
-                  </ResourceMenuAction>
-                ) : null}
                 {entry.directory ? null : (
                   <ButtonLink
                     href={api.downloadUrl(cwd, entry.path)}
@@ -455,33 +453,14 @@ function FilePreview({ cwd, path, onBack, history, onHistoryStep }: {
   const inline = api.fileUrl(cwd, path);
   /** Why the file could not be opened in another application. */
   const [openFailure, setOpenFailure] = useState<string | null>(null);
-  /** Copies of the path, with a short confirmation beside the name. */
-  const [copied, setCopied] = useState(false);
+  /** Short non-error feedback from the Open menu (for example "Saved" or "Copied"). */
+  const [noticeInfo, setNoticeInfo] = useState<string | null>(null);
   /** Whether the preview fills the window instead of the right column. */
   const [fullscreen, setFullscreen] = useState(false);
-  /** The tool a file opens with by default: shared with Settings → General and other panels. */
-  const [opener, setOpener] = useFileOpener();
-  useEffect(() => { setFullscreen(false); setCopied(false); }, [path]);
-  const openExternally = async (choice: FileOpenerId): Promise<void> => {
-    setOpenFailure(null);
-    try {
-      await openFileWithOpener(cwd, path, choice);
-    } catch (error) {
-      setOpenFailure(t("filesOpenFailed", { error: error instanceof Error ? error.message : String(error) }));
-    }
-  };
+  useEffect(() => { setFullscreen(false); setNoticeInfo(null); setOpenFailure(null); }, [path]);
   const refresh = (): void => {
     filesPreviewCache.delete(previewKey);
     state.reload();
-  };
-  const copyPath = async (): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(path);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // A clipboard the page may not write needs no error line; the path is still visible above.
-    }
   };
   /**
    * The code the file was written as, or the page it makes. The service's descriptor says which
@@ -560,9 +539,6 @@ function FilePreview({ cwd, path, onBack, history, onHistoryStep }: {
           </TooltipTrigger>
           <TooltipContent side="bottom" interactive={false}>{file?.name ?? ""}</TooltipContent>
         </Tooltip>
-        {copied ? (
-          <span data-testid="files-path-copied" className="shrink-0 text-caption text-tertiary">{t("filesPathCopied")}</span>
-        ) : null}
         {/* Code or the page it makes. Only a file the browser would draw gets the choice. */}
         {previewable ? (
           <div className="ml-1 flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5" role="group" aria-label={t("filesView")}>
@@ -582,43 +558,15 @@ function FilePreview({ cwd, path, onBack, history, onHistoryStep }: {
             </Button>
           </div>
         ) : null}
-        {descriptor.actions.includes("open-browser") ? (
-          <DropdownMenu>
-            <div className="flex shrink-0 items-center">
-              {/* The main button opens with the tool chosen last; the arrow offers the others. */}
-              <Button
-                variant="ghost" size="sm" data-testid="files-open-with"
-                onClick={() => void openExternally(opener)}
-                className="min-w-0 gap-1 whitespace-nowrap rounded-r-none px-2 pr-1 text-caption"
-              >
-                {opener === "explorer" ? <FolderOpen className="size-icon-s shrink-0" aria-hidden="true" />
-                  : opener === "system" ? <ExternalLink className="size-icon-s shrink-0" aria-hidden="true" />
-                    : <Code2 className="size-icon-s shrink-0" aria-hidden="true" />}
-                <span className="truncate">{openerLabel(opener, t)}</span>
-              </Button>
-              <DropdownMenuTrigger>
-                <Button variant="ghost" size="sm" data-testid="files-open-with-menu" aria-label={t("filesOpenWith")} className="shrink-0 rounded-l-none px-1 text-caption">
-                  <ChevronDown className="size-icon-s text-tertiary" aria-hidden="true" />
-                </Button>
-              </DropdownMenuTrigger>
-            </div>
-            <DropdownMenuContent align="end" sideOffset={6} className="min-w-44">
-              {OPENERS.map((row) => (
-                <DropdownMenuItem
-                  key={row.id}
-                  onSelect={() => { setOpener(row.id); void openExternally(row.id); }}
-                  textValue={openerLabel(row.id, t)}
-                  data-testid={`files-open-with-${row.id}`}
-                  className="gap-2"
-                >
-                  <row.icon className="size-3.5 text-tertiary" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">{openerLabel(row.id, t)}</span>
-                  {opener === row.id ? <Check className="size-3 text-muted-foreground" aria-hidden="true" /> : null}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
+        {/* Every previewed file gets the shared Open split button and menu, not just browser-open pages. */}
+        <OpenFileSplitButton
+          cwd={cwd}
+          path={path}
+          onNotice={(kind, message) => {
+            setOpenFailure(kind === "error" ? message : null);
+            setNoticeInfo(kind === "info" ? message : null);
+          }}
+        />
         {descriptor.actions.includes("download") ? (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -641,12 +589,6 @@ function FilePreview({ cwd, path, onBack, history, onHistoryStep }: {
           <TooltipButton label={t("filesRefresh")} data-testid="files-refresh" variant="ghost" size="sm"
             onClick={refresh} className="size-7 shrink-0 rounded-md px-0">
             <RefreshCw className="size-icon-s" aria-hidden="true" />
-          </TooltipButton>
-        ) : null}
-        {descriptor.actions.includes("copy-path") ? (
-          <TooltipButton label={t("filesCopyPath")} data-testid="files-copy-path" variant="ghost" size="sm"
-            onClick={() => void copyPath()} className="size-7 shrink-0 rounded-md px-0">
-            <Copy className="size-icon-s" aria-hidden="true" />
           </TooltipButton>
         ) : null}
         {descriptor.actions.includes("ask") ? (
@@ -672,6 +614,11 @@ function FilePreview({ cwd, path, onBack, history, onHistoryStep }: {
       {openFailure ? (
         <p className="shrink-0 text-caption text-destructive" role="alert" data-testid="files-open-failure">
           {openFailure}
+        </p>
+      ) : null}
+      {noticeInfo && !openFailure ? (
+        <p className="shrink-0 text-caption text-tertiary" role="status" data-testid="files-open-notice">
+          {noticeInfo}
         </p>
       ) : null}
 

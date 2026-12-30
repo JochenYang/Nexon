@@ -17,8 +17,9 @@ test("changed files and review panel expose local open button, ThoughtRow thrott
 
   const changedFile = app.match(/function ChangedFile\([\s\S]*?\n\}\r?\n/)?.[0] ?? "";
   assert.ok(changedFile.length > 0, "ChangedFile component exists");
-  assert.match(changedFile, /data-testid="changed-file-open"/);
+  assert.match(changedFile, /testId="changed-file-open"/);
   assert.match(changedFile, /openFile\(file\.path\)/);
+  assert.match(changedFile, /<OpenFileMenuButton/, "the local open control is now a split button with the Open dropdown");
   // The open button has to be a sibling of the row's toggle button: a button inside a button is
   // invalid markup and the row's click would swallow it. Read the toggle's own span and require the
   // open button to sit after it, so nesting fails instead of passing on a vacuous slice.
@@ -26,11 +27,11 @@ test("changed files and review panel expose local open button, ThoughtRow thrott
   const toggleEnd = changedFile.indexOf("</button>", toggleStart);
   assert.ok(toggleStart >= 0 && toggleEnd > toggleStart, "the row's toggle button is found");
   assert.ok(
-    !changedFile.slice(toggleStart, toggleEnd).includes('data-testid="changed-file-open"'),
+    !changedFile.slice(toggleStart, toggleEnd).includes('testId="changed-file-open"'),
     "open button is not nested inside the toggle button",
   );
   assert.ok(
-    changedFile.indexOf('data-testid="changed-file-open"') > toggleEnd,
+    changedFile.indexOf('testId="changed-file-open"') > toggleEnd,
     "open button is a sibling after the toggle button",
   );
 

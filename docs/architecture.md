@@ -265,6 +265,32 @@ IPC, filtered to `.exe` on Windows and starting in `/Applications` on macOS), sa
 application path as the `file_opener_custom_app` setting, and the service validates the saved path
 and launches it directly (argument array; `open -a` for macOS `.app` bundles, no shell
 concatenation). Clearing the setting returns to the system default.
+
+The shared "Open" menu (`components/open-file-menu.tsx`) appears on the file preview header
+(`OpenFileSplitButton`), file-row popover menus (`OpenFileRowMenuItems`) and the ChangedFile / Review
+external-open controls (`OpenFileMenuButton`). Its primary button follows the Settings default
+opener; selecting an application from the menu opens that one file only and never writes
+`nexon.fileOpener`. On Windows, `GET /api/workbench/file-apps` returns applications from the Shell's
+`SHAssocEnumHandlers` (`src/file-apps.ts` + `src/file-open-helper.mjs` running `file-open-helper.exe`:
+precompiled at build time via `scripts/precompile-file-open-helper.mjs` into `resources/file-open-helper/`
+and shipped in `win.extraResources` on Windows, falling back to a per-process temp-dir compile of
+`file-open-helper.cs` when running unpackaged, and pre-warmed in the background when the server starts): localized names, default flags from
+`QueryCurrentDefault(AL_EFFECTIVE)`, PNG icons resolved through `SHLoadIndirectString` and
+`SHDefExtractIconW` (including packaged apps), and opaque SHA-256 candidate ids. Opening by candidate
+id re-enumerates associations on the server and invokes the Shell handler with an `IDataObject` from
+`IShellItem::BindToHandler`, never a command string. `action: "choose"` runs `SHOpenWithDialog`
+(`OAIF_EXEC`) in a separate one-shot process so its modal dialog never blocks the resident helper.
+Every `file-apps` route checks `checkWorkdirPath`, `readableFolder` and `insideRoot`; executable-like
+suffixes require `confirmed: true`. Candidates whose target executable no longer exists are dropped.
+Because Windows also registers `.ts` (TypeScript) as MPEG-2 transport-stream video, candidates are
+tagged by handler shell verbs (`play`/`enqueue`/`playlist`) and registered `Capabilities\FileAssociations`
+extension sets (without relying on product names) as `mediaPlayer` or `mediaEditor`, then filtered by
+file purpose: code/text excludes both media players and media-only suites, images exclude media players,
+and audio/video files keep players; the OS Open With dialog (`choose`) remains available unfiltered.
+`file:save-as` (Electron IPC, `desktop/file-export.js`) streams the
+original bytes from `/api/workbench/download` (which streams with `Content-Length` and RFC 5987
+filename encoding) into the user's chosen Save-dialog path, and falls back to a browser download on
+plain Web.
 `default_mode` in Settings is persisted as `settings.json` and injected into new session records;
 the blank-page composer mirrors it until the person manually changes the mode. The mode chosen on
 the blank page is written once when a new conversation is created; later messages and interrupted

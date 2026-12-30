@@ -205,6 +205,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 ## 4. Iconography
 
 - **唯一来源**：`lucide-react`（stroke 风格，24 网格，round 端点）。品牌标记（N 一笔）与字标为自绘 SVG（`Brand.tsx`），与 lucide 风格参数一致（round linecap/linejoin）。
+- **动态内容图标例外**：「打开方式」菜单中的应用图标属于系统返回的内容图片（`iconDataUrl` 的 PNG 位图），允许以 `img` 原样展示（16px、`object-contain`、圆角 3px）；加载失败或系统未提供图标时回退到 `AppWindow` lucide 占位，不借用其他应用的图标。菜单本身的操作图标（定位、另存为、复制、箭头）仍只用 lucide。
 - **禁止**：混用第二套图标库；图标内写死色值；为状态另存异色图标文件；用填充风格图标（选中态用颜色与背景表达，不用 fill）。
 - **尺寸档**：`icon-xs 12`（行内）/ `icon-s 16`（控件内，默认）/ `icon-m 20`（独立操作位）/ `icon-l 24`（面板标题）/ `icon-xl 32`（空态）。
 - **颜色**：一律 `currentColor`，由消费处文字色（语义 token）决定。

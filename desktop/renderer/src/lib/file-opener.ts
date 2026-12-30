@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
+import { requestExecConfirm } from "./exec-confirm-store";
 
 export const FILE_OPENERS = ["system", "explorer", "code", "cursor", "windsurf", "zed", "custom"] as const;
 export type FileOpenerId = (typeof FILE_OPENERS)[number];
@@ -56,16 +57,38 @@ export function useFileOpener(): [FileOpenerId, (next: FileOpenerId) => void] {
   return [opener, update];
 }
 
+/** True when this choice could run a file through the OS association (as opposed to locating or an IDE). */
+export function openerMayExecute(choice: FileOpenerId): boolean {
+  return choice === "system" || choice === "custom";
+}
+
 export async function openFileWithOpener(
   cwd: string,
   filePath: string,
   choice: FileOpenerId = getFileOpener(),
+  confirmed = false,
 ): Promise<void> {
   if (choice === "explorer") {
     await api.reveal(cwd, filePath);
   } else if (choice === "system") {
-    await api.openSystem(cwd, filePath);
+    const reply = await api.openSystem(cwd, filePath, confirmed || undefined);
+    if (reply.needsConfirmation && !confirmed) {
+      const name = filePath.split(/[\\/]/).filter(Boolean).pop() || filePath;
+      requestExecConfirm(name, async () => {
+        const retry = await api.openSystem(cwd, filePath, true);
+        if (!retry.ok) throw new Error("Open failed");
+      });
+      return;
+    }
   } else {
-    await api.openWith(cwd, choice, filePath);
+    const reply = await api.openWith(cwd, choice, filePath, confirmed || undefined);
+    if (reply.needsConfirmation && !confirmed) {
+      const name = filePath.split(/[\\/]/).filter(Boolean).pop() || filePath;
+      requestExecConfirm(name, async () => {
+        const retry = await api.openWith(cwd, choice, filePath, true);
+        if (!retry.ok) throw new Error("Open failed");
+      });
+      return;
+    }
   }
 }

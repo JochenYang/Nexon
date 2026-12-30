@@ -12,20 +12,24 @@ const SRC = path.join(process.cwd(), "desktop", "renderer", "src");
 const panel = fs.readFileSync(path.join(SRC, "panels", "files-panel.tsx"), "utf8");
 const strings = fs.readFileSync(path.join(SRC, "panels", "strings.ts"), "utf8");
 
-test("the preview shell offers refresh, copy path, browser open, full screen, download and Ask Nexon", () => {
+test("the preview shell offers refresh, Open split menu (with path copies inside), full screen, download and Ask Nexon", () => {
   assert.match(panel, /data-testid="files-refresh"/, "refresh is a header action");
-  assert.match(panel, /data-testid="files-copy-path"/, "copy path is a header action");
+  assert.match(panel, /<OpenFileSplitButton/, "the Open split button is a header action for every previewed file");
+  assert.doesNotMatch(panel, /<OpenFileSplitButton[^>]*disabled/, "the Open menu is not restricted to open-browser files");
   assert.match(panel, /data-testid="files-ask"/, "Ask Nexon is a header action");
   assert.match(panel, /data-testid="files-fullscreen"/, "full screen is a header action");
   assert.match(panel, /data-testid="files-download"/, "download stays");
-  assert.match(panel, /data-testid="files-open-with"/, "browser open stays");
   assert.match(panel, /nexon:composer-fill/, "Ask Nexon prefills the composer");
   assert.match(panel, /t\("filesAskPrompt", \{ path, cwd \}\)/, "the prefill names the file path and folder in the page's language");
   assert.match(panel, /descriptor\.actions\.includes\("refresh"\)/, "actions come from the service descriptor");
-  assert.match(panel, /descriptor\.actions\.includes\("copy-path"\)/);
   assert.match(panel, /descriptor\.actions\.includes\("fullscreen"\)/);
   assert.match(panel, /descriptor\.actions\.includes\("ask"\)/);
   assert.doesNotMatch(panel, /title="[^"]*"/, "no native title tooltips");
+
+  // Copy path lives inside the shared Open menu (both absolute and relative) instead of a lone header icon.
+  const menu = fs.readFileSync(path.join(SRC, "components", "open-file-menu.tsx"), "utf8");
+  assert.match(menu, /data-testid="file-open-copy-abs"/);
+  assert.match(menu, /data-testid="file-open-copy-rel"/);
 });
 
 test("the preview shell keeps history back/forward and restores it per folder", () => {

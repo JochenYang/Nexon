@@ -1645,14 +1645,31 @@ export const api = {
   /** A page rendered by the service for the sandboxed preview frame, with its folder as base. */
   htmlPreviewUrl: (cwd: string, path: string) =>
     `/api/workbench/file-preview?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
-  openWith: (cwd: string, editor: string, path: string) =>
-    request<{ ok: true }>(`/api/workbench/editor?cwd=${encodeURIComponent(cwd)}`, { editor, path }),
+  openWith: (cwd: string, editor: string, path: string, confirmed?: boolean) =>
+    request<{ ok: boolean; needsConfirmation?: boolean }>(
+      `/api/workbench/editor?cwd=${encodeURIComponent(cwd)}`,
+      { editor, path, ...(confirmed ? { confirmed: true } : {}) },
+    ),
   /** Shows a path in the system's file manager, with the file picked. */
   reveal: (cwd: string, path: string) =>
     request<{ ok: true }>(`/api/workbench/reveal?cwd=${encodeURIComponent(cwd)}`, { path }),
   /** Opens a path with the system's own association for it. */
-  openSystem: (cwd: string, path: string) =>
-    request<{ ok: true }>(`/api/workbench/system?cwd=${encodeURIComponent(cwd)}`, { path }),
+  openSystem: (cwd: string, path: string, confirmed?: boolean) =>
+    request<{ ok: boolean; needsConfirmation?: boolean }>(
+      `/api/workbench/system?cwd=${encodeURIComponent(cwd)}`,
+      { path, ...(confirmed ? { confirmed: true } : {}) },
+    ),
+  /** Lists the operating system's registered applications for a file, with icons and the default marker. */
+  fileApps: (cwd: string, path: string) =>
+    request<{ apps: { id: string; name: string; iconDataUrl: string | null; isDefault: boolean }[] }>(
+      `/api/workbench/file-apps?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+    ),
+  /** Opens a file with an associated application id, or asks the OS "Open with" chooser. */
+  openFileApp: (cwd: string, path: string, action: "open" | "choose", appId?: string, confirmed?: boolean) =>
+    request<{ ok: boolean; needsConfirmation?: boolean; cancelled?: boolean; error?: string }>(
+      `/api/workbench/file-apps?cwd=${encodeURIComponent(cwd)}`,
+      { path, action, ...(appId !== undefined ? { appId } : {}), ...(confirmed !== undefined ? { confirmed } : {}) },
+    ),
   addProject: (path: string) => request<{ path: string }>("/api/projects", { path }),
   /** Takes the project off the sidebar; the folder and its conversations stay. */
   removeProject: (path: string) =>

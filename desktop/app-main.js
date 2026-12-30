@@ -16,6 +16,7 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const diagnostics = require("./diagnostics");
+const { writeResponseToFile } = require("./file-export.js");
 const { createExtensionBridge } = require("./browser-extension");
 const browserTouch = require("./browser-touch");
 const { decideCloseAction, normalizeCloseAction, createTrayController } = require("./tray");
@@ -2880,6 +2881,27 @@ ipcMain.handle("save-as", async (event, name) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   const result = await dialog.showSaveDialog(win, { defaultPath: path.basename(String(name || "artifact")) });
   return result.canceled ? null : result.filePath;
+});
+ipcMain.handle("file:save-as", async (event, payload) => {
+  assertTrusted(event);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid save request");
+  const validPath = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0");
+  if (!validPath(payload.cwd) || !validPath(payload.path)) throw new Error("Invalid save request");
+  if (!address) throw new Error("The local service is not running");
+  const result = await dialog.showSaveDialog(win, { defaultPath: path.basename(payload.path) });
+  if (result.canceled || !result.filePath) return { ok: false, cancelled: true };
+  const base = new URL(address);
+  const route = "/api/workbench/download?cwd=" + encodeURIComponent(payload.cwd)
+    + "&path=" + encodeURIComponent(payload.path);
+  try {
+    const reply = await fetch(base.origin + route, {
+      headers: { Authorization: "Bearer " + base.searchParams.get("token") },
+    });
+    await writeResponseToFile(reply, result.filePath);
+  } catch (err) {
+    throw new Error("Saving the file failed: " + (err && err.message ? err.message : String(err)), { cause: err });
+  }
+  return { ok: true, path: result.filePath };
 });
 // The menu entry calls the same function; this channel exists for a page that has no menu of its own.
 ipcMain.handle("export-diagnostics", async (event) => {

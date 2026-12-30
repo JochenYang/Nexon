@@ -31,9 +31,10 @@ test("default file opener preference is unified across Settings, Files, Review, 
   }
 
   const filesPanel = read("desktop/renderer/src/panels/files-panel.tsx");
-  assert.match(filesPanel, /openMenuEntry\(entry\.path, opener\)/, "files list ... menu opens with preferred app");
-  assert.match(filesPanel, /openMenuEntry\(entry\.path, "explorer"\)/, "files list ... menu supports reveal in folder");
-  assert.match(filesPanel, /const \[opener, setOpener\] = useFileOpener\(\)/);
+  assert.match(filesPanel, /openMenuEntry\(entry\.path, opener\)/, "files list ... menu opens with a non-default preferred app");
+  assert.match(filesPanel, /<OpenFileRowMenuItems/, "files list ... menu includes the shared open actions");
+  assert.match(filesPanel, /includeReveal=\{opener !== "explorer"\}/, "reveal stays reachable from ... and avoids duplicating when preference is explorer");
+  assert.match(filesPanel, /const \[opener\] = useFileOpener\(\)/);
 
   const imagePanel = read("desktop/renderer/src/panels/image-panel.tsx");
   assert.match(imagePanel, /setLightboxId\(item\.id\)/, "pressing a history picture opens the centred lightbox in the panel");

@@ -7,6 +7,28 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 文件「打开」菜单统一升级：文件预览头部提供 `[默认应用图标] 打开 ▾` 分体按钮与下拉，文件行菜单、会话变更文件与 Review 外部打开入口共用同一菜单；展示系统关联应用的真实图标与本地化名称（默认应用置顶并标「默认」，最多直显 3 个，其余收进「更多打开方式」子菜单与「选择其他应用…」系统原生对话框），并提供在资源管理器/Finder 中显示、另存为（桌面端原生保存框流式写入原文件字节、覆盖失败不破坏原文件，Web 端下载）、复制绝对路径与复制相对路径。
+- 菜单单次选择应用只影响当前文件，不修改设置中的默认打开方式；主按钮始终遵循「设置 → 通用 → 默认打开方式」。
+- 按文件用途智能过滤关联应用：代码/文本文件（如 `.ts` 与视频格式同名）排除媒体播放器与纯媒体套件，图片排除纯播放器，音视频正常显示播放器，并剔除已卸载软件的失效残留；服务启动后后台预热常用文件类型关联，菜单按扩展名共享缓存，消除首次展开菜单的加载延迟；Windows 打包版随包预编译原生关联查询程序，避免运行时编译。
+
+#### Fixed
+- 可执行与脚本文件（`.exe`/`.bat`/`.cmd`/`.ps1` 等）无论从主按钮、菜单候选、系统默认回退或「选择其他应用…」打开，统一先经确认对话框确认后才运行；点取消或确认后的重试失败均有明确结果且不残留后台异常。
+- 修复文件下载路由整文件读入内存与中文文件名导致 HTTP 头编码失败的问题，改为流式发送并按 RFC 5987 编码非 ASCII 文件名（纯 ASCII 文件名保持原响应头格式）。
+
+### English
+
+#### Added
+- Unified file "Open" menu: the file preview header gets an `[app icon] Open ▾` split button, while file-row menus, changed-file cards and Review external-open controls share the same menu. It lists the OS's associated applications with their real icons and localized names (the default app pinned and marked Default, up to three shown directly, the rest in a "More open with" submenu plus "Choose another app…" using the OS picker), and offers Reveal in File Explorer / Finder, Save as (native save dialog streaming original bytes on desktop with atomic overwrite that never destroys the original on failure, browser download on Web), Copy absolute path, and Copy relative path.
+- Picking an application from the menu opens that file once without changing the default opener in Settings; the primary Open button always follows Settings → General → Default file opener.
+- Purpose-aware association filtering: code/text files (such as `.ts`, also a video suffix) exclude media players and media-only suites, images exclude pure players, audio/video keep players, and stale entries from uninstalled apps are dropped. The service pre-warms common file types in the background and the page caches candidates by extension to eliminate first-open menu lag; Windows packaged builds ship a precompiled helper executable so nothing is compiled at runtime.
+
+#### Fixed
+- Executable and script files (`.exe`/`.bat`/`.cmd`/`.ps1`, etc.) now require explicit confirmation before launching from the primary button, menu candidates, system-default fallback, or "Choose another app…"; cancelling never runs the file, and errors on confirmed retries are surfaced cleanly.
+- Fixed `/api/workbench/download` reading whole files into memory and failing on non-ASCII filenames in HTTP headers; downloads now stream with `Content-Length` and RFC 5987 filename encoding while ASCII filenames keep the exact previous header format.
+
 ## [2.8.0] - 2026-12-29
 
 ### 中文

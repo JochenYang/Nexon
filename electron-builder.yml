@@ -27,6 +27,7 @@ files:
   - desktop/browser-import.js     # copies and decrypts the system browsers' sign-in state into the built-in browser
   - desktop/code-cache.js
   - desktop/diagnostics.js
+  - desktop/file-export.js         # streams a downloaded file to the path chosen in the save dialog
   - desktop/preload.js
   - desktop/recovery.js
   - desktop/tray.js                # system tray icon, menu and close-action helpers
@@ -89,6 +90,9 @@ win:
     - from: resources/native-search/win32-x64
       to: native-search
       filter: [rg.exe]
+    - from: resources/file-open-helper
+      to: file-open-helper
+      filter: [file-open-helper.exe]
   target:
     - target: nsis
       arch: [x64]

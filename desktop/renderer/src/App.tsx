@@ -17,7 +17,6 @@ import {
   ClipboardList,
   Copy,
   Download,
-  ExternalLink,
   FileCode2,
   FileSearch,
   FolderGit2,
@@ -83,6 +82,7 @@ import {
   type ImagePreviewMode,
 } from "@/lib/thread-context";
 import { openFileWithOpener } from "@/lib/file-opener";
+import { OpenFileMenuButton, SharedFileOpenConfirmHost } from "@/components/open-file-menu";
 import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { createMarkdownComponents } from "@/lib/markdown";
 import { collectSessionImages } from "@/lib/session-images";
@@ -1150,8 +1150,17 @@ function Workbench({ settings, changeSetting, setSettings }: {
       setSettingsOpen(true);
     };
     window.addEventListener("nexon:open-settings", onOpenSettings);
-    return () => window.removeEventListener("nexon:open-settings", onOpenSettings);
-  }, []);
+    const onFileOpenNotice = (event: Event) => {
+      const detail = (event as CustomEvent<{ kind?: string; message?: string }>).detail;
+      if (!detail?.message) return;
+      showToast({ title: detail.message, status: detail.kind === "error" ? "error" : "success" });
+    };
+    window.addEventListener("nexon:file-open-notice", onFileOpenNotice);
+    return () => {
+      window.removeEventListener("nexon:open-settings", onOpenSettings);
+      window.removeEventListener("nexon:file-open-notice", onFileOpenNotice);
+    };
+  }, [showToast]);
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
   // The Git panel opens on the folder's last status instead of a spinner: the status is read as
@@ -5161,6 +5170,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       <UpdateCheckModal open={updateCheckOpen} onOpenChange={setUpdateCheckOpen} />
       <ImageLightbox picture={picture} onClose={() => setPicture(null)} />
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed className="top-[calc(2.25rem+0.75rem)]" />
+      <SharedFileOpenConfirmHost />
     </div>
     </SubagentsContext.Provider>
     </PlanActionContext.Provider>
@@ -5381,16 +5391,14 @@ function ChangedFile({ file, target }: {
         </span>
       </button>
       {cwd ? (
-        <TooltipButton
+        <OpenFileMenuButton
+          cwd={cwd}
+          path={file.path}
+          testId="changed-file-open"
+          iconButton
           label={t("openFileLocally")}
-          variant="ghost"
-          size="icon"
-          data-testid="changed-file-open"
-          onClick={() => openFile(file.path)}
-          className="size-6 shrink-0 text-tertiary hover:text-foreground"
-        >
-          <ExternalLink className="size-icon-xs" aria-hidden="true" />
-        </TooltipButton>
+          onPrimaryClick={() => openFile(file.path)}
+        />
       ) : null}
       <span className="flex shrink-0 items-center gap-1.5 text-caption font-medium tabular-nums">
         <span className="text-pen-green">+{file.added}</span>

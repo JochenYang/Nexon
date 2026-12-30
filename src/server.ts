@@ -47,6 +47,7 @@ import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./
 import * as gitOps from "./git.js";
 import { maybeAutoCleanTrash } from "./gc.js";
 import { insideRoot } from "./boundary.js";
+import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
 import { networkAllowlist } from "./policy.js";
@@ -2353,6 +2354,7 @@ export class WebHub {
     for (const t of this.terminals.values()) t.close();
     // The desktop helper is a child process of this service: closing the hub stops it too.
     closeComputerHelper();
+    closeFileAppsHelper();
     // A start that is still under way stops here too: its servers' children would otherwise keep
     // running until their connect timeout, after the app they belong to has gone.
     const pending: Array<Promise<unknown>> = [];
@@ -2532,6 +2534,7 @@ export interface RunningServer {
   http: http.Server;
   hub: WebHub;
   url: string;
+  close(): Promise<void>;
 }
 
 /** The ports the Fetch standard refuses to connect to, as the app's own requests use fetch. */
@@ -2585,6 +2588,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   // The assistant's own configuration calls go back into this listener; the port is only known
   // after `listen`, so the hub learns its base address here.
   hub.internalBaseUrl = `http://127.0.0.1:${port}`;
+  // Warm up the Shell association helper and common file-type candidates in the background right
+  // after listen, so the first click on an Open menu finds icons and apps already in memory.
+  warmupFileApps();
   // The network rule is an environment switch, so nothing else in the app would say whether it is
   // on. One line on stderr (stdout carries the daemon's address): unset means every destination is
   // reachable, which is a state a person should know they are in.
@@ -2594,7 +2600,19 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     : allowlist.length === 0
       ? "[nexon:service] network allowlist: set and empty — every outbound host is refused\n"
       : `[nexon:service] network allowlist: ${allowlist.join(", ")}\n`);
-  return { http: server, hub, url: `http://127.0.0.1:${port}/?token=${hub.token}` };
+  let closing: Promise<void> | null = null;
+  const close = (): Promise<void> => {
+    if (closing) return closing;
+    closing = (async () => {
+      try { await hub.close(); } catch { /* shutdown continues */ }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    })();
+    return closing;
+  };
+  return { http: server, hub, url: `http://127.0.0.1:${port}/?token=${hub.token}`, close };
 }
 
 /** The languages the page has; a saved setting naming anything else follows the system. */
@@ -3082,6 +3100,43 @@ function readableFolder(hub: WebHub, cwd: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Resolve a workbench file request to a real, existing regular file inside the folder, following
+ * links. Both the lexical and the real path are checked so a junction cannot name a file outside.
+ */
+function resolveWorkbenchFile(
+  base: string,
+  asked: string,
+): { ok: true; path: string } | { ok: false; status: number; error: string } {
+  if (!asked || asked.includes("\0")) {
+    return { ok: false, status: 400, error: "Select a file in this folder." };
+  }
+  if (!insideRoot(base, asked)) {
+    return { ok: false, status: 400, error: "Select a file in this folder." };
+  }
+  const resolvedBase = path.resolve(base);
+  const candidate = path.resolve(base, asked);
+  if (candidate !== resolvedBase && !candidate.startsWith(resolvedBase + path.sep)) {
+    return { ok: false, status: 400, error: "Select a file in this folder." };
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(candidate);
+  } catch {
+    return { ok: false, status: 404, error: "That file is not here." };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, status: 400, error: "Select a file in this folder." };
+  }
+  let canonical = candidate;
+  try {
+    canonical = fs.realpathSync(candidate);
+  } catch {
+    canonical = candidate;
+  }
+  return { ok: true, path: canonical };
 }
 
 async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, url: URL, parts: string[]): Promise<void> {
@@ -7069,11 +7124,24 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
   const sessionRoot = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : null;
   // The session-folder exemption covers only the routes that read that folder; a Git action always
   // reads `cwd`, so it needs the folder itself to be readable (opened or trusted).
-  const readsSessionRoot = sessionRoot !== null && !action.startsWith("git");
+  const readsSessionRoot = sessionRoot !== null && !action.startsWith("git") && action !== "file-apps";
   if (!readsSessionRoot && !readableFolder(hub, cwd)) {
     return json(res, 403, { error: "This folder is outside the conversation and is not trusted; open it as a project or trust it before reading it." });
   }
   if (action === "state") return json(res, 200, readUiState(hub.store.home));
+  if (action === "file-apps") {
+    // A non-Windows platform or an unavailable helper degrades to an empty list; the page keeps
+    // the system-default open entry instead of failing the preview.
+    const resolved = resolveWorkbenchFile(cwd, q.get("path") ?? "");
+    if (!resolved.ok) return json(res, resolved.status, { error: resolved.error });
+    let apps: FileAppCandidate[] = [];
+    try {
+      apps = await queryFileApps(resolved.path);
+    } catch {
+      apps = [];
+    }
+    return json(res, 200, { apps });
+  }
   if (action === "files") {
     const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
     const asked = q.get("path") || ".";
@@ -7172,13 +7240,18 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
     }
     // A path can stay inside on paper and still lead out through a link or a Windows junction.
     if (!insideRoot(base, asked)) return json(res, 400, { error: "Select a file in this folder." });
-    let body: Buffer;
+    let stat: fs.Stats;
     try {
-      body = fs.readFileSync(file);
+      stat = fs.statSync(file);
     } catch {
       return json(res, 404, { error: "That file is not here." });
     }
-    const name = path.basename(file).replace(/["\\\r\n]/g, "_");
+    if (!stat.isFile()) return json(res, 404, { error: "That file is not here." });
+    const name = path.basename(file);
+    // A header can only carry Latin-1 bytes: spell the name twice, an ASCII fallback for old
+    // clients and the RFC 5987 UTF-8 form for everyone else.
+    const asciiName = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+    const encodedName = encodeURIComponent(name).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
     // The panel draws a PDF, a video or a recording from the same bytes a download would get, so
     // those three are served with the type that lets the element read them. Every other file —
     // a page, a picture — stays a download whoever asks: an inline page would be this app's origin.
@@ -7188,15 +7261,28 @@ async function workbenchGet(req: http.IncomingMessage, res: http.ServerResponse,
       : undefined;
     res.writeHead(200, {
       "Content-Type": inline ?? "application/octet-stream",
-      "Content-Length": body.length,
-      "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${name}"`,
+      "Content-Length": stat.size,
+      "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${asciiName}"${asciiName === name ? "" : `; filename*=UTF-8''${encodedName}`}`,
       "X-Content-Type-Options": "nosniff",
       ...(inline
         ? { "Permissions-Policy": PREVIEW_PERMISSIONS_POLICY, "Referrer-Policy": "no-referrer" }
         : { "Content-Security-Policy": "sandbox; default-src 'none'" }),
       "Cache-Control": "no-store",
     });
-    res.end(body);
+    const stream = fs.createReadStream(file);
+    let settled = false;
+    stream.once("error", () => {
+      if (settled) return;
+      settled = true;
+      if (!res.headersSent) json(res, 404, { error: "That file is not here." });
+      else res.destroy();
+    });
+    res.once("close", () => {
+      if (settled) return;
+      settled = true;
+      stream.destroy();
+    });
+    stream.pipe(res);
     return;
   }
   if (action === "git-summary") {
@@ -7474,6 +7560,49 @@ function launchSystemOpen(spec: SystemOpenSpec): Promise<{ ok: true } | { ok: fa
 async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: string, data: Record<string, unknown>, q: URLSearchParams): Promise<void> {
   const cwd = q.get("cwd") ?? hub.cwd;
   const sid = String(data.session ?? q.get("session") ?? "");
+  if (action === "file-apps") {
+    // Unlike the older file actions here, this one checks the folder like the read routes do.
+    const cwdCheck = checkWorkdirPath(q.get("cwd") ?? hub.cwd);
+    if (!cwdCheck.ok) return json(res, 400, { error: cwdCheck.error });
+    const base = cwdCheck.cwd;
+    if (!readableFolder(hub, base)) {
+      return json(res, 403, { error: "This folder is outside the conversation and is not trusted; open it as a project or trust it before reading it." });
+    }
+    const resolved = resolveWorkbenchFile(base, typeof data.path === "string" ? data.path : "");
+    if (!resolved.ok) return json(res, resolved.status, { ok: false, error: resolved.error });
+    const target = resolved.path;
+    const operation = typeof data.action === "string" ? data.action : "";
+    if (operation === "open") {
+      const appId = typeof data.appId === "string" ? data.appId.trim() : "";
+      if (!appId) return json(res, 400, { ok: false, error: "Choose an application." });
+      // Opening an executable/script/shortcut can run code: only proceed after explicit consent.
+      if (isExecutableFilePath(target) && data.confirmed !== true) {
+        return json(res, 200, { ok: false, needsConfirmation: true });
+      }
+      let result;
+      try {
+        result = await openFileWithApp(target, appId, data.confirmed === true);
+      } catch (error) {
+        result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (result.ok) return json(res, 200, { ok: true });
+      return json(res, 400, { ok: false, error: result.error ?? "That application could not open this file." });
+    }
+    if (operation === "choose") {
+      if (isExecutableFilePath(target) && data.confirmed !== true) {
+        return json(res, 200, { ok: false, needsConfirmation: true });
+      }
+      let result;
+      try {
+        result = await chooseFileWithApp(target);
+      } catch (error) {
+        result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (result.ok) return json(res, 200, { ok: true, ...(result.cancelled ? { cancelled: true } : {}) });
+      return json(res, 400, { ok: false, error: result.error ?? "Could not show the Open With dialog." });
+    }
+    return json(res, 400, { ok: false, error: "Unknown file-app action." });
+  }
   if (action === "state") {
     const changes = data.changes;
     if (changes && typeof changes === "object") {
@@ -7627,6 +7756,9 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
     } catch {
       return json(res, 404, { error: "That file is not here." });
     }
+    if (!isDirectory && isExecutableFilePath(target) && data.confirmed !== true) {
+      return json(res, 200, { ok: false, needsConfirmation: true });
+    }
     const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "open", target, isDirectory));
     if (!started.ok) return json(res, 500, { error: started.error });
     return json(res, 200, { ok: true });
@@ -7650,6 +7782,9 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
           isDirectory = fs.statSync(target).isDirectory();
         } catch {
           return json(res, 404, { error: "That file is not here." });
+        }
+        if (!isDirectory && isExecutableFilePath(target) && data.confirmed !== true) {
+          return json(res, 200, { ok: false, needsConfirmation: true });
         }
         const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "open", target, isDirectory));
         if (!started.ok) return json(res, 500, { error: started.error });

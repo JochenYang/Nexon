@@ -31,7 +31,6 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Columns2,
-  ExternalLink,
   GitBranch,
   Inbox,
   Loader2,
@@ -46,6 +45,7 @@ import {
 } from "lucide-react";
 import { FileTypeIcon } from "@/lib/file-badge";
 import { openFileWithOpener } from "@/lib/file-opener";
+import { OpenFileMenuButton } from "@/components/open-file-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -1206,15 +1206,15 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
             <span className="max-w-sm break-all font-mono">{file.path}</span>
           </TooltipContent>
         </Tooltip>
-        {onOpenFile ? (
-          <IconButton
-            label={t("filesOpenPreferred")}
-            onClick={onOpenFile}
-            className="size-6 shrink-0 text-tertiary hover:text-foreground"
+        {onOpenFile && cwd ? (
+          <OpenFileMenuButton
+            cwd={cwd}
+            path={file.path}
             testId="review-file-open"
-          >
-            <ExternalLink className="size-icon-xs" aria-hidden="true" />
-          </IconButton>
+            iconButton
+            label={t("filesOpenPreferred")}
+            onPrimaryClick={() => onOpenFile()}
+          />
         ) : null}
         {/* Shown only while hovered or keyboard-focused so the filename keeps full width at rest. */}
         {!readOnly ? (

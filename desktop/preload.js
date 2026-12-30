@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   pickFolder: () => ipcRenderer.invoke("pick-folder"),
   listFonts: () => ipcRenderer.invoke("fonts:list"),
   saveAs: (name) => ipcRenderer.invoke("save-as", String(name)),
+  saveFileAs: (cwd, filePath) => ipcRenderer.invoke("file:save-as", { cwd: String(cwd ?? ""), path: String(filePath ?? "") }),
   restartService: () => ipcRenderer.invoke("restart-service"),
   checkUpdates: () => ipcRenderer.invoke("check-updates"),
   installUpdate: () => ipcRenderer.invoke("install-update"),
