@@ -54,6 +54,8 @@ import {
   CODE_INDEX_TOOL_DEFINITIONS, CODE_INDEX_TOOL_NAMES, isCodeIndexTool, runCodeIndexTool, type CodeIndexToolOptions,
 } from "./code-index.js";
 import type { MemoryOptions } from "../memory.js";
+import { OFFICE_TOOL, runOfficeTool } from "../office/index.js";
+import { MAIL_TOOL, runMailTool } from "./mail.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
 export { WEBSEARCH_TOOL, runWebsearch, searchEndpointOf } from "./websearch.js";
@@ -133,6 +135,10 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   PRESENT_PLAN_TOOL,
   PLUGIN_TOOL,
   UPDATE_STEPS_TOOL,
+  // Office documents (read/create pdf/docx/xlsx/pptx) and the connected mail account. Both are
+  // always defined; the runner answers when nothing is connected or the folder is unavailable.
+  OFFICE_TOOL,
+  MAIL_TOOL,
   // Offered only when the code index is turned on and the session's folder can be indexed; the
   // filter below decides per session, like websearch and memory.
   ...CODE_INDEX_TOOL_DEFINITIONS,
@@ -196,6 +202,7 @@ export function isBuiltinTool(name: string): boolean {
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
     || name === "ask" || name === "render_widget" || name === "present_plan"
     || name === "plugin" || name === "update_steps" || name === "nexon_config"
+    || name === "office" || name === "mail"
     || isCodeIndexTool(name)
     || SSH_TOOL_NAMES.has(name) || SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
@@ -539,6 +546,8 @@ export interface BuiltinToolOptions {
   tasks?: CoordinatorTaskToolOptions;
   /** Where the plugin tool writes installed plugins; absent means the plugin tool cannot run. */
   plugin?: Pick<PluginToolOptions, "home">;
+  /** Where the mail tool reads connected accounts from. */
+  mail?: { home: string };
   /** The desktop app's browser bridge, when this service was started by the desktop app. */
   browser?: {
     bridge: BrowserBridge | null;
@@ -625,6 +634,18 @@ export async function runBuiltinTool(
       return { ok: false, text: "[nexon_config] Nexon configuration is only editable from the assistant inside the running service." };
     }
     const outcome: NexonConfigOutcome = await runNexonConfigTool(args, options.nexonConfig);
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "office") {
+    if (!options.workdir) return missingWorkdir(name);
+    const outcome = await runOfficeTool(args, { workdir: options.workdir, extraDirs: options.extraDirs });
+    return { ok: outcome.ok, text: outcome.text, ...(outcome.parts ? { parts: outcome.parts } : {}) };
+  }
+  if (name === "mail") {
+    if (!options.mail) {
+      return { ok: false, text: "[mail] 邮箱工具只在运行中的服务里可用。" };
+    }
+    const outcome = await runMailTool(args, { home: options.mail.home });
     return { ok: outcome.ok, text: outcome.text };
   }
   if (name === "plugin") {

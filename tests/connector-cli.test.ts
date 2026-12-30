@@ -1,0 +1,323 @@
+// CLI connector helpers: probe, auth URL extraction, status parsing and logout are exercised with
+// an injected exec; one case runs the default exec against the current Node binary.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  LARK_CLI_SPEC,
+  defaultCliExec,
+  probeCli,
+  extractAuthUrl,
+  startCliAuth,
+  checkCliStatus,
+  logoutCli,
+  type CliConnectorSpec,
+  type CliExec,
+  type CliExecResult,
+} from "../src/connectors/cli.js";
+
+interface Call {
+  program: string;
+  args: string[];
+}
+
+function recordingExec(result: CliExecResult, calls?: Call[]): CliExec {
+  return async (program, args) => {
+    calls?.push({ program, args });
+    return result;
+  };
+}
+
+const TOKEN = `tok_${"a".repeat(40)}`;
+
+test("LARK_CLI_SPEC describes the lark-cli commands", () => {
+  assert.equal(LARK_CLI_SPEC.program, "lark-cli");
+  assert.equal(LARK_CLI_SPEC.packageName, "@larksuite/cli");
+  assert.deepEqual(LARK_CLI_SPEC.authArgs, ["auth", "login", "--json"]);
+  assert.deepEqual(LARK_CLI_SPEC.statusArgs, ["auth", "status", "--verify", "--json"]);
+  assert.deepEqual(LARK_CLI_SPEC.logoutArgs, ["auth", "logout", "--json"]);
+  assert.deepEqual(LARK_CLI_SPEC.versionArgs, ["--version"]);
+});
+
+test("probeCli reports an installed CLI that meets minVersion", async () => {
+  const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, minVersion: "1.0.0" };
+  const calls: Call[] = [];
+  const exec = recordingExec({ code: 0, stdout: "lark-cli 1.4.2\n", stderr: "" }, calls);
+  const result = await probeCli(spec, exec);
+  assert.equal(result.ok, true);
+  assert.equal(result.installed, true);
+  assert.equal(result.version, "1.4.2");
+  assert.equal(result.meetsMin, true);
+  assert.deepEqual(calls, [{ program: "lark-cli", args: ["--version"] }]);
+});
+
+test("probeCli treats a spawn failure as not installed and suggests the install command", async () => {
+  const exec = recordingExec({
+    code: null,
+    stdout: "",
+    stderr: "spawn lark-cli ENOENT",
+  });
+  const result = await probeCli(LARK_CLI_SPEC, exec);
+  assert.equal(result.ok, false);
+  assert.equal(result.installed, false);
+  assert.match(result.error ?? "", /npm install -g @larksuite\/cli/);
+});
+
+test("probeCli rejects a version below minVersion", async () => {
+  const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, minVersion: "1.0.0" };
+  const exec = recordingExec({ code: 0, stdout: "v0.9.3\n", stderr: "" });
+  const result = await probeCli(spec, exec);
+  assert.equal(result.ok, false);
+  assert.equal(result.installed, true);
+  assert.equal(result.version, "0.9.3");
+  assert.equal(result.meetsMin, false);
+  assert.match(result.error ?? "", /0\.9\.3/);
+  assert.match(result.error ?? "", /npm install -g @larksuite\/cli/);
+});
+
+test("probeCli accepts an installed CLI without minVersion and does not throw on exec rejection", async () => {
+  const spec: CliConnectorSpec = { ...LARK_CLI_SPEC };
+  const ok = await probeCli(spec, recordingExec({ code: 0, stdout: "1.0.0", stderr: "" }));
+  assert.equal(ok.ok, true);
+  assert.equal(ok.installed, true);
+  assert.equal(ok.version, "1.0.0");
+  const failing: CliExec = async () => {
+    throw new Error("spawn exploded");
+  };
+  const failed = await probeCli(spec, failing);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.installed, false);
+  assert.match(failed.error ?? "", /npm install -g @larksuite\/cli/);
+});
+
+test("extractAuthUrl accepts whitelisted hosts and rejects everything else", () => {
+  const hosts = ["open.feishu.cn", "accounts.feishu.cn"];
+  assert.equal(
+    extractAuthUrl("Open this URL: https://open.feishu.cn/authorize?code=abc&state=1", hosts),
+    "https://open.feishu.cn/authorize?code=abc&state=1",
+  );
+  assert.equal(extractAuthUrl("https://evil.example/authorize?code=abc", hosts), undefined);
+  assert.equal(extractAuthUrl("javascript:alert(1) file:///etc/passwd", hosts), undefined);
+  assert.equal(extractAuthUrl("https://user@open.feishu.cn/authorize", hosts), undefined);
+  assert.equal(extractAuthUrl("https://open.feishu.cn.evil.example/authorize", hosts), undefined);
+});
+
+test("extractAuthUrl returns the first whitelisted URL when the text has several", () => {
+  const hosts = ["open.feishu.cn", "accounts.feishu.cn"];
+  const text = [
+    "callback https://evil.example/first is not allowed",
+    "open https://accounts.feishu.cn/login?state=1",
+    "later https://open.feishu.cn/second",
+  ].join("\n");
+  assert.equal(
+    extractAuthUrl(text, hosts),
+    "https://accounts.feishu.cn/login?state=1",
+  );
+  assert.equal(
+    extractAuthUrl("visit (https://open.feishu.cn/auth?t=1).", hosts),
+    "https://open.feishu.cn/auth?t=1",
+  );
+});
+
+test("startCliAuth extracts the authorization URL from stdout", async () => {
+  const calls: Call[] = [];
+  const exec = recordingExec(
+    {
+      code: 0,
+      stdout: `Login URL: https://open.feishu.cn/auth?state=xyz&code=1\n`,
+      stderr: "",
+    },
+    calls,
+  );
+  const result = await startCliAuth(LARK_CLI_SPEC, { exec });
+  assert.deepEqual(result, {
+    ok: true,
+    authorizationUrl: "https://open.feishu.cn/auth?state=xyz&code=1",
+  });
+  assert.deepEqual(calls, [{ program: "lark-cli", args: ["auth", "login", "--json"] }]);
+});
+
+test("startCliAuth ignores URLs outside the allowed hosts", async () => {
+  const exec = recordingExec({
+    code: 0,
+    stdout: "Open https://evil.example/auth?state=xyz\n",
+    stderr: "",
+  });
+  const result = await startCliAuth(LARK_CLI_SPEC, { exec });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.match(result.error, /未从 lark-cli 的输出中找到授权链接/);
+  }
+});
+
+test("startCliAuth reports an error and redacts tokens when no URL is printed", async () => {
+  const exec = recordingExec({
+    code: 1,
+    stdout: "",
+    stderr: `auth failed for token ${TOKEN}`,
+  });
+  const result = await startCliAuth(LARK_CLI_SPEC, { exec });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.match(result.error, /授权失败/);
+    assert.match(result.error, /\[redacted\]/);
+    assert.equal(result.error.includes(TOKEN), false);
+  }
+});
+
+test("startCliAuth redacts a timeout error and mentions the timeout", async () => {
+  const exec = recordingExec({
+    code: null,
+    stdout: "partial output",
+    stderr: `command timed out while waiting for ${TOKEN}`,
+  });
+  const result = await startCliAuth(LARK_CLI_SPEC, { exec, timeoutMs: 50 });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.match(result.error, /超时/);
+    assert.match(result.error, /\[redacted\]/);
+    assert.equal(result.error.includes(TOKEN), false);
+  }
+});
+
+test("checkCliStatus parses connected JSON, including log lines before the JSON", async () => {
+  const calls: Call[] = [];
+  const direct = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec(
+      { code: 0, stdout: JSON.stringify({ authenticated: true, user: { name: "Alice" } }), stderr: "" },
+      calls,
+    ),
+  );
+  assert.equal(direct.ok, true);
+  assert.equal(direct.state, "connected");
+  assert.equal(direct.detail, "Alice");
+  assert.deepEqual(calls, [
+    { program: "lark-cli", args: ["auth", "status", "--verify", "--json"] },
+  ]);
+
+  const withLogs = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({
+      code: 0,
+      stdout: 'warning: config loaded from ~/.lark\n{"authenticated": true}\n',
+      stderr: "",
+    }),
+  );
+  assert.equal(withLogs.ok, true);
+  assert.equal(withLogs.state, "connected");
+});
+
+test("checkCliStatus reports signed-out for false flags or text output", async () => {
+  const fromJson = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({ code: 0, stdout: '{"authenticated": false}', stderr: "" }),
+  );
+  assert.equal(fromJson.ok, true);
+  assert.equal(fromJson.state, "signed-out");
+
+  const fromText = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({ code: 1, stdout: "Not logged in", stderr: "" }),
+  );
+  assert.equal(fromText.ok, true);
+  assert.equal(fromText.state, "signed-out");
+});
+
+test("checkCliStatus reports error with redacted stderr when output cannot be parsed", async () => {
+  const result = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({
+      code: 1,
+      stdout: "",
+      stderr: `fatal: unexpected response with token ${TOKEN}`,
+    }),
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.state, "error");
+  assert.match(result.error ?? "", /\[redacted\]/);
+  assert.equal((result.error ?? "").includes(TOKEN), false);
+});
+
+test("checkCliStatus reports unverified when the CLI answered without an auth signal", async () => {
+  const result = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({ code: 0, stdout: "{}", stderr: "" }),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.state, "unverified");
+});
+
+test("checkCliStatus reports unconfigured for an explicit not-configured message", async () => {
+  const result = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({ code: 0, stdout: "lark-cli is not configured yet", stderr: "" }),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.state, "unconfigured");
+});
+
+test("logoutCli reports success and failure with redacted output", async () => {
+  const calls: Call[] = [];
+  const ok = await logoutCli(
+    LARK_CLI_SPEC,
+    recordingExec({ code: 0, stdout: "logged out", stderr: "" }, calls),
+  );
+  assert.deepEqual(ok, { ok: true });
+  assert.deepEqual(calls, [{ program: "lark-cli", args: ["auth", "logout", "--json"] }]);
+
+  const failed = await logoutCli(
+    LARK_CLI_SPEC,
+    recordingExec({ code: 1, stdout: "", stderr: `logout failed with ${TOKEN}` }),
+  );
+  assert.equal(failed.ok, false);
+  assert.match(failed.error ?? "", /退出登录失败/);
+  assert.match(failed.error ?? "", /\[redacted\]/);
+  assert.equal((failed.error ?? "").includes(TOKEN), false);
+});
+
+test("logoutCli is a no-op when the spec has no logout command", async () => {
+  const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, logoutArgs: undefined };
+  const calls: Call[] = [];
+  const result = await logoutCli(
+    spec,
+    recordingExec({ code: 1, stdout: "", stderr: "should not run" }, calls),
+  );
+  assert.deepEqual(result, { ok: true });
+  assert.equal(calls.length, 0);
+});
+
+test("defaultCliExec spawns a real process without a shell", async () => {
+  const spec: CliConnectorSpec = {
+    program: process.execPath,
+    packageName: "test-package",
+    authArgs: [],
+    statusArgs: [],
+    versionArgs: ["-e", "console.log('v1.2.3')"],
+  };
+  const result = await probeCli(spec);
+  assert.equal(result.ok, true);
+  assert.equal(result.installed, true);
+  assert.equal(result.version, "1.2.3");
+});
+
+test("defaultCliExec turns a missing executable into a code-null result", async () => {
+  const result = await defaultCliExec("nexon-missing-cli-binary", ["--version"], {
+    timeoutMs: 2000,
+  });
+  assert.equal(result.code, null);
+  assert.equal(result.stdout, "");
+  assert.ok(result.stderr.length > 0);
+});
+
+test("defaultCliExec kills a process that exceeds timeoutMs", async () => {
+  const startedAt = Date.now();
+  const result = await defaultCliExec(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)"],
+    { timeoutMs: 200 },
+  );
+  assert.equal(result.code, null);
+  assert.match(result.stderr, /超时|timed out/i);
+  assert.ok(Date.now() - startedAt < 5000);
+});

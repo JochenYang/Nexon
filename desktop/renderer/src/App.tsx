@@ -833,7 +833,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models" | "code-index"; tab?: string; nonce: number } | null>(null);
+  const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models" | "code-index" | "connectors"; tab?: string; nonce: number } | null>(null);
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
   const [view, setView] = useState<"chat" | "schedules" | "automations" | "plugins">("chat");
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -3383,6 +3383,10 @@ function Workbench({ settings, changeSetting, setSettings }: {
           onSchedules={() => setView("schedules")}
           onAutomations={() => setView("automations")}
           onPlugins={() => setView("plugins")}
+          onConnectors={() => {
+            setSettingsTarget((cur) => ({ page: "connectors", nonce: (cur?.nonce ?? 0) + 1 }));
+            setSettingsOpen(true);
+          }}
           onAddProject={() => void addProject()}
           onOpen={(id) => void openSession(id)}
           onCreateIn={(cwd) => newTask(cwd)}

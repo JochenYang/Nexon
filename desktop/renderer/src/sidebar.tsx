@@ -22,6 +22,7 @@ import {
   MoreHorizontal,
   Origami,
   Pencil,
+  Plug,
   Pin,
   PinOff,
   Plus,
@@ -110,6 +111,8 @@ export interface SidebarProps {
   onSchedules: () => void;
   onAutomations: () => void;
   onPlugins: () => void;
+  /** Opens the Connectors page in settings. */
+  onConnectors: () => void;
   onAddProject: () => void;
   onOpen: (id: string) => void;
   /** Starts a conversation in a project, or in the default folder when `cwd` is null. */
@@ -350,6 +353,7 @@ export function Sidebar({
   onSchedules,
   onAutomations,
   onPlugins,
+  onConnectors,
   onAddProject,
   onOpen,
   onCreateIn,
@@ -789,6 +793,11 @@ export function Sidebar({
           <AnimatedSidebarMenuItem data-testid="nav-plugins">
             <AnimatedSidebarMenuButton icon={<LayoutGrid className="size-icon-s" />} isActive={pluginsOpen} onSelect={onPlugins}>
               {t("plugins")}
+            </AnimatedSidebarMenuButton>
+          </AnimatedSidebarMenuItem>
+          <AnimatedSidebarMenuItem data-testid="nav-connectors">
+            <AnimatedSidebarMenuButton icon={<Plug className="size-icon-s" />} onSelect={onConnectors}>
+              {t("connectorsNav")}
             </AnimatedSidebarMenuButton>
           </AnimatedSidebarMenuItem>
           <AnimatedSidebarMenuItem data-testid="nav-folder">

@@ -1,0 +1,534 @@
+/**
+ * Vendor CLI connectors.
+ *
+ * Some services are reached through a vendor-published CLI instead of an MCP endpoint. This module
+ * owns the plumbing shared by every CLI carrier: probing the executable, extracting an
+ * authorization URL from command output, reading the login state, and signing out.
+ *
+ * Every external command goes through an injectable `exec` so callers (and tests) never depend on
+ * the real binary. Commands run without a shell, and any output echoed back to the caller in an
+ * error message is redacted first.
+ */
+import { spawn } from "node:child_process";
+
+export interface CliExecResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export interface CliExecOptions {
+  timeoutMs?: number;
+  cwd?: string;
+}
+
+export type CliExec = (
+  program: string,
+  args: string[],
+  opts: CliExecOptions,
+) => Promise<CliExecResult>;
+
+export interface CliConnectorSpec {
+  program: string;
+  packageName: string;
+  minVersion?: string;
+  authArgs: string[];
+  statusArgs: string[];
+  logoutArgs?: string[];
+  versionArgs?: string[];
+}
+
+export const LARK_CLI_SPEC: CliConnectorSpec = {
+  program: "lark-cli",
+  packageName: "@larksuite/cli",
+  authArgs: ["auth", "login", "--json"],
+  statusArgs: ["auth", "status", "--verify", "--json"],
+  logoutArgs: ["auth", "logout", "--json"],
+  versionArgs: ["--version"],
+};
+
+/** Authorization pages are only opened on these hosts unless the caller supplies its own list. */
+export const LARK_AUTH_HOSTS: string[] = [
+  "open.feishu.cn",
+  "open.larksuite.com",
+  "accounts.feishu.cn",
+  "login.feishu.cn",
+];
+
+const DEFAULT_CLI_TIMEOUT_MS = 30_000;
+const SUMMARY_MAX_LENGTH = 200;
+
+/** Long opaque strings are treated as credentials in redacted error summaries. */
+const LONG_TOKEN_PATTERN = /\b[A-Za-z0-9_-]{32,}\b/g;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function redactSecrets(text: string): string {
+  return text.replace(LONG_TOKEN_PATTERN, "[redacted]");
+}
+
+/** Single-line, redacted, length-capped snippet safe to return to the caller. */
+function summarize(text: string, maxLength = SUMMARY_MAX_LENGTH): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+  const redacted = redactSecrets(compact);
+  return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}…` : redacted;
+}
+
+async function safeExec(
+  exec: CliExec,
+  program: string,
+  args: string[],
+  opts: CliExecOptions,
+): Promise<CliExecResult> {
+  try {
+    return await exec(program, args, opts);
+  } catch (err) {
+    return { code: null, stdout: "", stderr: errorMessage(err) };
+  }
+}
+
+function parseVersion(text: string): string | undefined {
+  const match = /\bv?(\d+\.\d+(?:\.\d+)?)\b/.exec(text);
+  return match?.[1];
+}
+
+/** Simple numeric semver comparison; pre-release identifiers are ignored. */
+function compareSemver(left: string, right: string): number {
+  const parts = (value: string): number[] =>
+    value
+      .split("-")[0]!
+      .split(".")
+      .map((segment) => Number.parseInt(segment, 10));
+  const a = parts(left);
+  const b = parts(right);
+  for (let index = 0; index < 3; index += 1) {
+    const diff = (a[index] ?? 0) - (b[index] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function trimUrlCandidate(raw: string): string {
+  let value = raw;
+  for (;;) {
+    const last = value[value.length - 1];
+    if (!last) break;
+    if (!".,;:!?)]}>'\"".includes(last)) break;
+    value = value.slice(0, -1);
+  }
+  return value;
+}
+
+/**
+ * Finds the first http(s) URL in `text` whose hostname is whitelisted and rejects everything
+ * else (non-http schemes, hostnames outside the whitelist, URLs carrying userinfo).
+ */
+export function extractAuthUrl(text: string, allowedHosts: string[]): string | undefined {
+  if (!text) return undefined;
+  const allowed = new Set(
+    allowedHosts.map((host) => host.trim().toLowerCase()).filter((host) => host.length > 0),
+  );
+  if (allowed.size === 0) return undefined;
+  const pattern = /\bhttps?:\/\/[^\s<>"'`]+/gi;
+  // Some CLIs serialize JSON with escaped slashes (`https:\/\/...`); accept both forms.
+  const sources = [text, text.replaceAll("\\/", "/")];
+  for (const source of sources) {
+    for (const match of source.matchAll(pattern)) {
+      const candidate = trimUrlCandidate(match[0]);
+      let parsed: URL;
+      try {
+        parsed = new URL(candidate);
+      } catch {
+        continue;
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (parsed.username || parsed.password) continue;
+      if (!allowed.has(parsed.hostname.toLowerCase())) continue;
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+export interface ProbeCliResult {
+  ok: boolean;
+  installed: boolean;
+  version?: string;
+  meetsMin?: boolean;
+  error?: string;
+}
+
+export async function probeCli(
+  spec: CliConnectorSpec,
+  exec: CliExec = defaultCliExec,
+): Promise<ProbeCliResult> {
+  const versionArgs = spec.versionArgs ?? ["--version"];
+  const result = await safeExec(exec, spec.program, versionArgs, {});
+  const version =
+    result.code === 0 ? parseVersion(`${result.stdout}\n${result.stderr}`) : undefined;
+  const installed = result.code === 0 || version !== undefined;
+  if (!installed) {
+    const summary = summarize(result.stderr || result.stdout);
+    const hint = `npm install -g ${spec.packageName}`;
+    return {
+      ok: false,
+      installed: false,
+      error: `${spec.program} 未安装或无法执行，请先安装：${hint}${summary ? `（${summary}）` : ""}`,
+    };
+  }
+  if (!spec.minVersion) {
+    const result: ProbeCliResult = { ok: true, installed: true };
+    if (version) result.version = version;
+    return result;
+  }
+  if (!version) {
+    return {
+      ok: false,
+      installed: true,
+      meetsMin: false,
+      error: `无法识别 ${spec.program} 的版本，要求 >= ${spec.minVersion}。请升级：npm install -g ${spec.packageName}`,
+    };
+  }
+  const meetsMin = compareSemver(version, spec.minVersion) >= 0;
+  if (!meetsMin) {
+    return {
+      ok: false,
+      installed: true,
+      version,
+      meetsMin: false,
+      error: `${spec.program} 版本 ${version} 低于要求的 ${spec.minVersion}，请升级：npm install -g ${spec.packageName}`,
+    };
+  }
+  return { ok: true, installed: true, version, meetsMin: true };
+}
+
+export interface StartCliAuthOptions {
+  exec?: CliExec;
+  allowedHosts?: string[];
+  timeoutMs?: number;
+  cwd?: string;
+}
+
+export type StartCliAuthResult =
+  | { ok: true; authorizationUrl: string }
+  | { ok: false; error: string };
+
+function looksLikeTimeout(text: string): boolean {
+  return /timed?\s*out|timeout|超时|ETIMEDOUT/i.test(text);
+}
+
+export async function startCliAuth(
+  spec: CliConnectorSpec,
+  opts: StartCliAuthOptions = {},
+): Promise<StartCliAuthResult> {
+  const exec = opts.exec ?? defaultCliExec;
+  const execOpts: CliExecOptions = {};
+  if (opts.timeoutMs !== undefined) execOpts.timeoutMs = opts.timeoutMs;
+  if (opts.cwd !== undefined) execOpts.cwd = opts.cwd;
+  const result = await safeExec(exec, spec.program, spec.authArgs, execOpts);
+  const allowedHosts = opts.allowedHosts ?? LARK_AUTH_HOSTS;
+  // Extract the URL from raw output before redaction: it is meant to be opened in a browser.
+  const authorizationUrl = extractAuthUrl(
+    `${result.stdout}\n${result.stderr}`,
+    allowedHosts,
+  );
+  if (authorizationUrl) return { ok: true, authorizationUrl };
+  const rawSummary = result.stderr.trim() || result.stdout.trim();
+  const summary = summarize(rawSummary);
+  if (result.code === 0) {
+    return {
+      ok: false,
+      error: `未从 ${spec.program} 的输出中找到授权链接${summary ? `：${summary}` : ""}`,
+    };
+  }
+  if (result.code === null) {
+    const reason = looksLikeTimeout(rawSummary) ? "授权超时" : "启动失败";
+    return {
+      ok: false,
+      error: `${spec.program} ${reason}${summary ? `：${summary}` : ""}`,
+    };
+  }
+  return {
+    ok: false,
+    error: `${spec.program} 授权失败（退出码 ${result.code}）${summary ? `：${summary}` : ""}`,
+  };
+}
+
+export type CliAuthState =
+  | "connected"
+  | "signed-out"
+  | "unconfigured"
+  | "unverified"
+  | "error";
+
+export interface CliStatusResult {
+  ok: boolean;
+  state: CliAuthState;
+  detail?: string;
+  error?: string;
+}
+
+function parseJsonLoose(text: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const tryParse = (candidate: string): { ok: true; value: unknown } | { ok: false } => {
+    try {
+      return { ok: true, value: JSON.parse(candidate) };
+    } catch {
+      return { ok: false };
+    }
+  };
+  const whole = tryParse(trimmed);
+  if (whole.ok) return whole.value;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const parsed = tryParse(lines[index]!);
+    if (parsed.ok) return parsed.value;
+  }
+  // Multi-line JSON preceded by log lines: fall back to the outermost braces.
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    const parsed = tryParse(trimmed.slice(start, end + 1));
+    if (parsed.ok) return parsed.value;
+  }
+  return undefined;
+}
+
+const AUTH_BOOLEAN_KEYS = ["authenticated", "loggedIn", "logged_in", "isAuthenticated", "isLoggedIn"];
+
+function findAuthBoolean(value: unknown, depth: number): boolean | undefined {
+  if (depth > 4 || value === null || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const nested = findAuthBoolean(item, depth + 1);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of AUTH_BOOLEAN_KEYS) {
+    if (typeof record[key] === "boolean") return record[key];
+  }
+  for (const child of Object.values(record)) {
+    if (child !== null && typeof child === "object") {
+      const nested = findAuthBoolean(child, depth + 1);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
+function isNonEmptyUser(value: unknown): boolean {
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "number") return true;
+  if (Array.isArray(value)) return value.length > 0;
+  if (isRecord(value)) return Object.keys(value).length > 0;
+  return false;
+}
+
+function hasNonEmptyUser(value: unknown, depth: number): boolean {
+  if (depth > 4 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasNonEmptyUser(item, depth + 1));
+  }
+  const record = value as Record<string, unknown>;
+  if ("user" in record && isNonEmptyUser(record.user)) return true;
+  return Object.values(record).some(
+    (child) => child !== null && typeof child === "object" && hasNonEmptyUser(child, depth + 1),
+  );
+}
+
+function findUserLabel(value: unknown, depth: number): string | undefined {
+  if (depth > 4 || value === null || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const label = findUserLabel(item, depth + 1);
+      if (label) return label;
+    }
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const user = record.user;
+  if (typeof user === "string" && user.trim()) return summarize(user.trim(), 80);
+  if (isRecord(user)) {
+    for (const key of ["name", "displayName", "display_name", "email", "username"]) {
+      const candidate = user[key];
+      if (typeof candidate === "string" && candidate.trim()) return summarize(candidate.trim(), 80);
+    }
+  }
+  for (const child of Object.values(record)) {
+    if (child !== null && typeof child === "object") {
+      const label = findUserLabel(child, depth + 1);
+      if (label) return label;
+    }
+  }
+  return undefined;
+}
+
+export async function checkCliStatus(
+  spec: CliConnectorSpec,
+  exec: CliExec = defaultCliExec,
+): Promise<CliStatusResult> {
+  const result = await safeExec(exec, spec.program, spec.statusArgs, {});
+  const stdoutText = result.stdout.trim();
+  const stderrText = result.stderr.trim();
+  let parsed = parseJsonLoose(stdoutText);
+  if (parsed === undefined) parsed = parseJsonLoose(stderrText);
+  if (parsed !== undefined) {
+    const signal = findAuthBoolean(parsed, 0);
+    if (signal === true) {
+      const label = findUserLabel(parsed, 0);
+      return label ? { ok: true, state: "connected", detail: label } : { ok: true, state: "connected" };
+    }
+    if (signal === false) return { ok: true, state: "signed-out" };
+    if (hasNonEmptyUser(parsed, 0)) {
+      const label = findUserLabel(parsed, 0);
+      return label ? { ok: true, state: "connected", detail: label } : { ok: true, state: "connected" };
+    }
+    if (result.code !== 0) {
+      const summary = summarize(stderrText || stdoutText);
+      return {
+        ok: false,
+        state: "error",
+        error:
+          summary ||
+          `${spec.program} 状态检查失败（退出码 ${result.code === null ? "无" : result.code}）`,
+      };
+    }
+    return { ok: true, state: "unverified" };
+  }
+  const text = `${stdoutText}\n${stderrText}`.trim();
+  if (
+    /not\s+configured|no\s+config(?:uration)?\b|config(?:uration)?\s+(?:not\s+found|missing)|未配置|尚未配置/i.test(
+      text,
+    )
+  ) {
+    const detail = summarize(text);
+    return detail
+      ? { ok: true, state: "unconfigured", detail }
+      : { ok: true, state: "unconfigured" };
+  }
+  if (
+    /not\s+(?:logged\s+in|authenticated)|unauthenticated|authenticated"?\s*[:=]\s*false|loggedIn"?\s*[:=]\s*false|signed\s+out|logged\s+out|token\s+(?:expired|invalid)|未登录|未授权|尚未登录|登录已过期|登录失效/i.test(
+      text,
+    )
+  ) {
+    return { ok: true, state: "signed-out" };
+  }
+  if (/\bauthenticated\b|\blogged\s+in\b|已登录|登录成功|已授权/i.test(text)) {
+    return { ok: true, state: "connected" };
+  }
+  if (/unverified|not\s+verified|未验证/i.test(text)) {
+    return { ok: true, state: "unverified" };
+  }
+  if (result.code !== 0) {
+    const summary = summarize(stderrText || stdoutText);
+    return {
+      ok: false,
+      state: "error",
+      error:
+        summary ||
+        `${spec.program} 状态检查失败（退出码 ${result.code === null ? "无" : result.code}）`,
+    };
+  }
+  const detail = summarize(text);
+  return detail ? { ok: true, state: "unverified", detail } : { ok: true, state: "unverified" };
+}
+
+export interface CliLogoutResult {
+  ok: boolean;
+  error?: string;
+}
+
+export async function logoutCli(
+  spec: CliConnectorSpec,
+  exec: CliExec = defaultCliExec,
+): Promise<CliLogoutResult> {
+  if (!spec.logoutArgs || spec.logoutArgs.length === 0) return { ok: true };
+  const result = await safeExec(exec, spec.program, spec.logoutArgs, {});
+  if (result.code === 0) return { ok: true };
+  const rawSummary = result.stderr.trim() || result.stdout.trim();
+  const summary = summarize(rawSummary);
+  let reason: string;
+  if (result.code === null) {
+    reason = looksLikeTimeout(rawSummary) ? "超时" : "无法执行";
+  } else {
+    reason = `退出码 ${result.code}`;
+  }
+  return {
+    ok: false,
+    error: `${spec.program} 退出登录失败（${reason}）${summary ? `：${summary}` : ""}`,
+  };
+}
+
+/**
+ * Default exec: spawn the binary directly (never through a shell), capture stdout/stderr, enforce a
+ * timeout and surface spawn failures (such as ENOENT) as a `code: null` result.
+ */
+export const defaultCliExec: CliExec = (program, args, opts = {}) => {
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_CLI_TIMEOUT_MS;
+  return new Promise<CliExecResult>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (code: number | null, extraStderr?: string): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      const stderrText = extraStderr
+        ? stderr
+          ? `${stderr}\n${extraStderr}`
+          : extraStderr
+        : stderr;
+      resolve({ code, stdout, stderr: stderrText });
+    };
+    let child: ReturnType<typeof spawn> | undefined;
+    try {
+      child = spawn(program, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      });
+    } catch (err) {
+      resolve({ code: null, stdout: "", stderr: errorMessage(err) });
+      return;
+    }
+    const running = child;
+    running.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+    running.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+    running.on("error", (err: Error) => {
+      finish(null, errorMessage(err));
+    });
+    running.on("close", (code: number | null) => {
+      finish(code);
+    });
+    timer = setTimeout(() => {
+      try {
+        running.kill();
+      } catch {
+        // 子进程可能已经退出，忽略重复终止
+      }
+      finish(null, `命令执行超时（${timeoutMs}ms）`);
+    }, timeoutMs);
+  });
+};
