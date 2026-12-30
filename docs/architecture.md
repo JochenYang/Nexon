@@ -287,6 +287,12 @@ tagged by handler shell verbs (`play`/`enqueue`/`playlist`) and registered `Capa
 extension sets (without relying on product names) as `mediaPlayer` or `mediaEditor`, then filtered by
 file purpose: code/text excludes both media players and media-only suites, images exclude media players,
 and audio/video files keep players; the OS Open With dialog (`choose`) remains available unfiltered.
+On macOS, `src/file-open-darwin.mjs` uses system `osascript` (JXA `NSWorkspace.URLsForApplicationsToOpenURL`
+and `URLForApplicationToOpenURL`) to list associated `.app` bundles and the default app, renders icons
+from each bundle's `.icns` via system `sips`, and opens a chosen app via `open -a <bundle> <file>` with an
+argv array (candidate ids are SHA-256 of the bundle path and are re-verified against NSWorkspace on open).
+`choose` on macOS opens a native `NSOpenPanel` restricted to `.app` bundles. macOS executable-like suffixes
+(`.app`, `.command`, `.scpt`, `.workflow`, `.pkg`, etc.) require the same confirmation as Windows scripts.
 `file:save-as` (Electron IPC, `desktop/file-export.js`) streams the
 original bytes from `/api/workbench/download` (which streams with `Content-Length` and RFC 5987
 filename encoding) into the user's chosen Save-dialog path, and falls back to a browser download on
@@ -344,6 +350,18 @@ loads `http://127.0.0.1:<port>` on a fresh port each launch, so `localStorage` i
 time. A folded project stays folded across restarts even when the conversation open at startup
 belongs to it; opening a conversation row explicitly from the sidebar (click, Enter or search)
 unfolds its project, and a restored or programmatically selected session does not.
+
+The top navigation (Nex 精灵, new task, scheduled tasks, automations, plugins, open folder, and
+code review) is configurable: the **More** menu at the end of the list holds destinations hidden
+from the sidebar, and its **Customize sidebar** entry opens an in-place editor that reorders
+destinations (drag or the focused handle's arrow / Home / End keys), hides or shows them, resets
+to the default, cancels the draft (Escape or the Cancel button) or saves with Done. The layout is
+stored as `sidebar_layout: { order, hidden }` in `NEXON_HOME/settings.json` (`POST /api/settings`,
+sanitized server-side: unknown ids dropped, duplicates removed, hidden restricted to the order),
+independent of `sidebar_fold`; an empty or missing layout reads as the default order with code
+review inside More. Destinations a saved layout never named keep their default visibility, so an
+older layout does not lose a destination added later. Hiding every destination still leaves More
+available; a refused save keeps the editor open with its message.
 
 Text can be selected in the conversation and the terminal, where there is something to copy, and
 nowhere else.
@@ -603,6 +621,92 @@ input estimates before and after selection, covered prefix length and requested 
 On-demand checks use kind `tool`. Diagnostics distinguish concerns, invalid format and insufficient
 evidence. Runtime context snapshots are labelled `<context_snapshot>` and are not treated as user
 requirements. The settings card exposes controls only when the service reports the corresponding keys.
+
+### Remote code review
+
+The **Code review** view (opened from the sidebar's More menu by default, and movable to the
+sidebar itself through Customize sidebar) reads pull requests and issues from connected GitHub,
+Gitee and CNB repositories and writes comments and reviews back. It is a separate full-area view,
+not a source of the local Review panel: that panel stays bound to the working folder, the index,
+the turn and the branch.
+
+Connections use OAuth: GitHub and CNB through the device-code flow, Gitee through the
+authorization-code flow with a fixed loopback callback (`http://127.0.0.1:53682/callback`).
+GitHub and CNB ship a public device-flow client id, so Connect works out of the box; Gitee has no
+device flow and its token exchange needs the user's own app secret, so the user registers an OAuth
+app in their Gitee account and pastes its client id and secret through the code review view.
+Stored app credentials live in the credential file under `code-review-app:<platform>`;
+`NEXON_GITHUB_CLIENT_ID`, `NEXON_GITEE_CLIENT_ID`/`_SECRET`, `NEXON_CNB_CLIENT_ID`/`_SECRET` are
+still honoured as an override. Gitee is the only platform with an in-app OAuth app form: its
+Connect button opens that form while no credentials are stored, and an unconfigured Gitee row
+reports `configured: false`. Nothing secret is written to `settings.json`. Tokens live in the credential store under
+`code-review:<platform>` (never in settings or any response); a Gitee or CNB token about to
+expire is refreshed with its refresh token before use (CNB access tokens last 8 hours, refresh
+tokens 180 days), and a failed refresh reports that the sign-in must be reconnected.
+`code_review` in `settings.json` stores only account labels, each
+platform's added repositories (up to 50) and two id maps: `chats` (`<platform>:<repo>#<number>`
+→ conversation id for a pull request, `issue:<platform>:<repo>#<id>` for an issue) and `worktrees`
+(same key, or `issue:<platform>:<repo>#<number>` → worktree fix binding). The PR and issue
+composers send the selected model (`providerId` + `model`), permission mode and reasoning effort with a chat message;
+the service applies them to the bound conversation before delivering it (`POST /api/code-review/chat`
+and `POST /api/code-review/issue-chat`). Every platform adapter is restricted to its official API
+origin and its collector refuses redirects and times out a stalled request.
+
+The connected account's repositories are read with `GET /api/code-review/repos?platform=…` (GitHub
+`/user/repos`, Gitee `/user/repos`, CNB `/user/repos`, up to 300 newest-updated entries with a
+truncated flag) so the page offers a searchable picker instead of a typed `owner/repo`; the
+written name is still accepted for repositories beyond that page. Pull request lists cover the
+added repositories of the connected platforms (a single
+platform+repository query is allowed only after it was added, or for a repository holding an
+authored PR from the short-lived GitHub search cache). Pull lists also include pull requests
+authored by the connected account across every repository it can reach (GitHub search, cached for
+a minute), matching the requested state filter; those PRs can be opened, reviewed, chatted about
+and written back even though their repository was never added. Closed and merged pull requests
+are shown through the page's state filter (open by default).
+The code review page opens directly on the list: state and the current tab's list load on open,
+but no pull request is selected or read until one is clicked (so the detail pane stays on its
+empty hint). `GET /api/code-review/pull` runs the comments and review reads in parallel with the
+snapshot's detail/files/detail sequence, and pull lists start the cross-repository authored search
+and the viewer lookup alongside the repository reads. `POST /api/code-review/issue-comment` and
+`/issue-state` write issue comments and open/closed state back after an explicit confirmation;
+`POST /api/code-review/pull-merge` and `/pull-close` merge or close an open pull request after
+confirmation, with merge refusing a head that moved since it was read. The detail carries
+`viewerPermissions` (`canMerge` / `canClose`, each boolean or null when the platform could not
+confirm it) derived from the repository access GitHub (`permissions.push`), Gitee (repository or
+collaborator permission) and CNB (`access`) report; a missing or false permission disables the
+button in the page and the service re-checks it before merging or closing (the PR author may
+close their own pull request without push access). Replying to a comment goes through
+`writeback` with `replyTo`: GitHub inline review comments get a native thread reply
+(`/pulls/{n}/comments/{id}/replies`), while flat conversation comments and the other platforms
+fall back to a comment quoting the target; the response reports which mode was used.
+`GET /api/code-review/session?sessionId=…`
+maps a conversation back to its bound pull request or issue, so the conversation view can show the
+pull request side panel (overview, file tree and diff) beside the thread. `GET /api/code-review/pull` reads
+the detail and the files, checks head and base commit ids again afterwards, and reports a stale
+snapshot when they moved; changed-file omissions (list truncation, missing patch, binary, the
+per-file and snapshot-wide patch budgets) are recorded on the snapshot, and a review prompt
+without those files must say the coverage is incomplete. GitHub and CNB submit a review as one
+request; Gitee approves and posts comments as separate requests, so a later failure returns a
+`partialFailure` result rather than a retryable error. Inline comments map a finding's file and
+line to the diff position Gitee requires; findings that cannot be anchored are appended to the
+review body instead of blocking the publish. Every writeback requires an explicit confirmation
+and re-checks head/base before sending; a stale draft cannot be published.
+
+AI review is an explicit action (`POST /api/code-review/ai-review`): the request carries only the
+snapshot data between explicit untrusted-data boundaries, has no conversation history and no
+tools, and reuses the reviewer provider/model from settings (`review_model`, `review_provider`).
+The resulting draft is bound to the snapshot; when the pull request's head or base moves, the
+draft is shown stale and cannot be published until the review is run again.
+
+A pull request or issue can be worked on in its own git worktree: `POST /api/code-review/checkout`
+resolves the local checkout whose `origin` remote matches the repository (or accepts an explicit
+`cwd`), fetches the pull request head, requires the fetched sha to equal the head reported by the
+platform, creates a managed worktree under `<home>/workspaces/worktrees` on a `nexon/...` branch
+and starts a session there with the pull request context; `POST /api/code-review/issue-checkout`
+does the same from the project's current HEAD with the issue context. The project's own working
+tree is never touched. `POST /api/code-review/merge` merges the worktree branch into the
+project's current branch only when the project tree is clean and the branch is not detached;
+a conflict aborts the merge and reports it, and a successful merge clears the binding.
 
 ### Permission modes
 

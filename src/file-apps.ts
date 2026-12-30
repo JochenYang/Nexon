@@ -14,6 +14,7 @@ import {
   openFileWithAppNative,
   queryFileAppsNative,
 } from "./file-open-helper.mjs";
+import { chooseMacFileApp, listMacFileApps, openMacFileWithApp } from "./file-open-darwin.mjs";
 
 export interface FileAppCandidate {
   id: string;
@@ -92,7 +93,7 @@ export function filterCandidatesForPurpose<T extends { isDefault: boolean; kind?
   });
 }
 
-const nativeBackend: FileAppBackend = {
+const windowsBackend: FileAppBackend = {
   async list(filePath) {
     const result = await queryFileAppsNative(filePath);
     return result.apps;
@@ -115,6 +116,39 @@ const nativeBackend: FileAppBackend = {
   },
 };
 
+const macBackend: FileAppBackend = {
+  async list(filePath) {
+    const result = await listMacFileApps(filePath);
+    return result.apps;
+  },
+  async open(filePath, appId) {
+    try {
+      await openMacFileWithApp(filePath, appId);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  },
+  async choose(filePath) {
+    try {
+      const result = await chooseMacFileApp(filePath);
+      return { ok: result.ok, cancelled: result.cancelled === true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  },
+};
+
+const emptyBackend: FileAppBackend = {
+  async list() { return []; },
+  async open() { return { ok: false, error: "Unsupported platform" }; },
+  async choose() { return { ok: false, error: "Unsupported platform" }; },
+};
+
+const nativeBackend: FileAppBackend = process.platform === "win32"
+  ? windowsBackend
+  : process.platform === "darwin" ? macBackend : emptyBackend;
+
 let testBackend: FileAppBackend | null = null;
 
 /** Test seam: `null` restores the native Windows backend. */
@@ -130,12 +164,17 @@ function activeBackend(): FileAppBackend {
  * Whether launching this file through an application should ask for explicit confirmation first.
  * Executable/script/shortcut extensions can run code on open; the check is Windows-only.
  */
+const MAC_EXECUTABLE_EXTENSIONS = new Set([
+  ".app", ".command", ".tool", ".terminal", ".scpt", ".scptd", ".applescript", ".workflow",
+  ".action", ".pkg", ".mpkg", ".jar", ".osax", ".prefpane",
+]);
+
 export function isExecutableFilePath(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
-  if (platform !== "win32") return false;
+  if (platform !== "win32" && platform !== "darwin") return false;
   if (typeof filePath !== "string" || filePath.trim() === "") return false;
   const normalized = filePath.normalize("NFKC").toLowerCase();
   const extension = path.win32.extname(normalized);
-  return EXECUTABLE_EXTENSIONS.has(extension);
+  return EXECUTABLE_EXTENSIONS.has(extension) || (platform === "darwin" && MAC_EXECUTABLE_EXTENSIONS.has(extension));
 }
 
 /** Accepts only a bounded PNG data URL with a valid signature; anything else becomes `null`. */
@@ -220,8 +259,19 @@ let warmupStarted = false;
 
 /** Fire-and-forget background pre-warm of the helper binary and common file associations. */
 export function warmupFileApps(): void {
-  if (process.platform !== "win32" || warmupStarted || testBackend) return;
+  if ((process.platform !== "win32" && process.platform !== "darwin") || warmupStarted || testBackend) return;
   warmupStarted = true;
+  if (process.platform === "darwin") {
+    // Pre-fetch common macOS associations (no compilation involved; icons warm the cache).
+    void (async () => {
+      try {
+        for (const ext of WARMUP_EXTENSIONS) {
+          await queryFileApps(`/System/Library/CoreServices${ext}.nexon-warmup${ext}`);
+        }
+      } catch { /* best effort */ }
+    })();
+    return;
+  }
   void (async () => {
     try {
       for (const ext of WARMUP_EXTENSIONS) {

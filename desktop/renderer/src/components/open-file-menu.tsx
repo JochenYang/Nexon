@@ -373,12 +373,13 @@ function OpenMenuEntries({
   actions: ReturnType<typeof useMenuActions>;
 }) {
   const { t } = usePanelStrings();
-  const isWindows = currentPlatformId() === "win32";
+  const platformId = currentPlatformId();
+  const supportsNativeApps = platformId === "win32" || platformId === "darwin";
   const effectiveApps = useMemo(() => (
-    apps.length > 0 || isWindows
+    apps.length > 0 || supportsNativeApps
       ? apps
       : NON_WIN_EDITORS.map((row) => ({ ...row, iconDataUrl: null, isDefault: false }))
-  ), [apps, isWindows]);
+  ), [apps, supportsNativeApps]);
   const { direct, overflow } = useMemo(() => groupFileApplications(effectiveApps), [effectiveApps]);
   const revealLabel = t(revealMenuLabelKey());
   const isEditorId = (id: string): id is "code" | "cursor" | "windsurf" | "zed" =>
@@ -425,7 +426,7 @@ function OpenMenuEntries({
           <span className="min-w-0 flex-1 truncate">{t("fileMenuOpenWithDefault")}</span>
         </DropdownMenuItem>
       ) : null}
-      {overflow.length > 0 || isWindows ? (
+      {overflow.length > 0 || supportsNativeApps ? (
         <DropdownMenuSub>
           <DropdownMenuSubTrigger className="gap-2.5 py-1.5">
             <AppWindow className="size-4 text-muted-foreground" aria-hidden="true" />
