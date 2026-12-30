@@ -210,6 +210,9 @@ const codeReviewMessages = {
   groupMine: "Created by me",
   groupAwaiting: "Awaiting my review",
   groupOthers: "Other pull requests",
+  scopeRelated: "Related to me",
+  showAllRepoPulls: "All repo PRs",
+  noRelatedPulls: "No pull requests from you or waiting for your review right now.",
   noMatchingPulls: "No matching pull requests.",
   linkNeedsConnection: "Connect {platform} before opening that link.",
   linkNeedsRepo: "Add {repo} to {platform} before opening that link.",
@@ -415,6 +418,9 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   // The PR list shows open PRs by default; closed and merged ones are one pick away, so the
   // default list stays focused on what still needs attention.
   const [pullState, setPullState] = useState<"open" | "all" | "closed">("open");
+  // By default the list only shows PRs related to the signed-in account (authored by me or
+  // awaiting my review); a scope toggle shows other PRs in the added repositories on demand.
+  const [showOtherPulls, setShowOtherPulls] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   // The list column's width, dragged at its right edge and kept for the next start.
   const [listWidth, setListWidth] = useLayoutSize("codeReviewListWidth", 24 * 16);
@@ -442,8 +448,9 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   // lets a failure arriving after further typing compare against the latest body.
   const aiFilledBodyRef = useRef<string | null>(null);
   const clearAiFilledBody = (): void => {
-    setReviewBody((current) => (current === aiFilledBodyRef.current ? "" : current));
+    const filled = aiFilledBodyRef.current;
     aiFilledBodyRef.current = null;
+    if (filled !== null) setReviewBody((current) => (current === filled ? "" : current));
   };
   const [copied, setCopied] = useState(false);
 
@@ -451,11 +458,11 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [reviewBody, setReviewBody] = useState("");
   const [commentBody, setCommentBody] = useState("");
   const [confirm, setConfirm] = useState<
-    | { kind: "comment"; body: string; headSha: string; signInToken?: string }
-    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number; previewBody: string; previewInline: number; signInToken?: string }
+    | { kind: "comment"; body: string; headSha: string; signInToken: string }
+    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number; previewBody: string; previewInline: number; signInToken: string }
     | { kind: "merge"; headSha: string | undefined }
     | { kind: "close" }
-    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string; previewBody?: string; previewInline?: number; signInToken?: string }
+    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string; previewBody?: string; previewInline?: number; signInToken: string }
     | null
   >(null);
   // Monotonic id for preview requests; cancellation/switching/starting a write invalidates it.
@@ -1166,8 +1173,14 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   // Per-platform repository reads in flight for a disconnect: automatic and manual loads skip.
   const [disconnecting, setDisconnecting] = useState<Partial<Record<CodeReviewPlatform, boolean>>>({});
 
+  const invalidatePreviews = (): void => {
+    previewSeqRef.current += 1;
+    setPreviewBusy(false);
+  };
   const disconnect = useCallback(async (platform: CodeReviewPlatform) => {
     if (disconnecting[platform]) return;
+    previewSeqRef.current += 1;
+    setPreviewBusy(false);
     if (connecting?.platform === platform || connectStarting === platform) cancelConnect();
     setPlatformError((current) => ({ ...current, [platform]: undefined }));
     setDisconnecting((current) => ({ ...current, [platform]: true }));
@@ -1601,7 +1614,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               role="tab"
               aria-selected={tab === "pulls"}
               data-testid="code-review-tab-pulls"
-              onClick={() => setTab("pulls")}
+              onClick={() => { invalidatePreviews(); setTab("pulls"); }}
               className={cn(
                 "h-8 border-b-2 px-2 text-caption transition-colors",
                 tab === "pulls" ? "border-foreground font-medium text-foreground" : "border-transparent text-tertiary hover:text-foreground",
@@ -1614,7 +1627,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               role="tab"
               aria-selected={tab === "issues"}
               data-testid="code-review-tab-issues"
-              onClick={() => setTab("issues")}
+              onClick={() => { invalidatePreviews(); setConfirm(null); setTab("issues"); }}
               className={cn(
                 "h-8 border-b-2 px-2 text-caption transition-colors",
                 tab === "issues" ? "border-foreground font-medium text-foreground" : "border-transparent text-tertiary hover:text-foreground",
@@ -1683,18 +1696,51 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
                 ) : pulls.length === 0 ? (
                   <EmptyNote testId="code-review-pulls-empty">{connectedRepos === 0 ? t("noRepos") : t("noPulls")}</EmptyNote>
                 ) : (() => {
-                  const matching = filterPullRequests(pulls, search);
+                  const related = showOtherPulls
+                    ? pulls
+                    : pulls.filter((row) => row.isMine === true || row.awaitingMyReview === true);
+                  const matching = filterPullRequests(related, search);
                   if (matching.length === 0) {
-                    return <EmptyNote testId="code-review-pulls-no-match">{t("noMatchingPulls")}</EmptyNote>;
+                    return (
+                      <div className="flex flex-col gap-1" data-testid={showOtherPulls ? undefined : "code-review-related-empty"}>
+                        <EmptyNote testId={showOtherPulls ? "code-review-pulls-no-match" : "code-review-related-empty"}>
+                          {search.trim() ? t("noMatchingPulls") : t("noRelatedPulls")}
+                        </EmptyNote>
+                        {!showOtherPulls ? (
+                          <div className="px-2">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              data-testid="code-review-scope-others"
+                              onClick={() => setShowOtherPulls(true)}
+                              className="h-7 px-2 text-caption"
+                            >
+                              {t("showAllRepoPulls")}
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
                   }
                   const grouped = groupPullRequests(matching);
                   const sections: Array<{ id: string; label: string; rows: CodeReviewPullSummary[] }> = [
                     { id: "mine", label: t("groupMine"), rows: grouped.mine },
                     { id: "awaiting", label: t("groupAwaiting"), rows: grouped.awaiting },
-                    { id: "others", label: t("groupOthers"), rows: grouped.others },
+                    ...(showOtherPulls ? [{ id: "others", label: t("groupOthers"), rows: grouped.others }] : []),
                   ];
                   return (
                     <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-end px-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          data-testid="code-review-scope-toggle"
+                          onClick={() => setShowOtherPulls((value) => !value)}
+                          className="h-6 px-2 text-caption text-tertiary"
+                        >
+                          {showOtherPulls ? t("scopeRelated") : t("showAllRepoPulls")}
+                        </Button>
+                      </div>
                       {sections.map((section) => section.rows.length === 0 ? null : (
                         <section key={section.id} data-testid={`code-review-pull-group-${section.id}`}>
                           <h4 className="px-2 pb-1 pt-1 text-caption font-medium text-tertiary">{section.label}</h4>
@@ -1786,11 +1832,15 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
                 onAskComment={() => {
                   const body = issueCommentBody.trim();
                   if (!body || !selectedIssue) return;
+                  invalidatePreviews();
+                  setConfirm(null);
                   setIssueWriteNotice(null);
                   setIssueConfirm({ kind: "comment", platform: selectedIssue.platform, repo: selectedIssue.repo, number: selectedIssue.number, body });
                 }}
                 onAskState={(state) => {
                   if (!selectedIssue) return;
+                  invalidatePreviews();
+                  setConfirm(null);
                   setIssueWriteNotice(null);
                   setIssueConfirm({ kind: "state", state, platform: selectedIssue.platform, repo: selectedIssue.repo, number: selectedIssue.number });
                 }}
@@ -1881,7 +1931,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
           try {
             const preview = await api.codeReviewWriteback({ ...base, kind: "review", event: reviewEvent, body, draft, preview: true });
             if (previewSeqRef.current !== seq || selectedKeyRef.current !== selectedKey) return;
-            if (!preview.ok || !preview.preview) {
+            if (!preview.ok || !preview.preview || !preview.preview.signInToken) {
               setPreviewBusy(false);
               setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
               return;
@@ -1905,9 +1955,28 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       }}
       onAskPostComment={() => {
         const headSha = detailForSelected.snapshot?.headSha;
-        if (!commentBody.trim() || !headSha) return;
+        if (!commentBody.trim() || !headSha || previewBusy || busyKind) return;
+        const body = commentBody.trim();
+        const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: false };
+        const seq = previewSeqRef.current + 1;
+        previewSeqRef.current = seq;
+        setPreviewBusy(true);
         setNotice(null);
-        openConfirm({ kind: "comment", body: commentBody.trim(), headSha });
+        void (async () => {
+          try {
+            const preview = await api.codeReviewWriteback({ ...base, kind: "comment", body, headSha, preview: true });
+            if (previewSeqRef.current !== seq || selectedKeyRef.current !== selectedKey) return;
+            if (!preview.ok || !preview.preview || !preview.preview.signInToken) {
+              setPreviewBusy(false);
+              setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
+              return;
+            }
+            openConfirm({ kind: "comment", body, headSha, signInToken: preview.preview.signInToken });
+          } catch (error) {
+            if (previewSeqRef.current === seq) setPreviewBusy(false);
+            if (previewSeqRef.current === seq && selectedKeyRef.current === selectedKey) setNotice({ tone: "error", text: t("publishFailed", { error: errorText(error) }) });
+          }
+        })();
       }}
               onChatText={setChatText}
               onQuote={(text) => setChatText((current) => `${current}${text}`)}
@@ -1915,11 +1984,13 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               replyText={replyText}
               onReplyOpen={(comment) => {
                 if (comment.id === "") return;
+                invalidatePreviews();
+                setConfirm(null);
                 setReplyTarget({ id: comment.id, author: comment.author, quote: comment.quote });
                 setNotice(null);
               }}
               onReplyText={setReplyText}
-              onReplyCancel={() => setReplyTarget(null)}
+              onReplyCancel={() => { invalidatePreviews(); setConfirm(null); setReplyTarget(null); }}
               onAskReply={(commentId, body) => {
                 const headSha = detailForSelected.snapshot?.headSha;
                 if (!body.trim() || !replyTarget || !headSha || busyKind || previewBusy) return;
@@ -1937,7 +2008,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
                       ...base, kind: "comment", body: target.body, replyTo: target.commentId, replyQuote: target.quote, headSha: target.headSha, preview: true,
                     });
                     if (previewSeqRef.current !== seq || selectedKeyRef.current !== selectedKey) return;
-                    if (!preview.ok || !preview.preview) {
+                    if (!preview.ok || !preview.preview || !preview.preview.signInToken) {
                       setPreviewBusy(false);
                       setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
                       return;

@@ -519,12 +519,9 @@ function quotedReplyBody(author: string, text: string, path?: string, line?: num
     quotedText = quotedText.slice(0, 1500);
     omitted = true;
   }
-  const body = quotedText.split("\n");
-  // Match the page's `formatQuotedReply` byte-for-byte (its ellipsis line is prefixed too), or a
-  // quoted reply for a comment that hit the length/line limit would always fail the replyQuote check.
-  if (omitted) body.push("> …");
-  const rendered = body.map((entry) => (entry.startsWith("> ") ? entry : `> ${entry}`));
-  return `> ${who}${location}:\n${rendered.join("\n")}\n\n`;
+  const quoted = quotedText.split("\n").map((entry) => `> ${entry}`);
+  if (omitted) quoted.push("> …");
+  return `> ${who}${location}:\n${quoted.join("\n")}\n\n`;
 }
 
 export class CodeReviewService {
@@ -820,6 +817,12 @@ export class CodeReviewService {
     const key = chatKey(platform, repo, number);
     const settings = this.readSettings();
     if (settings.authored.includes(key)) return;
+    // Only a pull request actually authorized by the recent authored search may be pinned here:
+    // a repository removed mid-request must never turn an unrelated PR (or an issue id) into a
+    // durable authored authorization.
+    if (!this.isCachedAuthoredPr(platform, repo, Number(number))) {
+      throw new CodeReviewRequestError(404, "This repository is no longer in the added list and this pull request is not an authored result.", "repo_not_added");
+    }
     if (settings.authored.length < MAX_AUTHORED_PINS) {
       settings.authored.push(key);
       this.writeSettings(settings);
@@ -3190,7 +3193,7 @@ export class CodeReviewService {
       } else {
         if (!this.createSession) throw new CodeReviewRequestError(500, "Session creation is unavailable.", "session_unavailable");
         // Check the binding store has room before a conversation is created for it.
-        this.ensureDurableAuthoredAccess(platform, repo, number);
+        if (kind === "pull") this.ensureDurableAuthoredAccess(platform, repo, number);
         this.ensureBindingRoom("chat", key);
         let createdSession: { id: string };
         try {

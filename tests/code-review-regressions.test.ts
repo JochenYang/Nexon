@@ -10,6 +10,7 @@ import { CodeReviewService } from "../src/code-review/service.js";
 import type { FetchLike } from "../src/code-review/types.js";
 import { getStoredSecret, saveProvider, putStoredSecret, setKey } from "../src/providers/store.js";
 import { loadSettings, saveSettings } from "../src/session.js";
+import { formatQuotedReply } from "../desktop/renderer/src/lib/code-review.js";
 
 interface RecordedCall {
   url: string;
@@ -1061,6 +1062,73 @@ test("an unadded-repository chat binding refuses to start when the pin store is 
         && (error as { code?: string }).code === "authored_pin_limit",
     );
     assert.equal(createdCount, 0, "no session created when the pin cannot be persisted");
+
+    // A PR from an added repository that is removed while the context loads is NOT authored and
+    // must not get a durable authored pin.
+    const home2 = tmp("nexon-code-review-unadded-removed-");
+    try {
+      seedGithub(home2, { repos: ["acme/app"] });
+      const contextGate = deferred();
+      let startedContext = false;
+      const fake2 = recordingFetch(async (call) => {
+        if (call.url === "https://api.github.com/repos/acme/app/pulls/9") return json({ ...githubPull(), number: 9 });
+        if (call.url.startsWith("https://api.github.com/repos/acme/app/pulls/9/files")) {
+          startedContext = true;
+          await contextGate.promise;
+          return json([]);
+        }
+        throw new Error(`unexpected ${call.method} ${call.url}`);
+      });
+      let created2 = 0;
+      const service2 = new CodeReviewService({
+        home: home2,
+        fetchImpl: fake2.fetchImpl,
+        sessionExists: () => true,
+        createSession: () => { created2 += 1; return { id: "s-removed" }; },
+        sendMessage: () => ({ result: "ok" }),
+      });
+      const pending = service2.chat("github", "acme/app", 9, "hello");
+      while (!startedContext) await new Promise((resolve) => setTimeout(resolve, 5));
+      service2.repos("github", "acme/app", "remove");
+      contextGate.resolve();
+      await assert.rejects(() => pending);
+      assert.equal(created2, 0);
+      assert.deepEqual(storedAuthored(home2), [], "no authored pin is created for a removed non-authored PR");
+    } finally {
+      fs.rmSync(home2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("writeback reply preview matches formatQuotedReply on nested quotes and long bodies", async () => {
+  const home = tmp("nexon-code-review-quote-match-");
+  try {
+    seedGithub(home, { repos: ["acme/app"] });
+    const bodies = [
+      "> old\nnested > quote",
+      Array.from({ length: 25 }, (_, index) => `> row ${index} ${"x".repeat(80)}`).join("\n"),
+    ];
+    const fake = recordingFetch((call) => {
+      if (call.url === "https://api.github.com/repos/acme/app/pulls/7") return json(githubPull());
+      if (call.url.startsWith("https://api.github.com/repos/acme/app/issues/7/comments")) {
+        return json(bodies.map((body, index) => ({ id: index + 1, user: { login: "alice" }, body, created_at: "2026-01-01T00:00:00Z" })));
+      }
+      if (call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/comments")) return json([]);
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const service = new CodeReviewService({ home, fetchImpl: fake.fetchImpl, sessionExists: () => true });
+    for (const [index, text] of bodies.entries()) {
+      const quote = formatQuotedReply("alice", text);
+      const res = await service.writeback({
+        platform: "github", repo: "acme/app", number: 7, kind: "comment",
+        body: "my reply", replyTo: `comment:${index + 1}`, replyQuote: quote, headSha: HEAD_SHA, preview: true,
+      });
+      assert.equal(res.ok, true, `reply preview must not report stale for body ${index}: ${JSON.stringify(res)}`);
+      const preview = res.preview as { replyBody?: string; signInToken?: string };
+      assert.equal(preview.replyBody, `${quote}my reply`);
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
