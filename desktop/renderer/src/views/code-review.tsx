@@ -438,21 +438,29 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
   const [aiResult, setAiResult] = useState<CodeReviewAiResult | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiRaw, setAiRaw] = useState<string | null>(null);
-  // The body the AI last filled in, so a failed retry clears only that text.
+  // The body the AI last filled in, so a failed retry clears only that text. Using a ref also
+  // lets a failure arriving after further typing compare against the latest body.
   const aiFilledBodyRef = useRef<string | null>(null);
+  const clearAiFilledBody = (): void => {
+    setReviewBody((current) => (current === aiFilledBodyRef.current ? "" : current));
+    aiFilledBodyRef.current = null;
+  };
   const [copied, setCopied] = useState(false);
 
   const [reviewEvent, setReviewEvent] = useState<ReviewEvent>("comment");
   const [reviewBody, setReviewBody] = useState("");
   const [commentBody, setCommentBody] = useState("");
   const [confirm, setConfirm] = useState<
-    | { kind: "comment"; body: string; headSha: string }
-    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number; previewBody: string; previewInline: number }
+    | { kind: "comment"; body: string; headSha: string; signInToken?: string }
+    | { kind: "review"; event: ReviewEvent; body: string; draft: CodeReviewDraft; headSha: string; inlineCount: number; previewBody: string; previewInline: number; signInToken?: string }
     | { kind: "merge"; headSha: string | undefined }
     | { kind: "close" }
-    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string; previewBody?: string; previewInline?: number }
+    | { kind: "reply"; commentId: string; author: string; body: string; quote: string; headSha: string; previewBody?: string; previewInline?: number; signInToken?: string }
     | null
   >(null);
+  // Monotonic id for preview requests; cancellation/switching/starting a write invalidates it.
+  const previewSeqRef = useRef(0);
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [replyTarget, setReplyTarget] = useState<{ id: string; author: string; quote: string } | null>(null);
   // One draft per comment, so switching reply targets or reopening the box keeps what was typed.
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
@@ -714,6 +722,27 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     return () => { cancelled = true; };
   }, [selectedKey, refreshTick]);
 
+  // A sign-out invalidates pending previews and closes confirmations from the old account.
+  useEffect(() => {
+    if (connectedPlatforms === 0) {
+      previewSeqRef.current += 1;
+      setPreviewBusy(false);
+      setConfirm(null);
+      setIssueConfirm(null);
+    }
+  }, [connectedPlatforms]);
+
+  const openConfirm = (next: NonNullable<typeof confirm>): void => {
+    previewSeqRef.current += 1;
+    setPreviewBusy(false);
+    setConfirm(next);
+  };
+  const dismissConfirm = (): void => {
+    previewSeqRef.current += 1;
+    setPreviewBusy(false);
+    setConfirm(null);
+  };
+
   // Switching pull requests starts from a clean review and writeback draft.
   useEffect(() => {
     setAiResult(null);
@@ -725,6 +754,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     setReviewBody("");
     setCommentBody("");
     setConfirm(null);
+    previewSeqRef.current += 1;
+    setPreviewBusy(false);
     setNotice(null);
     setChatText("");
     setChatError(null);
@@ -1132,9 +1163,14 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     if (platform) void api.codeReviewConnectCancel(platform).catch(() => undefined);
   }, [connecting, stopPolling]);
 
+  // Per-platform repository reads in flight for a disconnect: automatic and manual loads skip.
+  const [disconnecting, setDisconnecting] = useState<Partial<Record<CodeReviewPlatform, boolean>>>({});
+
   const disconnect = useCallback(async (platform: CodeReviewPlatform) => {
+    if (disconnecting[platform]) return;
     if (connecting?.platform === platform || connectStarting === platform) cancelConnect();
     setPlatformError((current) => ({ ...current, [platform]: undefined }));
+    setDisconnecting((current) => ({ ...current, [platform]: true }));
     // Invalidate any in-flight repository read and clear everything it could have shown.
     repoLoadRef.current[platform] = (repoLoadRef.current[platform] ?? 0) + 1;
     setRepoOptions((current) => ({ ...current, [platform]: undefined }));
@@ -1148,11 +1184,16 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       await reloadState();
     } catch (error) {
       setPlatformError((current) => ({ ...current, [platform]: errorText(error) }));
+    } finally {
+      // Bump once more so a load that started before disconnect cannot write after it returns.
+      repoLoadRef.current[platform] = (repoLoadRef.current[platform] ?? 0) + 1;
+      setDisconnecting((current) => ({ ...current, [platform]: false }));
     }
-  }, [cancelConnect, connectStarting, connecting, reloadState]);
+  }, [cancelConnect, connectStarting, connecting, disconnecting, reloadState]);
 
   /** Read the connected account's repositories for one platform; a failure stays beside that card. */
   const loadRepos = useCallback(async (platform: CodeReviewPlatform) => {
+    if (disconnecting[platform]) return;
     const seq = (repoLoadRef.current[platform] ?? 0) + 1;
     repoLoadRef.current[platform] = seq;
     const current = (): boolean => repoLoadRef.current[platform] === seq;
@@ -1168,7 +1209,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     } finally {
       if (current()) setRepoListBusy((prev) => ({ ...prev, [platform]: false }));
     }
-  }, []);
+  }, [disconnecting]);
 
   // Repositories are read as soon as the panel is visible and the platform is connected, so
   // adding one is a pick from the account's own list rather than a typed owner/repo name.
@@ -1176,12 +1217,12 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     if (!state || !connectionsOpen) return;
     for (const platform of PLATFORMS) {
       const row = state.platforms[platform];
-      if (!row.connected) continue;
+      if (!row.connected || disconnecting[platform]) continue;
       // A failed read stays until the person taps refresh: retrying on every render would loop.
       if (repoOptions[platform] !== undefined || repoListBusy[platform] || repoListError[platform] !== undefined) continue;
       void loadRepos(platform);
     }
-  }, [state, connectionsOpen, repoOptions, repoListBusy, repoListError, loadRepos]);
+  }, [state, connectionsOpen, repoOptions, repoListBusy, repoListError, disconnecting, loadRepos]);
 
   const addRepo = useCallback(async (platform: CodeReviewPlatform, repo: string) => {
     const value = repo.trim();
@@ -1229,7 +1270,7 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
         // clear body text the AI filled in itself, so a failed retry cannot leave an old
         // AI summary looking like a hand-written body for the current snapshot.
         setAiRaw(res.raw ?? null);
-        if (reviewBody === aiFilledBodyRef.current) setReviewBody("");
+        clearAiFilledBody();
         setAiError(
           res.reason === "no_reviewer" ? t("aiNoReviewer")
             : res.reason === "empty_reply" ? t("aiEmptyReply")
@@ -1238,7 +1279,10 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
         );
       }
     } catch (error) {
-      if (selectedKeyRef.current === targetKey) setAiError(errorText(error));
+      if (selectedKeyRef.current === targetKey) {
+        clearAiFilledBody();
+        setAiError(errorText(error));
+      }
     } finally {
       setAiBusy(false);
     }
@@ -1269,6 +1313,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
     // Everything sent comes from the frozen confirmation, so an AI reply arriving while the
     // dialog was open cannot change what the person confirmed.
     setBusyKind(target.kind === "review" ? "review" : "comment");
+    previewSeqRef.current += 1;
+    setPreviewBusy(false);
     setNotice(null);
     try {
       const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: true };
@@ -1276,13 +1322,18 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
       if (target.kind === "reply") {
         res = await api.codeReviewWriteback({
           ...base, kind: "comment", body: target.body, replyTo: target.commentId, replyQuote: target.quote, headSha: target.headSha,
+          ...(target.signInToken !== undefined ? { expectedSignInToken: target.signInToken } : {}),
         });
       } else if (target.kind === "comment") {
-        res = await api.codeReviewWriteback({ ...base, kind: "comment", body: target.body, headSha: target.headSha });
+        res = await api.codeReviewWriteback({
+          ...base, kind: "comment", body: target.body, headSha: target.headSha,
+          ...(target.signInToken !== undefined ? { expectedSignInToken: target.signInToken } : {}),
+        });
       } else {
         res = await api.codeReviewWriteback({
           ...base, kind: "review", event: target.event, body: target.body, draft: target.draft,
           expectedBody: target.previewBody, expectedInlineCount: target.previewInline,
+          ...(target.signInToken !== undefined ? { expectedSignInToken: target.signInToken } : {}),
         });
       }
       if (selectedKeyRef.current !== targetKey) { setConfirm(null); return; }
@@ -1775,6 +1826,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               reviewBody={reviewBody}
               commentBody={commentBody}
               busyKind={busyKind}
+              previewBusy={previewBusy}
+              showDraftSummaryPlaceholder={aiFilledBodyRef.current !== null && reviewBody === aiFilledBodyRef.current}
               notice={notice}
               events={events}
               chatText={chatText}
@@ -1790,8 +1843,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onToggleChatFolded={() => setChatFolded((value) => !value)}
               pullBusy={pullBusy}
               pullNotice={pullNotice}
-              onAskMerge={() => { setPullNotice(null); setConfirm({ kind: "merge", headSha: detailForSelected.pull.headSha }); }}
-              onAskClose={() => { setPullNotice(null); setConfirm({ kind: "close" }); }}
+              onAskMerge={() => { setPullNotice(null); dismissConfirm(); setConfirm({ kind: "merge", headSha: detailForSelected.pull.headSha }); }}
+              onAskClose={() => { setPullNotice(null); dismissConfirm(); setConfirm({ kind: "close" }); }}
               onDetailTab={setDetailTab}
               onCheckoutFix={() => void checkoutFix()}
               onMergeFix={() => void mergeFix()}
@@ -1802,52 +1855,60 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onReviewBody={setReviewBody}
               onCommentBody={setCommentBody}
               onAskPublishReview={() => {
-                if (aiBusy || busyKind) return;
+                if (aiBusy || busyKind || previewBusy) return;
                 const snapshot = detailForSelected.snapshot;
                 if (!snapshot || !snapshot.headSha || !snapshot.baseSha) { setNotice({ tone: "error", text: t("staleRefused") }); return; }
-                if (!reviewBody.trim() && !aiResult?.draft?.findings?.length && !aiResult?.draft?.summary.trim()) {
-                  setNotice({ tone: "error", text: t("publishFailed", { error: t("reviewBodyLabel") }) });
-                  return;
-                }
-                // Freeze the exact payload now: an AI reply or an edit arriving while the dialog
-                // is open must not change what the person confirmed. The service computes the
-                // final body and inline count (unplaced findings are appended to the body), so
-                // the preview comes from the same computation the send uses.
-                const body = reviewBody.trim() || aiResult?.draft?.summary || "";
-                const draft: CodeReviewDraft = aiResult?.draft ? structuredClone(aiResult.draft) : {
-                  snapshot, findings: [], summary: body, stale: false, createdAt: Date.now(),
-                };
-                const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: true };
-                setNotice(null);
-                void (async () => {
-                  try {
-                    const preview = await api.codeReviewWriteback({ ...base, kind: "review", event: reviewEvent, body, draft, preview: true });
-                    if (selectedKeyRef.current !== selectedKey) return;
-                    if (!preview.ok || !preview.preview) {
-                      setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
-                      return;
-                    }
-                    setConfirm({
-                      kind: "review",
-                      event: reviewEvent,
-                      body,
-                      draft,
-                      headSha: snapshot.headSha,
-                      inlineCount: preview.preview.inlineCount,
-                      previewBody: preview.preview.body,
-                      previewInline: preview.preview.inlineCount,
-                    });
-                  } catch (error) {
-                    if (selectedKeyRef.current === selectedKey) setNotice({ tone: "error", text: t("publishFailed", { error: errorText(error) }) });
-                  }
-                })();
-              }}
-              onAskPostComment={() => {
-                const headSha = detailForSelected.snapshot?.headSha;
-                if (!commentBody.trim() || !headSha) return;
-                setNotice(null);
-                setConfirm({ kind: "comment", body: commentBody.trim(), headSha });
-              }}
+                // Track whether the user emptied the AI-filled body (tracked by a sentinel ref) so
+                // a failed-retry clear never falls back to the old AI summary.
+                const body = reviewBody.trim();
+                if (body === "" && !aiResult?.draft?.findings?.length) {
+          setNotice({ tone: "error", text: t("publishFailed", { error: t("reviewBodyLabel") }) });
+          return;
+        }
+        // Freeze the exact payload now: an AI reply or an edit arriving while the dialog
+        // is open must not change what the person confirmed. The service computes the
+        // final body and inline count (unplaced findings are appended to the body), so
+        // the preview comes from the same computation the send uses.
+        const draft: CodeReviewDraft = aiResult?.draft ? structuredClone(aiResult.draft) : {
+          snapshot, findings: [], summary: body, stale: false, createdAt: Date.now(),
+        };
+        const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: false };
+        const seq = previewSeqRef.current + 1;
+        previewSeqRef.current = seq;
+        setPreviewBusy(true);
+        setNotice(null);
+        void (async () => {
+          try {
+            const preview = await api.codeReviewWriteback({ ...base, kind: "review", event: reviewEvent, body, draft, preview: true });
+            if (previewSeqRef.current !== seq || selectedKeyRef.current !== selectedKey) return;
+            if (!preview.ok || !preview.preview) {
+              setPreviewBusy(false);
+              setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
+              return;
+            }
+            openConfirm({
+              kind: "review",
+              event: reviewEvent,
+              body,
+              draft,
+              headSha: snapshot.headSha,
+              inlineCount: preview.preview.inlineCount,
+              previewBody: preview.preview.body,
+              previewInline: preview.preview.inlineCount,
+              signInToken: preview.preview.signInToken,
+            });
+          } catch (error) {
+            if (previewSeqRef.current === seq) setPreviewBusy(false);
+            if (previewSeqRef.current === seq && selectedKeyRef.current === selectedKey) setNotice({ tone: "error", text: t("publishFailed", { error: errorText(error) }) });
+          }
+        })();
+      }}
+      onAskPostComment={() => {
+        const headSha = detailForSelected.snapshot?.headSha;
+        if (!commentBody.trim() || !headSha) return;
+        setNotice(null);
+        openConfirm({ kind: "comment", body: commentBody.trim(), headSha });
+      }}
               onChatText={setChatText}
               onQuote={(text) => setChatText((current) => `${current}${text}`)}
               replyTargetId={replyTarget?.id ?? null}
@@ -1861,9 +1922,12 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
               onReplyCancel={() => setReplyTarget(null)}
               onAskReply={(commentId, body) => {
                 const headSha = detailForSelected.snapshot?.headSha;
-                if (!body.trim() || !replyTarget || !headSha || busyKind) return;
+                if (!body.trim() || !replyTarget || !headSha || busyKind || previewBusy) return;
                 const target = { commentId, author: replyTarget.author, body: body.trim(), quote: replyTarget.quote, headSha };
-                const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: true };
+                const base = { platform: selected.platform, repo: selected.repo, number: selected.number, confirm: false };
+                const seq = previewSeqRef.current + 1;
+                previewSeqRef.current = seq;
+                setPreviewBusy(true);
                 setNotice(null);
                 // Preview the reply through the service: a quoted fallback appends the quote
                 // before the text, so the confirmation must show the exact body that will post.
@@ -1872,19 +1936,22 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
                     const preview = await api.codeReviewWriteback({
                       ...base, kind: "comment", body: target.body, replyTo: target.commentId, replyQuote: target.quote, headSha: target.headSha, preview: true,
                     });
-                    if (selectedKeyRef.current !== selectedKey) return;
+                    if (previewSeqRef.current !== seq || selectedKeyRef.current !== selectedKey) return;
                     if (!preview.ok || !preview.preview) {
+                      setPreviewBusy(false);
                       setNotice({ tone: "error", text: t("publishFailed", { error: preview.message || preview.error || preview.reason || "error" }) });
                       return;
                     }
-                    setConfirm({
+                    openConfirm({
                       ...target,
                       kind: "reply",
                       previewBody: preview.preview.replyBody ?? preview.preview.body,
                       previewInline: preview.preview.inlineCount,
+                      signInToken: preview.preview.signInToken,
                     });
                   } catch (error) {
-                    if (selectedKeyRef.current === selectedKey) setNotice({ tone: "error", text: t("publishFailed", { error: errorText(error) }) });
+                    if (previewSeqRef.current === seq) setPreviewBusy(false);
+                    if (previewSeqRef.current === seq && selectedKeyRef.current === selectedKey) setNotice({ tone: "error", text: t("publishFailed", { error: errorText(error) }) });
                   }
                 })();
               }}
@@ -1902,8 +1969,8 @@ export function CodeReviewView({ onClose, onOpenSession }: CodeReviewViewProps) 
           repo={selected.repo}
           number={selected.number}
           target={confirm}
-          busy={busyKind !== null}
-          onCancel={() => { if (!busyKind) setConfirm(null); }}
+          busy={busyKind !== null || previewBusy}
+          onCancel={() => { if (!busyKind) dismissConfirm(); }}
           onConfirm={() => void runWriteback(confirm)}
         />
       ) : null}
@@ -2911,6 +2978,8 @@ function PullDetail({
   aiRaw,
   reviewerModel,
   draftStale,
+  previewBusy,
+  showDraftSummaryPlaceholder,
   copied,
   reviewEvent,
   reviewBody,
@@ -2966,6 +3035,8 @@ function PullDetail({
   aiRaw: string | null;
   reviewerModel: string;
   draftStale: boolean;
+  previewBusy: boolean;
+  showDraftSummaryPlaceholder: boolean;
   copied: boolean;
   reviewEvent: ReviewEvent;
   reviewBody: string;
@@ -3327,12 +3398,12 @@ function PullDetail({
               rows={3}
               data-testid="code-review-review-body"
               onChange={onReviewBody}
-              placeholder={draft?.summary || ""}
+              placeholder={showDraftSummaryPlaceholder ? draft?.summary || "" : t("commentPlaceholder")}
             />
             <Button
               size="sm"
               data-testid="code-review-publish-review"
-              disabled={!canPublishReview || busyKind !== null}
+              disabled={!canPublishReview || busyKind !== null || previewBusy}
               onClick={onAskPublishReview}
               className="h-8 self-end"
             >
@@ -3354,7 +3425,7 @@ function PullDetail({
               variant="outline"
               size="sm"
               data-testid="code-review-post-comment"
-              disabled={!commentBody.trim() || busyKind !== null || !canPublishComment}
+              disabled={!commentBody.trim() || busyKind !== null || !canPublishComment || previewBusy}
               onClick={onAskPostComment}
               className="h-8 self-end"
             >
@@ -3442,7 +3513,7 @@ function PullDetail({
                         <Button
                           size="sm"
                           data-testid="code-review-reply-send"
-                          disabled={!replyText.trim() || busyKind !== null || !canPublishComment}
+                          disabled={!replyText.trim() || busyKind !== null || !canPublishComment || previewBusy}
                           onClick={() => onAskReply(commentKey, replyText)}
                           className="h-7 px-2 text-caption"
                         >

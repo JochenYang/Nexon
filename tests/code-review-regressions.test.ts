@@ -921,17 +921,146 @@ test("writeback preview computes review, comment and reply content without sendi
       platform: "github", repo: "acme/app", number: 7, kind: "comment",
       body: "hello", headSha: HEAD_SHA, preview: true,
     });
-    assert.deepEqual(comment, { ok: true, preview: { body: "hello", inlineCount: 0 } });
+    assert.equal(comment.ok, true);
+    const commentPreview = comment.preview as { body: string; inlineCount: number; signInToken: string };
+    assert.equal(commentPreview.body, "hello");
+    assert.equal(commentPreview.inlineCount, 0);
+    assert.match(commentPreview.signInToken, /^[0-9a-f]{32}$/);
 
     const reply = await service.writeback({
       platform: "github", repo: "acme/app", number: 7, kind: "comment",
       body: "my reply", replyTo: "11", replyQuote: "> alice:\n> note\n\n", headSha: HEAD_SHA, preview: true,
     });
-    assert.deepEqual(reply, {
-      ok: true,
-      preview: { body: "my reply", inlineCount: 0, replyBody: "> alice:\n> note\n\nmy reply" },
+    assert.equal(reply.ok, true);
+    const replyPreview = reply.preview as { body: string; inlineCount: number; replyBody: string; signInToken: string };
+    assert.equal(replyPreview.body, "my reply");
+    assert.equal(replyPreview.inlineCount, 0);
+    assert.equal(replyPreview.replyBody, "> alice:\n> note\n\nmy reply");
+    assert.equal(replyPreview.signInToken, commentPreview.signInToken);
+
+    // A preview carried confirm:true is refused outright.
+    await assert.rejects(
+      () => service.writeback({
+        platform: "github", repo: "acme/app", number: 7, kind: "comment",
+        body: "hello", headSha: HEAD_SHA, preview: true, confirm: true,
+      }),
+      /preview request must not pass confirm/i,
+    );
+
+    // Publishing against a different sign-in token is refused with 409 before any write.
+    await assert.rejects(
+      () => service.writeback({
+        platform: "github", repo: "acme/app", number: 7, kind: "comment",
+        body: "hello", headSha: HEAD_SHA, confirm: true, expectedSignInToken: "0".repeat(32),
+      }),
+      (error: unknown) => (error as { status?: number; code?: string }).status === 409
+        && (error as { code?: string }).code === "account_changed",
+    );
+    assert.equal(writes.length, 0, "no preview or mismatched-token call wrote anything");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("writeback preview rejects a final body over the length limit and listRepositories drops stale results", async () => {
+  const home = tmp("nexon-code-review-body-len-");
+  try {
+    seedGithub(home, { repos: ["acme/app"] });
+    const fake = recordingFetch((call) => {
+      if (call.url === "https://api.github.com/repos/acme/app/pulls/7") return json(githubPull());
+      if (call.url.startsWith("https://api.github.com/repos/acme/app/pulls/7/files")) return json([]);
+      throw new Error(`unexpected ${call.method} ${call.url}`);
     });
-    assert.equal(writes.length, 0, "no preview call wrote anything");
+    const service = new CodeReviewService({ home, fetchImpl: fake.fetchImpl, sessionExists: () => true });
+    const snapshot = {
+      platform: "github", connectionId: "code-review:github", repo: "acme/app", number: 7, headSha: HEAD_SHA, baseSha: BASE_SHA, complete: true, omissions: [],
+    };
+    const draft = {
+      snapshot,
+      findings: [{ priority: "P1", title: "t", body: "x".repeat(60_000) }, { priority: "P1", title: "u", body: "y".repeat(10_000) }],
+      summary: "s",
+      stale: false,
+      createdAt: 1,
+    };
+    const res = await service.writeback({
+      platform: "github", repo: "acme/app", number: 7, kind: "review", event: "comment", draft, preview: true,
+    });
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.reason, "invalid");
+
+    // listRepositories must not return repositories after a disconnect replaced the sign-in.
+    let releaseRepos: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { releaseRepos = resolve; });
+    const slow = recordingFetch(async (call) => {
+      if (call.url === "https://api.github.com/user/repos" || call.url.startsWith("https://api.github.com/user/repos?")) {
+        await gate;
+        return json([{ full_name: "acme/one", owner: { login: "acme" }, name: "one", private: false, html_url: "https://github.com/acme/one" }]);
+      }
+      if (call.url === "https://api.github.com/repos/acme/app/pulls/7") return json(githubPull());
+      return json([]);
+    });
+    const service2 = new CodeReviewService({ home, fetchImpl: slow.fetchImpl, sessionExists: () => true });
+    const listing = service2.listRepositories("github");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await service2.disconnect("github");
+    releaseRepos();
+    await assert.rejects(() => listing, (error: unknown) => (error as { status?: number }).status === 409);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("an unadded-repository chat binding refuses to start when the pin store is full of bound PRs", async () => {
+  const home = tmp("nexon-code-review-pin-bind-");
+  try {
+    const authored: string[] = [];
+    const chats: Record<string, string> = {};
+    for (let index = 0; index < 200; index += 1) {
+      const key = `github:acme/repo${index}#1`;
+      authored.push(key);
+      chats[key] = `sess-${index}`;
+    }
+    seedGithub(home, { repos: [], chats });
+    saveSettings({
+      code_review: {
+        connections: { github: { account: "octocat", repos: [] } },
+        chats,
+        worktrees: {},
+        authored,
+      },
+    }, home);
+    // Seed the short-lived authored cache by listing authored PRs containing our target.
+    const fake = recordingFetch((call) => {
+      if (call.url === "https://api.github.com/user") return json({ login: "octocat" });
+      if (call.url.startsWith("https://api.github.com/search/issues?")) {
+        return json({
+          total_count: 1, incomplete_results: false,
+          items: [{
+            number: 5, title: "New PR", user: { login: "octocat" }, state: "open",
+            created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z",
+            html_url: "https://github.com/acme/newrepo/pull/5", repository_url: "https://api.github.com/repos/acme/newrepo",
+          }],
+        });
+      }
+      if (call.url === "https://api.github.com/repos/acme/newrepo/pulls/5") return json({ ...githubPull(), number: 5 });
+      if (call.url.startsWith("https://api.github.com/repos/acme/newrepo/pulls/5/files")) return json([]);
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    let createdCount = 0;
+    const service = new CodeReviewService({
+      home,
+      fetchImpl: fake.fetchImpl,
+      sessionExists: () => true,
+      createSession: () => { createdCount += 1; return { id: "new-sess" }; },
+      sendMessage: () => ({ result: "ok" }),
+    });
+    await service.listPulls({});
+    await assert.rejects(
+      () => service.chat("github", "acme/newrepo", 5, "hello"),
+      (error: unknown) => (error as { status?: number; code?: string }).status === 409
+        && (error as { code?: string }).code === "authored_pin_limit",
+    );
+    assert.equal(createdCount, 0, "no session created when the pin cannot be persisted");
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

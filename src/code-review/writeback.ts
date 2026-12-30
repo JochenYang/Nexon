@@ -182,6 +182,9 @@ export function computeReviewPayload(input: ComputeReviewPayloadInput): ComputeR
     const appended = unplaced.map(formatFinding).join("\n\n");
     body = body.trim() === "" ? appended : `${body.trim()}\n\n${appended}`;
   }
+  if (body.length > 65_536) {
+    return { ok: false, reason: "invalid", message: "The review body with its unplaced findings exceeds 65536 characters; shorten the summary." };
+  }
   if (body.trim() === "" && inlineComments.length === 0) {
     return { ok: false, reason: "invalid", message: "Review must include a summary or at least one locatable finding" };
   }

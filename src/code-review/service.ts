@@ -520,8 +520,11 @@ function quotedReplyBody(author: string, text: string, path?: string, line?: num
     omitted = true;
   }
   const body = quotedText.split("\n");
-  if (omitted) body.push("…");
-  return `> ${who}${location}:\n${body.map((entry) => `> ${entry}`).join("\n")}\n\n`;
+  // Match the page's `formatQuotedReply` byte-for-byte (its ellipsis line is prefixed too), or a
+  // quoted reply for a comment that hit the length/line limit would always fail the replyQuote check.
+  if (omitted) body.push("> …");
+  const rendered = body.map((entry) => (entry.startsWith("> ") ? entry : `> ${entry}`));
+  return `> ${who}${location}:\n${rendered.join("\n")}\n\n`;
 }
 
 export class CodeReviewService {
@@ -794,7 +797,48 @@ export class CodeReviewService {
     }
   }
 
-  /** The boolean form of `assertSameSignIn` for callbacks that report the decision instead of throwing. */
+  /**
+   * Sign-in instance token for the current generation. Unlike `credentialGeneration`, which
+   * counts bumps within this process, this identifies the exact credential instance so a
+   * preview confirmed for account A cannot be published with account B's credentials.
+   */
+  private signInToken(platform: PlatformId, generation = this.generationOf(platform)): string {
+    const token = this.rawCredential(platform);
+    return crypto.createHash("sha256")
+      .update(`${platform}\u0000${generation}\u0000${token?.accessToken ?? ""}\u0000${token?.refreshToken ?? ""}`)
+      .digest("hex")
+      .slice(0, 32);
+  }
+
+  /**
+   * For a PR in a repository not in the added list: keep its durable authored pin when creating a
+   * binding. Without this, a full pin store lets the short-lived search cache create a binding
+   * whose PR becomes unreachable as soon as that cache expires or the service restarts.
+   */
+  private ensureDurableAuthoredAccess(platform: PlatformId, repo: string, number: number | string): void {
+    if (this.addedRepos(platform).includes(repo)) return;
+    const key = chatKey(platform, repo, number);
+    const settings = this.readSettings();
+    if (settings.authored.includes(key)) return;
+    if (settings.authored.length < MAX_AUTHORED_PINS) {
+      settings.authored.push(key);
+      this.writeSettings(settings);
+      return;
+    }
+    // Full: evict one unbound pin to make room for the new binding, otherwise refuse now.
+    const unbound = settings.authored.findIndex((existing) => !(existing in settings.chats) && !(existing in settings.worktrees));
+    if (unbound < 0) {
+      throw new CodeReviewRequestError(
+        409,
+        `At most ${MAX_AUTHORED_PINS} pull requests in unadded repositories can stay openable at once; open or add the repository first.`,
+        "authored_pin_limit",
+      );
+    }
+    settings.authored.splice(unbound, 1);
+    settings.authored.push(key);
+    this.writeSettings(settings);
+  }
+
   private sameSignIn(platform: PlatformId, generation: number): boolean {
     return this.generationOf(platform) === generation;
   }
@@ -1091,11 +1135,15 @@ export class CodeReviewService {
     if (!isPlatformId(platformRaw)) throw new CodeReviewRequestError(400, "platform must be github, gitee or cnb.", "invalid_platform");
     const platform = platformRaw;
     this.assertConnected(platform);
+    const generation = this.generationOf(platform);
     const provider = await this.providerFor(platform);
+    this.assertSameSignIn(platform, generation);
     try {
       const result = await provider.listRepositories();
+      this.assertSameSignIn(platform, generation);
       return { platform, repositories: result.repositories, truncated: result.truncated };
     } catch (error) {
+      if (error instanceof CodeReviewRequestError) throw error;
       throw this.mapRequestError(error);
     }
   }
@@ -1566,11 +1614,10 @@ export class CodeReviewService {
     const audienceGeneration = (platform: PlatformId): number | undefined => startGenerations.get(platform);
     const authoredPromise = (async (): Promise<{
       rows: Array<Record<string, unknown>>;
-      truncated: boolean;
+      truncatedPlatforms: PlatformId[];
       viewer: Partial<Record<PlatformId, string>>;
     }> => {
       const rows: Array<Record<string, unknown>> = [];
-      let authoredTruncated = false;
       // The viewer identity is independent of the repo and authored reads: it starts first so
       // ownership decoration adds no round trip to the list request.
       const viewer: Partial<Record<PlatformId, string>> = {};
@@ -1604,9 +1651,15 @@ export class CodeReviewService {
       }));
       const searched = await searchRequest;
       const pinKeys: string[] = [];
-      for (const authored of searched) {
+      const truncatedPlatforms: PlatformId[] = [];
+      for (let index = 0; index < searched.length; index += 1) {
+        const authored = searched[index];
+        const platform = audience[index];
         if (!authored) continue;
-        if (authored.truncated) authoredTruncated = true;
+        // A search from a replaced sign-in must not contribute its truncated flag either.
+        if (authored.truncated && this.generationOf(platform) === audienceGeneration(platform)) {
+          truncatedPlatforms.push(platform);
+        }
         for (const row of authored.list) {
           const repo = row.repo;
           const number = row.number;
@@ -1626,7 +1679,7 @@ export class CodeReviewService {
       }
       if (pinKeys.length > 0) this.pinAuthoredMany(pinKeys);
       await viewerRequest;
-      return { rows, truncated: authoredTruncated, viewer };
+      return { rows, truncatedPlatforms, viewer };
     })();
     const [authored] = await Promise.all([
       authoredPromise,
@@ -1639,6 +1692,9 @@ export class CodeReviewService {
     const sameGeneration = (platform: PlatformId): boolean =>
       this.generationOf(platform) === (startGenerations.get(platform) ?? 0);
     for (const result of results) {
+      // A worker records its own error/truncated too: the whole result (error and truncation
+      // included, not only its PR rows) must belong to a platform's current sign-in.
+      if (!targets[result.index] || !sameGeneration(targets[result.index].platform)) continue;
       if (result.error) errors.push(result.error);
       if (result.pulls) {
         for (const row of result.pulls as Array<Record<string, unknown>>) {
@@ -1656,7 +1712,7 @@ export class CodeReviewService {
       }
     }
     const authoredKeys = new Set<string>();
-    if (authored.truncated) truncated = true;
+    if (authored.truncatedPlatforms.some((platform) => sameGeneration(platform))) truncated = true;
     for (const row of authored.rows) {
       const rowPlatform = row.platform as string;
       if (isPlatformId(rowPlatform) && !sameGeneration(rowPlatform)) continue;
@@ -2116,6 +2172,7 @@ export class CodeReviewService {
     // The sign-in must still be the same one right before the worktree is created: a disconnect
     // that arrived while the detail was loading must not leave a worktree behind.
     this.assertSameSignIn(platform, generation);
+    this.ensureDurableAuthoredAccess(platform, repo, number);
     this.ensureBindingRoom("worktree", chatKey(platform, repo, number));
     let created: WorktreeSessionResult;
     try {
@@ -2513,6 +2570,9 @@ export class CodeReviewService {
       throw new CodeReviewRequestError(400, "preview must be a boolean.", "invalid_preview");
     }
     const preview = input.preview === true;
+    if (preview && input.confirm === true) {
+      throw new CodeReviewRequestError(400, "A preview request must not pass confirm.", "invalid_preview");
+    }
     if (!preview && input.confirm !== true) {
       return { ok: false, reason: "unconfirmed", message: "Writeback requires explicit confirmation." };
     }
@@ -2544,6 +2604,15 @@ export class CodeReviewService {
     }
     const provider = await this.providerForWrite(platform);
     const generation = this.generationOf(platform);
+    // Preview returns this instance token; a send confirmed against one sign-in must not run
+    // under a replacement sign-in even when the two accounts can reach the same repository.
+    const previewToken = this.signInToken(platform, generation);
+    if (!preview) {
+      const expectedToken = input.expectedSignInToken;
+      if (expectedToken !== undefined && (typeof expectedToken !== "string" || expectedToken !== previewToken)) {
+        throw new CodeReviewRequestError(409, `${platformName(platform)} sign-in changed since the confirmation opened; review and confirm again.`, "account_changed");
+      }
+    }
     const secrets = [this.rawCredential(platform)?.accessToken];
     if (kind === "comment") {
       try {
@@ -2578,7 +2647,7 @@ export class CodeReviewService {
           }
           if (preview) {
             this.assertSameSignIn(platform, generation);
-            const previewResult: Record<string, unknown> = { body: body as string, inlineCount: 0 };
+            const previewResult: Record<string, unknown> = { body: body as string, inlineCount: 0, signInToken: previewToken };
             if (!nativeThread) previewResult.replyBody = quoted;
             return { ok: true, preview: previewResult };
           }
@@ -2595,7 +2664,7 @@ export class CodeReviewService {
         }
         if (preview) {
           this.assertSameSignIn(platform, generation);
-          return { ok: true, preview: { body: body as string, inlineCount: 0 } };
+          return { ok: true, preview: { body: body as string, inlineCount: 0, signInToken: previewToken } };
         }
         this.assertSameSignIn(platform, generation);
         const result = await provider.postComment(repo, number, body as string);
@@ -2661,7 +2730,7 @@ export class CodeReviewService {
       this.assertSameSignIn(platform, generation);
       return {
         ok: true,
-        preview: { body: computed.payload.body, inlineCount: computed.payload.inlineComments.length },
+        preview: { body: computed.payload.body, inlineCount: computed.payload.inlineComments.length, signInToken: previewToken },
       };
     }
     try {
@@ -3121,6 +3190,7 @@ export class CodeReviewService {
       } else {
         if (!this.createSession) throw new CodeReviewRequestError(500, "Session creation is unavailable.", "session_unavailable");
         // Check the binding store has room before a conversation is created for it.
+        this.ensureDurableAuthoredAccess(platform, repo, number);
         this.ensureBindingRoom("chat", key);
         let createdSession: { id: string };
         try {
