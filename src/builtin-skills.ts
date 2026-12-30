@@ -194,7 +194,7 @@ Nexon plugins carry no in-process JS runtime today; custom tools run as stdio/ht
     name: "github",
     description:
       "用 gh CLI 处理 GitHub 的 PR、Issue、Release、Actions、仓库与 gist 时使用（Use for GitHub via the gh CLI）：先跑 gh auth status 预检；建 PR、合并、改 secret、触发 workflow 等写操作先给命令摘要，经用户确认后再执行。",
-    whenToUse: "GitHub 的 PR / Issue / Release / Actions · GitHub via gh CLI",
+    whenToUse: "GitHub PR/Issue/Release · gh CLI",
     searchKeywords: ["github", "gh", "pr", "pull request", "issue", "release", "actions", "拉取请求", "合并", "工作流"],
     body: `# GitHub via gh
 
@@ -218,7 +218,7 @@ Do not delete branches, force-push, or rewrite history without explicit confirma
     name: "nexon-guide",
     description:
       "排查或解释 Nexon 自身配置（设置、MCP、插件、技能、钩子、连接器）时使用（Nexon self-help）：告诉你在哪个页面或哪个文件改，以及常见问题的原因。",
-    whenToUse: "Nexon 配置、设置项、插件/MCP/连接器排错 · Nexon self-help",
+    whenToUse: "Nexon 配置与排错 · self-help",
     searchKeywords: ["nexon", "设置", "配置", "mcp", "插件", "连接器", "排错", "self-help", "使用指南"],
     body: `# Nexon self-help
 
@@ -237,7 +237,7 @@ When diagnosing, read the file or call the status endpoint and quote the actual 
     name: "skill-writer",
     description:
       "创建、修改或整理可复用的 Nexon 技能（SKILL.md）时使用（Create or edit a SKILL.md skill）：写清何时触发、正文只写判断与流程，依赖放脚本或工具。",
-    whenToUse: "编写或修改 SKILL.md 技能 · create/edit a skill",
+    whenToUse: "编写或修改 SKILL.md · skill authoring",
     searchKeywords: ["技能", "skill", "skill.md", "创建技能", "写技能", "技能创建器", "skill-writer"],
     body: `# Skill creator
 

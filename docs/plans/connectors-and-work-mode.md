@@ -53,7 +53,7 @@
 | W9 | P0 | 飞书连接器：`lark-cli` 按需安装到 Nexon 管理目录（不默认全局安装）、授权链接白名单提取、status 检查、退出登录、技能吸收（dry-run/写操作确认/退出码+JSON 校验），技能改名避免 `cli`/`setup` 撞名 | [~] |
 | W10 | P0 | 邮箱适配器：IMAP/SMTP 预设（QQ/Foxmail/163 含 IMAP ID）、搜索/列出/阅读/下载附件/生成待发送内容；发送需可信确认并绑定最终内容，结果未知不自动重发；外部内容防注入；凭据存 `credentials.json` | [~] |
 | W11 | P1 | 扩展技能包：自有 GitHub 纯 `gh` 技能包（1 主技能 + references，写操作先摘要确认）、Nexon 使用指南（配置自诊断）、技能创建器；设计/交互视图复用现有技能与 `render_widget` | [~] |
-| W12 | P1 | 文档与设置同步：`docs/plugins.md` / `docs/architecture.md` / `docs/development.md` / `docs/plans/README.md` 更新；设置页与 entries/strings 同步测试；`electron-builder.yml` 资源白名单（字体等）核对 | [ ] |
+| W12 | P1 | 文档与设置同步：`docs/plugins.md` / `docs/architecture.md` / `docs/development.md` / `docs/plans/README.md` 更新；设置页与 entries/strings 同步测试；`electron-builder.yml` 资源白名单（字体等）核对 | [~] |
 
 ## Phases
 
@@ -100,7 +100,7 @@
 | 16 (W9) | 飞书 CLI 授权/状态/退出 | 真实 `lark-cli` | 连接、读测试文档、退出后显示未登录 | 真窗口 | pending |
 | 17 (W10) | QQ 邮箱登录/搜索/阅读/待发送 | 受控测试邮箱 | 成功；发送需确认且绑定内容；结果未知不重发 | 真窗口 | pending |
 | 18 (W11) | GitHub 技能包 gh 预检与写确认 | 技能文本与写操作路径 | 先摘要确认，不自动执行 | 命令 | PASS |
-| 19 (W12) | 设置 entries 与页面同步 | `npx tsx --test tests/settings-entries.test.ts` | 通过 | 命令 | pending |
+| 19 (W12) | 设置 entries 与页面同步 | `npx tsx --test tests/settings-entries.test.ts` | 通过 | 命令 | PASS |
 
 ## Verification commands
 
@@ -146,3 +146,4 @@
 | 1（部分） | 2026-12-30 | `npx tsx ... --test tests/connectors.test.ts` → 6/6 PASS；`npm run build:core` 通过；T1/T3/T4/T5/T7 PASS，T2/T6/T8 未完成 | W2/W3 内核已落，UI/路由与真实授权待补 |
 | 2（部分） | 2026-12-30 | `npx tsx ... --test tests/work-mode.test.ts tests/settings-schema.test.ts tests/settings-entries.test.ts tests/settings-strings.test.ts tests/i18n.test.ts` → 20/20 PASS；`npm run build:renderer` 通过；`npm run lint:rules` PASS | W6/W7 内核与 UI 已落（设置页、工作模式页、首启引导），真实窗口验收待补 |
 | 3（部分） | 2026-12-30 | `npx tsx ... --test tests/connectors.test.ts tests/connector-cli.test.ts tests/mail-presets.test.ts` → 38/38 PASS；`npm run build:core` 与 `npm run build:renderer` 通过；`npm run lint:rules` PASS；office 模块临时脚本生成并读回 pdf/docx/xlsx/pptx（中文 PDF 命中 `C:\WINDOWS\Fonts\simhei.ttf`） | W8/W9/W10 后端与连接器路由/UI 已落；真实飞书/QQ 邮箱/真窗口验收待补 |
+| 4（部分） | 2026-12-30 | 新增 github / nexon-guide / skill-writer 三个内置技能与路由提示，技能预算下限 3,000→3,800（用户同意提升）；`npx tsx ... --test tests/skills.test.ts tests/skill-controller-wiring.test.ts tests/borrowings-3-phase6.test.ts tests/builtin-skills.test.ts tests/skill-catalog-window.test.ts tests/skill-search.test.ts tests/skill-expand.test.ts` → 53/53 PASS；`docs/architecture.md` 更新连接器/办公/工作模式/MCP v2 事实；`npm run build:core`、`npm run lint:rules` 通过 | W11/W12 已落，余下为终审与真窗口验收 |

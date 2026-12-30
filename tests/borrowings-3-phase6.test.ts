@@ -85,11 +85,11 @@ test("D1: the built-ins stay with descriptions under a tight budget; cut skills 
   const builtins = builtinSkills();
   const users = Array.from({ length: 10 }, (_, index) => userSkill(index));
   // A catalogue line no longer repeats its absolute path, so the budget that once cut these ten at
-  // 2,400 characters now keeps them by name; 2,800 is tight enough to leave every one of them out
-  // while the nine built-ins (2,534 characters) keep their full lines.
-  const result = skillPromptResult([...users, ...builtins], { maxChars: 2800 });
+  // 2,400 characters now keeps them by name; 2,750 is tight enough to leave every one of them out
+  // while the nine built-ins (with their routing line) keep their full lines.
+  const result = skillPromptResult([...users, ...builtins], { maxChars: 2750 });
 
-  assert.ok(result.text.length <= 2800, `tight block length=${result.text.length}`);
+  assert.ok(result.text.length <= 2750, `tight block length=${result.text.length}`);
   assert.equal(result.truncated, true);
   assertBuiltinsDescribed(result.text);
   for (const name of BUILTIN_NAMES) assert.ok(result.text.includes(name));

@@ -390,6 +390,9 @@ const BUILTIN_SKILL_ROUTES: ReadonlyArray<{ name: string; when: string }> = [
   { name: "verify-work", when: "完成前实测 real-surface verification" },
   { name: "simplify", when: "清理改动 diff cleanup" },
   { name: "plugin-creator", when: "创建/修改插件 plugin creation" },
+  { name: "github", when: "GitHub PR/Issue gh" },
+  { name: "nexon-guide", when: "Nexon 配置排错" },
+  { name: "skill-writer", when: "写 SKILL.md" },
 ];
 
 function skillRoutingLine(skills: readonly Skill[]): string {

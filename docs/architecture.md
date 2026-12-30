@@ -879,11 +879,11 @@ against accidents, not a security boundary; run untrusted work in a container.
   trigger wording for the built-ins), and the model first calls `skill_search` with the exact name to
   load the full body before following it. A route line beside the catalogue points common cases to
   skills: fixed routes for the present built-in skills (`ui-design`, `svg-diagram`, `gui-drawing`,
-  `verify-work`, `simplify`, `plugin-creator`), then the short triggers other skills declare in their
+  `verify-work`, `simplify`, `plugin-creator`, `github`, `nexon-guide`, `skill-writer`), then the short triggers other skills declare in their
   frontmatter `routes` (a YAML list or a comma-separated string, at most 8, each one line of at most
   40 characters), so a matching Chinese or English request does not depend on inferring a skill from
   its name alone.
-  The block's budget is 3% of the model's context window in characters, floored at 3,000 and
+  The block's budget is 3% of the model's context window in characters, floored at 3,800 and
   capped at 64,000 (8,000 when the window is unknown). Under that budget the list first degrades non-built-in skills to name-only (never
   reordering or dropping them), keeping built-in skills' descriptions; only if even name-only lines
   do not fit are trailing non-built-in skills left out and named in the truncation marker. The
@@ -959,6 +959,37 @@ working folder (`.nexon/plugin-drafts/<name>/`) with ordinary file tools, run `v
 and install it with the preview digest; installation is pinned to the previewed tree and always
 starts switched off, with `validate`/`preview` read-only and `install` following the write rule
 (ask in confirm mode, denied in plan mode). Writing one is described in [plugins.md](plugins.md).
+
+### Connectors, office documents and work mode
+
+- **MCP client** (`src/mcp.ts`) uses `@modelcontextprotocol/client` (the v2 SDK): ordinary stdio
+  servers keep the legacy `initialize` handshake (an explicit `versionNegotiation: "auto"` opts into
+  probing); HTTP servers negotiate automatically and fall back to SSE only for non-auth failures —
+  401/403 and authorization errors are classified and reported instead of retried. Config stays in
+  `~/.nexon/mcp.json`, enabled plugins' `mcpServers`, and `<cwd>/.nexon/mcp.json` (trusted only).
+- **Connectors** are host-managed external apps (`src/connectors/`): a built-in catalog
+  (`catalog.ts`) names the carrier — remote MCP with OAuth (`notion`, `linear`, `tencent-docs`),
+  vendor CLI (`feishu`), or the built-in mail adapter (QQ, Foxmail, 163). User instances live in
+  `~/.nexon/connectors.json` (never in `mcp.json`), secrets in the credential store under
+  `connector:<id>`; an OAuth grant is stored there too and is bound to the instance, its endpoint
+  and client id. `runtime.ts` turns an authorized instance into a `connector:<id>` MCP server at
+  startup; those names are unshadowable and MCP write routes refuse them. OAuth (`oauth.ts`) uses a
+  temporary `127.0.0.1` loopback callback with PKCE and dynamic client registration from the SDK, a
+  per-instance refresh lock, and deletes the grant on disconnect. The CLI carrier (`cli.ts`) probes
+  the program, extracts an authorization URL from an allow-listed host, checks status and logs out.
+  `/api/connectors` lists the catalog with derived state (connected, needs auth, disabled, error),
+  and `connect`/`disconnect`/`enabled`/`refresh` actions drive the carriers.
+- **Office documents** (`src/office/`) are one tool, `office` (`action: read | create`), over
+  pdf/docx/xlsx/pptx with size, page and zip-entry limits; PDF generation embeds a CJK font found on
+  the machine (or `NEXON_CJK_FONT`) and refuses rather than producing garbled text. **Mail** is the
+  `mail` tool (`src/tools/mail.ts` + `src/mail/`): accounts, mailboxes, search, read and send over
+  IMAP/SMTP using the connected instance's stored authorization code.
+- **Work mode** is the `work_mode` setting (`office` | `code`, default `code`, not project
+  overridable). It is read through `settings.json` in `Hub.settings()` (with `work_mode_chosen` for
+  the onboarding decision), reflected in the Settings → Work mode page, added to the prompt suffix
+  (`controller.ts` builds the suffix every turn: skill catalogue, a short office note, project
+  instructions) and offered once on first run as a two-card onboarding that can be skipped. It
+  never removes tools or changes permission settings; `tool_surface: code_only` keeps working.
 
 ## Runtime behaviour
 
