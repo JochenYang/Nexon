@@ -74,6 +74,25 @@ format lives in [plugins.md](plugins.md).
   (Settings → Tools, on by default) is read when a session starts, so a change applies to new or
   cold-resumed sessions while an open one keeps its setting; Windows `find` always uses the
   built-in walk.
+- `src/code-index/` — the optional code index (off by default; `code_index_enabled`): a tree-sitter
+  index (35 language rows via bundled wasm grammars) lives under `<Nexon home>/code-index/indexes/`
+  and is owned by `CodeIndexManager`, one per process and Nexon home. Each trusted local project
+  gets one worker thread (`engine-worker.ts`) holding its SQLite database (`node:sqlite`, FTS5)
+  and indexer; the engine is plain ESM under `resources/code-index/` (shipped unpacked as
+  `resources/code-index` by the packager). The three built-in tools `code_index_lookup`
+  (search/symbol/callers/callees/impact/outline/cycles/affected), `code_index_map` and
+  `code_index_status` are read-only and offered only when the capability is on, the folder is
+  trusted and local (an SSH workspace has no local index), and Node/Electron can run SQLite + FTS5
+  + the wasm parser (`engine.ts` probes once; `codeIndexUsableSync` gates the tool list). The
+  indexed root is the session's own folder — never a parent repository — and credential-shaped
+  files (`.env*`, keys, `.ssh`, `.aws`) are excluded before they reach the database or a body read.
+  A session on a trusted project starts its index in the background when the session opens; a
+  successful `write`/`edit` marks the file dirty so the next lookup syncs just that file. The model
+  gets one short state note when the index becomes ready or starts building, and a static line in
+  the system prompt points to the tools. Indexes are managed in Settings → Capabilities → Code
+  index (state, refresh, rebuild, store listing, cleanup policy, two-step removal) and shown as a
+  composer status chip; the model cannot delete or rebuild indexes. Builds are serialized across
+  projects; clearing the hub closes all workers.
 - `src/agent.ts` — the one ReAct loop: call model → run tool calls → append results → adopt any
   transcript edit → append the status line → repeat until the model replies without a tool. Also
   `send()` for interactive sessions, `interrupt()`, and mid-turn `steer()`. Its stateless context

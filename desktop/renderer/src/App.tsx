@@ -96,6 +96,7 @@ import {
 } from "@/lib/subagents";
 import { SubagentMark, SubagentStatusChip } from "@/components/subagents";
 import { BackgroundTasksStatusChip } from "@/components/background-tasks";
+import { CodeIndexStatusChip } from "@/components/code-index-status";
 import { compactDurationText, durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
 import { tokensPerSecond } from "@/lib/rate";
@@ -839,7 +840,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models"; tab?: string; nonce: number } | null>(null);
+  const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models" | "code-index"; tab?: string; nonce: number } | null>(null);
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
   const [view, setView] = useState<"chat" | "schedules" | "automations" | "plugins">("chat");
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -4932,6 +4933,14 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 {/* The sub-agents still running, after the hints: an item of this row, so it takes
                     its place in it and covers nothing. */}
                 <SubagentStatusChip />
+                <CodeIndexStatusChip
+                  cwd={session?.cwd ?? null}
+                  enabled={settings.code_index_enabled === true}
+                  onOpen={() => {
+                    setSettingsTarget({ page: "code-index", nonce: Date.now() });
+                    setSettingsOpen(true);
+                  }}
+                />
                 <BackgroundTasksStatusChip sessionId={sessionId} onOpen={() => openPanel("tasks")} />
               </ul>
             ) : null}

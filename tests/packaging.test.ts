@@ -79,3 +79,21 @@ test("packaging: the native search binary for every shipped target is mapped and
     assert.match(target.archiveSha256, /^[a-f0-9]{64}$/);
   }
 });
+
+test("packaging: the code-index engine resources are shipped unpacked beside the app", () => {
+  const resources = listing.extraResources ?? [];
+  assert.ok(
+    resources.some((entry) => entry.from === "resources/code-index" && entry.to === "code-index"),
+    "the code-index engine (modules, languages, grammars) is copied to resources/code-index",
+  );
+  for (const required of [
+    "resources/code-index/src/index/indexer.mjs",
+    "resources/code-index/src/tools.mjs",
+    "resources/code-index/src/store/schema.sql",
+    "resources/code-index/grammars/runtime/web-tree-sitter.mjs",
+    "resources/code-index/grammars/wasm/tree-sitter-typescript.wasm",
+    "resources/code-index/languages/typescript.mjs",
+  ]) {
+    assert.ok(readFileSync(new URL(`../${required}`, import.meta.url)).length > 0, `${required} is present in the source tree`);
+  }
+});

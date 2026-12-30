@@ -109,6 +109,8 @@ import {
   subagentDirProblems, subagentSourceOf, syncUserSubagents, takenSubagentNames, userSubagentDirState,
   validateSubagentOverrides, validateSubagents,
 } from "./subagents.js";
+import { closeCodeIndexManager, codeIndexManager, projectKeyFor, scopeRefusal } from "./code-index/manager.js";
+import { codeIndexSettings } from "./code-index/settings.js";
 import { lastQuotaFailure } from "./tools/search/quota.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 import { discoverAgentImports, importAgentItems, type ImportSelection } from "./import-agents.js";
@@ -2010,6 +2012,13 @@ export class WebHub {
         // The built-in search switch, read the way every other reader reads it: absent or true
         // means on, and a hand-edited value of another shape reads as off.
         websearch_enabled: websearchEnabled(s.websearch_enabled),
+        // Code index: off by default; the saved values are read back for the settings page.
+        code_index_enabled: s.code_index_enabled === true,
+        code_index_auto_index: s.code_index_auto_index !== false,
+        code_index_min_files: typeof s.code_index_min_files === "number" && Number.isInteger(s.code_index_min_files) && s.code_index_min_files >= 0 ? s.code_index_min_files : 30,
+        code_index_max_files: typeof s.code_index_max_files === "number" && Number.isInteger(s.code_index_max_files) && s.code_index_max_files >= 1 ? s.code_index_max_files : 30000,
+        code_index_max_idle_days: typeof s.code_index_max_idle_days === "number" && Number.isInteger(s.code_index_max_idle_days) && s.code_index_max_idle_days >= 0 ? s.code_index_max_idle_days : 90,
+        code_index_max_total_mb: typeof s.code_index_max_total_mb === "number" && Number.isInteger(s.code_index_max_total_mb) && s.code_index_max_total_mb >= 0 ? s.code_index_max_total_mb : 0,
         // The tools the person switched off; a saved value of the wrong shape reads as none.
         disabled_tools: Array.isArray(s.disabled_tools)
           ? s.disabled_tools.filter((name): name is string => typeof name === "string")
@@ -2366,7 +2375,8 @@ export class WebHub {
     if (this.pluginRuntime) pending.push(this.pluginRuntime.close());
     for (const runtime of this.retiredRuntimes) pending.push(runtime.close());
     this.retiredRuntimes = [];
-    this.closing = Promise.allSettled(pending).then(() => undefined);
+    // Code-index workers live for the process; closing the hub stops them too.
+    this.closing = Promise.allSettled([...pending, closeCodeIndexManager(this.store.home)]).then(() => undefined);
     return this.closing;
   }
 }
@@ -2573,9 +2583,13 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     });
   });
   hub.onShutdown = () => {
-    hub.close();
-    server.close();
-    server.closeAllConnections?.();
+    // Wait for the hub (sessions, MCP, code-index workers) to close before the listener goes, so
+    // a shutting-down process releases its database handles and locks rather than being killed
+    // mid-close by the event loop draining.
+    void hub.close().finally(() => {
+      server.close();
+      server.closeAllConnections?.();
+    });
   };
   let port = 0;
   for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -3275,6 +3289,13 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   // The person's own hooks file, no session needed: the settings page edits exactly this file.
   if (parts.join("/") === "api/hooks") return json(res, 200, readUserHookRows({ home: hub.store.home }));
+  if (parts.join("/") === "api/code-index") {
+    // `lite=1` is the composer status chip's poll: only the folder's view, no store listing or
+    // cleanup plan, so a 1.5 s poll while building does not rescan every index directory.
+    const cwd = q.get("cwd") || hub.cwd;
+    if (q.get("lite") === "1") return json(res, 200, await codeIndexLitePayload(hub, cwd));
+    return json(res, 200, await codeIndexPayload(hub, cwd));
+  }
   // What this folder's configuration holds, for the settings page when no conversation is open:
   // the servers, the skills and the hooks are read from the files, and nothing is started.
   if (parts.join("/") === "api/mcp") return json(res, 200, mcpPayloadWithoutSession(hub));
@@ -4270,6 +4291,8 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
       "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
+      "code_index_enabled", "code_index_auto_index", "code_index_min_files", "code_index_max_files",
+      "code_index_max_idle_days", "code_index_max_total_mb",
       "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
       "review_effort", "review_images", "review_timeout_s", "review_final_wait_s",
       "working_ledger",
@@ -5604,6 +5627,45 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     return json(res, removed ? 200 : 404, { ok: removed, connections: listSshConnections(hub.store.home) });
   }
+  if (parts.join("/") === "api/code-index/refresh" || parts.join("/") === "api/code-index/rebuild") {
+    const cwd = typeof data.cwd === "string" ? data.cwd : "";
+    const refusal = codeIndexTargetRefusal(hub, cwd);
+    if (refusal) return json(res, 400, { error: refusal });
+    const manager = codeIndexManager(hub.store.home);
+    if (parts.join("/") === "api/code-index/refresh") {
+      await manager.refresh(cwd);
+    } else {
+      await manager.rebuild(cwd).catch(() => undefined);
+    }
+    return json(res, 200, await codeIndexPayload(hub, cwd));
+  }
+  if (parts.join("/") === "api/code-index/remove") {
+    const cwd = typeof data.cwd === "string" ? data.cwd : "";
+    const key = typeof data.key === "string" ? data.key : "";
+    const manager = codeIndexManager(hub.store.home);
+    let result: { ok: boolean; error?: string };
+    if (cwd) {
+      // Removing derived data is safe without the folder being present or trusted; only refuse
+      // names that cannot be a working folder at all (UNC shares, device paths, relative paths).
+      const checked = checkWorkdirPath(cwd);
+      if (!checked.ok) return json(res, 400, { error: checked.error });
+      result = await manager.remove(cwd);
+    } else if (/^[0-9a-f]{16}$/.test(key)) {
+      const entry = manager.listStore().entries.find((row) => row.key === key);
+      if (!entry) return json(res, 404, { error: "No such index." });
+      result = await manager.removeByKey(key);
+    } else {
+      return json(res, 400, { error: "cwd or key is required." });
+    }
+    if (!result.ok) return json(res, 409, { error: result.error ?? "The index could not be removed." });
+    return json(res, 200, await codeIndexPayload(hub, cwd || hub.cwd));
+  }
+  if (parts.join("/") === "api/code-index/sweep") {
+    const manager = codeIndexManager(hub.store.home);
+    const config = codeIndexSettings(loadSettings(hub.store.home));
+    const result = await manager.sweep({ maxIdleDays: config.maxIdleDays, maxTotalMB: config.maxTotalMB });
+    return json(res, 200, { ...result, ...(await codeIndexPayload(hub, typeof data.cwd === "string" ? data.cwd : hub.cwd)) });
+  }
   json(res, 404, { error: "Not found." });
 }
 
@@ -6784,6 +6846,76 @@ function memoryLedgerFor(
   const folder = memoryFolder(hub, typeof rawCwd === "string" ? rawCwd : null);
   if ("error" in folder) return { error: folder.error, status: 400 };
   return { store: hub.memoryLedger(folder.cwd) };
+}
+
+/** Refuse a code-index action for a folder that is out of scope, not trusted, or missing. */
+function codeIndexTargetRefusal(hub: WebHub, cwd: string): string | null {
+  if (!cwd) return "A project folder is required.";
+  const refusal = scopeRefusal(cwd, hub.store.home);
+  if (refusal) return `Code indexing is not available for this folder: ${refusal}.`;
+  if (!isTrusted(cwd, hub.store.home)) return "This folder is not trusted yet; trust it before indexing.";
+  return null;
+}
+
+/** What the settings page's code-index view needs: switch, capability, one folder's view, store. */
+async function codeIndexPayload(hub: WebHub, cwd: string): Promise<Record<string, unknown>> {
+  const home = hub.store.home;
+  const settings = loadSettings(home);
+  const enabled = settings.code_index_enabled === true;
+  const manager = codeIndexManager(home);
+  const capability = await manager.capability();
+  const refusal = cwd ? scopeRefusal(cwd, home) : "No project folder is open.";
+  const trusted = Boolean(cwd) && refusal === null && isTrusted(cwd, home);
+  let view: Awaited<ReturnType<typeof manager.projectView>> | null = null;
+  if (cwd && refusal === null) {
+    view = enabled && trusted && capability.ok
+      ? await manager.projectView(cwd)
+      : {
+          indexed: false,
+          reason: !capability.ok ? capability.reason : !enabled ? "The code index is turned off." : !trusted ? "This folder is not trusted yet." : refusal ?? "",
+          root: cwd,
+          key: refusal === null ? projectKeyFor(cwd) : "",
+          capability,
+          status: null,
+          active: false,
+        };
+  }
+  const cfg = codeIndexSettings(settings);
+  return {
+    enabled,
+    capability,
+    settings: cfg,
+    view,
+    store: manager.listStore(),
+    // The same plan the cleanup action will execute, so the preview count matches what is removed.
+    sweepDue: manager.sweepPlan({ maxIdleDays: cfg.maxIdleDays, maxTotalMB: cfg.maxTotalMB }).map((entry) => entry.key),
+  };
+}
+
+/** The light payload the composer's status chip polls: capability and the folder's view only. */
+async function codeIndexLitePayload(hub: WebHub, cwd: string): Promise<Record<string, unknown>> {
+  const home = hub.store.home;
+  const settings = loadSettings(home);
+  const enabled = settings.code_index_enabled === true;
+  const manager = codeIndexManager(home);
+  const capability = await manager.capability();
+  const refusal = cwd ? scopeRefusal(cwd, home) : "No project folder is open.";
+  const trusted = Boolean(cwd) && refusal === null && isTrusted(cwd, home);
+  let view: Awaited<ReturnType<typeof manager.projectView>> | null = null;
+  if (cwd && refusal === null) {
+    view = enabled && trusted && capability.ok
+      ? await manager.projectView(cwd)
+      : {
+          indexed: false,
+          reason: !capability.ok ? capability.reason : !enabled ? "The code index is turned off." : !trusted ? "This folder is not trusted yet." : refusal ?? "",
+          root: cwd,
+          key: refusal === null ? projectKeyFor(cwd) : "",
+          capability,
+          status: null,
+          active: false,
+        };
+  }
+  return { enabled, capability, view };
 }
 
 async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string[]): Promise<void> {

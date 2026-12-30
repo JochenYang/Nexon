@@ -1419,10 +1419,71 @@ export interface SessionApprovalGrantRow {
   grant: ApprovalGrantRow;
 }
 
+/** Live state of one project's code index. */
+export interface CodeIndexStatusView {
+  state: string;
+  reason: string | null;
+  reasonDetail: string | null;
+  filesTotal: number;
+  filesDone: number;
+  symbols: number;
+  building: boolean;
+  syncing: boolean;
+  dirty: number;
+  parseErrors: number;
+  error?: string | null;
+  indexedAt?: number;
+}
+
+/** The code-index view one project folder gets. */
+export interface CodeIndexProjectView {
+  indexed: boolean;
+  reason: string;
+  root: string;
+  key: string;
+  capability: { ok: boolean; reason: string };
+  status: CodeIndexStatusView | null;
+  active: boolean;
+}
+
+export interface CodeIndexEntryRow {
+  key: string;
+  root: string | null;
+  state: string;
+  files: number;
+  filesDone: number;
+  symbols: number;
+  bytes: number;
+  lastUsedAt: number;
+  inUse: boolean;
+  orphan: boolean;
+  error?: string;
+}
+
+export interface CodeIndexPayload {
+  enabled: boolean;
+  capability: { ok: boolean; reason: string };
+  settings: { autoIndex: boolean; minFilesToAutoIndex: number; maxFiles: number; exclude: string[]; maxIdleDays: number; maxTotalMB: number };
+  view: CodeIndexProjectView | null;
+  store: { dir: string; entries: CodeIndexEntryRow[]; policy: { maxIdleDays: number; maxTotalMB: number } };
+  /** Keys the next cleanup would remove (idle and over-quota, same rule the action uses). */
+  sweepDue: string[];
+}
+
 export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
   settings: () => request<Settings>("/api/settings"),
+  codeIndex: (cwd?: string | null) =>
+    request<CodeIndexPayload>(`/api/code-index${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
+  /** Light poll for the composer status chip: no index store listing or cleanup plan. */
+  codeIndexLite: (cwd?: string | null) =>
+    request<Pick<CodeIndexPayload, "enabled" | "capability" | "view">>(`/api/code-index?lite=1${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ""}`),
+  codeIndexRefresh: (cwd: string) => request<CodeIndexPayload>("/api/code-index/refresh", { cwd }),
+  codeIndexRebuild: (cwd: string) => request<CodeIndexPayload>("/api/code-index/rebuild", { cwd }),
+  codeIndexRemove: (body: { cwd?: string; key?: string }) => request<CodeIndexPayload>("/api/code-index/remove", body),
+  codeIndexSweep: (cwd?: string | null) =>
+    request<CodeIndexPayload & { removed: CodeIndexEntryRow[]; busy: CodeIndexEntryRow[] }>("/api/code-index/sweep", { cwd }),
   /** `confirm` answers a refusal the service asks the person about; without it a refused save changes nothing. */
   saveSetting: (key: string, value: unknown, confirm = false) =>
     request<Settings>("/api/settings", confirm ? { key, value, confirm: true } : { key, value }),

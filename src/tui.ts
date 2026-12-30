@@ -26,6 +26,7 @@ import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { buildApprovalPreview, formatApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { commandShape } from "./progress.js";
 import { isFileTool } from "./tools/index.js";
+import { closeCodeIndexManagers } from "./code-index/manager.js";
 import type { Provider } from "./provider.js";
 import type { RunResult } from "./types.js";
 
@@ -318,6 +319,9 @@ class Tui {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    // Code-index workers do not hold the process open once idle, but a TUI session ending is the
+    // moment to release their database handles and locks explicitly.
+    void closeCodeIndexManagers().catch(() => undefined);
     if (this.renderTimer) {
       clearTimeout(this.renderTimer);
       this.renderTimer = null;

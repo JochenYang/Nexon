@@ -63,12 +63,19 @@ asar: true
 asarUnpack:
   - node_modules/node-pty/**
   - "**/*.node"
+  # Worker scripts cannot be started from inside the asar archive: the code-index host and its
+  # worker entry stay unpacked so a project's worker thread can load them.
+  - dist/code-index/**
 
 # Licence texts shared by the per-target search engine below.
 extraResources:
   - from: resources/native-search
     to: native-search
     filter: [LICENSE-MIT, UNLICENSE]
+  # Code-index engine: plain ESM modules, language packs, tree-sitter grammars and wasm, read by
+  # the kernel's code-index workers from resources/code-index in the installed app.
+  - from: resources/code-index
+    to: code-index
 
 # node-pty ships a prebuilt binary that already loads under this Electron's ABI (checked with
 # ELECTRON_RUN_AS_NODE). Rebuilding it from source needs the Spectre-mitigated MSVC libraries, which a

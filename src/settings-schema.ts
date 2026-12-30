@@ -93,6 +93,14 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   browser_enabled: { kind: "boolean", default: true, project: true },
   browser_backend: { kind: "string", values: ["builtin", "chrome", "edge", "auto"], default: "builtin", project: true },
   websearch_enabled: { kind: "boolean", default: true, project: true },
+  // Code index: off until the person turns it on. Global only: an index reads the folder's files
+  // and a repository may not switch on a capability for the machine it is opened on.
+  code_index_enabled: { kind: "boolean", default: false },
+  code_index_auto_index: { kind: "boolean", default: true },
+  code_index_min_files: { kind: "number", integer: true, min: 0, max: 1_000_000, default: 30 },
+  code_index_max_files: { kind: "number", integer: true, min: 1, max: 1_000_000, default: 30000 },
+  code_index_max_idle_days: { kind: "number", integer: true, min: 0, max: 3650, default: 90 },
+  code_index_max_total_mb: { kind: "number", integer: true, min: 0, max: 1_000_000, default: 0 },
   search_url: { kind: "string" },
   subagents: { kind: "array" },
   subagent_overrides: { kind: "object" },

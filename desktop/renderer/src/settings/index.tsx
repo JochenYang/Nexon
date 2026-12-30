@@ -20,6 +20,7 @@ import {
   Bot,
   Brain,
   Cpu,
+  Database,
   Globe,
   Keyboard,
   MonitorSmartphone,
@@ -59,6 +60,7 @@ import { DataPage, ToolsPage } from "./pages/tools";
 import { RemotePage } from "./pages/remote";
 import { ComputerPage } from "./pages/computer";
 import { BrowserPage } from "./pages/browser";
+import { CodeIndexPage } from "./pages/code-index";
 import { PersonalizationPage } from "./pages/personalization";
 import { UsagePage } from "./pages/usage";
 import { settingsCommands } from "./entries";
@@ -81,6 +83,7 @@ export type SettingsPageId =
   | "browser"
   | "computer"
   | "remote"
+  | "code-index"
   | "mcp"
   | "tools"
   | "skills"
@@ -112,6 +115,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "browser", title: "pageBrowser", lede: "pageBrowserLede", icon: Globe, section: "sectionCapabilities" },
   { id: "computer", title: "pageComputer", lede: "pageComputerLede", icon: MonitorSmartphone, section: "sectionCapabilities" },
   { id: "remote", title: "pageRemote", lede: "pageRemoteLede", icon: Server, section: "sectionCapabilities" },
+  { id: "code-index", title: "pageCodeIndex", lede: "pageCodeIndexLede", icon: Database, section: "sectionCapabilities" },
 
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench, section: "sectionTools" },
   { id: "skills", title: "pageSkills", lede: "pageSkillsLede", icon: BookOpen, section: "sectionTools" },
@@ -490,6 +494,7 @@ export function SettingsWindow({
               {page === "hooks" ? <ToolsPage session={session} settings={settings} change={change} section="hooks" /> : null}
               {page === "permissions" ? <ToolsPage session={session} settings={settings} change={change} section="permissions" /> : null}
               {page === "remote" ? <RemotePage /> : null}
+              {page === "code-index" ? <CodeIndexPage settings={settings} change={change} session={session} overview={overview} /> : null}
               {page === "computer" ? <ComputerPage settings={settings} change={change} session={session} /> : null}
               {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
               {page === "web" ? <WebNetworkPage /> : null}

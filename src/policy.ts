@@ -3928,6 +3928,7 @@ const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
   "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
   "ask", "render_widget", "present_plan", "ssh_read", "ssh_write", "ssh_exec", "plugin", "update_steps", "nexon_config",
+  "code_index_status", "code_index_lookup", "code_index_map",
   // The assistant's configuration tool: its reads are allowed in every mode, a write follows the
   // mode's rule, and an unknown action is refused.
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
@@ -3988,6 +3989,9 @@ export function decideBuiltinTool(
   // Interactive UI prompts, inline widgets, plan cards and the step checklist neither modify
   // files nor touch the network, so they stay directly usable across every mode (including plan).
   if (name === "ask" || name === "render_widget" || name === "present_plan" || name === "update_steps") return { action: "allow" };
+  // Code index queries only read the project's derived index; they never change files or settings
+  // (refreshing, rebuilding and deleting indexes are the person's actions in the settings page).
+  if (name === "code_index_status" || name === "code_index_lookup" || name === "code_index_map") return { action: "allow" };
   if (name === "list_workers" || name === "read_lead") return { action: "allow" };
   if (name === "send_to_lead" || name === "send_to_worker" || name === "claim_reports") {
     // Sending starts a Worker turn or wakes the Lead, and claiming delivers conclusions to the
@@ -4116,6 +4120,7 @@ export function isBrowserReadAction(action: unknown): boolean {
 const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read", "grep", "find", "fetch", "websearch", "session_search", "schedule", "ask", "render_widget",
   "present_plan", "update_steps", "space_list", "space_get", "space_context_read",
+  "code_index_status", "code_index_lookup", "code_index_map",
 ]);
 
 /**
