@@ -1399,6 +1399,22 @@ export interface ComputerGrantRow {
   startedAt: number;
 }
 
+/** One connector in the catalog with this installation's connection state. */
+export interface ConnectorRow {
+  id: string;
+  connectorId: string;
+  name: Record<string, string>;
+  description: Record<string, string>;
+  category: "collaboration" | "mail" | "developer";
+  carrier: "mcp-oauth" | "cli" | "mail";
+  state: "connected" | "needs-auth" | "needs-reauth" | "disabled" | "dependency-missing" | "error";
+  enabled: boolean;
+  label?: string;
+  serverName?: string;
+  error?: string;
+  tools?: number;
+}
+
 /** One standing approval the person chose to remember across sessions. */
 export interface ApprovalGrantRow {
   id: string;
@@ -1644,6 +1660,13 @@ export const api = {
       session_id: sessionId, ...(id ? { id } : {}),
     }),
   computerGrants: () => request<{ grants: ComputerGrantRow[] }>("/api/computer/grants"),
+  connectors: () => request<{ connectors: ConnectorRow[] }>("/api/connectors"),
+  setConnectorEnabled: (connectorId: string, enabled: boolean) =>
+    request<{ connector: ConnectorRow }>("/api/connectors", { connectorId, enabled }),
+  connectConnector: (connectorId: string) =>
+    request<{ state: "waiting"; authorizationUrl: string }>("/api/connectors", { connectorId, action: "connect" }),
+  disconnectConnector: (connectorId: string) =>
+    request<{ ok: true }>("/api/connectors", { connectorId, action: "disconnect" }),
   clearComputerGrants: (filter: { session_id?: string; key?: string } = {}) =>
     request<{ ok: true; removed: number; grants: ComputerGrantRow[] }>("/api/computer/grants/clear", filter),
   ask: (

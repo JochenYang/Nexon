@@ -31,6 +31,8 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   // Conversation
   default_mode: { kind: "string", values: ["plan", "confirm", "autonomous", "full"], default: "confirm" },
   scheduled_mode: { kind: "string", values: ["plan", "confirm", "autonomous", "full"], default: "autonomous" },
+  /** How Nexon works with the person: office (documents, mail, connectors) or code (repositories, tests). */
+  work_mode: { kind: "string", values: ["office", "code"], default: "code" },
   language: { kind: "string", default: "system", project: true },
   reasoning_effort: { kind: "string", values: ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"], default: "" },
   progress_updates: { kind: "boolean", default: true, project: true },

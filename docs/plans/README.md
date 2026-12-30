@@ -20,6 +20,7 @@
 | [agent-harness-consolidation.md](agent-harness-consolidation.md) | Agent harness 巩固与交互去入场动画 | done |
 | [agent-teams.md](agent-teams.md) | Agent Teams（Lead + 持久 Worker 协作） | done |
 | [code-index.md](code-index.md) | 代码索引（内置项目代码图谱） | active |
+| [connectors-and-work-mode.md](connectors-and-work-mode.md) | 连接器、办公能力与工作模式 | draft |
 | [approval-ux-and-preview-shell.md](approval-ux-and-preview-shell.md) | 权限审批体验与预览壳（P0） | done |
 | [assistant-and-perf-polish.md](assistant-and-perf-polish.md) | 精灵写脚本治理与运行态动画降耗 | done |
 | [assistant-bot.md](assistant-bot.md) | 侧边栏常驻助手与本地事务 | done |

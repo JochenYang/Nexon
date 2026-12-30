@@ -3835,6 +3835,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 <p data-testid="empty-greeting" className="mx-auto max-w-2xl text-balance text-center text-[length:clamp(22px,2.6vw,30px)] font-medium leading-[1.2] text-foreground">
                   {t(greeting.key as never)}
                 </p>
+                <WorkModeOnboarding
+                  settings={settings}
+                  changeSetting={changeSetting}
+                  visible={providersLoaded && !sessionId && (overview?.sessions ?? []).length === 0}
+                />
                 {providersLoaded && providerRows.length === 0 ? (
                   <div data-testid="empty-no-provider" className="flex max-w-lg flex-col items-center gap-2">
                     <p className="text-caption text-muted-foreground">{t("pickerNoProviders")}</p>
@@ -6612,3 +6617,65 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
   );
 });
 
+
+/**
+ * First-run work mode picker: one screen with two cards and a "later" link. The choice is saved as
+ * `work_mode`; skipping keeps `code` and still records that the screen was shown. Shown once per
+ * browser profile, and never for a conversation that is already open.
+ */
+const WORK_MODE_ONBOARDED_KEY = "nexon.workModeOnboarding";
+
+function WorkModeOnboarding({ settings, changeSetting, visible }: {
+  settings: Record<string, unknown>;
+  changeSetting: (key: string, value: unknown) => Promise<string | null>;
+  visible: boolean;
+}) {
+  const { t } = useI18n();
+  const [dismissed, setDismissed] = useState(() => localStorage.getItem(WORK_MODE_ONBOARDED_KEY) === "1");
+  // A stored choice from an older install counts as already chosen; only a fresh install shows.
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!visible || dismissed) return;
+    if (settings.work_mode_chosen === true) {
+      localStorage.setItem(WORK_MODE_ONBOARDED_KEY, "1");
+      setDismissed(true);
+      return;
+    }
+    setOpen(true);
+  }, [visible, dismissed, settings.work_mode_chosen]);
+  if (!open || dismissed) return null;
+  const choose = (mode: "office" | "code") => {
+    localStorage.setItem(WORK_MODE_ONBOARDED_KEY, "1");
+    setOpen(false);
+    setDismissed(true);
+    void changeSetting("work_mode", mode);
+  };
+  const later = () => {
+    localStorage.setItem(WORK_MODE_ONBOARDED_KEY, "1");
+    setOpen(false);
+    setDismissed(true);
+    void changeSetting("work_mode", "code");
+  };
+  return (
+    <div data-testid="work-mode-onboarding" className="flex w-full max-w-2xl flex-col items-center gap-4 rounded-xl border border-border bg-background p-5 text-left shadow-sm">
+      <p className="text-base font-medium text-foreground">{t("workModeOnboardingTitle" as never)}</p>
+      <div className="grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
+        <Button variant="outline" size="lg" data-testid="work-mode-office" onClick={() => choose("office")}
+          className="flex h-auto flex-col items-start gap-1 p-4 text-left">
+          <span className="text-sm font-medium">{t("workModeOnboardingOffice" as never)}</span>
+          <span className="text-xs text-muted-foreground">{t("workModeOnboardingOfficeHint" as never)}</span>
+          <span className="mt-2 text-xs text-tertiary">「{t("workModeOnboardingOfficeExample" as never)}」</span>
+        </Button>
+        <Button variant="outline" size="lg" data-testid="work-mode-code" onClick={() => choose("code")}
+          className="flex h-auto flex-col items-start gap-1 p-4 text-left">
+          <span className="text-sm font-medium">{t("workModeOnboardingCode" as never)}</span>
+          <span className="text-xs text-muted-foreground">{t("workModeOnboardingCodeHint" as never)}</span>
+          <span className="mt-2 text-xs text-tertiary">「{t("workModeOnboardingCodeExample" as never)}」</span>
+        </Button>
+      </div>
+      <Button variant="ghost" size="sm" data-testid="work-mode-later" onClick={later} className="text-xs text-muted-foreground">
+        {t("workModeOnboardingLater" as never)}
+      </Button>
+    </div>
+  );
+}

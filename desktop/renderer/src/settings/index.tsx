@@ -19,12 +19,14 @@ import {
   BookOpen,
   Bot,
   Brain,
+  Briefcase,
   Cpu,
   Database,
   Globe,
   Keyboard,
   MonitorSmartphone,
   Palette,
+  Plug,
   Puzzle,
   RefreshCw,
   Search,
@@ -63,6 +65,8 @@ import { BrowserPage } from "./pages/browser";
 import { CodeIndexPage } from "./pages/code-index";
 import { PersonalizationPage } from "./pages/personalization";
 import { UsagePage } from "./pages/usage";
+import { ConnectorsPage } from "./pages/connectors";
+import { WorkModePage } from "./pages/work-mode";
 import { settingsCommands } from "./entries";
 import { findSettingRow, flashSettingRow, type HighlightHandle } from "./locate";
 import { useSettingsStrings } from "./use-settings-strings";
@@ -70,6 +74,7 @@ import { projectOverrideKeys, settingDisplayLabel } from "./overrides";
 
 export type SettingsPageId =
   | "general"
+  | "work-mode"
   | "appearance"
   | "shortcuts"
   | "terminal"
@@ -84,6 +89,7 @@ export type SettingsPageId =
   | "computer"
   | "remote"
   | "code-index"
+  | "connectors"
   | "mcp"
   | "tools"
   | "skills"
@@ -99,6 +105,7 @@ export type SettingsPageId =
 /** The pages, in the order the sidebar shows them, grouped under section titles. */
 const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon; section: string }[] = [
   { id: "general", title: "pageGeneral", lede: "pageGeneralLede", icon: Settings2, section: "sectionBasics" },
+  { id: "work-mode", title: "pageWorkMode", lede: "pageWorkModeLede", icon: Briefcase, section: "sectionBasics" },
   { id: "appearance", title: "pageAppearance", lede: "pageAppearanceLede", icon: Palette, section: "sectionBasics" },
   { id: "notifications", title: "pageNotifications", lede: "pageNotificationsLede", icon: Bell, section: "sectionBasics" },
   { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard, section: "sectionBasics" },
@@ -120,6 +127,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench, section: "sectionTools" },
   { id: "skills", title: "pageSkills", lede: "pageSkillsLede", icon: BookOpen, section: "sectionTools" },
   { id: "plugins", title: "pagePlugins", lede: "pagePluginsLede", icon: Puzzle, section: "sectionTools" },
+  { id: "connectors", title: "pageConnectors", lede: "pageConnectorsLede", icon: Plug, section: "sectionCapabilities" },
   { id: "mcp", title: "pageMcp", lede: "pageMcpLede", icon: Server, section: "sectionTools" },
   { id: "hooks", title: "pageHooks", lede: "pageHooksLede", icon: Webhook, section: "sectionTools" },
   { id: "web", title: "pageWeb", lede: "pageWebLede", icon: Globe, section: "sectionTools" },
@@ -471,6 +479,8 @@ export function SettingsWindow({
           >
             <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" || page === "subagents" ? "max-w-4xl" : "max-w-3xl")}>
               {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
+              {page === "work-mode" ? <WorkModePage settings={settings} change={change} /> : null}
+              {page === "connectors" ? <ConnectorsPage /> : null}
               {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
               {page === "notifications" ? <NotificationsPage settings={settings} change={change} /> : null}
               {page === "personalization" ? <PersonalizationPage /> : null}

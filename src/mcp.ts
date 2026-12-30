@@ -19,15 +19,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveNexonHome } from "./profile.js";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { Client, StreamableHTTPClientTransport, SSEClientTransport } from "@modelcontextprotocol/client";
+import type { Transport, VersionNegotiationMode } from "@modelcontextprotocol/client";
+import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
 import { loadSettings, withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
+import { readManagedConnectorConfigs } from "./connectors/runtime.js";
+import { ConnectorOAuthProvider, readConnectorGrant } from "./connectors/oauth.js";
 
 /** Where a server entry came from; project entries are a trust boundary. */
 export type McpScope = "user" | "project";
@@ -47,6 +46,10 @@ export interface McpServerConfig {
   source: string;
   /** Set when this entry must not start; the reason is shown in the status. */
   blocked?: string;
+  /** Optional protocol negotiation override; absent keeps the per-transport default. */
+  versionNegotiation?: "legacy" | "auto";
+  /** Set for a managed connector server: it cannot be edited or shadowed by user/plugin/project entries. */
+  managedConnectorId?: string;
 }
 
 export interface McpTool {
@@ -283,6 +286,13 @@ export function parseServerConfig(file: string, name: string, raw: unknown, scop
   if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
     throw new Error(`${file}: mcpServers.${name}.enabled 必须是布尔值`);
   }
+  if (
+    raw.versionNegotiation !== undefined &&
+    raw.versionNegotiation !== "legacy" &&
+    raw.versionNegotiation !== "auto"
+  ) {
+    throw new Error(`${file}: mcpServers.${name}.versionNegotiation 必须是 "legacy" 或 "auto"`);
+  }
 
   if (type === "http" && url !== undefined) {
     let parsed: URL;
@@ -317,6 +327,9 @@ export function parseServerConfig(file: string, name: string, raw: unknown, scop
     enabled,
     scope,
     source: file,
+    ...(raw.versionNegotiation === "legacy" || raw.versionNegotiation === "auto"
+      ? { versionNegotiation: raw.versionNegotiation }
+      : {}),
     ...(blocked ? { blocked } : {}),
   };
 }
@@ -421,7 +434,15 @@ export function readMcpConfig(opts?: {
   } catch (err) {
     if (trusted) throw err;
   }
+  // Managed connectors are derived at runtime from `connectors.json`, never written into `mcp.json`.
+  // They use their own server names (`connector:<id>`); knowing them here keeps a project entry
+  // with the same name from being added twice or replacing the managed config.
+  const managedConfigs = readManagedConnectorConfigs(home);
+  const managedNames = new Set(managedConfigs.map((config) => config.name));
   for (const [name, config] of entriesOf(projectRoot, projectFile, "project", trusted)) {
+    // A managed connector owns its server name: neither an untrusted folder nor a trusted project
+    // file can swap the account or switch the connector off behind the connector page's back.
+    if (managedNames.has(name)) continue;
     if (!trusted) {
       // An untrusted folder must not start anything, and must not be able to swap out or switch
       // off a server someone already configured.
@@ -431,6 +452,11 @@ export function readMcpConfig(opts?: {
     }
     if (!byName.has(name)) order.push(name);
     byName.set(name, config);
+  }
+
+  for (const config of managedConfigs) {
+    order.push(config.name);
+    byName.set(config.name, config);
   }
 
   return order.map((name) => byName.get(name) as McpServerConfig);
@@ -1225,6 +1251,41 @@ function renderContent(content: unknown): string {
   return parts.join("\n");
 }
 
+/** 存量 stdio 默认保持旧握手；显式配置 auto 才探测，避免额外启动探测子进程。 */
+function stdioNegotiation(config: McpServerConfig): VersionNegotiationMode {
+  return config.versionNegotiation === "auto" ? "auto" : "legacy";
+}
+
+/** OAuth provider for a managed connector: reads the stored grant bound to this endpoint. */
+function managedConnectorAuthProvider(config: McpServerConfig, url: URL): ConnectorOAuthProvider {
+  const instanceId = config.managedConnectorId as string;
+  const home = resolveNexonHome();
+  const grant = readConnectorGrant(home, instanceId);
+  return new ConnectorOAuthProvider({
+    home,
+    instanceId,
+    connectorId: grant?.connectorId ?? instanceId,
+    endpoint: url.toString(),
+    clientId: grant?.clientId,
+    // The stored grant already carries the redirect it was issued for; connect-time reads never
+    // start a new flow, so this is only the provider's metadata default.
+    redirectUrl: "http://127.0.0.1:0/callback",
+  });
+}
+
+/** 认证/授权/安全类失败不能再降级到另一种传输重试。 */
+function isAuthOrSecurityFailure(err: unknown): boolean {
+  const record = isRecord(err) ? err : {};
+  const code = typeof record.code === "number" ? record.code : undefined;
+  if (code === 401 || code === 403) return true;
+  const status = typeof record.status === "number" ? record.status : undefined;
+  if (status === 401 || status === 403) return true;
+  const name = typeof record.name === "string" ? record.name : "";
+  if (/Unauthorized|Forbidden|OAuth|Auth/i.test(name)) return true;
+  const message = errorMessage(err);
+  return /\b(401|403)\b|unauthorized|forbidden|OAuth|invalid_grant|invalid_token/i.test(message);
+}
+
 export class McpRegistry {
   private readonly runtimes: Runtime[];
   private readonly toolTargets = new Map<string, ToolTarget>();
@@ -1329,7 +1390,6 @@ export class McpRegistry {
     try {
       const result = await runtime.client.callTool(
         { name: target.wireName, arguments: argsObject },
-        CallToolResultSchema,
         { signal: controller.signal },
       );
       return this.mapResult(qualified, result);
@@ -1405,7 +1465,9 @@ export class McpRegistry {
       stderrTail = tail(stderrTail + chunk.toString(), MAX_STDERR_TAIL);
     });
 
-    const client = new Client(CLIENT_INFO, { capabilities: {} });
+    // 存量 stdio 保持旧握手：v2 的 auto 协商会先另起一个探测子进程，可能让只认 initialize 的
+    // 服务器重复初始化或占用独占资源。远程 HTTP 与新增服务器走 auto，兼容 2026-07-28 与旧版。
+    const client = new Client(CLIENT_INFO, { capabilities: {}, versionNegotiation: { mode: stdioNegotiation(config) } });
     this.connecting.add(transport);
     try {
       await withTimeout(
@@ -1441,17 +1503,38 @@ export class McpRegistry {
       config.headers && Object.keys(config.headers).length > 0
         ? { headers: config.headers }
         : undefined;
+    // Managed connectors authenticate through the grant stored by the connector page; ordinary
+    // servers keep their static headers and never see an OAuth provider.
+    const authProvider =
+      config.managedConnectorId !== undefined
+        ? managedConnectorAuthProvider(config, url)
+        : undefined;
 
     const attempts: Array<{ label: string; make: () => Transport }> = [
-      { label: "streamable-http", make: () => new StreamableHTTPClientTransport(url, { requestInit }) },
+      {
+        label: "streamable-http",
+        make: () =>
+          new StreamableHTTPClientTransport(url, {
+            requestInit,
+            ...(authProvider ? { authProvider } : {}),
+          }),
+      },
       // SSE is the fallback for older servers that predate streamable HTTP.
-      { label: "sse", make: () => new SSEClientTransport(url, { requestInit }) },
+      {
+        label: "sse",
+        make: () =>
+          new SSEClientTransport(url, {
+            requestInit,
+            ...(authProvider ? { authProvider } : {}),
+          }),
+      },
     ];
     const failures: string[] = [];
-    for (const attempt of attempts) {
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i];
       // Closed while an earlier attempt was failing: no further attempt goes out to the address.
       if (this.closed) break;
-      const client = new Client(CLIENT_INFO, { capabilities: {} });
+      const client = new Client(CLIENT_INFO, { capabilities: {}, versionNegotiation: { mode: "auto" } });
       const transport = attempt.make();
       this.connecting.add(transport);
       try {
@@ -1468,6 +1551,13 @@ export class McpRegistry {
       } catch (err) {
         failures.push(`${attempt.label}: ${errorMessage(err)}`);
         await client.close().catch(() => undefined);
+        // 401/403、授权取消、TLS 等认证或安全错误不能盲目降级到 SSE 再试一次（会重复授权、掩盖真因）。
+        if (isAuthOrSecurityFailure(err)) {
+          throw new Error(
+            `连接 MCP 服务器 "${config.name}" 需要授权或认证失败（${safeUrl(url)}）: ${errorMessage(err)}`,
+            { cause: err },
+          );
+        }
       } finally {
         this.connecting.delete(transport);
       }

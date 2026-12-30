@@ -40,17 +40,18 @@ function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, 
 
 /** The pages in the order the sidebar shows them; a search result follows it. */
 export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
-  "general", "appearance", "notifications", "shortcuts", "terminal", "updates",
+  "general", "work-mode", "appearance", "notifications", "shortcuts", "terminal", "updates",
   "models", "subagents", "team",
   "personalization", "memory",
   "browser", "computer", "remote", "code-index",
-  "tools", "skills", "plugins", "mcp", "hooks", "web", "permissions",
+  "connectors", "tools", "skills", "plugins", "mcp", "hooks", "web", "permissions",
   "usage", "sessions", "import", "advanced",
 ];
 
 /** The title of each page, for a search that names a page rather than one of its settings. */
 export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   general: "pageGeneral",
+  "work-mode": "pageWorkMode",
   appearance: "pageAppearance",
   shortcuts: "pageShortcuts",
   terminal: "pageTerminal",
@@ -65,6 +66,7 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   computer: "pageComputer",
   remote: "pageRemote",
   "code-index": "pageCodeIndex",
+  connectors: "pageConnectors",
   mcp: "pageMcp",
   tools: "pageTools",
   skills: "pageSkills",
@@ -79,6 +81,14 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
 };
 
 export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
+  ...page("work-mode", "work-mode.tsx", [
+    ["workModeLabel", ["work mode", "office", "code", "工作模式", "办公", "编程"]],
+    ["pageWorkModeLede", ["work mode", "office", "code", "工作模式", "办公", "编程"]],
+  ]),
+  ...page("connectors", "connectors.tsx", [
+    ["connectorsEmpty", ["connectors", "connect", "连接器", "连接"]],
+    ["connectorCustom", ["connectors", "mcp", "连接器", "自定义"]],
+  ]),
   ...page("general", "general.tsx", [
     ["cardConversation", ["chat", "对话"]],
     ["defaultMode", ["permission", "mode", "default", "new conversation", "权限", "模式", "默认"]],

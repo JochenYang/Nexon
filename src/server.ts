@@ -50,6 +50,7 @@ import { insideRoot } from "./boundary.js";
 import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
+import { listConnectorRows, setConnectorEnabled, disconnectConnector, connectConnector } from "./connectors/service.js";
 import { networkAllowlist } from "./policy.js";
 import { SUBAGENT_ID, readRuns, summaryOf, type SubagentSummary } from "./subagent-runs.js";
 import { searchSessions } from "./search.js";
@@ -1944,6 +1945,10 @@ export class WebHub {
         default_mode: s.default_mode === "plan" || s.default_mode === "confirm" || s.default_mode === "autonomous" || s.default_mode === "full"
           ? s.default_mode
           : "confirm",
+        work_mode: s.work_mode === "office" ? "office" : "code",
+        // True once the person has chosen a mode (or skipped first-run setup); the onboarding
+        // reads this, because the default value alone cannot tell "chosen code" from "never asked".
+        work_mode_chosen: s.work_mode === "office" || s.work_mode === "code",
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
         model: cfg.model,
         provider: defaultProvider,
@@ -3299,6 +3304,9 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // What this folder's configuration holds, for the settings page when no conversation is open:
   // the servers, the skills and the hooks are read from the files, and nothing is started.
   if (parts.join("/") === "api/mcp") return json(res, 200, mcpPayloadWithoutSession(hub));
+  if (parts.join("/") === "api/connectors") {
+    return json(res, 200, { connectors: listConnectorRows(hub.store.home, hub.mcp?.registry ?? null) });
+  }
   // What other agents' config folders on this machine hold, for the data page's import card.
   if (parts.join("/") === "api/import/agents") {
     return json(res, 200, { sources: discoverAgentImports({ userHome: hub.userHome }) });
@@ -4713,6 +4721,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ tool_surface: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
+    if (key === "work_mode") {
+      if (value !== null && value !== "office" && value !== "code") {
+        return json(res, 400, { error: "work_mode must be office, code, or null." });
+      }
+      saveSettings({ work_mode: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
     if (key === "sidebar_fold") {
       if (value !== null && !isValidSidebarFoldInput(value)) {
@@ -4960,6 +4975,31 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   }
   if (parts.join("/") === "api/mcp/servers") {
     return json(res, 200, await addMcpServer(hub, data));
+  }
+  if (parts.join("/") === "api/connectors") {
+    const connectorId = typeof data.connectorId === "string" ? data.connectorId : "";
+    if (!connectorId) return json(res, 400, { error: "connectorId is required." });
+    if (data.action === "connect") {
+      try {
+        const flow = await connectConnector(hub.store.home, connectorId);
+        return json(res, 200, { state: flow.state, authorizationUrl: flow.authorizationUrl });
+      } catch (err) {
+        return json(res, 400, { error: errorText(err) });
+      }
+    }
+    if (typeof data.enabled === "boolean") {
+      const row = setConnectorEnabled(hub.store.home, connectorId, data.enabled);
+      if (!row) return json(res, 404, { error: "No such connector." });
+      hub.startMcpInBackground();
+      return json(res, 200, { connector: row });
+    }
+    if (data.action === "disconnect") {
+      const ok = disconnectConnector(hub.store.home, connectorId);
+      if (!ok) return json(res, 404, { error: "No such connector." });
+      hub.startMcpInBackground();
+      return json(res, 200, { ok: true });
+    }
+    return json(res, 400, { error: "expected enabled or action=disconnect." });
   }
   // Starts the servers again from the files as they are now, for a page with no conversation open.
   if (parts.join("/") === "api/mcp/reload") {
@@ -6175,8 +6215,16 @@ function writeFailure(err: unknown): Error {
   return typeof status === "number" ? (err as Error) : httpError(400, errorText(err));
 }
 
+/** Managed connectors own `connector:<id>` names; user MCP routes must never write them. */
+function isManagedConnectorName(name: string): boolean {
+  return name.startsWith("connector:");
+}
+
 async function addMcpServer(hub: WebHub, data: Record<string, unknown>): Promise<{ name: string }> {
   const name = mcpServerName(data.name);
+  if (isManagedConnectorName(name)) {
+    throw httpError(409, `${name}: managed connectors are configured on the Connectors page, not in mcp.json.`);
+  }
   if (!plainObject(data.config)) throw httpError(400, "config must be a JSON object.");
   const home = hub.store.home;
   const file = userMcpFile(home);
@@ -6219,6 +6267,9 @@ async function updateMcpServer(
   const decoded = decodeSegment(rawName);
   if (decoded === null) throw httpError(400, "The server name is not a valid path segment.");
   const name = mcpServerName(decoded);
+  if (isManagedConnectorName(name)) {
+    throw httpError(409, `${name}: managed connectors are configured on the Connectors page, not in mcp.json.`);
+  }
   if (data.config !== undefined && !plainObject(data.config)) throw httpError(400, "config must be a JSON object.");
   if (data.enabled !== undefined && typeof data.enabled !== "boolean") {
     throw httpError(400, "enabled must be a boolean.");
@@ -6274,6 +6325,9 @@ async function deleteMcpServer(hub: WebHub, rawName: string): Promise<{ ok: true
   const decoded = decodeSegment(rawName);
   if (decoded === null) throw httpError(400, "The server name is not a valid path segment.");
   const name = mcpServerName(decoded);
+  if (isManagedConnectorName(name)) {
+    throw httpError(409, `${name}: managed connectors are configured on the Connectors page, not in mcp.json.`);
+  }
   const home = hub.store.home;
   try {
     updateUserMcpConfig(home, (servers) => {

@@ -1189,7 +1189,7 @@ export class SessionController {
       progressUpdates: loadSettings(home).progress_updates !== false,
       // Every bash call tells a spawned run where to register; the page reads those registrations.
       subagentFolder: this.subagentFolder,
-      promptSuffix: [this.skillPromptBlock(this.skills), instructionPrompt(this.projectInstructions())].filter(Boolean).join("\n\n"),
+      promptSuffix: this.buildPromptSuffix(this.skillPromptBlock(this.skills), instructionPrompt(this.projectInstructions())),
       instructionPrompt: instructionPrompt(this.projectInstructions()),
       instructionFiles: this.projectInstructions().map((file) => file.path),
       globalInstructions: globalInstructionsPrompt(this.store.home),
@@ -4130,6 +4130,23 @@ export class SessionController {
     });
   }
 
+  /**
+   * A short work-mode note appended to the prompt suffix, so it is rebuilt with the suffix every
+   * turn (a suffix set once at construction would be dropped by the per-turn rebuild). Office mode
+   * adds the document/mail/connector preference; it never removes tools or changes permissions.
+   */
+  private workModePromptBlock(): string {
+    const mode = loadSettings(this.store.home).work_mode === "office" ? "office" : "code";
+    return mode === "office"
+      ? "## Work mode: office\nPrefer producing deliverables the person can open and edit: documents, slides, spreadsheets and PDFs; use connected apps (docs, mail, calendar) when they help; route office work through the matching office skill before writing files. Keep all tools and permissions as configured."
+      : "";
+  }
+
+  /** The prompt suffix for one turn: skill catalog, work mode note, then project instructions. */
+  private buildPromptSuffix(skillBlock: string, instructions: string): string {
+    return [skillBlock, this.workModePromptBlock(), instructions].filter(Boolean).join("\n\n");
+  }
+
   /** The context window that sizes the frozen skill catalog window. */
   private skillContextWindowTokens(): number {
     const live = this.agent?.contextWindowSize?.();
@@ -4206,7 +4223,7 @@ export class SessionController {
   private applySkillPromptSuffix(): void {
     const listed = this.trusted() ? instructionPrompt(this.projectInstructions()) : "";
     const block = this.skillCatalogPromptBlock();
-    this.agent.setPromptSuffix([block, listed].filter(Boolean).join("\n\n"));
+    this.agent.setPromptSuffix(this.buildPromptSuffix(block, listed));
   }
 
   /** Read-only reminder plan for the next request; never mutates the window. */
@@ -6315,9 +6332,9 @@ export class SessionController {
       this.agent.setInstructionFiles(this.projectInstructions().map((file) => file.path));
       const listed = instructionPrompt(this.projectInstructions());
       this.agent.setInstructionPrompt(listed);
-      this.agent.setPromptSuffix([this.skillCatalogPromptBlock(), listed].filter(Boolean).join("\n\n"));
+      this.agent.setPromptSuffix(this.buildPromptSuffix(this.skillCatalogPromptBlock(), listed));
     } else {
-      this.agent.setPromptSuffix(this.skillCatalogPromptBlock());
+      this.agent.setPromptSuffix(this.buildPromptSuffix(this.skillCatalogPromptBlock(), ""));
     }
     this.busy = true;
     this.stopping = false;
