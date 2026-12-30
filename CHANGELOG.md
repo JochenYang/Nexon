@@ -7,6 +7,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-30
+
 ### 中文
 
 #### Added
@@ -15,7 +17,7 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - 菜单单次选择应用只影响当前文件，不修改设置中的默认打开方式；主按钮始终遵循「设置 → 通用 → 默认打开方式」。
 - 按文件用途智能过滤关联应用：代码/文本文件（如 `.ts` 与视频格式同名）排除媒体播放器与纯媒体套件，图片排除纯播放器，音视频正常显示播放器，并剔除已卸载软件的失效残留；服务启动后后台预热常用文件类型关联，菜单按扩展名共享缓存，消除首次展开菜单的加载延迟；Windows 打包版随包预编译原生关联查询程序，避免运行时编译。
 - 代码评审（左侧栏「更多」→ 代码评审）：支持 GitHub、Gitee、CNB 三个平台，OAuth 登录（GitHub/CNB 设备码，Gitee 授权码 + 本机回环回调），凭据只存凭据文件，断开时清理该平台的会话与工作区绑定并对 CNB 撤销令牌。
-- 合并请求列表与详情：跨已连接仓库列出开放/已关闭/全部 PR 并按「我的 / 待我评审 / 其他」分组，GitHub 自动纳入当前账号创建的跨仓库 PR；文件树加单文件差异查看，缺失补丁、截断与二进制文件显式标注；列表列、文件树、状态栏与会话 PR 侧栏可拖拽调宽并记住；列表状态筛选、搜索与粘贴链接直接打开。
+- 合并请求列表与详情：跨已连接仓库列出开放/已关闭/全部 PR，默认只显示「我创建的」与「待我评审」（可切换查看「仓库全部 PR」），GitHub 自动纳入当前账号创建的跨仓库 PR；文件树加单文件差异查看，缺失补丁、截断与二进制文件显式标注；列表列、文件树、状态栏与会话 PR 侧栏可拖拽调宽并记住；列表状态筛选、搜索与粘贴链接直接打开。
 - 评审与写回：AI 评审在独立上下文、无工具的请求中生成绑定 head/base 快照的草稿，PR 版本变化后自动过期；评论、正式评审、行内评论与评论下的行内回复（GitHub 行内评论走原生线程，其余平台以引用评论发布）都需二次确认，并在发布前复核版本；合并与关闭按仓库权限与作者身份控制，服务端写前复查并在合并前再次核对 head。
 - PR/issue 内对话：PR 页与议题页内置 composer 与绑定会话，可选模型、权限模式与推理强度；会话页按绑定显示可折叠的 PR 详情侧栏。
 - 远程议题：三平台 issue 列表、详情与评论，支持发表评论和关闭/重开。
@@ -30,6 +32,9 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 #### Fixed
 - 修复 CNB 仓库列表把 `Public` 枚举误判为私有、已连接平台但未添加仓库时 PR 列表不加载、仓库选择器的「私有」标签与名称紧贴，以及 OAuth 刷新在途时断开/重登导致凭据被覆盖等问题。
+- 代码评审账号与发布防护：断开后旧账号的列表/身份不再混入新账号，取消或切换账号时所有写回、AI 评审与修复会话在发送前复核登录身份；发布确认框展示服务端实际将发送的正文与行内评论数并绑定当前登录实例，AI 重试失败保留过期标记与未编辑保护；超长引用评论回复不再被误判为内容已变化；代码评审确认框统一使用 beUI 弹窗。
+- 修复 macOS JXA 脚本未返回结果导致关联应用列表为空/选择器被当作取消的问题；macOS `.app` 应用包打开前同样需要确认，Finder 中显示不会启动应用。
+- 合并回项目前的忽略文件检查覆盖大小写等价路径与目录前缀，预检查失败时拒绝合并。
 - 可执行与脚本文件（`.exe`/`.bat`/`.cmd`/`.ps1` 等）无论从主按钮、菜单候选、系统默认回退或「选择其他应用…」打开，统一先经确认对话框确认后才运行；点取消或确认后的重试失败均有明确结果且不残留后台异常。
 - 修复文件下载路由整文件读入内存与中文文件名导致 HTTP 头编码失败的问题，改为流式发送并按 RFC 5987 编码非 ASCII 文件名（纯 ASCII 文件名保持原响应头格式）。
 
@@ -41,7 +46,7 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - Picking an application from the menu opens that file once without changing the default opener in Settings; the primary Open button always follows Settings → General → Default file opener.
 - Purpose-aware association filtering: code/text files (such as `.ts`, also a video suffix) exclude media players and media-only suites, images exclude pure players, audio/video keep players, and stale entries from uninstalled apps are dropped. The service pre-warms common file types in the background and the page caches candidates by extension to eliminate first-open menu lag; Windows packaged builds ship a precompiled helper executable so nothing is compiled at runtime.
 - Code review (sidebar More → Code review): GitHub, Gitee and CNB with OAuth sign-in (device flow for GitHub and CNB, authorization code with a local loopback callback for Gitee); credentials live only in the credential store, and disconnecting drops that platform's chat and worktree bindings and revokes the CNB token.
-- Pull request list and detail: open, closed and all pull requests across connected repositories grouped as Mine / Awaiting my review / Others, with GitHub also including the signed-in account's authored pull requests across repositories; a file tree beside the single-file diff; omitted patches, truncation and binary files are labelled; list column, file tree, status rail and the conversation's PR side panel resize by dragging and remember their width; state filter, search and pasting a PR link open it directly.
+- Pull request list and detail: open, closed and all pull requests across connected repositories, showing Mine and Awaiting my review by default with a switch to all repository PRs, and GitHub also including the signed-in account's authored pull requests across repositories; a file tree beside the single-file diff; omitted patches, truncation and binary files are labelled; list column, file tree, status rail and the conversation's PR side panel resize by dragging and remember their width; state filter, search and pasting a PR link open it directly.
 - Review and writeback: AI review runs in an isolated request with no conversation history and no tools, producing a draft bound to the head/base snapshot that turns stale when the pull request changes; comments, formal reviews, inline comments and inline replies (native threads for GitHub inline comments, quoted comments elsewhere) all require explicit confirmation and re-check the head/base before sending; merge and close follow repository permissions and authorship, re-checked server-side, with the head read again right before the merge request.
 - Conversations on PRs and issues: a composer with the bound conversation on both the PR and issue pages, with model, permission mode and reasoning effort choices; a conversation bound to a pull request shows a collapsible PR side panel on the session page.
 - Remote issues: issue lists, details and comments on all three platforms, with commenting and close/reopen.
@@ -56,8 +61,9 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 #### Fixed
 - Fixed CNB repository lists marking `Public` repositories as private, PR lists not loading when a platform was connected without an added repository, the right-aligned Connect/Disconnect buttons, the privacy label crowding the repository name, and an OAuth refresh in flight overwriting a disconnect or re-login.
-
-#### Fixed
+- Code review account and publishing safeguards: lists and identities from a disconnected account never mix into a new sign-in, and writebacks, AI reviews and fix sessions re-check the sign-in before sending after a cancel or account switch; the confirmation dialog shows the exact body and inline count the service will send and is bound to one sign-in instance; failed AI retries keep stale marking and protect edits; replies quoting truncated comments are no longer falsely rejected; review confirmation dialogs use beUI modals.
+- Fixed macOS JXA scripts not returning their JSON result, which left associated app lists empty and treated app chooser results as cancellation; macOS `.app` bundles now require confirmation before opening and Reveal in Finder never launches them.
+- Merging back into the project now checks ignored files case-insensitively and by directory prefix, and refuses the merge if that pre-check fails.
 - Executable and script files (`.exe`/`.bat`/`.cmd`/`.ps1`, etc.) now require explicit confirmation before launching from the primary button, menu candidates, system-default fallback, or "Choose another app…"; cancelling never runs the file, and errors on confirmed retries are surfaced cleanly.
 - Fixed `/api/workbench/download` reading whole files into memory and failing on non-ASCII filenames in HTTP headers; downloads now stream with `Content-Length` and RFC 5987 filename encoding while ASCII filenames keep the exact previous header format.
 
@@ -1109,7 +1115,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.8.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.9.0...HEAD
+[2.9.0]: https://github.com/JochenYang/Nexon/compare/v2.8.0...v2.9.0
 [2.8.0]: https://github.com/JochenYang/Nexon/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/JochenYang/Nexon/compare/v2.6.5...v2.7.0
 [2.6.5]: https://github.com/JochenYang/Nexon/compare/v2.6.4...v2.6.5
