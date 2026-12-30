@@ -85,6 +85,12 @@ export interface ModelPickerProps {
   /** Opens the provider settings when no provider is configured yet. */
   onConfigure?: () => void;
   labels: ModelPickerLabels;
+  /**
+   * Which edge of the button the panel aligns to. `end` (default) opens towards the left, for a
+   * button at the right end of the composer; `start` opens towards the right, for a button near
+   * the left edge of a pane whose overflow would otherwise clip the panel.
+   */
+  align?: "start" | "end";
 }
 
 /** The composer's button for the menu: the model in use, and the arrow that says it opens upward. */
@@ -143,7 +149,7 @@ function ProviderHead({ row, switchable, open, label, onToggle }: {
   );
 }
 
-export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, reasoningOff, onPick, onEffort, onClose, onConfigure, labels }: ModelPickerProps) {
+export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, reasoningOff, onPick, onEffort, onClose, onConfigure, labels, align = "end" }: ModelPickerProps) {
   /** The profile whose models are listed; the saved one, else the default, until another is chosen. */
   const [viewing, setViewing] = useState<string | null>(null);
   /** Whether the list of providers is unfolded under the header. */
@@ -210,9 +216,13 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
     <AgentDisclosure
       open={open}
       bleed
-      // The button sits at the right end of the composer's row, so the panel opens towards the
-      // left of it; anchored to its left edge it would run past the window.
-      className="absolute bottom-full right-0 z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-2xl border border-border bg-card shadow-elevation-high"
+      // In the main composer the button sits at the right end of the row, so the panel opens
+      // towards the left of it; anchored to its left edge it would run past the window. A
+      // composer at the left edge of its pane passes `align="start"` so the panel stays inside.
+      className={cn(
+        "absolute bottom-full z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-2xl border border-border bg-card shadow-elevation-high",
+        align === "start" ? "left-0" : "right-0",
+      )}
     >
       <div
         ref={rootRef}

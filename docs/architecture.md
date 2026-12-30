@@ -661,7 +661,17 @@ Connect button opens that form while no credentials are stored, and an unconfigu
 reports `configured: false`. Nothing secret is written to `settings.json`. Tokens live in the credential store under
 `code-review:<platform>` (never in settings or any response); a Gitee or CNB token about to
 expire is refreshed with its refresh token before use (CNB access tokens last 8 hours, refresh
-tokens 180 days), and a failed refresh reports that the sign-in must be reconnected.
+tokens 180 days). Concurrent calls share one refresh per platform, and a refresh only writes its
+result back when the stored credential is still the one it started from, so a disconnect or a
+new sign-in during the exchange is never overwritten; a request that started under the old
+sign-in fails with `409 account_changed` instead of continuing with the new one. Only an explicit
+authorization failure reports that the sign-in must be reconnected; a network error, a 5xx or a
+rate limit is reported as a temporary failure and keeps the stored credential and bindings.
+Cancelling a sign-in (`POST /api/code-review/connect/cancel`) stops the device poll or the Gitee
+callback listener, and a flow that was cancelled or replaced while its token exchange was in
+flight stores nothing. Disconnecting a platform completes its local sign-out first (credential,
+bindings and authored-PR pins dropped; PR/issue chats, worktree bindings and authored-PR pins)
+and then asks CNB to revoke the token when the platform supports revocation.
 `code_review` in `settings.json` stores only account labels, each
 platform's added repositories (up to 50) and two id maps: `chats` (`<platform>:<repo>#<number>`
 → conversation id for a pull request, `issue:<platform>:<repo>#<id>` for an issue) and `worktrees`
@@ -687,17 +697,30 @@ but no pull request is selected or read until one is clicked (so the detail pane
 empty hint). `GET /api/code-review/pull` runs the comments and review reads in parallel with the
 snapshot's detail/files/detail sequence, and pull lists start the cross-repository authored search
 and the viewer lookup alongside the repository reads. `POST /api/code-review/issue-comment` and
-`/issue-state` write issue comments and open/closed state back after an explicit confirmation;
+`/issue-state` write issue comments and open/closed state back after an explicit confirmation
+(Gitee's issue update is `PATCH /repos/{owner}/issues/{number}` with `repo` in the form);
 `POST /api/code-review/pull-merge` and `/pull-close` merge or close an open pull request after
-confirmation, with merge refusing a head that moved since it was read. The detail carries
+confirmation, with merge refusing a head that moved since it was read (re-read after the
+permission lookup, immediately before the merge request; platforms that report `merged: false`
+are treated as failures). The state's per-platform
+capabilities carry `mergeHeadGuard`: GitHub's merge request sends the reviewed head sha and the
+platform rejects a moved head, while Gitee and CNB have no head field and the service re-reads
+and compares the head immediately before the merge request (the merge confirmation says so for
+those platforms). The detail carries
 `viewerPermissions` (`canMerge` / `canClose`, each boolean or null when the platform could not
 confirm it) derived from the repository access GitHub (`permissions.push`), Gitee (repository or
 collaborator permission) and CNB (`access`) report; a missing or false permission disables the
-button in the page and the service re-checks it before merging or closing (the PR author may
-close their own pull request without push access). Replying to a comment goes through
-`writeback` with `replyTo`: GitHub inline review comments get a native thread reply
+button in the page and the service re-checks it with the same rule before merging or closing (the
+PR author may close their own pull request without push access). Replying to a comment goes through
+`writeback` with `replyTo` and `replyQuote`, the quoted preview the person confirmed: GitHub inline
+review comments get a native thread reply
 (`/pulls/{n}/comments/{id}/replies`), while flat conversation comments and the other platforms
-fall back to a comment quoting the target; the response reports which mode was used.
+fall back to a comment quoting the target; the response reports which mode was used, and a reply
+whose quote no longer matches the comment is refused as stale instead of posting. Plain comments
+and replies also carry the `headSha` the page showed and are refused as stale when the pull
+request's head moved; a reply requires `replyQuote`. Reviews are bound to the reviewed commit
+when the platform supports it (GitHub review creation sends `commit_id`) and a review draft
+without non-empty head and base commit ids is rejected.
 `GET /api/code-review/session?sessionId=…`
 maps a conversation back to its bound pull request or issue, so the conversation view can show the
 pull request side panel (overview, file tree and diff) beside the thread. `GET /api/code-review/pull` reads
@@ -722,10 +745,28 @@ resolves the local checkout whose `origin` remote matches the repository (or acc
 `cwd`), fetches the pull request head, requires the fetched sha to equal the head reported by the
 platform, creates a managed worktree under `<home>/workspaces/worktrees` on a `nexon/...` branch
 and starts a session there with the pull request context; `POST /api/code-review/issue-checkout`
-does the same from the project's current HEAD with the issue context. The project's own working
-tree is never touched. `POST /api/code-review/merge` merges the worktree branch into the
-project's current branch only when the project tree is clean and the branch is not detached;
-a conflict aborts the merge and reports it, and a successful merge clears the binding.
+does the same from the project's current HEAD with the issue context. A pull request head is
+remote content, so its worktree is never added to the trusted-folder list and its project
+configuration never loads: the head's `.nexon/hooks.json`, `.nexon/mcp.json`, skills and
+instruction files stay off (the folder behaves like a scratch workspace, so the model may still
+use tools under the normal permission mode), while the issue worktree starts from the local
+project's own HEAD. Fetching the head uses an isolated git environment (no local hooks, filters,
+merge drivers, credential helper, URL rewrite to another host or repository-local ssh command;
+a rewrite to a local mirror path is allowed), so private repositories need an SSH remote with
+the user's own ssh configuration. A pull request or issue with a fix binding cannot be checked
+out a second time (`fix_exists`); the existing worktree must be merged back or its session
+removed first. The project's own working tree is never touched (the fetch runs with the isolated
+environment and the safety prefix). `POST /api/code-review/merge` (for a pull request) and
+`POST /api/code-review/issue-merge` (for an issue) merge the worktree branch into the project's
+current branch only when the project is trusted and clean, on a branch, has no merge in
+progress, the worktree belongs to that repository, and no ignored project file would be
+overwritten by the merged files; a conflict aborts the merge and reports it, and a successful
+merge clears the binding and cleans up the merged worktree and its branch, pointing the fix
+session back at the project folder. A worktree holding uncommitted, untracked or ignored files,
+a turn still running, or a shared/locked folder is left in place (its session stays in the
+worktree), the binding stays so it can still be reached, and the result names the reason in the
+page. Deleting the fix session (or archiving a team worker session) applies the same clean-up
+rule.
 
 ### Permission modes
 

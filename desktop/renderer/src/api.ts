@@ -1470,6 +1470,265 @@ export interface CodeIndexPayload {
   sweepDue: string[];
 }
 
+/* -------------------------------------------------------------------------- */
+/* Code review (remote pull requests on GitHub, Gitee and CNB)                */
+/* -------------------------------------------------------------------------- */
+
+export type CodeReviewPlatform = "github" | "gitee" | "cnb";
+
+export interface CodeReviewCapabilities {
+  reviews: boolean;
+  inlineComments: "line" | "position" | "none";
+  listReviewRequests: boolean;
+  mergeHeadGuard: boolean;
+  fileLimit?: number;
+}
+
+export interface CodeReviewPlatformState {
+  configured: boolean;
+  connected: boolean;
+  account?: string;
+  repos: string[];
+  capabilities: CodeReviewCapabilities;
+}
+
+export interface CodeReviewRepository {
+  repo: string;
+  description?: string;
+  private?: boolean;
+  updatedAt?: string;
+  url?: string;
+}
+
+export interface CodeReviewState {
+  platforms: Record<CodeReviewPlatform, CodeReviewPlatformState>;
+  review: { model: string; provider: string };
+}
+
+export type CodeReviewConnectStart =
+  | { kind: "device"; userCode: string; verificationUrl: string; expiresAt: number; intervalMs?: number }
+  | { kind: "browser"; authorizeUrl: string; expiresAt: number };
+
+export interface CodeReviewConnectPoll {
+  status: "pending" | "success" | "error";
+  account?: string;
+  error?: string;
+  intervalMs?: number;
+}
+
+export interface CodeReviewPullSummary {
+  platform: CodeReviewPlatform;
+  connectionId?: string;
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  authorLogin?: string;
+  state: string;
+  draft?: boolean;
+  updatedAt: string;
+  createdAt?: string;
+  url: string;
+  headRef?: string;
+  baseRef?: string;
+  reviewDecision?: string;
+  commentCount?: number;
+  requestedReviewers?: string[];
+  /** Set by the service when the signed-in viewer authored this pull request. */
+  isMine?: boolean;
+  /** Set by the service when the signed-in viewer was explicitly requested to review it. */
+  awaitingMyReview?: boolean;
+}
+
+export interface CodeReviewPullDetail extends CodeReviewPullSummary {
+  body?: string;
+  headSha?: string;
+  baseSha?: string;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  merged?: boolean;
+  /** What the signed-in account may do here; null means the platform could not confirm it. */
+  viewerPermissions?: { canMerge: boolean | null; canClose: boolean | null };
+}
+
+export interface CodeReviewFile {
+  path: string;
+  previousPath?: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch?: string;
+  binary?: boolean;
+  omission?: string;
+}
+
+/** A conversation bound to a remote pull request or issue. */
+export type CodeReviewBinding =
+  | { kind: "pull"; platform: CodeReviewPlatform; repo: string; number: number }
+  | { kind: "issue"; platform: CodeReviewPlatform; repo: string; number: string };
+
+export interface CodeReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  createdAt: string;
+  url?: string;
+  path?: string;
+  line?: number;
+  position?: number;
+  inReplyTo?: string;
+  kind: "comment" | "review" | "review_comment";
+}
+
+export interface CodeReviewReview {
+  id?: string;
+  author?: string;
+  body?: string;
+  state?: string;
+  submittedAt?: string;
+  url?: string;
+}
+
+export interface CodeReviewSnapshot {
+  platform: CodeReviewPlatform;
+  connectionId?: string;
+  repo: string;
+  number: number;
+  headSha: string;
+  baseSha: string;
+  complete: boolean;
+  omissions: string[];
+}
+
+export interface CodeReviewFinding {
+  priority: "P0" | "P1" | "P2" | "P3";
+  title: string;
+  path?: string;
+  line?: number;
+  body: string;
+  position?: number;
+}
+
+export interface CodeReviewDraft {
+  snapshot: CodeReviewSnapshot;
+  findings: CodeReviewFinding[];
+  summary: string;
+  stale: boolean;
+  createdAt: number;
+}
+
+export interface CodeReviewPullResponse {
+  pull: CodeReviewPullDetail;
+  snapshot: CodeReviewSnapshot | null;
+  files: CodeReviewFile[];
+  comments: CodeReviewComment[];
+  reviews: { supported: boolean; items: CodeReviewReview[] };
+  stale: boolean;
+  errors: string[];
+  chatSessionId?: string | null;
+  /** The worktree session started to fix this pull request, when one exists. */
+  fix?: CodeReviewFix | null;
+}
+
+export interface CodeReviewFix {
+  sessionId: string;
+  branch: string;
+  projectCwd: string;
+  headSha?: string;
+}
+
+export interface CodeReviewIssueSummary {
+  platform: CodeReviewPlatform;
+  repo: string;
+  /** Platform-native issue id: numeric on GitHub/CNB, alphanumeric on Gitee. */
+  number: string;
+  title: string;
+  author: string;
+  state: string;
+  createdAt: string;
+  updatedAt: string;
+  url: string;
+  labels?: string[];
+  commentCount?: number;
+}
+
+export interface CodeReviewIssueDetail extends CodeReviewIssueSummary {
+  body?: string;
+}
+
+export interface CodeReviewIssueResponse {
+  issue: CodeReviewIssueDetail;
+  comments: CodeReviewComment[];
+  errors: string[];
+  fix?: CodeReviewFix | null;
+  chatSessionId?: string | null;
+}
+
+/** Model, reasoning effort and permission chosen in the PR/issue composer. */
+export interface CodeReviewChatOptions {
+  model?: { providerId?: string; model: string };
+  mode?: "plan" | "confirm" | "autonomous" | "full";
+  effort?: string;
+}
+
+export interface CodeReviewCheckoutResult {
+  ok: boolean;
+  sessionId?: string;
+  cwd?: string;
+  branch?: string;
+  projectCwd?: string;
+  headSha?: string;
+  headRef?: string;
+  warning?: string;
+  error?: string;
+  code?: string;
+}
+
+export interface CodeReviewMergeResult {
+  ok: boolean;
+  sessionId?: string;
+  branch?: string;
+  projectCwd?: string;
+  targetBranch?: string;
+  /** Whether the merged worktree was kept in place (uncommitted changes) instead of cleaned up. */
+  worktree?: { kept: boolean; reason?: string };
+  status?: number;
+  code?: string;
+  error?: string;
+}
+
+export interface CodeReviewAiResult {
+  ok: boolean;
+  draft?: CodeReviewDraft;
+  model?: string;
+  provider?: string | null;
+  raw?: string;
+  reason?: string;
+  error?: string;
+}
+
+export interface CodeReviewWritebackResult {
+  ok: boolean;
+  kind?: "comment" | "review";
+  event?: "approve" | "request_changes" | "comment";
+  inlineCount?: number;
+  /** For a reply: whether it became a native thread reply or a quoted comment. */
+  reply?: { mode: "thread" | "quote"; commentId: string };
+  /** Provider result; a review carries `partialFailure` when some actions landed and a later one failed. */
+  result?: {
+    partialFailure?: {
+      message: string;
+      postedComments?: number;
+      failedComments?: number;
+      reviewEventApplied?: boolean;
+    };
+  } | null;
+  reason?: string;
+  message?: string;
+  error?: string;
+}
+
 export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
@@ -2259,6 +2518,136 @@ export const api = {
     ),
   stopAutomation: (id: string) =>
     request<{ ok: boolean; stopped: boolean }>(`/api/automations/${encodeURIComponent(id)}/stop`, {}),
+
+  // Code review: connections and repositories never carry tokens; the service holds them.
+  codeReviewState: () => request<CodeReviewState>("/api/code-review/state"),
+  codeReviewConnectStart: (platform: CodeReviewPlatform) =>
+    request<CodeReviewConnectStart>("/api/code-review/connect/start", { platform }),
+  /** Saves one platform's OAuth application credentials (stored in the service credential file). */
+  codeReviewApp: (platform: CodeReviewPlatform, clientId: string, clientSecret?: string) =>
+    request<{ ok: boolean; configured: boolean; hasClientSecret?: boolean }>("/api/code-review/app", {
+      platform, clientId, ...(clientSecret ? { clientSecret } : {}),
+    }),
+  codeReviewAppClear: (platform: CodeReviewPlatform) =>
+    request<{ ok: boolean; configured: boolean }>("/api/code-review/app", { platform, remove: true }),
+  codeReviewConnectPoll: (platform: CodeReviewPlatform) =>
+    request<CodeReviewConnectPoll>("/api/code-review/connect/poll", { platform }),
+  codeReviewConnectCancel: (platform: CodeReviewPlatform) =>
+    request<{ ok: boolean }>("/api/code-review/connect/cancel", { platform }),
+  codeReviewDisconnect: (platform: CodeReviewPlatform) =>
+    request<{ ok: boolean }>("/api/code-review/disconnect", { platform }),
+  codeReviewRepo: (platform: CodeReviewPlatform, repo: string, action: "add" | "remove") =>
+    request<{ ok: boolean; state?: CodeReviewState }>("/api/code-review/repos", { platform, repo, action }),
+  /** Lists the connected account's repositories on one platform (read-only). */
+  codeReviewRepos: (platform: CodeReviewPlatform) =>
+    request<{ platform: CodeReviewPlatform; repositories: CodeReviewRepository[]; truncated: boolean }>(
+      `/api/code-review/repos?platform=${encodeURIComponent(platform)}`,
+    ),
+  codeReviewPulls: (options: { platform?: CodeReviewPlatform; repo?: string; state?: string; page?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (options.platform) query.set("platform", options.platform);
+    if (options.repo) query.set("repo", options.repo);
+    if (options.state) query.set("state", options.state);
+    if (options.page) query.set("page", String(options.page));
+    const qs = query.toString();
+    return request<{ pulls: CodeReviewPullSummary[]; errors: { platform: string; repo: string; message: string }[]; truncated: boolean; viewer?: Partial<Record<CodeReviewPlatform, string>> }>(
+      `/api/code-review/pulls${qs ? `?${qs}` : ""}`,
+    );
+  },
+  codeReviewPull: (platform: CodeReviewPlatform, repo: string, number: number) =>
+    request<CodeReviewPullResponse>(
+      `/api/code-review/pull?platform=${encodeURIComponent(platform)}&repo=${encodeURIComponent(repo)}&number=${number}`,
+    ),
+  /** The pull request or issue a conversation is bound to, or null for an ordinary conversation. */
+  codeReviewSession: (sessionId: string) =>
+    request<{ target: CodeReviewBinding | null }>(
+      `/api/code-review/session?sessionId=${encodeURIComponent(sessionId)}`,
+    ),
+  /** Merges an open pull request on the platform after confirmation. */
+  codeReviewPullMerge: (platform: CodeReviewPlatform, repo: string, number: number, confirm: boolean, headSha?: string) =>
+    request<{ ok: boolean; reason?: string; message?: string; error?: string }>("/api/code-review/pull-merge", {
+      platform, repo, number, confirm, ...(headSha ? { headSha } : {}),
+    }),
+  /** Closes an open pull request without merging it after confirmation. */
+  codeReviewPullClose: (platform: CodeReviewPlatform, repo: string, number: number, confirm: boolean) =>
+    request<{ ok: boolean; reason?: string; message?: string; error?: string }>("/api/code-review/pull-close", {
+      platform, repo, number, confirm,
+    }),
+  codeReviewAi: (platform: CodeReviewPlatform, repo: string, number: number) =>
+    request<CodeReviewAiResult>("/api/code-review/ai-review", { platform, repo, number }),
+  codeReviewWriteback: (payload: {
+    platform: CodeReviewPlatform;
+    repo: string;
+    number: number;
+    kind: "comment" | "review";
+    event?: "approve" | "request_changes" | "comment";
+    body?: string;
+    draft?: CodeReviewDraft;
+    /** Comment id to reply to; the service posts a thread reply or a quoted comment. */
+    replyTo?: string;
+    /** The quoted preview that was confirmed; the service refuses to post if the target changed. */
+    replyQuote?: string;
+    /** The head commit id the page showed; comments are refused if the pull request moved. */
+    headSha?: string;
+    confirm: boolean;
+  }) => request<CodeReviewWritebackResult>("/api/code-review/writeback", payload),
+  codeReviewChat: (platform: CodeReviewPlatform, repo: string, number: number, text: string, options?: CodeReviewChatOptions) =>
+    request<{ ok: boolean; sessionId: string; created: boolean }>("/api/code-review/chat", {
+      platform, repo, number, text,
+      ...(options?.model ? { model: options.model } : {}),
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.effort ? { effort: options.effort } : {}),
+    }),
+  codeReviewIssueChat: (platform: CodeReviewPlatform, repo: string, number: string, text: string, options?: CodeReviewChatOptions) =>
+    request<{ ok: boolean; sessionId: string; created: boolean }>("/api/code-review/issue-chat", {
+      platform, repo, number, text,
+      ...(options?.model ? { model: options.model } : {}),
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.effort ? { effort: options.effort } : {}),
+    }),
+  codeReviewIssues: (options: { platform?: CodeReviewPlatform; repo?: string; state?: string; page?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (options.platform) query.set("platform", options.platform);
+    if (options.repo) query.set("repo", options.repo);
+    if (options.state) query.set("state", options.state);
+    if (options.page) query.set("page", String(options.page));
+    const qs = query.toString();
+    return request<{ issues: CodeReviewIssueSummary[]; errors: { platform: string; repo: string; message: string }[]; truncated: boolean }>(
+      `/api/code-review/issues${qs ? `?${qs}` : ""}`,
+    );
+  },
+  codeReviewIssue: (platform: CodeReviewPlatform, repo: string, number: string) =>
+    request<CodeReviewIssueResponse>(
+      `/api/code-review/issue?platform=${encodeURIComponent(platform)}&repo=${encodeURIComponent(repo)}&number=${encodeURIComponent(number)}`,
+    ),
+  /** Posts a comment on an issue after confirmation; the service sends it to the platform. */
+  codeReviewIssueComment: (platform: CodeReviewPlatform, repo: string, number: string, body: string, confirm: boolean) =>
+    request<{ ok: boolean; reason?: string; message?: string; error?: string; comment?: CodeReviewComment }>(
+      "/api/code-review/issue-comment",
+      { platform, repo, number, body, confirm },
+    ),
+  /** Closes or reopens an issue after confirmation. */
+  codeReviewIssueState: (platform: CodeReviewPlatform, repo: string, number: string, state: "open" | "closed", confirm: boolean) =>
+    request<{ ok: boolean; reason?: string; message?: string; error?: string; state?: string }>(
+      "/api/code-review/issue-state",
+      { platform, repo, number, state, confirm },
+    ),
+  /** Checks a pull request out into its own managed worktree and starts a session there. */
+  codeReviewCheckout: (platform: CodeReviewPlatform, repo: string, number: number, cwd?: string) =>
+    request<CodeReviewCheckoutResult>("/api/code-review/checkout", {
+      platform, repo, number, ...(cwd ? { cwd } : {}),
+    }),
+  /** Merges the worktree branch of a pull request's fix session back into the project's current branch. */
+  codeReviewMerge: (platform: CodeReviewPlatform, repo: string, number: number) =>
+    request<CodeReviewMergeResult>("/api/code-review/merge", { platform, repo, number }),
+  /** Merges the worktree branch of an issue's fix session back into the project's current branch. */
+  codeReviewIssueMerge: (platform: CodeReviewPlatform, repo: string, number: string) =>
+    request<CodeReviewMergeResult>("/api/code-review/issue-merge", { platform, repo, number }),
+  /** Starts a worktree session from the project's current HEAD to fix an issue. */
+  codeReviewIssueCheckout: (platform: CodeReviewPlatform, repo: string, number: string, text?: string) =>
+    request<CodeReviewCheckoutResult>("/api/code-review/issue-checkout", {
+      platform, repo, number, ...(text ? { text } : {}),
+    }),
 };
 
 export interface TaskCompleteEvent {

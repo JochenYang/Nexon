@@ -11,6 +11,8 @@ import {
   trustedFolders, isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath, clearProjectSettingOverride,
 } from "./session.js";
 import { reviewSeconds, validateSettingValue } from "./settings-schema.js";
+import { CodeReviewRequestError, CodeReviewService } from "./code-review/service.js";
+import type { FetchLike, PlatformId } from "./code-review/types.js";
 import { createSideSession, forkSession, ForkError } from "./fork.js";
 import { branchOriginOf, buildSessionTree, setSessionBranchLabel, type BranchOrigin, type SessionTreeProjection } from "./branch-tree.js";
 import {
@@ -449,6 +451,8 @@ export interface ServerOptions {
   marketplaceCurated?: readonly MarketplaceEntry[] | null;
   /** How a browser tool call is forwarded to the desktop bridge (tests, embedding). */
   browserFetch?: typeof fetch;
+  /** How the code-review platform and OAuth requests are sent (tests, embedding). */
+  codeReviewFetch?: FetchLike;
   /** The user's home folder scanned for other agents' configs; defaults to os.homedir(). */
   userHome?: string;
   /** Per-start identity returned by /api/ping so a recorded daemon can be killed only while it is that instance. */
@@ -717,6 +721,10 @@ export class WebHub {
   internalBaseUrl: string | null = null;
   /** How a browser tool call is forwarded; absent means the global fetch. */
   readonly browserFetch?: typeof fetch;
+  /** Remote code review: OAuth connection state, PR reads, AI review, writeback and PR chats. */
+  readonly codeReview: CodeReviewService;
+  /** How the code-review platform and OAuth requests are sent; absent means the global fetch. */
+  readonly codeReviewFetch?: FetchLike;
   /** The update check running for this hub, shared by concurrent requests; null when none runs. */
   pluginCheck: Promise<PluginUpdateCheckPayload> | null = null;
   /** Scheduled prompts for this home folder; runs inside the service process. */
@@ -742,6 +750,34 @@ export class WebHub {
     this.catalogueFetch = opts.catalogueFetch;
     this.marketplaceCurated = opts.marketplaceCurated;
     this.browserFetch = opts.browserFetch;
+    this.codeReviewFetch = opts.codeReviewFetch;
+    this.codeReview = new CodeReviewService({
+      home: this.store.home,
+      fetchImpl: opts.codeReviewFetch,
+      sessionExists: (id) => this.store.get(id) !== null,
+      createSession: () => this.create(null),
+      configureSession: (sessionId, options) => {
+        const controller = this.controller(sessionId);
+        if (!controller) return;
+        if (options.mode) controller.configure("mode", options.mode);
+        if (options.model) {
+          controller.configure("model", {
+            ...(options.model.providerId ? { providerId: options.model.providerId } : {}),
+            model: options.model.model,
+          });
+        }
+        if (options.effort) controller.configure("reasoning_effort", options.effort);
+      },
+      sendMessage: (sessionId, text) => {
+        const controller = this.controller(sessionId);
+        if (!controller) throw new Error("No such session.");
+        return controller.send(text, "steer");
+      },
+      getProjects: () => readProjects(this.store.home),
+      createPrWorktreeSession: (projectCwd, input) => this.createPrWorktreeSession(projectCwd, input),
+      createWorktreeSession: (projectCwd) => this.createWorktreeSession(projectCwd),
+      mergeWorktreeSession: (sessionId) => this.mergeWorktreeSession(sessionId),
+    });
     // The service reads the same file config the CLI does, from this home folder: without it the
     // context window, and everything else that is file-only, would stay at its default.
     this.configOverride = { ...loadHomeConfig(this.store.home), ...(opts.configOverride ?? {}) };
@@ -1165,8 +1201,12 @@ export class WebHub {
     let c = this.controllers.get(id);
     if (!c) {
       const record = this.store.get(id)!;
-      // Opening a conversation trusts the folder it belongs to, the same as choosing it.
-      this.trustOpenedFolder(record.cwd);
+      // Opening a conversation trusts the folder it belongs to, the same as choosing it. A pull
+      // request fix worktree is the exception: it holds the remote PR head's files, which may
+      // carry `.nexon/hooks.json`, `.nexon/mcp.json` or skills, so only the person may trust it.
+      if (typeof record.worktree_pr !== "string" || record.worktree_pr === "") {
+        this.trustOpenedFolder(record.cwd);
+      }
       const saved = loadSettings(this.store.home);
       const override: Partial<Config> = { ...this.configOverride };
       if (typeof saved.model === "string" && saved.model) override.model = saved.model;
@@ -2051,6 +2091,7 @@ export class WebHub {
           ? s.keybindings
           : {},
         sidebar_fold: sanitizeSidebarFold(s.sidebar_fold),
+        sidebar_layout: sanitizeSidebarLayout(s.sidebar_layout),
         recent_project: typeof s.recent_project === "string" && s.recent_project.length > 0 && s.recent_project.length <= 4096 ? s.recent_project : null,
         update_channel: s.update_channel === "beta" ? "beta" : "stable",
         update_url: typeof s.update_url === "string" ? s.update_url : "",
@@ -2151,6 +2192,7 @@ export class WebHub {
     if (!patched) return { ok: false, error: "The session record could not be updated." };
     this.invalidateSessionFolders();
     const worktree = this.cleanupWorktree(record);
+    if (!worktree.kept) this.relocateCleanedWorktree(record);
     return { ok: true, worktree };
   }
 
@@ -2171,6 +2213,10 @@ export class WebHub {
       if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
         return fs.existsSync(dir) ? { kept: true, reason: "the folder is outside Nexon's managed worktree root" } : { kept: false };
       }
+      const controller = this.controllers.get(record.id);
+      if (controller?.hasActiveWork()) {
+        return { kept: true, reason: "a turn is still running in this worktree" };
+      }
       const shared = this.store.list().some((other) => {
         if (other.id === record.id || other.worktree !== true) return false;
         try { return sameFolder(other.cwd, dir); } catch { return true; } // unreadable: play safe
@@ -2182,6 +2228,14 @@ export class WebHub {
       }
       const env = this.isolatedGitEnv(dir);
       const prefix = this.gitSafetyPrefix(git, dir, env);
+      // `git worktree remove` treats ignored files as disposable: a `.env`, a local database or a
+      // build cache would be deleted with the tree. Any untracked or ignored file keeps the folder.
+      const leftovers = execFileSync(git, [...prefix, "-C", dir, "status", "--porcelain", "--ignored", "--untracked-files=all"], {
+        encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (leftovers !== "") {
+        return { kept: true, reason: "uncommitted, untracked or ignored files are present in this worktree" };
+      }
       const listing = execFileSync(git, [...prefix, "-C", dir, "worktree", "list", "--porcelain"], {
         encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
       });
@@ -2193,7 +2247,7 @@ export class WebHub {
         encoding: "utf8", env: mainEnv, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
       });
       const branch = record.worktree_branch ?? "";
-      if (/^nexon\/[A-Za-z0-9._-]+$/.test(branch)) {
+      if (/^nexon\/[A-Za-z0-9._/-]+$/.test(branch)) {
         try {
           // Without --force: a branch with unmerged commits is kept for the person.
           execFileSync(git, [...mainPrefix, "-C", main, "branch", "-d", branch], {
@@ -2214,6 +2268,29 @@ export class WebHub {
     }
   }
 
+  /**
+   * After a session's worktree was removed, point the session at the project folder and drop the
+   * worktree markers so reopening it keeps working instead of starting in a deleted directory.
+   */
+  private relocateCleanedWorktree(record: { id: string; project?: string | null }): void {
+    if (typeof record.project !== "string" || record.project === "") return;
+    try {
+      const controller = this.controllers.get(record.id);
+      if (controller && !controller.hasActiveWork()) {
+        try { controller.close(); } catch { /* already closed */ }
+        this.controllers.delete(record.id);
+        this.controllerLastUsed.delete(record.id);
+        this.teams?.forgetController(record.id);
+      }
+      this.store.patch(record.id, {
+        cwd: record.project,
+        worktree: false,
+        worktree_branch: undefined,
+        worktree_pr: undefined,
+      });
+    } catch { /* the record keeps its old folder; cleanup already succeeded */ }
+  }
+
   /** A git environment isolated from the person's global/system config, with hooks off. */
   private isolatedGitEnv(root: string): NodeJS.ProcessEnv {
     const parent = path.join(this.store.home, "workspaces", "worktrees");
@@ -2226,6 +2303,7 @@ export class WebHub {
       GIT_CONFIG_GLOBAL: emptyConfig,
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_ATTR_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
     };
   }
 
@@ -2238,22 +2316,36 @@ export class WebHub {
       "-c", "core.fsmonitor=false",
       "-c", "protocol.ext.allow=never",
       "-c", "submodule.recurse=false",
+      // A repository's own config must not start programs while a fetch or merge runs: no
+      // credential helper, no merge driver, no filter driver.
+      "-c", "credential.helper=",
+      "-c", "core.askPass=",
     ];
-    // Neutralize every filter driver the repository's local config defines: its smudge/process
-    // commands would otherwise run while a worktree is checked out.
+    // Neutralize every filter and merge driver the repository's effective local config defines:
+    // its smudge/process commands or drivers would otherwise run while a worktree is checked out
+    // or a branch is merged. Git prints keys with lower-cased section and variable names (the
+    // subsection keeps its case), so the patterns match case-insensitively.
     let listing = "";
     try {
-      listing = execFileSync(git, ["-C", root, "config", "--local", "--get-regexp", "^filter\\."], {
+      listing = execFileSync(git, ["-C", root, "config", "--local", "--includes", "--get-regexp", "^(filter\\.|merge\\.)"], {
         encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
       });
-    } catch {
+    } catch (err) {
+      // Exit code 1 means no key matched; any other failure leaves the config unreadable, which
+      // must not be mistaken for "no dangerous drivers".
+      if ((err as { status?: unknown }).status !== 1) {
+        throw httpError(400, "The repository's git configuration could not be read.");
+      }
       listing = "";
     }
     const drivers = new Set<string>();
+    const mergeDrivers = new Set<string>();
     for (const line of listing.split(/\r?\n/)) {
       const key = line.trim().split(/\s+/)[0] ?? "";
-      const match = /^filter\.(.+)\.(smudge|clean|process|required)$/.exec(key);
-      if (match?.[1]) drivers.add(match[1]);
+      const filter = /^filter\.(.+)\.(smudge|clean|process|required)$/i.exec(key);
+      if (filter?.[1]) drivers.add(filter[1]);
+      const merge = /^merge\.(.+)\.driver$/i.exec(key);
+      if (merge?.[1]) mergeDrivers.add(merge[1]);
     }
     for (const driver of drivers) {
       prefix.push(
@@ -2263,7 +2355,40 @@ export class WebHub {
         "-c", `filter.${driver}.required=false`,
       );
     }
+    for (const driver of mergeDrivers) {
+      prefix.push("-c", `merge.${driver}.driver=`);
+    }
     return prefix;
+  }
+
+  /**
+   * Refuse a checkout whose local git config could steer the fetch elsewhere: a rewritten origin
+   * URL (url.*.insteadOf to another host or scheme) or a repository-local core.sshCommand on an
+   * SSH origin would run commands or send credentials outside the repository the person opened.
+   * A rewrite to a local path (a mirror or local clone) is left alone.
+   */
+  private assertRemoteFetchSafe(git: string, root: string, env: NodeJS.ProcessEnv, prefix: string[]): void {
+    const run = (args: string[]): string => {
+      try {
+        return execFileSync(git, [...prefix, "-C", root, ...args], {
+          encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+      } catch {
+        return "";
+      }
+    };
+    const configured = run(["config", "--get", "remote.origin.url"]);
+    const effective = run(["remote", "get-url", "origin"]);
+    if (configured !== "" && effective !== "" && configured !== effective) {
+      const remoteLike = /^[a-z][a-z0-9+.-]*:\/\//i.test(effective) || /^[^@\s]+@[^:]+:/.test(effective);
+      if (remoteLike) {
+        throw httpError(400, "The repository's origin URL is rewritten by its git configuration; remove the url.*.insteadOf rule and retry.");
+      }
+    }
+    const sshLike = /^(?:ssh:\/\/|[^@\s]+@[^:]+:)/i.test(configured !== "" ? configured : effective);
+    if (sshLike && run(["config", "--local", "--get", "core.sshCommand"]) !== "") {
+      throw httpError(400, "The repository's git configuration sets core.sshCommand; remove it before checking out a pull request.");
+    }
   }
 
   /** Creates a managed git worktree under Nexon's workspace root, on its own branch, for one session. */
@@ -2319,6 +2444,297 @@ export class WebHub {
     return { branch, dir: path.resolve(dir), project: path.resolve(folder) };
   }
 
+  /** Validate a project folder and return its git repository root for an independent worktree. */
+  private worktreeProjectRoot(projectCwd: string): { root: string; git: string } {
+    const check = checkWorkdirPath(projectCwd);
+    if (!check.ok) throw httpError(400, check.error);
+    const rootPath = check.cwd;
+    if (workdirOverlapsHome(this.store.home, rootPath)) {
+      throw httpError(400, overlapMessage(this.store.home, rootPath));
+    }
+    if (isQuarantined(rootPath, this.store.home)) {
+      throw httpError(400, "This folder is quarantined; a worktree cannot be created from it until it is trusted again.");
+    }
+    // A checkout API call is not the person opening the folder: never trust a folder on its
+    // behalf. The folder must already be a project the person opened.
+    if (!isTrusted(rootPath, this.store.home)) {
+      throw httpError(400, "The project folder is not trusted; open it as a project first.");
+    }
+    const git = resolveTrustedBinary("git", rootPath);
+    if (!git) throw httpError(400, "Git was not found, so a worktree cannot be created.");
+    const env = this.isolatedGitEnv(rootPath);
+    const prefix = this.gitSafetyPrefix(git, rootPath, env);
+    let top = "";
+    try {
+      top = execFileSync(git, [...prefix, "-C", rootPath, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch {
+      throw httpError(400, "The folder is not inside a git repository; a worktree needs one.");
+    }
+    if (!top || !sameFolder(top, rootPath)) {
+      throw httpError(400, "The project folder must be the root of a git repository.");
+    }
+    return { root: rootPath, git };
+  }
+
+  /**
+   * Check out a pull request head commit into a new managed worktree without touching the
+   * project's own working tree. The fetch must land exactly on `headSha`; a mismatch means the
+   * local repository's origin is not the pull request's repository and the caller is told so.
+   */
+  createPrWorktreeSession(
+    projectCwd: string,
+    input: { platform: PlatformId; repo: string; number: number; headSha: string; headRef?: string },
+  ): { id: string; cwd: string; branch: string } {
+    if (!/^[0-9a-f]{7,64}$/i.test(input.headSha)) {
+      throw httpError(400, "The pull request head commit is not a valid commit id.");
+    }
+    if (!Number.isInteger(input.number) || input.number <= 0) {
+      throw httpError(400, "The pull request number must be a positive integer.");
+    }
+    const { root, git } = this.worktreeProjectRoot(projectCwd);
+    const env = this.isolatedGitEnv(root);
+    const prefix = this.gitSafetyPrefix(git, root, env);
+    this.assertRemoteFetchSafe(git, root, env, prefix);
+    const fetchCandidates = [
+      input.headSha,
+      `refs/pull/${input.number}/head`,
+      `refs/merge-requests/${input.number}/head`,
+    ];
+    let fetchedHead = "";
+    let lastFetchError = "";
+    for (const ref of fetchCandidates) {
+      try {
+        execFileSync(git, [...prefix, "-C", root, "fetch", "--no-tags", "origin", ref], {
+          encoding: "utf8", env, windowsHide: true, timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        const stderr = (err as { stderr?: unknown }).stderr;
+        lastFetchError = typeof stderr === "string" && stderr.trim()
+          ? redactSecrets(stderr.trim().split(/\r?\n/)[0] ?? "")
+          : "git fetch failed";
+        continue;
+      }
+      try {
+        fetchedHead = execFileSync(git, [...prefix, "-C", root, "rev-parse", "FETCH_HEAD"], {
+          encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+      } catch {
+        fetchedHead = "";
+      }
+      if (fetchedHead !== "" && fetchedHead.toLowerCase() === input.headSha.toLowerCase()) break;
+    }
+    if (fetchedHead === "" || fetchedHead.toLowerCase() !== input.headSha.toLowerCase()) {
+      if (fetchedHead === "") {
+        throw httpError(400, `Could not fetch the pull request head from origin: ${lastFetchError.slice(0, 200)}`);
+      }
+      throw httpError(400, "The local repository does not match the pull request head; fetch it manually and retry.");
+    }
+    const parent = path.join(this.store.home, "workspaces", "worktrees");
+    fs.mkdirSync(parent, { recursive: true });
+    const short = crypto.randomBytes(3).toString("hex");
+    const name = `pr-${input.platform}-${input.number}-${short}`;
+    const branch = `nexon/pr-${input.platform}-${input.number}-${short}`;
+    const dir = path.resolve(parent, name);
+    try {
+      execFileSync(git, [...prefix, "-C", root, "worktree", "add", "-b", branch, dir, fetchedHead], {
+        encoding: "utf8", env, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const stderr = (err as { stderr?: unknown }).stderr;
+      const reason = typeof stderr === "string" && stderr.trim() ? stderr.trim().split(/\r?\n/)[0] : "git worktree add failed";
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* nothing to clean */ }
+      throw httpError(400, `Could not create the git worktree: ${reason.slice(0, 200)}`);
+    }
+    try {
+      // A pull request head is remote content: its files may carry `.nexon/hooks.json`,
+      // `.nexon/mcp.json` or skills. Only the person may trust a folder, so the worktree stays
+      // untrusted until they confirm it; until then project hooks, MCP servers and skills do not
+      // load and tool calls are refused by the trust gate.
+      const record = this.store.create(dir, root);
+      this.store.patch(record.id, {
+        worktree: true,
+        worktree_branch: branch,
+        worktree_pr: `${input.platform}:${input.repo}#${input.number}`,
+      });
+      this.invalidateSessionFolders();
+      return { id: record.id, cwd: dir, branch };
+    } catch (err) {
+      // Never leave a half-created worktree behind when the session record cannot be written.
+      try { execFileSync(git, [...prefix, "-C", root, "worktree", "remove", "--force", dir], {
+        encoding: "utf8", env, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+      }); } catch { /* fall through to directory cleanup */ }
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* nothing to clean */ }
+      throw err;
+    }
+  }
+
+  /** Start a session in a fresh managed worktree based on the project's current HEAD. */
+  createWorktreeSession(projectCwd: string): { id: string; cwd: string; branch: string } {
+    const { root } = this.worktreeProjectRoot(projectCwd);
+    const worktree = this.createWorktree(root);
+    try {
+      trustFolder(worktree.dir, this.store.home);
+      const record = this.store.create(worktree.dir, root);
+      this.store.patch(record.id, { worktree: true, worktree_branch: worktree.branch });
+      this.invalidateSessionFolders();
+      return { id: record.id, cwd: worktree.dir, branch: worktree.branch };
+    } catch (err) {
+      const git = resolveTrustedBinary("git", root);
+      if (git) {
+        const env = this.isolatedGitEnv(root);
+        const prefix = this.gitSafetyPrefix(git, root, env);
+        try { execFileSync(git, [...prefix, "-C", root, "worktree", "remove", "--force", worktree.dir], {
+          encoding: "utf8", env, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+        }); } catch { /* fall through to directory cleanup */ }
+      }
+      try { fs.rmSync(worktree.dir, { recursive: true, force: true }); } catch { /* nothing to clean */ }
+      throw err;
+    }
+  }
+
+  /**
+   * Merge a worktree session's branch into the project's current branch. The project must be clean
+   * and on a branch; a conflict is aborted and reported, leaving the project exactly as it was.
+   */
+  mergeWorktreeSession(sessionId: string):
+    | { ok: true; branch: string; targetBranch: string; projectCwd: string; worktree?: { kept: boolean; reason?: string } }
+    | { ok: false; status: number; code: string; error: string } {
+    const record = this.store.get(sessionId);
+    if (!record) return { ok: false, status: 404, code: "session_not_found", error: "No such session." };
+    if (record.worktree !== true || typeof record.worktree_branch !== "string" || record.worktree_branch === "") {
+      return { ok: false, status: 400, code: "not_a_worktree", error: "This session is not running in a managed worktree." };
+    }
+    const projectCwd = typeof record.project === "string" ? record.project : "";
+    if (projectCwd === "") {
+      return { ok: false, status: 400, code: "project_unavailable", error: "The worktree has no project folder to merge into." };
+    }
+    const active = this.controllers.get(sessionId);
+    if (active?.hasActiveWork()) {
+      return { ok: false, status: 409, code: "session_busy", error: "A turn is still running in this worktree; stop it before merging." };
+    }
+    const branch = record.worktree_branch;
+    // Only a worktree under Nexon's managed root, created by this module (branch `nexon/...`)
+    // with that branch currently checked out, can be merged back. A session record edited by hand
+    // must not turn this into "merge any branch into any repository".
+    if (!/^nexon\//.test(branch)) {
+      return { ok: false, status: 400, code: "not_a_worktree", error: "This session's branch is not a managed worktree branch." };
+    }
+    const managedRoot = canonicalPath(path.join(this.store.home, "workspaces", "worktrees"));
+    const worktreeCwd = canonicalPath(path.resolve(record.cwd));
+    if (!worktreeCwd.startsWith(managedRoot + path.sep)) {
+      return { ok: false, status: 400, code: "not_a_worktree", error: "This session's folder is outside Nexon's managed worktree root." };
+    }
+    const projectRoot = gitOps.repoRoot(projectCwd);
+    if (!projectRoot || !sameFolder(projectRoot, projectCwd)) {
+      return { ok: false, status: 400, code: "project_unavailable", error: "The worktree's project is not a git repository root." };
+    }
+    if (!isTrusted(projectRoot, this.store.home)) {
+      return { ok: false, status: 400, code: "project_untrusted", error: "The project folder is not trusted; open it as a project first." };
+    }
+    const projectEnv = this.isolatedGitEnv(projectRoot);
+    const projectGit = resolveTrustedBinary("git", projectRoot);
+    const projectPrefix = projectGit ? this.gitSafetyPrefix(projectGit, projectRoot, projectEnv) : [];
+    const state = gitOps.worktreeState(worktreeCwd, { env: projectEnv as Record<string, string>, prefix: projectPrefix });
+    if (!state.linked) {
+      return { ok: false, status: 400, code: "not_a_worktree", error: "This session's folder is not a linked git worktree." };
+    }
+    if (state.top === "" || !sameFolder(state.top, worktreeCwd)) {
+      return { ok: false, status: 400, code: "not_a_worktree", error: "This session's folder is not the root of its worktree." };
+    }
+    // The worktree must belong to the project's repository: same common git directory.
+    const commonRun = gitOps.gitRun(projectRoot, [...projectPrefix, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      env: projectEnv as Record<string, string>,
+    });
+    const normPath = (value: string): string => canonicalPath(path.resolve(value.trim()));
+    if (!commonRun.ok || state.common === "" || normPath(commonRun.output.trim()) !== normPath(state.common)) {
+      return { ok: false, status: 400, code: "not_a_worktree", error: "This worktree belongs to a different repository than its project." };
+    }
+    if (state.branch !== branch) {
+      return { ok: false, status: 409, code: "branch_mismatch", error: "The worktree has a different branch checked out than the one recorded; check it out again and retry." };
+    }
+    if (!gitOps.isClean(projectRoot, { env: projectEnv as Record<string, string>, prefix: projectPrefix })) {
+      return { ok: false, status: 409, code: "project_dirty", error: "Commit or stash the project's changes before merging." };
+    }
+    // An unfinished merge in the project is someone else's state: refusing keeps both intact.
+    const pendingMerge = gitOps.gitRun(projectRoot, [...projectPrefix, "rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+      env: projectEnv as Record<string, string>,
+    });
+    if (pendingMerge.ok && pendingMerge.output.trim() !== "") {
+      return { ok: false, status: 409, code: "merge_in_progress", error: "The project already has a merge in progress; finish or abort it first." };
+    }
+    const targetBranch = gitOps.currentBranch(projectRoot, { env: projectEnv as Record<string, string>, prefix: projectPrefix });
+    if (targetBranch === "" || targetBranch === "HEAD") {
+      return { ok: false, status: 409, code: "detached_head", error: "The project is not on a branch; check out a branch before merging." };
+    }
+    if (targetBranch === branch) {
+      return { ok: false, status: 409, code: "same_branch", error: "The project is already on the worktree branch." };
+    }
+    // Git's merge overwrites untracked ignored files with files from the merged branch (its
+    // --no-overwrite-ignore is not honoured by every git version). Check the collision ourselves:
+    // a local ignored file whose path the branch would write must not be replaced silently.
+    const ignoredRun = gitOps.gitRun(
+      projectRoot,
+      [...projectPrefix, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+      { env: projectEnv as Record<string, string> },
+    );
+    const changedRun = gitOps.gitRun(
+      projectRoot,
+      [...projectPrefix, "diff", "--name-only", "-z", `${targetBranch}...${branch}`],
+      { env: projectEnv as Record<string, string> },
+    );
+    if (ignoredRun.ok && changedRun.ok) {
+      const changed = new Set(changedRun.output.split("\0").filter((entry) => entry !== ""));
+      const collisions = ignoredRun.output.split("\0").filter((entry) => entry !== "" && changed.has(entry));
+      if (collisions.length > 0) {
+        const shown = collisions.slice(0, 5).join(", ");
+        return {
+          ok: false,
+          status: 409,
+          code: "ignored_files",
+          error: `The merge would overwrite ignored files in the project: ${shown}${collisions.length > 5 ? ", …" : ""}. Move or remove them before merging.`,
+        };
+      }
+    }
+    // The merge runs with the isolated environment and the safety prefix so the project's own
+    // hooks and checkout filters do not execute while the branch is merged in.
+    const merged = gitOps.mergeBranch(projectRoot, branch, {
+      noFf: true,
+      message: `Merge ${branch}`,
+      prefix: projectPrefix,
+      env: projectEnv as Record<string, string>,
+      timeoutMs: 60_000,
+    });
+    if (merged.ok) {
+      // The branch is merged; the worktree and its branch are no longer needed. Anything
+      // uncommitted, untracked, shared or busy keeps the tree and is reported instead of discarded.
+      const worktree = this.cleanupWorktree(record);
+      if (!worktree.kept) this.relocateCleanedWorktree(record);
+      return { ok: true, branch, targetBranch, projectCwd: projectRoot, worktree };
+    }
+    const firstLine = merged.error.split(/\r?\n/).find((line) => line.trim() !== "")?.trim() ?? "git merge failed";
+    const head = gitOps.gitRun(projectRoot, [...projectPrefix, "rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+      env: projectEnv as Record<string, string>,
+    });
+    if (head.ok && head.output.trim() !== "") {
+      gitOps.gitRun(projectRoot, [...projectPrefix, "merge", "--abort"], { env: projectEnv as Record<string, string> });
+      const stillMerging = gitOps.gitRun(projectRoot, [...projectPrefix, "rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+        env: projectEnv as Record<string, string>,
+      });
+      if (stillMerging.ok && stillMerging.output.trim() !== "") {
+        return {
+          ok: false,
+          status: 409,
+          code: "merge_failed",
+          error: `${firstLine.slice(0, 240)} (and the merge could not be aborted automatically; resolve it in the project)`,
+        };
+      }
+      return { ok: false, status: 409, code: "merge_conflict", error: firstLine.slice(0, 300) };
+    }
+    return { ok: false, status: 409, code: "merge_failed", error: firstLine.slice(0, 300) };
+  }
+
   /**
    * The folders conversations live in, cached for a short window. The file routes ask on every
    * keystroke, and `SessionStore.list()` reads the sessions folder and every record in it: doing
@@ -2359,6 +2775,7 @@ export class WebHub {
     this.automations.stop();
     this.coordinatorTasks?.close();
     this.teams?.close();
+    this.codeReview.dispose();
     for (const c of this.controllers.values()) c.close();
     for (const t of this.terminals.values()) t.close();
     // The desktop helper is a child process of this service: closing the hub stops it too.
@@ -2427,6 +2844,38 @@ function taskReply(res: http.ServerResponse, fn: () => unknown): void {
     }
     throw err;
   }
+}
+
+/** Map a code-review request failure to its stable status and code; unexpected errors keep the 500 path. */
+function codeReviewFailure(res: http.ServerResponse, err: unknown): void {
+  if (err instanceof CodeReviewRequestError) {
+    json(res, err.status, { error: err.message, ...(err.code !== undefined ? { code: err.code } : {}) });
+    return;
+  }
+  throw err;
+}
+
+/** Run one synchronous code-review handler. */
+function codeReviewReply(res: http.ServerResponse, fn: () => unknown): void {
+  try {
+    json(res, 200, fn());
+  } catch (err) {
+    codeReviewFailure(res, err);
+  }
+}
+
+/** Run one asynchronous code-review handler. */
+function codeReviewAsyncReply(res: http.ServerResponse, fn: () => Promise<unknown>): Promise<void> {
+  return fn().then((body) => {
+    // A handler that already wrote its own response (for example the merge failure body) must
+    // not be followed by a second write.
+    if (res.headersSent || res.writableEnded) return;
+    json(res, 200, body);
+  }, (err) => codeReviewFailure(res, err)).catch((err) => {
+    if (!res.headersSent) {
+      json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
 }
 
 /** The Host header of a request this service should accept: loopback on either supported name. */
@@ -2682,6 +3131,41 @@ function isValidSidebarFoldInput(value: unknown): boolean {
       const v = (raw.categories as Record<string, unknown>)[k];
       if (v !== undefined && typeof v !== "boolean") return false;
     }
+  }
+  return true;
+}
+
+/** The destinations the sidebar layout may name; unknown ids are dropped, never stored. */
+const SIDEBAR_NAV_IDS = ["assistant", "new", "schedules", "automations", "plugins", "folder", "codeReview"] as const;
+
+function knownSidebarNavIds(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string" || out.includes(item)) continue;
+    if (!(SIDEBAR_NAV_IDS as readonly string[]).includes(item)) continue;
+    out.push(item);
+  }
+  return out;
+}
+
+/** Keep a stored sidebar layout in its bounded shape; `null` means the default layout. */
+function sanitizeSidebarLayout(value: unknown): { order: string[]; hidden: string[] } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const order = knownSidebarNavIds(raw.order);
+  if (order.length === 0) return null;
+  return { order, hidden: knownSidebarNavIds(raw.hidden).filter((id) => order.includes(id)) };
+}
+
+function isValidSidebarLayoutInput(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  for (const key of ["order", "hidden"] as const) {
+    const list = raw[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || list.length > 64) return false;
+    if (list.some((id) => typeof id !== "string" || id.length === 0 || id.length > 64)) return false;
   }
   return true;
 }
@@ -3269,6 +3753,37 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     });
   }
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
+  if (parts[0] === "api" && parts[1] === "code-review" && parts.length === 3 && parts[2] === "state") {
+    return codeReviewReply(res, () => hub.codeReview.state());
+  }
+  if (parts[0] === "api" && parts[1] === "code-review" && parts.length === 3 && parts[2] === "repos") {
+    return codeReviewAsyncReply(res, () => hub.codeReview.listRepositories(q.get("platform")));
+  }
+  if (parts[0] === "api" && parts[1] === "code-review" && parts.length === 3 && parts[2] === "pulls") {
+    return codeReviewAsyncReply(res, () => hub.codeReview.listPulls({
+      platform: q.get("platform"),
+      repo: q.get("repo"),
+      state: q.get("state"),
+      page: q.get("page"),
+    }));
+  }
+  if (parts[0] === "api" && parts[1] === "code-review" && parts.length === 3 && parts[2] === "pull") {
+    return codeReviewAsyncReply(res, () => hub.codeReview.pull(q.get("platform"), q.get("repo"), q.get("number")));
+  }
+  if (parts[0] === "api" && parts[1] === "code-review" && parts.length === 3 && parts[2] === "session") {
+    return codeReviewReply(res, () => hub.codeReview.sessionTarget(q.get("sessionId")));
+  }
+  if (parts[0] === "api" && parts[1] === "code-review" && parts.length === 3 && parts[2] === "issues") {
+    return codeReviewAsyncReply(res, () => hub.codeReview.listIssues({
+      platform: q.get("platform"),
+      repo: q.get("repo"),
+      state: q.get("state"),
+      page: q.get("page"),
+    }));
+  }
+  if (parts[0] === "api" && parts[1] === "code-review" && parts.length === 3 && parts[2] === "issue") {
+    return codeReviewAsyncReply(res, () => hub.codeReview.issue(q.get("platform"), q.get("repo"), q.get("number")));
+  }
   if (parts.join("/") === "api/personalization") return json(res, 200, readGlobalInstructions(hub.store.home));
   if (parts.join("/") === "api/permission-rules") {
     // The reason a list could not be read travels with it: the gate refuses on it, so the page must
@@ -3776,6 +4291,80 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (!c) throw Object.assign(new Error("No such session."), { status: 404 });
     return c;
   };
+  if (parts[0] === "api" && parts[1] === "code-review") {
+    const action = parts.slice(2).join("/");
+    switch (action) {
+      case "connect/start":
+        return codeReviewAsyncReply(res, () => hub.codeReview.connectStart(data.platform));
+      case "app":
+        if (data.remove === true) return codeReviewReply(res, () => hub.codeReview.clearAppCredentials(data.platform));
+        return codeReviewReply(res, () => hub.codeReview.setAppCredentials(data.platform, {
+          ...(data.clientId !== undefined ? { clientId: data.clientId } : {}),
+          ...(data.clientSecret !== undefined ? { clientSecret: data.clientSecret } : {}),
+        }));
+      case "connect/poll":
+        return codeReviewAsyncReply(res, () => hub.codeReview.connectPoll(data.platform));
+      case "connect/cancel":
+        return codeReviewReply(res, () => hub.codeReview.cancelConnect(data.platform));
+      case "disconnect":
+        return codeReviewAsyncReply(res, () => hub.codeReview.disconnect(data.platform));
+      case "repos":
+        return codeReviewReply(res, () => hub.codeReview.repos(data.platform, data.repo, data.action));
+      case "ai-review":
+        return codeReviewAsyncReply(res, () => hub.codeReview.aiReview(data.platform, data.repo, data.number));
+      case "writeback":
+        return codeReviewAsyncReply(res, () => hub.codeReview.writeback(data));
+      case "issue-comment":
+        return codeReviewAsyncReply(res, () => hub.codeReview.postIssueComment(data));
+      case "issue-state":
+        return codeReviewAsyncReply(res, () => hub.codeReview.setIssueState(data));
+      case "pull-merge":
+        return codeReviewAsyncReply(res, () => hub.codeReview.mergePull(data));
+      case "pull-close":
+        return codeReviewAsyncReply(res, () => hub.codeReview.closePull(data));
+      case "chat":
+        return codeReviewAsyncReply(res, () => hub.codeReview.chat(data.platform, data.repo, data.number, data.text, {
+          ...(data.model !== undefined ? { model: data.model } : {}),
+          ...(data.mode !== undefined ? { mode: data.mode } : {}),
+          ...(data.effort !== undefined ? { effort: data.effort } : {}),
+        }));
+      case "issue-chat":
+        return codeReviewAsyncReply(res, () => hub.codeReview.chatIssue(data.platform, data.repo, data.number, data.text, {
+          ...(data.model !== undefined ? { model: data.model } : {}),
+          ...(data.mode !== undefined ? { mode: data.mode } : {}),
+          ...(data.effort !== undefined ? { effort: data.effort } : {}),
+        }));
+      case "checkout":
+        return codeReviewAsyncReply(res, () => hub.codeReview.checkoutForFix(data.platform, data.repo, data.number, {
+          ...(typeof data.cwd === "string" ? { cwd: data.cwd } : {}),
+        }));
+      case "merge":
+        return codeReviewAsyncReply(res, async () => {
+          const result = await hub.codeReview.mergeFix(data.platform, data.repo, data.number);
+          if (result.ok === false) {
+            json(res, typeof result.status === "number" ? result.status : 409, result);
+            return undefined;
+          }
+          return result;
+        });
+      case "issue-merge":
+        return codeReviewAsyncReply(res, async () => {
+          const result = await hub.codeReview.mergeIssueFix(data.platform, data.repo, data.number);
+          if (result.ok === false) {
+            json(res, typeof result.status === "number" ? result.status : 409, result);
+            return undefined;
+          }
+          return result;
+        });
+      case "issue-checkout":
+        return codeReviewAsyncReply(res, () => hub.codeReview.issueCheckout(data.platform, data.repo, data.number, {
+          ...(typeof data.cwd === "string" ? { cwd: data.cwd } : {}),
+          ...(typeof data.text === "string" ? { text: data.text } : {}),
+        }));
+      default:
+        break;
+    }
+  }
   // Team routes share one error shape: a TeamError carries the status, stable code and any
   // conflict payload (the current templates); anything unexpected keeps the service's 500 path.
   if (parts.join("/") === "api/trash/restore") {
@@ -4289,7 +4878,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "tool_window_freeze", "tool_surface", "compact_model", "tool_inline_limit", "tool_result_fold",
       "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
-      "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "recent_project",
+      "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold", "sidebar_layout", "recent_project",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "code_index_enabled", "code_index_auto_index", "code_index_min_files", "code_index_max_files",
       "code_index_max_idle_days", "code_index_max_total_mb",
@@ -4719,6 +5308,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "sidebar_fold must be an object with string-array collapsed and boolean categories." });
       }
       saveSettings({ sidebar_fold: value === null ? null : sanitizeSidebarFold(value) }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "sidebar_layout") {
+      if (value !== null && !isValidSidebarLayoutInput(value)) {
+        return json(res, 400, { error: "sidebar_layout must be an object with string-array order and hidden." });
+      }
+      saveSettings({ sidebar_layout: value === null ? null : sanitizeSidebarLayout(value) }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "recent_project") {

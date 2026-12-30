@@ -14,8 +14,22 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - 文件「打开」菜单统一升级：文件预览头部提供 `[默认应用图标] 打开 ▾` 分体按钮与下拉，文件行菜单、会话变更文件与 Review 外部打开入口共用同一菜单；Windows 与 macOS 均展示系统关联应用的真实图标与本地化名称（macOS 通过系统 `NSWorkspace` 枚举默认与关联 `.app` 应用并用 `sips` 读取图标），默认应用置顶并标「默认」，最多直显 3 个，其余收进「更多打开方式」子菜单与「选择其他应用…」系统原生选择器，并提供在资源管理器/Finder 中显示、另存为（桌面端原生保存框流式写入原文件字节、覆盖失败不破坏原文件，Web 端下载）、复制绝对路径与复制相对路径。
 - 菜单单次选择应用只影响当前文件，不修改设置中的默认打开方式；主按钮始终遵循「设置 → 通用 → 默认打开方式」。
 - 按文件用途智能过滤关联应用：代码/文本文件（如 `.ts` 与视频格式同名）排除媒体播放器与纯媒体套件，图片排除纯播放器，音视频正常显示播放器，并剔除已卸载软件的失效残留；服务启动后后台预热常用文件类型关联，菜单按扩展名共享缓存，消除首次展开菜单的加载延迟；Windows 打包版随包预编译原生关联查询程序，避免运行时编译。
+- 代码评审（左侧栏「更多」→ 代码评审）：支持 GitHub、Gitee、CNB 三个平台，OAuth 登录（GitHub/CNB 设备码，Gitee 授权码 + 本机回环回调），凭据只存凭据文件，断开时清理该平台的会话与工作区绑定并对 CNB 撤销令牌。
+- 合并请求列表与详情：跨已连接仓库列出开放/已关闭/全部 PR 并按「我的 / 待我评审 / 其他」分组，GitHub 自动纳入当前账号创建的跨仓库 PR；文件树加单文件差异查看，缺失补丁、截断与二进制文件显式标注；列表列、文件树、状态栏与会话 PR 侧栏可拖拽调宽并记住；列表状态筛选、搜索与粘贴链接直接打开。
+- 评审与写回：AI 评审在独立上下文、无工具的请求中生成绑定 head/base 快照的草稿，PR 版本变化后自动过期；评论、正式评审、行内评论与评论下的行内回复（GitHub 行内评论走原生线程，其余平台以引用评论发布）都需二次确认，并在发布前复核版本；合并与关闭按仓库权限与作者身份控制，服务端写前复查并在合并前再次核对 head。
+- PR/issue 内对话：PR 页与议题页内置 composer 与绑定会话，可选模型、权限模式与推理强度；会话页按绑定显示可折叠的 PR 详情侧栏。
+- 远程议题：三平台 issue 列表、详情与评论，支持发表评论和关闭/重开。
+- 独立 worktree 修复：从 PR head 检出独立 worktree 并自动发送 PR 上下文，issue 从项目当前 HEAD 创建；修复后可合并回项目，干净合并在清理工作区与分支后将会话迁回项目，存在未提交/未跟踪/忽略文件、运行中会话或共享工作区时保留并说明原因；PR worktree 不加载远端提交里的 `.nexon` 项目配置（hooks、MCP、技能、指令）。
+- 左侧栏「更多」与自定义布局：默认把「定时任务」与「代码评审」收进「更多」；自定义模式支持拖拽与键盘排序、显示/隐藏、完成/取消/恢复默认，布局按设置持久化。
+
+#### Changed
+- 合并/关闭 PR 需具备仓库写权限或为 PR 作者本人；权限未知时按钮置灰并给出原因，服务端在写入前用同一规则复查；Gitee 议题状态更新改用其文档规定的 `PATCH /repos/{owner}/issues/{number}` 与表单 `repo` 参数。
+
+#### Security
+- 远端标题、正文、评论与差异作为不可信数据放入显式边界，进入模型提示前转义边界标记；OAuth 只面向官方域名并拒绝重定向，Gitee 回调仅监听本机回环并校验 state；令牌不写入设置、接口响应或日志，写回内容与目标评论在发送前复核。
 
 #### Fixed
+- 修复 CNB 仓库列表把 `Public` 枚举误判为私有、已连接平台但未添加仓库时 PR 列表不加载、仓库选择器的「私有」标签与名称紧贴，以及 OAuth 刷新在途时断开/重登导致凭据被覆盖等问题。
 - 可执行与脚本文件（`.exe`/`.bat`/`.cmd`/`.ps1` 等）无论从主按钮、菜单候选、系统默认回退或「选择其他应用…」打开，统一先经确认对话框确认后才运行；点取消或确认后的重试失败均有明确结果且不残留后台异常。
 - 修复文件下载路由整文件读入内存与中文文件名导致 HTTP 头编码失败的问题，改为流式发送并按 RFC 5987 编码非 ASCII 文件名（纯 ASCII 文件名保持原响应头格式）。
 
@@ -26,6 +40,22 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - Unified file "Open" menu: the file preview header gets an `[app icon] Open ▾` split button, while file-row menus, changed-file cards and Review external-open controls share the same menu. On both Windows and macOS it lists the OS's associated applications with their real icons and localized names (on macOS via system `NSWorkspace` for default and associated `.app` apps with icons rendered through `sips`), with the default app pinned and marked Default, up to three shown directly, the rest in a "More open with" submenu plus "Choose another app…" using the OS picker, and offers Reveal in File Explorer / Finder, Save as (native save dialog streaming original bytes on desktop with atomic overwrite that never destroys the original on failure, browser download on Web), Copy absolute path, and Copy relative path.
 - Picking an application from the menu opens that file once without changing the default opener in Settings; the primary Open button always follows Settings → General → Default file opener.
 - Purpose-aware association filtering: code/text files (such as `.ts`, also a video suffix) exclude media players and media-only suites, images exclude pure players, audio/video keep players, and stale entries from uninstalled apps are dropped. The service pre-warms common file types in the background and the page caches candidates by extension to eliminate first-open menu lag; Windows packaged builds ship a precompiled helper executable so nothing is compiled at runtime.
+- Code review (sidebar More → Code review): GitHub, Gitee and CNB with OAuth sign-in (device flow for GitHub and CNB, authorization code with a local loopback callback for Gitee); credentials live only in the credential store, and disconnecting drops that platform's chat and worktree bindings and revokes the CNB token.
+- Pull request list and detail: open, closed and all pull requests across connected repositories grouped as Mine / Awaiting my review / Others, with GitHub also including the signed-in account's authored pull requests across repositories; a file tree beside the single-file diff; omitted patches, truncation and binary files are labelled; list column, file tree, status rail and the conversation's PR side panel resize by dragging and remember their width; state filter, search and pasting a PR link open it directly.
+- Review and writeback: AI review runs in an isolated request with no conversation history and no tools, producing a draft bound to the head/base snapshot that turns stale when the pull request changes; comments, formal reviews, inline comments and inline replies (native threads for GitHub inline comments, quoted comments elsewhere) all require explicit confirmation and re-check the head/base before sending; merge and close follow repository permissions and authorship, re-checked server-side, with the head read again right before the merge request.
+- Conversations on PRs and issues: a composer with the bound conversation on both the PR and issue pages, with model, permission mode and reasoning effort choices; a conversation bound to a pull request shows a collapsible PR side panel on the session page.
+- Remote issues: issue lists, details and comments on all three platforms, with commenting and close/reopen.
+- Independent worktree fixes: a PR's head is checked out into its own managed worktree and the PR context is sent automatically, while an issue starts a worktree from the project's current HEAD; the fix can be merged back into the project, cleaning up the merged worktree and branch and returning the session to the project folder, and leaving the worktree in place with a stated reason when it holds uncommitted, untracked or ignored files, a running turn or a shared folder; the PR worktree never loads the remote commit's `.nexon` project configuration (hooks, MCP servers, skills, instructions).
+- Sidebar More and customizable layout: Schedules and Code review start in the More menu; customize mode supports drag and keyboard reordering, showing/hiding entries, done/cancel and reset to default, persisted as a setting.
+
+#### Changed
+- Merging or closing a pull request requires repository write access or being its author; with unknown permissions the button is disabled with a reason and the server re-checks with the same rule before writing; Gitee issue state updates use its documented `PATCH /repos/{owner}/issues/{number}` with `repo` in the form body.
+
+#### Security
+- Remote titles, bodies, comments and diffs are placed inside explicit boundaries as untrusted data and boundary markers are escaped before reaching a model prompt; OAuth targets only official hosts and refuses redirects, the Gitee callback listens on loopback only and validates state; tokens never enter settings, responses or logs, and writeback bodies and reply targets are re-checked before sending.
+
+#### Fixed
+- Fixed CNB repository lists marking `Public` repositories as private, PR lists not loading when a platform was connected without an added repository, the right-aligned Connect/Disconnect buttons, the privacy label crowding the repository name, and an OAuth refresh in flight overwriting a disconnect or re-login.
 
 #### Fixed
 - Executable and script files (`.exe`/`.bat`/`.cmd`/`.ps1`, etc.) now require explicit confirmation before launching from the primary button, menu candidates, system-default fallback, or "Choose another app…"; cancelling never runs the file, and errors on confirmed retries are surfaced cleanly.

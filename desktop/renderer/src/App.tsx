@@ -28,6 +28,8 @@ import {
   Paperclip,
   PenLine,
   Pin,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RotateCcw,
   Server,
@@ -64,6 +66,7 @@ import { WidgetFrame } from "@/components/agents/widget-frame";
 import { PlanCard } from "@/components/agents/plan-card";
 import { RetractDialog, type RetractAsk } from "@/components/retract-dialog";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
+import { ResizeHandle } from "@/components/motion/resize-handle";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { escapeClaimed } from "@/lib/layers";
 import { collectTurnSources, sourceDomain } from "@/lib/turn-sources";
@@ -71,6 +74,7 @@ import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { type AttentionRow, attentionCounts, createOverviewGate, emptyLedger, forget, markFinished, overviewRows, settleLedger } from "@/lib/taskbar-badge";
 import { useCopy } from "@/lib/hooks/use-copy";
+import { useMessages } from "@/lib/i18n";
 import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
 import {
   ConversationCwdContext,
@@ -132,7 +136,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { updateSurfaceVisible } from "@/lib/update-surface";
 import { cn } from "@/lib/utils";
-import { api, eventSource, globalEvents, type Attachment, type Overview, type ProviderRow, type ReviewSource, type ReviewTarget, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
+import { api, eventSource, globalEvents, type Attachment, type CodeReviewBinding, type Overview, type ProviderRow, type ReviewSource, type ReviewTarget, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -147,6 +151,9 @@ const SettingsWindow = lazy(() => import("./settings").then((m) => ({ default: m
 const SchedulesView = lazy(() => import("./views/schedules").then((m) => ({ default: m.SchedulesView })));
 const AutomationsView = lazy(() => import("./views/automations").then((m) => ({ default: m.AutomationsView })));
 const PluginsView = lazy(() => import("./views/plugins").then((m) => ({ default: m.PluginsView })));
+const CodeReviewView = lazy(() => import("./views/code-review").then((m) => ({ default: m.CodeReviewView })));
+const CodeReviewSidePanel = lazy(() => import("./views/code-review").then((m) => ({ default: m.CodeReviewSidePanel })));
+const CodeReviewSideStrip = lazy(() => import("./views/code-review").then((m) => ({ default: m.CodeReviewSideStrip })));
 import { AboutModal } from "./components/about-modal";
 import { CloseConfirmModal } from "./components/close-confirm-modal";
 import { ConfirmModal } from "./components/confirm-modal";
@@ -835,7 +842,33 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models" | "code-index"; tab?: string; nonce: number } | null>(null);
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
-  const [view, setView] = useState<"chat" | "schedules" | "automations" | "plugins">("chat");
+  const [view, setView] = useState<"chat" | "schedules" | "automations" | "plugins" | "codeReview">("chat");
+  // A conversation started from a pull request shows the pull request beside it; the binding is
+  // read from the stored chat bindings when the conversation opens.
+  const [codeReviewBinding, setCodeReviewBinding] = useState<CodeReviewBinding | null>(null);
+  const [codeReviewSideOpen, setCodeReviewSideOpen] = useState(true);
+  const [codeReviewSideWidth, setCodeReviewSideWidth] = useLayoutSize("codeReviewSideWidth", 28 * 16);
+  const codeReviewSideWidthStart = useRef(codeReviewSideWidth);
+  const codeReviewSideT = useMessages("codeReview", {
+    sideHide: "Hide pull request panel",
+    sideShow: "Show pull request panel",
+    resizePanel: "Resize pull request panel",
+  });
+  useEffect(() => {
+    if (!sessionId || view !== "chat") {
+      setCodeReviewBinding(null);
+      return;
+    }
+    let cancelled = false;
+    // The previous conversation's binding must not stay on screen while this one is read.
+    setCodeReviewBinding(null);
+    api.codeReviewSession(sessionId).then((res) => {
+      if (cancelled) return;
+      setCodeReviewBinding(res.target);
+      if (res.target) setCodeReviewSideOpen(true);
+    }).catch(() => { if (!cancelled) setCodeReviewBinding(null); });
+    return () => { cancelled = true; };
+  }, [sessionId, view]);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -3383,6 +3416,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
           onSchedules={() => setView("schedules")}
           onAutomations={() => setView("automations")}
           onPlugins={() => setView("plugins")}
+          codeReviewOpen={view === "codeReview"}
+          onCodeReview={() => setView("codeReview")}
           onAddProject={() => void addProject()}
           onOpen={(id) => void openSession(id)}
           onCreateIn={(cwd) => newTask(cwd)}
@@ -3400,6 +3435,13 @@ function Workbench({ settings, changeSetting, setSettings }: {
             // Optimistic update so a rapid fold-unfold sequence never races on server answers.
             setSettings({ ...settings, sidebar_fold: value });
             void api.saveSetting("sidebar_fold", value).catch(() => undefined);
+          }}
+          savedLayout={settings.sidebar_layout as Parameters<typeof Sidebar>[0]["savedLayout"]}
+          onLayoutChange={async (value) => {
+            // Reuse the shared setting save: it updates optimistically and re-reads the stored
+            // settings on refusal, so a failed save never overwrites another concurrent change.
+            const error = await changeSetting("sidebar_layout", value);
+            if (error) throw new Error(error);
           }}
         />
 
@@ -3422,6 +3464,19 @@ function Workbench({ settings, changeSetting, setSettings }: {
             <div className="absolute inset-0 z-40 overflow-y-auto bg-background">
               <Suspense fallback={null}>
                 <PluginsView onClose={() => setView("chat")} />
+              </Suspense>
+            </div>
+          )}
+          {view === "codeReview" && (
+            <div className="absolute inset-0 z-40 overflow-hidden bg-background">
+              <Suspense fallback={null}>
+                <CodeReviewView
+                  onClose={() => setView("chat")}
+                  onOpenSession={(id) => {
+                    setView("chat");
+                    void openSession(id);
+                  }}
+                />
               </Suspense>
             </div>
           )}
@@ -3557,6 +3612,17 @@ function Workbench({ settings, changeSetting, setSettings }: {
               >
                 {t("backToLead")}
               </Button>
+            ) : null}
+            {view === "chat" && codeReviewBinding?.kind === "pull" ? (
+              <TooltipButton
+                label={codeReviewSideOpen ? codeReviewSideT("sideHide") : codeReviewSideT("sideShow")}
+                variant={codeReviewSideOpen ? "secondary" : "ghost"}
+                size="icon"
+                data-testid="code-review-side-toggle"
+                onClick={() => setCodeReviewSideOpen((open) => !open)}
+              >
+                {codeReviewSideOpen ? <PanelRightClose className="size-icon-s" /> : <PanelRightOpen className="size-icon-s" />}
+              </TooltipButton>
             ) : null}
             {session && (
               <div className="flex items-center gap-1">
@@ -4476,6 +4542,38 @@ function Workbench({ settings, changeSetting, setSettings }: {
             </Suspense>
           ) : null}
         </main>
+
+        {/* A pull-request conversation keeps its pull request beside the thread, collapsible so
+            the conversation can take the whole width; the strip brings the panel back. */}
+        {view === "chat" && codeReviewBinding?.kind === "pull" && codeReviewSideOpen ? (
+          <aside
+            className="relative flex max-w-[50vw] shrink-0 flex-col overflow-hidden border-l border-border bg-background"
+            style={{ width: codeReviewSideWidth }}
+            data-testid="code-review-side-panel"
+          >
+            <ResizeHandle
+              side="left"
+              label={codeReviewSideT("resizePanel")}
+              onDragStart={() => { codeReviewSideWidthStart.current = codeReviewSideWidth; }}
+              onDrag={(delta) => setCodeReviewSideWidth(Math.round(Math.min(640, Math.max(320, codeReviewSideWidthStart.current - delta))))}
+              onStep={(delta) => setCodeReviewSideWidth((current) => Math.round(Math.min(640, Math.max(320, current - delta))))}
+              onDoubleClick={() => setCodeReviewSideWidth(28 * 16)}
+            />
+            <Suspense fallback={null}>
+              <CodeReviewSidePanel
+                platform={codeReviewBinding.platform}
+                repo={codeReviewBinding.repo}
+                number={codeReviewBinding.number}
+                onClose={() => setCodeReviewSideOpen(false)}
+              />
+            </Suspense>
+          </aside>
+        ) : null}
+        {view === "chat" && codeReviewBinding?.kind === "pull" && !codeReviewSideOpen ? (
+          <Suspense fallback={null}>
+            <CodeReviewSideStrip onClick={() => setCodeReviewSideOpen(true)} />
+          </Suspense>
+        ) : null}
 
         {/* The column stays mounted while it is closed, so a panel keeps what it loaded and the
             closing animation has something to show. */}

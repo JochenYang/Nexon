@@ -124,6 +124,8 @@ export interface SessionRecord {
   worktree?: boolean;
   /** The branch the managed worktree was created on, when one was. */
   worktree_branch?: string;
+  /** The remote pull request this worktree was checked out for, as `<platform>:<repo>#<number>`. */
+  worktree_pr?: string;
   /**
    * The minimal team link: which team this session belongs to and its role in it. Runtime queue
    * and status live in `teams.json`; this field is what the sidebar, prompt and restart look at.
@@ -1757,6 +1759,20 @@ export interface Settings {
   sidebar_fold?: {
     collapsed?: string[];
     categories?: { projects?: boolean; tasks?: boolean; dispatched?: boolean };
+  } | null;
+  /** Top-navigation order and hidden destinations, stored like the fold: global UI state the kernel never reads. */
+  sidebar_layout?: { order?: string[]; hidden?: string[] } | null;
+  /**
+   * Remote code review state owned by the service: per-platform account display names and added
+   * repositories, plus `platform:repo#number` → session id bindings. Tokens never live here.
+   */
+  code_review?: {
+    connections?: { [platform: string]: { account?: string; repos?: string[] } };
+    chats?: Record<string, string>;
+    /** Independent worktree bindings for pull requests and issues, keyed by target. */
+    worktrees?: Record<string, { sessionId: string; projectCwd: string; branch: string; headSha?: string }>;
+    /** Authored pull request keys (`platform:repo#number`) kept reachable without an added repo. */
+    authored?: string[];
   } | null;
   /** The project folder the new-task page starts in; null when the person chose a temporary workspace. */
   recent_project?: string | null;

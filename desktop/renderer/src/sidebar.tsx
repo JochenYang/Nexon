@@ -13,9 +13,13 @@ import {
   CircleAlert,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Folder,
   FolderMinus,
   FolderOpen,
+  GitPullRequest,
+  GripVertical,
   LayoutGrid,
   LoaderCircle,
   MessageSquare,
@@ -28,6 +32,7 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  SlidersHorizontal,
   SquarePen,
   Trash2,
   X,
@@ -48,6 +53,13 @@ import { MarqueeLabel } from "@/components/agents/ai-sidebar/marquee-label";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CitationList } from "@/components/agents/citations";
 import { Button } from "@/components/motion/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/motion/dropdown-menu";
 import { Input } from "@/components/motion/input";
 import {
   MorphPopover,
@@ -80,6 +92,16 @@ import {
   fromSavedFold, parseFoldStateText, toSavedFold,
   type SavedSidebarFold, type SidebarFoldState,
 } from "@/lib/sidebar-fold";
+import {
+  defaultSidebarLayout,
+  fromSavedLayout,
+  moveNav,
+  setNavHidden,
+  toSavedLayout,
+  type SavedSidebarLayout,
+  type SidebarLayout,
+  type SidebarNavId,
+} from "@/lib/sidebar-layout";
 import { type Overview, type ProjectGroup, type SessionRow } from "./api";
 import { useI18n } from "./i18n";
 import { bridge } from "./TitleBar";
@@ -127,6 +149,22 @@ export interface SidebarProps {
   savedFold?: SavedSidebarFold | null;
   /** Saves fold choices to NEXON_HOME settings. */
   onFoldChange?: (value: Required<SavedSidebarFold>) => void;
+  /** Opens the code review view; absent while that view does not exist, so its entry stays out of the menu. */
+  onCodeReview?: () => void;
+  /** Whether the code review view is showing, so its row reads as the current one. */
+  codeReviewOpen?: boolean;
+  /** Persisted navigation layout (order and hidden destinations) from NEXON_HOME settings. */
+  savedLayout?: SavedSidebarLayout | null;
+  /** Saves a navigation layout; rejection keeps the customization draft open with its error. */
+  onLayoutChange?: (value: Required<SavedSidebarLayout>) => Promise<void> | void;
+}
+
+/** One destination in the sidebar's top navigation. */
+interface NavItem {
+  icon: ReactNode;
+  label: string;
+  active?: boolean;
+  onSelect: () => void;
 }
 
 /** The sidebar never shrinks below this: the tree's rows need their icon, label and menu to fit. */
@@ -361,6 +399,10 @@ export function Sidebar({
   onSettings,
   savedFold,
   onFoldChange,
+  onCodeReview,
+  codeReviewOpen,
+  savedLayout,
+  onLayoutChange,
 }: SidebarProps) {
   const { t } = useI18n();
   const canTouch = useTouchCapable();
@@ -752,6 +794,83 @@ export function Sidebar({
     />
   );
 
+  // Top navigation: destinations come from a stable registry, while the layout decides order
+  // and which ones sit in the More menu. The draft is what customization edits; while it is
+  // open, settings answers never overwrite the arrangement in progress.
+  const navItems = useMemo((): Partial<Record<SidebarNavId, NavItem>> => ({
+    assistant: { icon: <Origami className="size-icon-s" />, label: t("assistantTitle"), active: assistantOpen, onSelect: onAssistant },
+    new: { icon: <SquarePen className="size-icon-s" />, label: t("newTask"), onSelect: () => onNew() },
+    schedules: { icon: <CalendarClock className="size-icon-s" />, label: t("scheduledTasks"), active: schedulesOpen, onSelect: onSchedules },
+    automations: { icon: <Zap className="size-icon-s" />, label: t("automations"), active: automationsOpen, onSelect: onAutomations },
+    plugins: { icon: <LayoutGrid className="size-icon-s" />, label: t("plugins"), active: pluginsOpen, onSelect: onPlugins },
+    folder: { icon: <FolderOpen className="size-icon-s" />, label: t("openFolder"), onSelect: onAddProject },
+    ...(onCodeReview ? {
+      codeReview: { icon: <GitPullRequest className="size-icon-s" />, label: t("codeReview"), active: codeReviewOpen === true, onSelect: onCodeReview },
+    } : {}),
+  }), [t, assistantOpen, onAssistant, onNew, schedulesOpen, onSchedules, automationsOpen, onAutomations, pluginsOpen, onPlugins, onAddProject, onCodeReview, codeReviewOpen]);
+
+  const [layout, setLayout] = useState<SidebarLayout>(() => fromSavedLayout(savedLayout));
+  const [draft, setDraft] = useState<SidebarLayout | null>(null);
+  const [layoutSaving, setLayoutSaving] = useState(false);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const savedLayoutRef = useRef(savedLayout);
+  savedLayoutRef.current = savedLayout;
+  const savedLayoutKey = JSON.stringify(savedLayout ?? null);
+  const dragNavRef = useRef<SidebarNavId | null>(null);
+
+  useEffect(() => {
+    if (draft) return;
+    setLayout(fromSavedLayout(savedLayoutRef.current));
+  }, [savedLayoutKey, draft]);
+
+  const updateDraft = useCallback((mutate: (current: SidebarLayout) => SidebarLayout) => {
+    setDraft((current) => (current ? mutate(current) : current));
+  }, []);
+
+  const beginCustomize = useCallback(() => {
+    setLayoutError(null);
+    setDraft(layout);
+  }, [layout]);
+
+  const cancelCustomize = useCallback(() => {
+    setDraft(null);
+    setLayoutError(null);
+  }, []);
+
+  const finishCustomize = useCallback(async () => {
+    if (!draft || layoutSaving) return;
+    setLayoutSaving(true);
+    setLayoutError(null);
+    try {
+      await onLayoutChange?.(toSavedLayout(draft));
+      setLayout(draft);
+      setDraft(null);
+    } catch {
+      setLayoutError(t("sidebarLayoutSaveFailed"));
+    } finally {
+      setLayoutSaving(false);
+    }
+  }, [draft, layoutSaving, onLayoutChange, t]);
+
+  // Move one destination by one step (arrows) or to an end (Home/End) from its drag handle.
+  const moveNavByKey = useCallback((event: ReactKeyboardEvent<HTMLButtonElement>, id: SidebarNavId) => {
+    const delta = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+    if (delta === 0 && event.key !== "Home" && event.key !== "End") return;
+    event.preventDefault();
+    updateDraft((current) => {
+      const from = current.order.indexOf(id);
+      if (from < 0) return current;
+      const to = event.key === "Home" ? 0 : event.key === "End" ? current.order.length - 1 : from + delta;
+      const order = moveNav(current.order, id, to);
+      return order === current.order ? current : { ...current, order };
+    });
+  }, [updateDraft]);
+
+  const activeLayout = draft ?? layout;
+  const availableNav = activeLayout.order.filter((id) => Boolean(navItems[id]));
+  const shownNav = availableNav.filter((id) => !activeLayout.hidden.includes(id));
+  const moreNavIds = availableNav.filter((id) => activeLayout.hidden.includes(id));
+
   return (
     <AnimatedSidebar
       data-testid="sidebar"
@@ -765,38 +884,178 @@ export function Sidebar({
         onDrag={(delta) => onWidth(limit(widthAtDragStart.current + delta))}
       />
       <AnimatedSidebarHeader className="gap-2 px-3 pb-2 pt-3">
-        <AnimatedSidebarMenu>
-          <AnimatedSidebarMenuItem data-testid="nav-assistant">
-            <AnimatedSidebarMenuButton icon={<Origami className="size-icon-s" />} isActive={assistantOpen} onSelect={onAssistant}>
-              {t("assistantTitle")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-new">
-            <AnimatedSidebarMenuButton icon={<SquarePen className="size-icon-s" />} onSelect={() => onNew()}>
-              {t("newTask")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-schedules">
-            <AnimatedSidebarMenuButton icon={<CalendarClock className="size-icon-s" />} isActive={schedulesOpen} onSelect={onSchedules}>
-              {t("scheduledTasks")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-automations">
-            <AnimatedSidebarMenuButton icon={<Zap className="size-icon-s" />} isActive={automationsOpen} onSelect={onAutomations}>
-              {t("automations")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-plugins">
-            <AnimatedSidebarMenuButton icon={<LayoutGrid className="size-icon-s" />} isActive={pluginsOpen} onSelect={onPlugins}>
-              {t("plugins")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-folder">
-            <AnimatedSidebarMenuButton icon={<FolderOpen className="size-icon-s" />} onSelect={onAddProject}>
-              {t("openFolder")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-        </AnimatedSidebarMenu>
+        {draft ? (
+          <div
+            className="flex flex-col gap-1"
+            data-testid="sidebar-customize"
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !layoutSaving) {
+                event.stopPropagation();
+                cancelCustomize();
+              }
+            }}
+          >
+            <div className="flex items-center gap-1 px-1">
+              <span className="min-w-0 flex-1 truncate text-caption font-medium text-tertiary">{t("customizeSidebar")}</span>
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="sidebar-customize-reset"
+                disabled={layoutSaving}
+                onClick={() => setDraft(defaultSidebarLayout())}
+                className="h-6 shrink-0 px-1.5 text-caption"
+              >
+                {t("sidebarCustomizeReset")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="sidebar-customize-cancel"
+                disabled={layoutSaving}
+                onClick={cancelCustomize}
+                className="h-6 shrink-0 px-1.5 text-caption"
+              >
+                {t("sidebarCustomizeCancel")}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="sidebar-customize-done"
+                disabled={layoutSaving}
+                onClick={() => void finishCustomize()}
+                className="h-6 shrink-0 px-2 text-caption"
+              >
+                {t("sidebarCustomizeDone")}
+              </Button>
+            </div>
+            {layoutError ? (
+              <p role="alert" data-testid="sidebar-customize-error" className="px-1 text-caption text-pen-pink">{layoutError}</p>
+            ) : null}
+            <div className="flex flex-col gap-0.5">
+              {availableNav.map((id) => {
+                const item = navItems[id]!;
+                const hidden = activeLayout.hidden.includes(id);
+                const label = item.label;
+                return (
+                  <div
+                    key={id}
+                    data-testid={`customize-nav-${id}`}
+                    data-hidden={hidden ? "true" : undefined}
+                    draggable={!layoutSaving}
+                    onDragStart={(event) => {
+                      dragNavRef.current = id;
+                      event.dataTransfer.effectAllowed = "move";
+                      event.dataTransfer.setData("text/plain", id);
+                    }}
+                    onDragOver={(event) => {
+                      if (!dragNavRef.current || dragNavRef.current === id) return;
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = "move";
+                    }}
+                    onDrop={(event) => {
+                      event.preventDefault();
+                      const from = dragNavRef.current;
+                      dragNavRef.current = null;
+                      if (!from || from === id) return;
+                      updateDraft((current) => {
+                        const to = current.order.indexOf(id);
+                        if (to < 0) return current;
+                        const order = moveNav(current.order, from, to);
+                        return order === current.order ? current : { ...current, order };
+                      });
+                    }}
+                    onDragEnd={() => { dragNavRef.current = null; }}
+                    className={cn(
+                      "flex h-8 items-center gap-1 rounded-md px-1 text-caption",
+                      hidden ? "text-tertiary" : "text-foreground",
+                    )}
+                  >
+                    <TooltipButton
+                      label={t("sidebarReorderNav", { label })}
+                      variant="ghost"
+                      size="icon"
+                      side="top"
+                      data-testid={`customize-nav-handle-${id}`}
+                      disabled={layoutSaving}
+                      onKeyDown={(event) => moveNavByKey(event, id)}
+                      className="size-6 shrink-0 cursor-grab text-tertiary active:cursor-grabbing"
+                    >
+                      <GripVertical className="size-3" aria-hidden="true" />
+                    </TooltipButton>
+                    <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center">{item.icon}</span>
+                    <span className="min-w-0 flex-1 truncate">{label}</span>
+                    <TooltipButton
+                      label={hidden ? t("sidebarShowNav", { label }) : t("sidebarHideNav", { label })}
+                      variant="ghost"
+                      size="icon"
+                      side="top"
+                      data-testid={`customize-nav-toggle-${id}`}
+                      aria-pressed={hidden}
+                      disabled={layoutSaving}
+                      onClick={() => updateDraft((current) => setNavHidden(current, id, !hidden))}
+                      className="size-6 shrink-0 text-tertiary"
+                    >
+                      {hidden
+                        ? <EyeOff className="size-3" aria-hidden="true" />
+                        : <Eye className="size-3" aria-hidden="true" />}
+                    </TooltipButton>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <AnimatedSidebarMenu>
+            {shownNav.map((id) => {
+              const item = navItems[id]!;
+              return (
+                <AnimatedSidebarMenuItem key={id} data-testid={`nav-${id}`}>
+                  <AnimatedSidebarMenuButton icon={item.icon} isActive={item.active} onSelect={item.onSelect}>
+                    {item.label}
+                  </AnimatedSidebarMenuButton>
+                </AnimatedSidebarMenuItem>
+              );
+            })}
+            <AnimatedSidebarMenuItem data-testid="nav-more">
+              <DropdownMenu>
+                <DropdownMenuTrigger>
+                  <Button
+                    variant="ghost"
+                    data-testid="sidebar-more"
+                    className="h-9 w-full min-w-0 justify-start gap-2.5 overflow-hidden rounded-full px-3 text-left text-sm font-medium text-muted-foreground hover:bg-hover hover:text-foreground"
+                  >
+                    <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center">
+                      <MoreHorizontal className="size-icon-s" />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{t("navMore")}</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" sideOffset={6} className="min-w-48">
+                  {moreNavIds.map((id) => {
+                    const item = navItems[id]!;
+                    return (
+                      <DropdownMenuItem
+                        key={id}
+                        data-testid={`more-nav-${id}`}
+                        textValue={item.label}
+                        onSelect={item.onSelect}
+                      >
+                        <span className="flex items-center gap-2">{item.icon}{item.label}</span>
+                      </DropdownMenuItem>
+                    );
+                  })}
+                  {moreNavIds.length > 0 ? <DropdownMenuSeparator /> : null}
+                  <DropdownMenuItem data-testid="sidebar-customize-open" onSelect={beginCustomize}>
+                    <span className="flex items-center gap-2">
+                      <SlidersHorizontal className="size-icon-s" aria-hidden="true" />
+                      {t("customizeSidebar")}
+                    </span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </AnimatedSidebarMenuItem>
+          </AnimatedSidebarMenu>
+        )}
         <Input
           id="session-search"
           value={search}

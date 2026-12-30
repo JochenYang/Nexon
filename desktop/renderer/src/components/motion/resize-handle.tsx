@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { cn } from "@/lib/utils";
 
 export interface ResizeHandleProps {
@@ -19,6 +19,13 @@ export interface ResizeHandleProps {
   onDragEnd?: () => void;
   /** Called on double-click, e.g. to reset a custom size back to auto. */
   onDoubleClick?: () => void;
+  /**
+   * Keyboard resize step, in the same delta convention as `onDrag` (positive = moved right/down).
+   * When given, the handle is focusable and Arrow keys adjust the size.
+   */
+  onStep?: (delta: number) => void;
+  /** Accessible name for the handle when it can be focused. */
+  label?: string;
   className?: string;
 }
 
@@ -30,13 +37,13 @@ export interface ResizeHandleProps {
  * The pointer is captured for the drag, so moving fast past the edge still follows it, and the
  * page does not select text while the drag lasts. The cursor the drag shows is the edge's own.
  */
-export function ResizeHandle({ side, onDrag, onDragStart, onDragEnd, onDoubleClick, className }: ResizeHandleProps) {
+export function ResizeHandle({ side, onDrag, onDragStart, onDragEnd, onDoubleClick, onStep, label, className }: ResizeHandleProps) {
   // The pointer's position when the drag began, or null when there is no drag.
   const start = useRef<number | null>(null);
   // The drag handlers read the latest callbacks without re-binding, so a region that re-renders on
   // every frame does not detach and reattach its listeners.
-  const latest = useRef({ onDrag, onDragStart, onDragEnd });
-  useEffect(() => { latest.current = { onDrag, onDragStart, onDragEnd }; }, [onDrag, onDragStart, onDragEnd]);
+  const latest = useRef({ onDrag, onDragStart, onDragEnd, onStep });
+  useEffect(() => { latest.current = { onDrag, onDragStart, onDragEnd, onStep }; }, [onDrag, onDragStart, onDragEnd, onStep]);
 
   const vertical = side !== "top";
   const axis = vertical ? "clientX" : "clientY";
@@ -95,18 +102,32 @@ export function ResizeHandle({ side, onDrag, onDragStart, onDragEnd, onDoubleCli
     };
   }, [end]);
 
+  const keyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    const step = latest.current.onStep;
+    if (!step) return;
+    const size = 16;
+    if (vertical && event.key === "ArrowRight") { event.preventDefault(); step(size); }
+    else if (vertical && event.key === "ArrowLeft") { event.preventDefault(); step(-size); }
+    else if (!vertical && event.key === "ArrowDown") { event.preventDefault(); step(size); }
+    else if (!vertical && event.key === "ArrowUp") { event.preventDefault(); step(-size); }
+  }, [vertical]);
+
   return (
     <div
       role="separator"
       aria-orientation={vertical ? "vertical" : "horizontal"}
+      aria-label={label}
+      tabIndex={onStep ? 0 : undefined}
       data-testid={`resize-${side}`}
       onPointerDown={down}
       onPointerMove={move}
       onPointerUp={up}
       onPointerCancel={up}
       onDoubleClick={onDoubleClick}
+      onKeyDown={keyDown}
       className={cn(
-        "group/resize absolute z-10 touch-none",
+        "group/resize absolute z-10 touch-none outline-none focus-visible:bg-border",
+        "group-hover/resize:bg-border",
         side === "top" && "inset-x-0 top-0 h-2 cursor-row-resize",
         side === "right" && "inset-y-0 right-0 w-1.5 cursor-col-resize",
         side === "left" && "inset-y-0 left-0 w-1.5 cursor-col-resize",

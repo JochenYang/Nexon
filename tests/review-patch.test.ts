@@ -135,3 +135,39 @@ test("an empty patch is a file with nothing to show", () => {
   const file = parseFilePatch("");
   assert.deepEqual(file, { path: "", from: "", header: "", hunks: [], binary: false });
 });
+
+test("a hosted per-file patch without a file header parses from its first hunk", () => {
+  const patch = "@@ -1,2 +1,3 @@\n context\n+added\n-removed";
+  const file = parseFilePatch(patch);
+  assert.equal(file.path, "");
+  assert.equal(file.header, "");
+  assert.equal(file.hunks.length, 1);
+  assert.deepEqual(file.hunks[0].lines.map((line) => [line.type, line.text]), [
+    ["ctx", "context"],
+    ["add", "added"],
+    ["del", "removed"],
+  ]);
+  assert.equal(file.hunks[0].head, "@@ -1,2 +1,3 @@");
+});
+
+test("a removed line beginning with -- in a headerless patch stays a diff line", () => {
+  const patch = "@@ -1,4 +1,3 @@\n select 1;\n--- old comment\n select 2;\n select 3;\n";
+  const file = parseFilePatch(patch);
+  assert.equal(file.path, "");
+  assert.equal(file.hunks.length, 1);
+  assert.deepEqual(file.hunks[0].lines.map((line) => [line.type, line.text]), [
+    ["ctx", "select 1;"],
+    ["del", "-- old comment"],
+    ["ctx", "select 2;"],
+    ["ctx", "select 3;"],
+  ]);
+});
+
+test("a headerless patch ending with a newline does not gain an empty context line", () => {
+  const file = parseFilePatch("@@ -1 +1,2 @@\n context\n+added\n");
+  assert.equal(file.hunks.length, 1);
+  assert.deepEqual(file.hunks[0].lines.map((line) => [line.type, line.text]), [
+    ["ctx", "context"],
+    ["add", "added"],
+  ]);
+});

@@ -125,6 +125,11 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   keybindings: { kind: "object" },
   // Sidebar fold choices are global UI state, never a project override.
   sidebar_fold: { kind: "object" },
+  // Remote code review connections (account names, repository lists) and PR chat bindings.
+  // Written only by the code-review service routes; never exposed through the generic settings POST.
+  code_review: { kind: "object" },
+  // Which top destinations the sidebar shows and in what order; global UI state like the fold.
+  sidebar_layout: { kind: "object" },
   // The project folder the new-task page starts in, or null for a temporary workspace. Global UI
   // state: localStorage changes origin with the service port.
   recent_project: { kind: "string" },

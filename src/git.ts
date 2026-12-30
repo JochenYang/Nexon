@@ -1435,6 +1435,75 @@ export function push(
   return execRaw("git", cwd, args).result;
 }
 
+/**
+ * Merge a branch into the current branch of `cwd`, optionally forcing a merge commit. `prefix`
+ * lets callers pass safety options (for example a neutral hooks path) placed before `merge`.
+ */
+export function mergeBranch(
+  cwd: string,
+  branch: string,
+  opts?: { message?: string; noFf?: boolean; prefix?: string[]; env?: Record<string, string>; timeoutMs?: number },
+): GitResult {
+  const problem = refProblem(branch, "branch name");
+  if (problem) return fail(problem);
+  const args = [...(opts?.prefix ?? []), "merge", "--no-overwrite-ignore"];
+  if (opts?.noFf) args.push("--no-ff");
+  if (opts?.message !== undefined) {
+    const messageErr = messageProblem(opts.message, "merge message");
+    if (messageErr) return fail(messageErr);
+    args.push("-m", opts.message);
+  }
+  args.push(branch);
+  return execRaw("git", cwd, args, { ...(opts?.env ? { env: opts.env } : {}), ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) }).result;
+}
+
+/** The current branch name, or "" when HEAD is detached or unreadable. */
+export function currentBranch(cwd: string, opts?: { env?: Record<string, string>; prefix?: string[] }): string {
+  const run = execRaw("git", cwd, [...(opts?.prefix ?? []), "rev-parse", "--abbrev-ref", "HEAD"], {
+    ...(opts?.env ? { env: opts.env } : {}),
+  });
+  return run.result.ok ? run.stdout.trim() : "";
+}
+
+/** True when the working tree and index have no changes. */
+export function isClean(cwd: string, opts?: { env?: Record<string, string>; prefix?: string[] }): boolean {
+  const run = execRaw("git", cwd, [...(opts?.prefix ?? []), "status", "--porcelain"], {
+    ...(opts?.env ? { env: opts.env } : {}),
+  });
+  return run.result.ok && run.stdout.trim() === "";
+}
+
+/**
+ * Whether `cwd` is a linked git worktree (not the main working tree), and the branch it has
+ * checked out. Used to verify a session's worktree before merging anything out of it.
+ */
+export function worktreeState(cwd: string, opts?: { env?: Record<string, string>; prefix?: string[] }): {
+  linked: boolean;
+  branch: string;
+  top: string;
+  common: string;
+} {
+  const prefix = opts?.prefix ?? [];
+  const env = opts?.env ? { env: opts.env } : {};
+  const topRun = execRaw("git", cwd, [...prefix, "rev-parse", "--show-toplevel"], env);
+  const commonRun = execRaw("git", cwd, [...prefix, "rev-parse", "--path-format=absolute", "--git-common-dir"], env);
+  const branchRun = execRaw("git", cwd, [...prefix, "branch", "--show-current"], env);
+  const top = topRun.result.ok ? topRun.stdout.trim() : "";
+  const common = commonRun.result.ok ? commonRun.stdout.trim() : "";
+  const branch = branchRun.result.ok ? branchRun.stdout.trim() : "";
+  // In a linked worktree the common git dir is the main repository's `.git`, not `<top>/.git`.
+  let linked = false;
+  if (top !== "" && common !== "") {
+    const mainGit = path.join(top, ".git");
+    const norm = (value: string): string => {
+      try { return path.resolve(value).replace(/[\\/]+$/, "").toLowerCase(); }
+      catch { return value.toLowerCase(); }
+    };
+    linked = norm(common) !== norm(mainGit);
+  }
+  return { linked, branch, top, common };
+}
+
 export function worktrees(cwd: string): GitWorktree[] {
   return parseWorktreesText(gitText(cwd, ["worktree", "list", "--porcelain"]));
 }

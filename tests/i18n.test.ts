@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DICTIONARIES, LOCALES, LOCALE_NAMES, resolveLocale } from "../desktop/renderer/src/i18n";
 import { SETTINGS_STRINGS } from "../desktop/renderer/src/settings/strings";
 
-const NAMESPACES = ["app", "promptInput", "toolApproval", "toolResult", "codeBlock", "message", "aiSidebar"] as const;
+const NAMESPACES = ["app", "promptInput", "toolApproval", "toolResult", "codeBlock", "message", "aiSidebar", "codeReview"] as const;
 
 test("i18n: every language carries the same keys as English", () => {
   const english = DICTIONARIES.en;
