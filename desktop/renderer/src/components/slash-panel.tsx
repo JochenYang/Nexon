@@ -18,6 +18,8 @@ import { cn } from "@/lib/utils";
 
 export interface SlashPanelCommand {
   name: string;
+  /** A localized display name for a command that has no catalog entry (for example a page action). */
+  label?: string;
   description: string;
   /** The argument shape written after the name (`[team template] [task]`), from the catalog. */
   argumentHint?: string;
@@ -71,9 +73,12 @@ export interface SlashPanelProps {
 }
 
 /** Whether a row's name or description carries the text that was typed. */
-export function slashMatches(query: string, name: string, description: string): boolean {
+export function slashMatches(query: string, name: string, description: string, label?: string): boolean {
   const needle = query.trim().toLowerCase();
-  return needle === "" || name.toLowerCase().includes(needle) || description.toLowerCase().includes(needle);
+  return needle === ""
+    || name.toLowerCase().includes(needle)
+    || description.toLowerCase().includes(needle)
+    || (label ?? "").toLowerCase().includes(needle);
 }
 
 const ROW = "h-auto w-full items-start justify-start gap-2 rounded-lg px-2 py-1.5 text-left font-normal";
@@ -153,6 +158,11 @@ export function SlashPanel({
                         <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
                           <SlashKindIcon name={command.name} className="size-icon-s shrink-0 text-muted-foreground" />
                           <span>/{command.name}</span>
+                          {command.label ? (
+                            <span className="font-sans font-normal text-muted-foreground" data-testid={`slash-command-label-${command.name}`}>
+                              {command.label}
+                            </span>
+                          ) : null}
                           {command.argumentHint ? (
                             <span className="font-normal text-tertiary" data-testid={`slash-command-hint-${command.name}`}>
                               {command.argumentHint}

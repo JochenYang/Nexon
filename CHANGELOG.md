@@ -9,20 +9,26 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ### 中文
 
+#### Added
+- 会话交接 `/handoff`（「在新会话继续」）：整理当前会话进度，在同一工作区新建会话并自动开始首轮；交接摘要作为新会话的背景上下文，旧会话保持不变；入口位于输入框斜杠面板，支持追加给新会话的补充要求。
+
 #### Fixed
 - 顾问主动模式：修复顾问提示词与严格复核的 `INSUFFICIENT_EVIDENCE` 指令互相冲突导致的频繁「顾问未能得出可靠结论」/超时失败提示；检查失败、超时、无法连接或无法判定只记录到诊断（`review_check`），不再向对话插入失败提示；解析器容忍大小写、Markdown 包裹、全角标点与合理多余文字，无建议的 `HIT`、矛盾判定与截断回复不再注入建议。
 - 顾问模式与复核不再作用于独立任务（无项目会话）、Nex精灵（助手会话）、任务会话（由 Nex精灵 派发的协调任务）、定时任务运行、Agent Teams Worker、一次性 CLI 运行、侧边分支与子代理（含子代理调用触发的自动审批复核）：不提供 `review` 工具、不运行顾问与自动复核、不触发计划复核与自动审批复核；项目会话与项目内 Team Lead 保持原有复核能力。
 - 记忆提取会带上已有条目的当前正文摘要（带字数上限），并要求更新条目时保留仍然成立的旧细节，避免同名更新时遗漏旧记忆。
-- 记忆设置页：保存的记忆可点击展开预览完整正文并编辑摘要、类别与正文；编辑会保留来源、确认与锚点等元数据，并直接更新条目（包括开启工作状态账本时）。
+- 记忆设置页：保存的记忆可点击展开预览完整正文并编辑摘要、类别与正文；编辑会保留来源、确认与锚点等元数据，并直接更新条目（开启工作状态账本时编辑也会先经过写前复核并记录）。
 - 浏览器工具：默认目标说明改为按设置（自动 = 已连接扩展优先，仅在没有扩展连接时降级内置浏览器），并要求模型在用户未明确指定时省略 `target`，避免误选内置浏览器。
 
 ### English
+
+#### Added
+- Conversation handoff `/handoff` ("Continue in new session"): summarizes the current conversation, creates a new conversation in the same workspace and starts its first turn; the brief is carried as background context in the new conversation while the old one stays untouched; the entry lives in the composer's slash panel and accepts an optional instruction for the new conversation.
 
 #### Fixed
 - Proactive advisor: fixed the conflict between the advisor prompt and the strict-review `INSUFFICIENT_EVIDENCE` instruction that caused frequent inconclusive/timeout failure notices; failed, timed-out, unreachable or inconclusive checks are now recorded only in diagnostics (`review_check`) and never shown as a failed review; the parser tolerates case, Markdown wrapping, full-width punctuation and extra prose, and never injects advice-less hits, contradictory verdicts or truncated replies.
 - Advisor mode and review no longer apply to standalone no-project tasks, Nex Sprite (the assistant session), coordinator task conversations, scheduled runs, Agent Teams Workers, one-off CLI runs, side branches or sub-agents (including their inherited automatic approval review): no `review` tool, no advisor or automatic checks, no plan-change review and no automatic approval review; project conversations and a project Team Lead keep review.
 - Memory extraction now includes a bounded preview of each existing entry's current text and asks an update to keep still-true details, so updating an entry by name does not silently drop earlier memory.
-- Memory settings page: saved entries can be clicked to preview their full body and edited in place (summary, kind and body); editing keeps provenance metadata (source, confirmation, anchor) and updates the entry directly, including while the working-state ledger is on.
+- Memory settings page: saved entries can be clicked to preview their full body and edited in place (summary, kind and body); editing keeps provenance metadata (source, confirmation, anchor) and updates the entry directly (while the working-state ledger is on, the edit also passes its pre-write review and is logged).
 - Browser tool: the default-target description now follows Settings (auto = connected extension first, falling back to the built-in browser only when no extension is connected) and asks the model to omit `target` unless the person asked for a specific browser.
 
 ## [2.9.0] - 2026-12-30

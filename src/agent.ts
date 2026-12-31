@@ -51,7 +51,7 @@ import { runSshCommand } from "./ssh-transport.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape, errorNudge, pollingNudge, type TurnFailure } from "./progress.js";
-import { BRANCH_SUMMARY_PREFIX, compactTranscript, foldCutIndex, foldInstruction, foldPrefixKey, foldSplitStart, hostCheckpointTodos, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
+import { BRANCH_SUMMARY_PREFIX, HANDOFF_SUMMARY_PREFIX, compactTranscript, foldCutIndex, foldInstruction, foldPrefixKey, foldSplitStart, hostCheckpointTodos, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
 import { estimateContextUsage, type ContextUsageAnchor, type ContextUsageParts, type ContextUsageSnapshot } from "./context-usage.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
@@ -5133,6 +5133,7 @@ export class Agent {
     if (teamState) parts.push(teamState);
     if (this.branchSummaryText) {
       const branch = this.branchSummaryText.startsWith(BRANCH_SUMMARY_PREFIX)
+        || this.branchSummaryText.startsWith(HANDOFF_SUMMARY_PREFIX)
         ? this.branchSummaryText
         : `${BRANCH_SUMMARY_PREFIX}\n${this.branchSummaryText}`;
       parts.push(branch);

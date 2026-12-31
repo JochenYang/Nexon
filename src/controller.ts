@@ -61,6 +61,7 @@ import { isRemoteCwd, isWindowsRemoteCwd, probeSshHost, type SshShell, type SshT
 import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection, type SshConnection } from "./ssh-connections.js";
 import { getStoredSecret, putStoredSecret } from "./providers/store.js";
 import { oneLine } from "./text.js";
+import { cleanHandoffSummary, HandoffError, handoffPrompt, handoffTranscriptLines } from "./handoff.js";
 import {
   SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
   type SubagentRun, type SubagentStatus, type SubagentSummary,
@@ -1613,6 +1614,77 @@ export class SessionController {
       if (reply.toolCalls?.length || reply.cut) return "";
       const text = String(reply.content ?? "").trim();
       return text.length >= 40 ? text : "";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Ask the model for the brief a new conversation continues from. It reads the live transcript
+   * without changing this conversation, charges the call like the main loop, and fails loudly:
+   * no mechanical fallback may silently start a new session with a cut-off brief.
+   */
+  async handoffSummary(instruction = ""): Promise<{ summary: string; messageCount: number }> {
+    const provider = this.provider;
+    if (!provider) throw new HandoffError(503, "No model is set for this conversation, so no handoff brief could be written.");
+    const budget = loadSettings(this.store.home).token_budget;
+    if (typeof budget === "number" && Number.isInteger(budget) && budget > 0
+      && this.agent.meta.inputTokens + this.agent.meta.outputTokens >= budget) {
+      throw new HandoffError(429, "This conversation's token budget is used up; no handoff brief was written.");
+    }
+    const items = this.agent.transcript.get();
+    const lines = handoffTranscriptLines(items);
+    if (lines.length === 0) throw new HandoffError(400, "This conversation has nothing to hand off yet.");
+    // The handoff background of this conversation lives beside its transcript, not in it, and
+    // the live plan is stored on the record: carry both into the next brief so a second handoff
+    // or a folded conversation does not lose what the earlier one already established.
+    const previous = readBranchSummaryMetadata(this.store.dir(this.id));
+    if (previous?.reason === "handoff" && previous.summary.trim()) {
+      lines.unshift(`[earlier handoff summary] ${redactSecrets(previous.summary).slice(0, 8_000)}`);
+    }
+    const record = this.store.get(this.id);
+    const todos = Array.isArray(record?.todos) ? record.todos : [];
+    if (todos.length > 0) {
+      lines.unshift(`[current plan]\n${todos.map((todo) => `- [${todo.status}] ${todo.title}`).join("\n")}`);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    const startedAt = Date.now();
+    try {
+      let reply;
+      try {
+        reply = await provider.chat([{ role: "user", content: handoffPrompt(lines, instruction) }], [], this.agent.cfg, undefined,
+          { signal: controller.signal, disableNativeSearch: true });
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new HandoffError(504, "Writing the handoff brief timed out; nothing was changed.");
+        }
+        const detail = redactSecrets(error instanceof Error ? error.message : String(error));
+        throw new HandoffError(502, `The handoff brief could not be written: ${detail.slice(0, 300)}`);
+      }
+      const usage = reply.usage;
+      this.agent.meta.modelCalls += 1;
+      this.agent.meta.inputTokens += usage.promptTokens;
+      this.agent.meta.cachedTokens += usage.cachedPromptTokens ?? 0;
+      this.agent.meta.outputTokens += usage.completionTokens;
+      this.agent.meta.costUsd += costOf(
+        usage.promptTokens,
+        usage.completionTokens,
+        usage.cachedPromptTokens ?? 0,
+        this.agent.cfg.pricing,
+      );
+      addGoalUsage(this.agent.sessionDir, usage.promptTokens + usage.completionTokens, Date.now() - startedAt);
+      if (reply.toolCalls?.length) {
+        throw new HandoffError(502, "The handoff brief asked for a tool instead of writing the brief; nothing was changed.");
+      }
+      if (reply.cut) {
+        throw new HandoffError(502, "The handoff brief was cut off at the output limit; nothing was changed.");
+      }
+      const summary = cleanHandoffSummary(String(reply.content ?? ""));
+      if (!summary) {
+        throw new HandoffError(502, "The handoff brief was empty or too long; nothing was changed.");
+      }
+      return { summary, messageCount: items.filter((item) => item.role !== "system").length };
     } finally {
       clearTimeout(timer);
     }

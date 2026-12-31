@@ -606,6 +606,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
   /** Whether the composer holds any text: flips rarely, so the page is not redrawn per keystroke. */
   const [draftHasText, setDraftHasText] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
+  const handoffBusyRef = useRef(false);
+  const handoffOperationRef = useRef<{ key: string; id: string } | null>(null);
   const [worktreeMode, setWorktreeMode] = useState(false);
   // A plugin's default prompt reaches the composer through this event, with settings closed.
   useEffect(() => {
@@ -993,7 +995,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const trackRef = useRef<Track>(newTrack());
   /** The message this page took back itself, so its own event does not send the thread through a full read. */
   const selfRetract = useRef<number | null>(null);
-  const { toasts, showToast, dismissToast } = useAnimatedToastStack();
+  const { toasts, showToast, dismissToast, updateToast } = useAnimatedToastStack();
   /**
    * Saving a setting, with the refusal said: a save that did not happen must not pass in silence.
    * A form that shows the reason itself, beside the button that was pressed, passes `quiet` and
@@ -1864,6 +1866,64 @@ function Workbench({ settings, changeSetting, setSettings }: {
     const clean = text.trim();
     if (!clean) return;
     clearPrediction();
+    const handoffMatch = /^\/handoff(?:\s+([\s\S]*))?$/i.exec(clean);
+    if (handoffMatch) {
+      // Handing off needs a conversation to read; a blank page has nothing to summarize yet.
+      if (!sessionId || session?.id !== sessionId) {
+        showToast({ title: t("handoffFailed"), description: t("handoffNeedsSession"), status: "error" });
+        return;
+      }
+      if (handoffBusyRef.current) return;
+      handoffBusyRef.current = true;
+      const sourceId = sessionId;
+      const instruction = (handoffMatch[1] ?? "").trim();
+      // A retry of the same request reuses its operation id, so a response lost on the wire
+      // returns the conversation the service already made instead of creating a second one.
+      const opKey = `${sourceId}\n${clean}`;
+      if (handoffOperationRef.current?.key !== opKey) {
+        handoffOperationRef.current = { key: opKey, id: crypto.randomUUID() };
+      }
+      const operationId = handoffOperationRef.current.id;
+      // The handoff request leaves the composer the moment it is sent and sits in the conversation
+      // while the brief is written, the same as any other message the person sent.
+      const pendingId = nextId("u");
+      composerRef.current?.clearIfClean(clean);
+      setSuggestions([]);
+      setItems((current) => [...current, {
+        id: pendingId, kind: "user", text: clean, at: nowSeconds(), fresh: true, optimistic: true,
+      }]);
+      setFollowTick((count) => count + 1);
+      // A handoff waits for a model call, so the page says it is working instead of looking dead.
+      const progress = showToast({ title: t("handoffProgress"), status: "loading", duration: 0 });
+      try {
+        const made = await api.handoff(sourceId, instruction, locale, operationId);
+        handoffOperationRef.current = null;
+        updateToast(progress, { title: t("handoffDone"), status: "success", duration: 3200 });
+        // The person may have opened another conversation while the brief was written: the new
+        // conversation is ready, but it must not pull them away from what they chose to read.
+        if (sessionIdRef.current === sourceId) {
+          setView("chat");
+          location.hash = made.id;
+          setSessionId(made.id);
+        }
+        await loadOverview();
+      } catch (failure) {
+        // Only this conversation's own screen gets its row taken off and its words back.
+        if (sessionIdRef.current === sourceId) {
+          setItems((current) => current.filter((item) => item.id !== pendingId));
+          composerRef.current?.restoreIfEmpty(clean);
+        }
+        dismissToast(progress);
+        showToast({
+          title: t("handoffFailed"),
+          description: failure instanceof Error ? failure.message : String(failure),
+          status: "error",
+        });
+      } finally {
+        handoffBusyRef.current = false;
+      }
+      return;
+    }
     const worktreeMatch = /^\/worktree(?:\s+([\s\S]*))?$/i.exec(clean);
     const chosen = sendMode ?? runningMode;
     const open = worktreeMatch ? null : sessionId;
@@ -1930,7 +1990,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     // while the request was on its way — a message queued, a title — must not be overwritten by
     // the state this call started with.
     setSession((current) => (current ? { ...current, busy: true } : current));
-  }, [sessionId, session, create, pendingItems, runningMode, showToast, t, clearPrediction]);
+  }, [sessionId, session, create, pendingItems, runningMode, showToast, t, clearPrediction, loadOverview]);
 
   /** The plus panel's file row, and a picture pasted into the prompt: what comes back goes to the service. */
   const uploadAttachments = useCallback(async (files: File[]) => {

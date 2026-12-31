@@ -1791,6 +1791,16 @@ export const api = {
   session: (id: string) => request<{ state: SessionState; history: UiEvent[]; seq: number }>(`/api/sessions/${id}`),
   message: (id: string, text: string, mode: "steer" | "queue" = "steer") =>
     request<{ result: string }>(`/api/sessions/${id}/message`, { text, mode }),
+  /** Writes a brief of this conversation and starts a fresh one in the same workspace from it. */
+  handoff: (id: string, instruction = "", language?: string, operationId?: string) =>
+    request<{ id: string; cwd: string; worktree?: boolean; worktree_branch?: string }>(
+      `/api/sessions/${id}/handoff`,
+      {
+        ...(instruction ? { instruction } : {}),
+        ...(language ? { language } : {}),
+        ...(operationId ? { operationId } : {}),
+      },
+    ),
   interrupt: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/interrupt`, {}),
   /** Takes one queued message back before the turn that follows reads it. */
   unqueue: (id: string, queueId: string) =>

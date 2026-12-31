@@ -9,7 +9,10 @@ import { fileURLToPath } from "node:url";
 import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, loadEffectiveSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
   trustedFolders, isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath, clearProjectSettingOverride,
+  type SessionRecord,
 } from "./session.js";
+import { BRANCH_SUMMARY_FILE } from "./compact.js";
+import { HandoffError, makeHandoffRecord } from "./handoff.js";
 import { reviewSeconds, validateSettingValue } from "./settings-schema.js";
 import { CodeReviewRequestError, CodeReviewService } from "./code-review/service.js";
 import type { FetchLike, PlatformId } from "./code-review/types.js";
@@ -1078,6 +1081,25 @@ export class WebHub {
     this.store.remove(id);
     this.invalidateSessionFolders();
     return { ok: true };
+  }
+
+  /**
+   * Drop a session that never became a real conversation (a handoff that failed before its first
+   * turn was accepted): its folder is removed outright instead of being kept in the user's trash.
+   */
+  discardSession(id: string): void {
+    const record = this.store.get(id);
+    if (!record) return;
+    this.controllers.get(id)?.close();
+    this.controllers.delete(id);
+    this.teams?.forgetController(id);
+    for (const [terminalId, terminal] of [...this.terminals]) {
+      if (terminal.owner !== id) continue;
+      try { terminal.close(); } catch { /* best effort */ }
+      this.terminals.delete(terminalId);
+    }
+    try { fs.rmSync(this.store.dir(id), { recursive: true, force: true }); } catch { /* best effort */ }
+    this.invalidateSessionFolders();
   }
 
   /**
@@ -3057,6 +3079,10 @@ export interface RunningServer {
 }
 
 /** The ports the Fetch standard refuses to connect to, as the app's own requests use fetch. */
+/** Handoff requests currently writing a brief, by source session and by idempotency key. */
+const HANDOFF_BUSY_SESSIONS = new Set<string>();
+const HANDOFF_OPERATIONS = new Map<string, Promise<{ id: string; cwd: string; worktree?: boolean; worktree_branch?: string }>>();
+
 const FETCH_REFUSED_PORTS = new Set([
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
   103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
@@ -5886,6 +5912,117 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, { id: created.id, parent: { id: parts[2], busy: hub.isBusy(parts[2]) } });
       } catch (err) {
         if (err instanceof ForkError) return json(res, err.status, { ok: false, code: "side-refused", error: err.message });
+        throw err;
+      }
+    }
+    // Hand a conversation over to a fresh one in the same workspace: the model writes a brief
+    // that the new conversation carries as background, and its first turn starts here so the page
+    // only has to switch to the returned id. The old conversation is left exactly as it was.
+    if (action === "handoff") {
+      const sourceId = parts[2];
+      const record = hub.store.get(sourceId);
+      if (!record) return json(res, 404, { ok: false, code: "not-found", error: "No such session." });
+      if (record.kind === "assistant" || record.kind === "side"
+        || (typeof record.task_id === "string" && record.task_id !== "") || record.team?.role === "worker") {
+        return json(res, 400, { ok: false, code: "handoff-refused", error: "Only an ordinary conversation can be handed off." });
+      }
+      const instruction = typeof data.instruction === "string" ? data.instruction.trim() : "";
+      if (instruction.length > 4_000) {
+        return json(res, 400, { ok: false, code: "handoff-refused", error: "The handoff instruction may be at most 4000 characters." });
+      }
+      const operationId = typeof data.operationId === "string" && data.operationId.trim() ? data.operationId.trim() : "";
+      const operationKey = operationId ? `${sourceId}:${operationId}` : null;
+      let run = operationKey ? HANDOFF_OPERATIONS.get(operationKey) : undefined;
+      if (!run) {
+        if (HANDOFF_BUSY_SESSIONS.has(sourceId)) {
+          return json(res, 409, { ok: false, code: "handoff-busy", error: "A handoff is already being written for this conversation." });
+        }
+        if (hub.isBusy(sourceId)) {
+          return json(res, 409, { ok: false, code: "handoff-busy", error: "The conversation is running; stop it before handing off." });
+        }
+        HANDOFF_BUSY_SESSIONS.add(sourceId);
+        run = (async () => {
+          const source = session(sourceId);
+          const beforeText = JSON.stringify(source.agent.transcript.get());
+          const { summary, messageCount } = await source.handoffSummary(instruction);
+          const afterText = JSON.stringify(source.agent.transcript.get());
+          const fresh = hub.store.get(sourceId);
+          if (!fresh || hub.isBusy(sourceId) || afterText !== beforeText
+            || fresh.kind !== record.kind || fresh.cwd !== record.cwd || fresh.project !== record.project
+            || fresh.worktree !== record.worktree || fresh.worktree_branch !== record.worktree_branch) {
+            throw new HandoffError(409, "The conversation changed while its handoff brief was being written; nothing was changed.");
+          }
+          // The page knows the language it is showing; a saved "system" value says nothing useful here.
+          const askedLanguage = typeof data.language === "string" && PAGE_LANGUAGES.has(data.language) ? data.language : "";
+          const savedLanguage = String(loadSettings(hub.store.home).language ?? "");
+          const language = askedLanguage || (PAGE_LANGUAGES.has(savedLanguage) ? savedLanguage : "en");
+          const first = instruction || (language.startsWith("zh")
+            ? "请从上一会话的进度继续。"
+            : "Continue from where the previous conversation left off.");
+          const created = hub.store.create(fresh.cwd, fresh.project);
+          const targetDir = hub.store.dir(created.id);
+          try {
+            atomicWriteJson(path.join(targetDir, BRANCH_SUMMARY_FILE), makeHandoffRecord(sourceId, summary, messageCount));
+            const changes: Partial<SessionRecord> = { asked: 0, turns: 0, pinned: false, archived: false };
+            if (typeof fresh.title === "string" && fresh.title) {
+              // Put the marker first so a long title still shows it in the sidebar; the topic stays.
+              const prefix = language.startsWith("zh") ? "（续）"
+                : language === "ja" ? "（続き）"
+                  : language === "ko" ? "(이어서) "
+                    : language === "fr" ? "(suite) "
+                      : language === "es" ? "(continuación) "
+                        : "(continued) ";
+              changes.title = `${prefix}${fresh.title}`;
+              changes.titleNamed = true;
+            }
+            if (typeof fresh.model === "string" && fresh.model) changes.model = fresh.model;
+            if (typeof fresh.provider_id === "string" && fresh.provider_id) changes.provider_id = fresh.provider_id;
+            if (typeof fresh.mode === "string" && fresh.mode) changes.mode = fresh.mode;
+            if (fresh.worktree === true) changes.worktree = true;
+            if (typeof fresh.worktree_branch === "string" && fresh.worktree_branch) changes.worktree_branch = fresh.worktree_branch;
+            if (typeof fresh.worktree_pr === "string" && fresh.worktree_pr) changes.worktree_pr = fresh.worktree_pr;
+            if (typeof fresh.ssh_connection_id === "string" && fresh.ssh_connection_id) changes.ssh_connection_id = fresh.ssh_connection_id;
+            if (typeof fresh.ssh_cwd === "string" && fresh.ssh_cwd) changes.ssh_cwd = fresh.ssh_cwd;
+            const effort = hub.reasoningEffort(sourceId) ?? fresh.reasoning_effort;
+            if (typeof effort === "string" && effort) changes.reasoning_effort = effort;
+            if (!hub.store.patch(created.id, changes)) throw new Error("The new conversation record could not be written.");
+            hub.invalidateSessionFolders();
+            const next = hub.controller(created.id);
+            if (!next) throw new Error("The new conversation could not be opened.");
+            const answer = next.send(first, "queue");
+            if (answer.result === "blocked") throw new HandoffError(400, "The new conversation could not start in its folder.");
+            return {
+              id: created.id,
+              cwd: fresh.cwd,
+              ...(fresh.worktree === true ? { worktree: true } : {}),
+              ...(typeof fresh.worktree_branch === "string" && fresh.worktree_branch ? { worktree_branch: fresh.worktree_branch } : {}),
+            };
+          } catch (err) {
+            try { hub.discardSession(created.id); } catch { /* best effort */ }
+            throw err;
+          }
+        })();
+        if (operationKey) {
+          HANDOFF_OPERATIONS.set(operationKey, run);
+          // A retry after success returns the conversation it already made; the map is bounded so
+          // old finished requests cannot grow for the life of the service.
+          while (HANDOFF_OPERATIONS.size > 64) {
+            const oldest = HANDOFF_OPERATIONS.keys().next().value;
+            if (oldest === undefined || oldest === operationKey) break;
+            HANDOFF_OPERATIONS.delete(oldest);
+          }
+        }
+        void run.then(() => {
+          HANDOFF_BUSY_SESSIONS.delete(sourceId);
+        }, () => {
+          HANDOFF_BUSY_SESSIONS.delete(sourceId);
+          if (operationKey && HANDOFF_OPERATIONS.get(operationKey) === run) HANDOFF_OPERATIONS.delete(operationKey);
+        });
+      }
+      try {
+        return json(res, 200, await run);
+      } catch (err) {
+        if (err instanceof HandoffError) return json(res, err.status, { ok: false, code: "handoff-failed", error: err.message });
         throw err;
       }
     }

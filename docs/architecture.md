@@ -412,6 +412,20 @@ same Markdown components, so a table scrolls sideways instead of squeezing its c
 the panel, sending a question or switching branch places the thread at its newest end, then
 follows what arrives while the reader stays at the end.
 
+A conversation can **hand off** to a fresh one in the same workspace: the composer's `/handoff`
+row (「在新会话继续」) sends `POST /api/sessions/:id/handoff` with an optional instruction for the
+new conversation. The service asks the model for a brief of the live transcript (eight checkpoint
+sections, tool output redacted and treated as untrusted material, no tools or native search, about
+700 words), creates a new ordinary project conversation in the same folder with the model,
+provider, mode, worktree and SSH bindings, writes the brief as a `handoff` branch-summary record
+that the new conversation carries as background on every request, and starts its first turn with
+the instruction (or a short localized continuation line). The brief is not a user message and
+grants no permission; the old conversation keeps its transcript and title untouched. The endpoint
+refuses assistant, side, task and Worker conversations, conversations that are running or have no
+history, and concurrent requests (an `operationId` returns the conversation already made); a
+standalone no-project conversation hands off into the same scratch workspace. A failed, timed-out, empty or overlong brief creates no conversation. The slash panel shows
+the localized label beside `/handoff` and matches it in search.
+
 How the service's stream of events becomes the rows on screen is one module,
 `desktop/renderer/src/lib/thread-items.ts`: it owns the row model and the reducer that folds an
 event into it, and the page only draws what the reducer returns. What a row means is therefore
