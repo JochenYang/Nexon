@@ -65,8 +65,11 @@ function checkOutputPath(absolutePath: string, format: OfficeFormat): string | n
   }
   if (!parentStat.isDirectory()) return `目标目录不是文件夹：${parent}`;
   try {
-    const target = fs.statSync(absolutePath);
+    // lstat, not stat: writing through an existing symlink would escape the folder boundary.
+    const target = fs.lstatSync(absolutePath);
+    if (target.isSymbolicLink()) return `目标路径是符号链接，拒绝写入：${absolutePath}`;
     if (target.isDirectory()) return `目标路径是一个目录：${absolutePath}`;
+    if (!target.isFile()) return `目标路径不是普通文件：${absolutePath}`;
   } catch {
     // 目标不存在是常态，继续。
   }

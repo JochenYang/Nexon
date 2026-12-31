@@ -424,6 +424,15 @@ export async function runOfficeTool(rawArgs: unknown, options: OfficeToolOptions
   const ext = path.extname(outputPath);
   if (ext === "") {
     outputPath = `${outputPath}.${givenFormat}`;
+    // Re-run the boundary check on the final name: a symlink at `<name>.docx` (or a folder link)
+    // must not be written through just because `<name>` itself was inside the workdir.
+    try {
+      const finalResolved = resolvePath(workdir, outputPath, options.extraDirs ?? []);
+      outputPath = finalResolved.absolute;
+      resolved = finalResolved;
+    } catch (err) {
+      return { ok: false, text: `[office] 输出路径无效：${errorText(err)}` };
+    }
   } else if (ext.toLowerCase() !== `.${givenFormat}`) {
     return {
       ok: false,

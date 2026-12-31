@@ -108,11 +108,14 @@ const READ_COMMANDS = new Set([
 
 /** Rough read/write classification for the permission gate: unknown commands count as writes. */
 export function connectorCliArgsAreRead(args: readonly string[]): boolean {
-  if (args.length === 0) return false;
-  if (args.some((arg) => arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V" || arg === "--schema" || arg === "--doc")) {
+  // Normalise exactly like the tool runner does (trim and drop blanks), and also inspect every
+  // whitespace-separated word so an argument like " send " cannot slip past the write check.
+  const normalized = args.map((arg) => arg.trim()).filter((arg) => arg.length > 0);
+  if (normalized.length === 0) return false;
+  if (normalized.some((arg) => arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V" || arg === "--schema" || arg === "--doc")) {
     return true;
   }
-  const tokens = args.map((arg) => arg.toLowerCase());
+  const tokens = normalized.flatMap((arg) => arg.toLowerCase().split(/\s+/)).filter(Boolean);
   return tokens.some((token) => READ_COMMANDS.has(token)) && !tokens.some((token) => WRITE_WORDS.test(token));
 }
 

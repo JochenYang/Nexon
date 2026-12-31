@@ -228,8 +228,14 @@ export async function runMailTool(rawArgs: unknown, options: MailToolOptions): P
   };
   const result = await sendMessage(cfg, input);
   if (!result.ok) return { ok: false, text: `[mail] 发送失败：${result.error}` };
+  const rejected = result.rejected ?? [];
+  const accepted = result.accepted ?? to;
+  const sentTo = accepted.length > 0 ? accepted.join(", ") : to.join(", ");
+  const rejectedNote = rejected.length > 0 ? `；以下收件人被服务器拒收：${rejected.join(", ")}` : "";
   return {
-    ok: true,
-    text: `[mail] 已发送到 ${to.join(", ")}${result.messageId ? `（messageId: ${result.messageId}）` : ""}。`,
+    ok: rejected.length === 0,
+    text: rejected.length === 0
+      ? `[mail] 已发送到 ${sentTo}${result.messageId ? `（messageId: ${result.messageId}）` : ""}。`
+      : `[mail] 部分发送：已接受 ${sentTo || "（无）"}${result.messageId ? `（messageId: ${result.messageId}）` : ""}${rejectedNote}。`,
   };
 }
