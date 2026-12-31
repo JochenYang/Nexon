@@ -7,6 +7,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-31
+
 ### 中文
 
 #### Added
@@ -28,7 +30,6 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 #### Fixed
 - Tightened connector and mail boundaries: mail attachments obey the workdir boundary and credential-file checks, and approval re-verifies sender, recipients, bodies and attachment content digests before and after the prompt; office output paths are re-checked after appending an extension and symlinks are refused; failed custom-connector saves restore the old secret via strict readback or clear it when the on-disk state is unknown.
 - Unified warm-paper hover highlights across sidebar nav, settings nav, panel tabs, launcher, model picker and command palette; fixed the caret jumping to the start when clicking a template in the composer.
-
 
 ## [3.0.1] - 2026-12-31
 
@@ -1176,7 +1177,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v3.0.1...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/JochenYang/Nexon/compare/v3.0.1...v3.1.0
 [3.0.1]: https://github.com/JochenYang/Nexon/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/JochenYang/Nexon/compare/v2.9.0...v3.0.0
 [2.9.0]: https://github.com/JochenYang/Nexon/compare/v2.8.0...v2.9.0
