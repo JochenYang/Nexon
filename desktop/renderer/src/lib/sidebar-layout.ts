@@ -12,21 +12,19 @@
  */
 
 export type SidebarNavId =
-  | "assistant"
   | "new"
+  | "assistant"
   | "schedules"
   | "automations"
   | "plugins"
-  | "folder"
   | "codeReview";
 
 export const SIDEBAR_NAV_IDS: readonly SidebarNavId[] = [
-  "assistant",
   "new",
+  "assistant",
   "schedules",
   "automations",
   "plugins",
-  "folder",
   "codeReview",
 ];
 

@@ -133,7 +133,6 @@ export interface SidebarProps {
   onSchedules: () => void;
   onAutomations: () => void;
   onPlugins: () => void;
-  onAddProject: () => void;
   onOpen: (id: string) => void;
   /** Starts a conversation in a project, or in the default folder when `cwd` is null. */
   onCreateIn: (cwd: string | null) => void;
@@ -389,7 +388,6 @@ export function Sidebar({
   onSchedules,
   onAutomations,
   onPlugins,
-  onAddProject,
   onOpen,
   onCreateIn,
   onFlag,
@@ -804,11 +802,10 @@ export function Sidebar({
     schedules: { icon: <CalendarClock className="size-icon-s" />, label: t("scheduledTasks"), active: schedulesOpen, onSelect: onSchedules },
     automations: { icon: <Zap className="size-icon-s" />, label: t("automations"), active: automationsOpen, onSelect: onAutomations },
     plugins: { icon: <LayoutGrid className="size-icon-s" />, label: t("plugins"), active: pluginsOpen, onSelect: onPlugins },
-    folder: { icon: <FolderOpen className="size-icon-s" />, label: t("openFolder"), onSelect: onAddProject },
     ...(onCodeReview ? {
       codeReview: { icon: <GitPullRequest className="size-icon-s" />, label: t("codeReview"), active: codeReviewOpen === true, onSelect: onCodeReview },
     } : {}),
-  }), [t, assistantOpen, onAssistant, onNew, schedulesOpen, onSchedules, automationsOpen, onAutomations, pluginsOpen, onPlugins, onAddProject, onCodeReview, codeReviewOpen]);
+  }), [t, assistantOpen, onAssistant, onNew, schedulesOpen, onSchedules, automationsOpen, onAutomations, pluginsOpen, onPlugins, onCodeReview, codeReviewOpen]);
 
   const [layout, setLayout] = useState<SidebarLayout>(() => fromSavedLayout(savedLayout));
   const [draft, setDraft] = useState<SidebarLayout | null>(null);

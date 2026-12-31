@@ -371,8 +371,8 @@ time. A folded project stays folded across restarts even when the conversation o
 belongs to it; opening a conversation row explicitly from the sidebar (click, Enter or search)
 unfolds its project, and a restored or programmatically selected session does not.
 
-The top navigation (Nex 精灵, new task, scheduled tasks, automations, plugins, open folder, and
-code review) is configurable: the **More** menu at the end of the list holds destinations hidden
+The top navigation (new task, Nex 精灵, scheduled tasks, automations, plugins, and code review;
+a folder is chosen on the new-task composer rather than from its own destination) is configurable: the **More** menu at the end of the list holds destinations hidden
 from the sidebar, and its **Customize sidebar** entry opens an in-place editor that reorders
 destinations (drag or the focused handle's arrow / Home / End keys), hides or shows them, resets
 to the default, cancels the draft (Escape or the Cancel button) or saves with Done. The layout is

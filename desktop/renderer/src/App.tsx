@@ -3478,7 +3478,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
           onPlugins={() => setView("plugins")}
           codeReviewOpen={view === "codeReview"}
           onCodeReview={() => setView("codeReview")}
-          onAddProject={() => void addProject()}
           onOpen={(id) => void openSession(id)}
           onCreateIn={(cwd) => newTask(cwd)}
           onFlag={(id, name, on) => void flagSession(id, name, on)}

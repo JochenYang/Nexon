@@ -27,8 +27,8 @@ test("a missing or empty layout reads as the default order and visibility", () =
   assert.deepEqual(fromSavedLayout(null), fallback);
   assert.deepEqual(fromSavedLayout({}), fallback);
   assert.deepEqual(fromSavedLayout({ order: [], hidden: [] }), fallback);
-  // The six destinations keep their order; schedules and the review entry start in More.
-  assert.deepEqual(visibleNav(fallback), ["assistant", "new", "automations", "plugins", "folder"]);
+  // New task and the assistant lead; schedules and the review entry start in More.
+  assert.deepEqual(visibleNav(fallback), ["new", "assistant", "automations", "plugins"]);
   assert.deepEqual(moreNav(fallback), ["schedules", "codeReview"]);
 });
 
@@ -37,17 +37,17 @@ test("saved layouts drop unknown ids and duplicates, and keep every known destin
     order: ["folder", "assistant", "new", "schedules", "automations", "plugins"],
     hidden: ["new", "ghost", "new", null as unknown as string],
   });
-  // The saved six keep their order; the unnamed review entry lands after its default neighbour.
-  assert.deepEqual(parsed.order, ["folder", "codeReview", "assistant", "new", "schedules", "automations", "plugins"]);
-  assert.deepEqual(visibleNav(parsed), ["folder", "assistant", "schedules", "automations", "plugins"]);
-  assert.deepEqual(parsed.hidden, ["codeReview", "new"]);
+  // The retired folder destination is dropped; the unnamed review entry lands after its default neighbour.
+  assert.deepEqual(parsed.order, ["assistant", "new", "schedules", "automations", "plugins", "codeReview"]);
+  assert.deepEqual(visibleNav(parsed), ["assistant", "schedules", "automations", "plugins"]);
+  assert.deepEqual(parsed.hidden, ["new", "codeReview"]);
 });
 
 test("a destination the saved layout never named keeps its default visibility", () => {
   // A layout saved before the review entry existed names only the original six.
   const old = fromSavedLayout({ order: ["new", "assistant", "schedules", "automations", "plugins", "folder"], hidden: [] });
   assert.deepEqual(moreNav(old), ["codeReview"]);
-  assert.deepEqual(visibleNav(old), ["new", "assistant", "schedules", "automations", "plugins", "folder"]);
+  assert.deepEqual(visibleNav(old), ["new", "assistant", "schedules", "automations", "plugins"]);
   // A saved layout that named it hidden stays hidden; one that named it visible stays visible.
   const shown = fromSavedLayout({ order: [...SIDEBAR_NAV_IDS], hidden: [] });
   assert.deepEqual(moreNav(shown), []);
@@ -56,27 +56,27 @@ test("a destination the saved layout never named keeps its default visibility", 
 
 test("moveNav clamps the index and reorders without mutating the input", () => {
   const order = [...SIDEBAR_NAV_IDS];
-  const moved = moveNav(order, "folder", 0);
-  assert.deepEqual(moved, ["folder", "assistant", "new", "schedules", "automations", "plugins", "codeReview"]);
+  const moved = moveNav(order, "plugins", 0);
+  assert.deepEqual(moved, ["plugins", "new", "assistant", "schedules", "automations", "codeReview"]);
   assert.deepEqual(order, [...SIDEBAR_NAV_IDS], "the original order is untouched");
-  assert.deepEqual(moveNav(order, "assistant", 999), [...SIDEBAR_NAV_IDS.slice(1), "assistant"]);
-  assert.deepEqual(moveNav(order, "assistant", -5), order, "moving to the same/clamped index changes nothing");
-  assert.equal(moveNav(order, "assistant", 0), order, "a no-op returns the same array");
+  assert.deepEqual(moveNav(order, "assistant", 999), ["new", "schedules", "automations", "plugins", "codeReview", "assistant"]);
+  assert.deepEqual(moveNav(order, "assistant", -5), ["assistant", "new", "schedules", "automations", "plugins", "codeReview"], "a negative target clamps to the front");
+  assert.equal(moveNav(order, "new", 0), order, "a no-op returns the same array");
   assert.equal(moveNav(order, "ghost" as never, 0), order);
 });
 
 test("hiding and showing keep the hidden list in layout order and follow later reorders", () => {
   let layout: SidebarLayout = defaultSidebarLayout();
   layout = setNavHidden(layout, "new", true);
-  layout = setNavHidden(layout, "folder", true);
-  assert.deepEqual(layout.hidden, ["new", "schedules", "folder", "codeReview"], "hidden follows the order, not the click order");
-  const reordered = { ...layout, order: moveNav(layout.order, "folder", 0) };
+  layout = setNavHidden(layout, "plugins", true);
+  assert.deepEqual(layout.hidden, ["new", "schedules", "plugins", "codeReview"], "hidden follows the order, not the click order");
+  const reordered = { ...layout, order: moveNav(layout.order, "plugins", 0) };
   const saved = toSavedLayout(reordered);
-  assert.deepEqual(saved.hidden, ["folder", "new", "schedules", "codeReview"]);
+  assert.deepEqual(saved.hidden, ["plugins", "new", "schedules", "codeReview"]);
   const restored = fromSavedLayout(saved);
-  assert.deepEqual(visibleNav(restored), ["assistant", "automations", "plugins"]);
+  assert.deepEqual(visibleNav(restored), ["assistant", "automations"]);
   // Showing again removes it from hidden.
-  assert.deepEqual(setNavHidden(restored, "new", false).hidden, ["folder", "schedules", "codeReview"]);
+  assert.deepEqual(setNavHidden(restored, "new", false).hidden, ["plugins", "schedules", "codeReview"]);
   // An id not in the layout is ignored.
   assert.equal(setNavHidden(restored, "ghost" as never, true), restored);
 });
@@ -94,7 +94,7 @@ test("hiding every destination still leaves them reachable from More, and resets
 
 test("saved and restored layouts round-trip, and layout stays independent of fold state", () => {
   const custom: SidebarLayout = {
-    order: ["new", "assistant", "codeReview", "folder", "schedules", "automations", "plugins"],
+    order: ["new", "assistant", "codeReview", "schedules", "automations", "plugins"],
     hidden: ["assistant", "automations"],
   };
   assert.deepEqual(fromSavedLayout(toSavedLayout(custom)), custom);
@@ -132,7 +132,7 @@ test("sidebar_layout is validated, persisted across service restarts, and separa
           value: { order: ["folder", "new", "ghost", "new"], hidden: ["new", "ghost"] },
         }),
       })).json() as { values: Record<string, unknown> };
-      assert.deepEqual(saved.values.sidebar_layout, { order: ["folder", "new"], hidden: ["new"] });
+      assert.deepEqual(saved.values.sidebar_layout, { order: ["new"], hidden: ["new"] });
       // Every destination the page knows is accepted by the service, so the two id lists cannot drift.
       const all = [...SIDEBAR_NAV_IDS].reverse();
       const kept = await (await fetch(`${base}api/settings`, {
@@ -148,7 +148,7 @@ test("sidebar_layout is validated, persisted across service restarts, and separa
         method: "POST", headers,
         body: JSON.stringify({
           key: "sidebar_layout",
-          value: { order: ["folder", "new"], hidden: ["new"] },
+          value: { order: ["new"], hidden: ["new"] },
         }),
       });
       // The fold preference is stored beside the layout and never overwrites it.
@@ -174,7 +174,7 @@ test("sidebar_layout is validated, persisted across service restarts, and separa
       const read = await (await fetch(`${base2}api/settings`, { headers: headers2 })).json() as {
         values: { sidebar_layout: unknown; sidebar_fold: unknown };
       };
-      assert.deepEqual(read.values.sidebar_layout, { order: ["folder", "new"], hidden: ["new"] });
+      assert.deepEqual(read.values.sidebar_layout, { order: ["new"], hidden: ["new"] });
       assert.deepEqual(read.values.sidebar_fold, {
         collapsed: ["project:D:/alpha"],
         categories: { projects: true, tasks: true, dispatched: false },

@@ -3222,7 +3222,7 @@ function isValidSidebarFoldInput(value: unknown): boolean {
 }
 
 /** The destinations the sidebar layout may name; unknown ids are dropped, never stored. */
-const SIDEBAR_NAV_IDS = ["assistant", "new", "schedules", "automations", "plugins", "folder", "codeReview"] as const;
+const SIDEBAR_NAV_IDS = ["new", "assistant", "schedules", "automations", "plugins", "codeReview"] as const;
 
 function knownSidebarNavIds(list: unknown): string[] {
   if (!Array.isArray(list)) return [];

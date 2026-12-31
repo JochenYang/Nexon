@@ -7,6 +7,16 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- 侧边栏导航调整：移除独立的「打开文件夹」入口（新建任务的输入框已可选择文件夹），并将「新建任务」与「Nex精灵」排在导航前两位。
+
+### English
+
+#### Fixed
+- Sidebar navigation: removed the standalone "Open folder" destination (the new-task composer already lets you pick a folder), and moved "New task" and "Nex Sprite" to the first two positions.
+
 ## [3.0.0] - 2026-12-31
 
 ### 中文
