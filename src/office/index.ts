@@ -72,7 +72,7 @@ export const OFFICE_TOOL = {
   function: {
     name: "office",
     description:
-      "Read or create office documents (.pdf, .docx, .xlsx, .pptx) inside the working directory. "
+      "Read or create office documents (办公文档、PDF、Word docx 文档、Excel xlsx 表格 spreadsheet、PowerPoint pptx 演示文稿 slides、幻灯片 PPT) inside the working directory. "
       + "action \"read\" extracts plain text (PDF pages with a page cap, DOCX paragraphs, XLSX sheets as Markdown tables, PPTX slide text) "
       + "and reports the file path, byte size, page count and whether output was truncated. "
       + "action \"create\" requires \"format\" and \"spec\": "

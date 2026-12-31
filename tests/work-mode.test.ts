@@ -73,3 +73,12 @@ test("office mode adds the work mode note to the system prompt; code mode does n
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("work_mode_onboarding_version is a non-project string setting", () => {
+  const field = SETTINGS_SCHEMA.work_mode_onboarding_version;
+  assert.ok(field, "work_mode_onboarding_version must exist in the settings schema");
+  assert.equal(field.kind, "string");
+  assert.notEqual(field.project, true);
+  assert.equal(validateSettingValue("work_mode_onboarding_version", "3.0.1"), null);
+  assert.equal(validateSettingValue("work_mode_onboarding_version", 301), "work_mode_onboarding_version must be a string.");
+});

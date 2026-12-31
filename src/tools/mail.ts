@@ -48,10 +48,10 @@ export const MAIL_TOOL = {
   function: {
     name: "mail",
     description:
-      "Work with the connected mail account: list accounts (accounts), list mailboxes (mailboxes), "
+      "Work with the connected email mailbox (邮件、邮箱、收发邮件、收件箱; email, mail, inbox, SMTP, IMAP): list accounts (accounts), list mailboxes (mailboxes), "
       + "search messages (search: query, since, limit, mailbox), read one message (read: uid), or "
-      + "send a message (send: to, cc, bcc, subject, text/html, attachments). "
-      + "Read actions are safe; send actually sends mail, so only call it when the person asked to send.",
+      + "send an email (send: to, cc, bcc, subject, text/html, attachments). "
+      + "Read actions are safe; send actually sends email, so only call it when the person asked to send.",
     parameters: {
       type: "object",
       properties: {

@@ -185,7 +185,7 @@ test("switch loading off and on between messages: the full list returns, loaded 
 
     const agent = agentFor(root, work, provider, { lazyTools: false });
     await agent.run();
-    assert.deepEqual(snapshots[0], ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "computer", "plugin", "update_steps", TOOL_SEARCH_NAME],
+    assert.deepEqual(snapshots[0], ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "computer", "plugin", "update_steps", "office", "mail", "connector_cli", TOOL_SEARCH_NAME],
       "loading off: every built-in the session has is offered, beside the loader");
 
     agent.setLazyTools(true);
@@ -558,6 +558,53 @@ test("Responses wire: every tool is a flat function, including the loader", asyn
     assert.ok(second.includes("fetch"));
   } finally {
     await stub.close();
+    cleanup(root);
+  }
+});
+
+test("office, mail and connector_cli are on-demand tools searchable by Chinese and English keywords", async () => {
+  const { rankTools } = await import("../src/tool-search.js");
+  const { builtinToolDefinitions } = await import("../src/tools/index.js");
+  const root = tmpDir("nexon-lazy-office-");
+  fs.mkdirSync(root, { recursive: true });
+  try {
+    saveSettings({ tool_window_freeze: false }, root);
+    let firstTools: string[] = [];
+    const agent = new Agent({
+      sessionDir: path.join(root, "session"),
+      task: "hi",
+      provider: {
+        async chat(_messages: ChatMessage[], tools: unknown[]) {
+          firstTools = toolNames(tools);
+          return reply("ok");
+        },
+      },
+      home: root,
+      configOverride: { workdir: root, maxTurns: 5 } as Partial<Config>,
+    });
+    await agent.run();
+    for (const name of ["office", "mail", "connector_cli"]) {
+      assert.equal(firstTools.includes(name), false, `${name} is not declared in the first request`);
+    }
+    const sys = String(agent.transcript.get()[0]?.content ?? "");
+    assert.match(sys, /office/);
+    assert.match(sys, /mail/);
+    assert.match(sys, /connector_cli/);
+
+    const candidates = builtinToolDefinitions()
+      .filter((d) => ["fetch", "websearch", "session_search", "schedule", "office", "mail", "connector_cli"].includes(String((d as { function?: { name?: unknown } }).function?.name)))
+      .map((d) => {
+        const fn = (d as { function: { name: string; description: string } }).function;
+        return { name: fn.name, description: fn.description };
+      });
+    for (const [query, expected] of [
+      ["email", "mail"], ["邮件", "mail"], ["excel", "office"], ["表格", "office"], ["PPT", "office"],
+      ["feishu", "connector_cli"], ["飞书", "connector_cli"],
+    ] as const) {
+      const top = rankTools(query, candidates, 3).map((tool) => tool.name);
+      assert.ok(top.includes(expected), `tool_search "${query}" finds ${expected}, got ${top.join(", ")}`);
+    }
+  } finally {
     cleanup(root);
   }
 });

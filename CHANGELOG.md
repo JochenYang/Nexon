@@ -7,6 +7,29 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 连接器：新增「设置 › 连接器」页面，支持飞书、企业微信、钉钉、腾讯会议、Notion、Airtable、Atlassian、Linear、腾讯文档等厂商连接器（CLI 与远程 MCP/OAuth），以及 QQ 邮箱、Foxmail、163 邮箱的内置邮箱连接；支持自定义 HTTP / 本地命令连接器，密钥存于凭据库。
+- 办公与邮件工具：新增 `office` 工具（读取和生成 PDF、Word、PPT、Excel，PDF 内嵌中文字体）与 `mail` 工具（邮箱文件夹、搜索、读取与发送邮件），模型通过 `connector_cli` 调用已连接的厂商 CLI；三者默认按需加载（通过 `tool_search` 调用），不占首轮上下文；发送邮件必须人工审批。
+- 工作模式：新增「办公 / 编程」工作模式与独立设置页、引导页以及办公场景快捷模板；引导页在本次升级后对所有安装用户弹出一次（选模式或点“稍后设置”都会记录已读，点“稍后设置”保留当前模式）。
+
+#### Fixed
+- 收紧连接器与邮件安全边界：邮件附件路径受工作目录边界和凭据文件检查约束、审批前后复核发件人/收件人/正文与附件内容摘要；Office 输出路径在补全扩展名后再次校验目录边界并拒绝符号链接；自定义连接器保存失败按严格回读恢复旧凭据，状态不明时清除凭据。
+- 暖纸色界面统一悬停共享高亮（侧栏导航、设置导航、右侧面板标签、启动器、模型选择器与命令面板）；修复输入框点击模板后光标跳到开头的问题（冻结输入框初始默认文本，不再触发重设文本节点）。
+
+### English
+
+#### Added
+- Connectors: new "Settings > Connectors" page for Feishu, WeCom, DingTalk, Tencent Meeting, Notion, Airtable, Atlassian, Linear and Tencent Docs (CLI and remote MCP/OAuth), plus built-in mail connectors for QQ Mail, Foxmail and 163 Mail; custom HTTP or local-command connectors are supported and secrets live in the credential store.
+- Office and mail tools: new `office` tool (read and create PDF, Word, PowerPoint and Excel, with embedded CJK fonts for PDF) and `mail` tool (mailboxes, search, read and send over IMAP/SMTP), plus `connector_cli` for connected vendor CLIs; all three load on demand via `tool_search` so they do not occupy the first request's context; sending mail always requires manual approval.
+- Work mode: new Office / Code work mode with its own settings page, onboarding guide and office starter templates. The guide shows once after this update for every installation: choosing a mode or clicking "Set up later" marks this guide revision as seen, and "Set up later" keeps the current mode unchanged.
+
+#### Fixed
+- Tightened connector and mail boundaries: mail attachments obey the workdir boundary and credential-file checks, and approval re-verifies sender, recipients, bodies and attachment content digests before and after the prompt; office output paths are re-checked after appending an extension and symlinks are refused; failed custom-connector saves restore the old secret via strict readback or clear it when the on-disk state is unknown.
+- Unified warm-paper hover highlights across sidebar nav, settings nav, panel tabs, launcher, model picker and command palette; fixed the caret jumping to the start when clicking a template in the composer.
+
+
 ## [3.0.1] - 2026-12-31
 
 ### 中文

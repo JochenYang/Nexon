@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 import { MotionConfig, motion, useReducedMotion } from "motion/react";
 import { codeFontFamily, customFontFamily, resolveTerminalFont } from "./lib/fonts";
 import { greetingKeys } from "./lib/greeting";
+import { isWorkModeOnboardingOpen, settingWriteIsOptimistic, settingsAfterFailedWrite } from "./lib/onboarding-gate";
 import {
   Archive,
   CalendarClock,
@@ -471,6 +472,8 @@ export default function App() {
   const [locale, setLocale] = useState<Locale>(() => resolveLocale(initialBoot().language));
   const [splashed, setSplashed] = useState(() => sessionStorage.getItem("nexon.splashed") === "1");
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   /** A failed settings read must not read as "first run" and pop the onboarding. */
   const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
   /** Incremented when the settings window asks to show the onboarding again. */
@@ -498,22 +501,34 @@ export default function App() {
   const motionPreference = settings.reduce_motion === "always" ? "always" : "user";
 
   const changeSetting = useCallback(async (key: string, value: unknown): Promise<string | null> => {
-    setSettings((current) => ({ ...current, [key]: value }));
+    const previous = settingsRef.current;
+    const next = settingWriteIsOptimistic(key) ? { ...previous, [key]: value } : previous;
+    if (next !== previous) {
+      settingsRef.current = next;
+      setSettings(next);
+    }
     if (key === "language") setLocale(resolveLocale(value as string | undefined));
     try {
       const data = await api.saveSetting(key, value);
-      setSettings({ ...data, ...data.values });
+      const merged = { ...data, ...data.values };
+      settingsRef.current = merged;
+      setSettings(merged);
       return null;
     } catch (failure) {
       // A refused save must not look like a saved one: the control goes back to what the service
-      // holds, and the caller is given the reason to show. When the service cannot be read either,
-      // the choice this window made stays as it was made.
+      // holds, and the caller is given the reason to show. Confirm-first settings never moved.
       try {
         const data = await api.settings();
-        setSettings({ ...data, ...data.values });
+        const merged = { ...data, ...data.values };
+        settingsRef.current = merged;
+        setSettings(merged);
         setLocale(resolveLocale(data.values.language as string | undefined));
       } catch {
-        // Nothing more can be done here; the reason below is what the person is told.
+        const rolled = settingsAfterFailedWrite(previous, settingsRef.current, key);
+        if (rolled !== settingsRef.current) {
+          settingsRef.current = rolled;
+          setSettings(rolled);
+        }
       }
       return failure instanceof Error ? failure.message : String(failure);
     }
@@ -541,6 +556,7 @@ export default function App() {
             setSettings={(value) => setSettings(value)}
             settingsLoaded={settingsLoaded}
             settingsLoadFailed={settingsLoadFailed}
+            splashed={splashed}
             onboardingReplay={onboardingReplay}
             onReplayOnboarding={() => setOnboardingReplay((value) => value + 1)}
           />
@@ -559,7 +575,7 @@ function withTokenTrailingSpace(text: string): string {
   return /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+$/.test(trimmed) ? `${trimmed} ` : text;
 }
 
-function Workbench({ settings, changeSetting, setSettings, settingsLoaded, settingsLoadFailed, onboardingReplay, onReplayOnboarding }: {
+function Workbench({ settings, changeSetting, setSettings, settingsLoaded, settingsLoadFailed, splashed, onboardingReplay, onReplayOnboarding }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
@@ -569,6 +585,8 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
   settingsLoaded?: boolean;
   /** True when the settings read failed; the onboarding must not pop over an empty snapshot. */
   settingsLoadFailed?: boolean;
+  /** True once the launch splash has finished so the guide never covers it. */
+  splashed?: boolean;
   /** Incremented each time the settings window asks to show the onboarding again. */
   onboardingReplay?: number;
   /** Lets the settings window reopen the full-screen onboarding. */
@@ -874,15 +892,21 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models" | "code-index" | "connectors"; tab?: string; nonce: number } | null>(null);
-  // First-run onboarding: full screen under the title bar once the splash has finished and the
-  // settings snapshot has arrived; the choice lives in the home's settings (`work_mode_chosen`),
-  // so a second window or a cleared browser cache does not ask again.
+  // Onboarding: full screen under the title bar after the splash has finished and the settings
+  // snapshot has arrived. The service decides once per batch (`work_mode_onboarding_due`) using
+  // the saved guide revision in the home's settings, so upgrades show it once to everyone and a
+  // second window or a cleared browser cache does not ask again.
   const [onboardingReplayOpen, setOnboardingReplayOpen] = useState(false);
   useEffect(() => {
     if ((onboardingReplay ?? 0) > 0) setOnboardingReplayOpen(true);
   }, [onboardingReplay]);
-  const onboardingOpen = settingsLoaded === true && !settingsLoadFailed
-    && (onboardingReplayOpen || settings.work_mode_chosen !== true);
+  const onboardingOpen = isWorkModeOnboardingOpen({
+    splashed: splashed === true,
+    settingsLoaded: settingsLoaded === true,
+    settingsLoadFailed: settingsLoadFailed === true,
+    replayOpen: onboardingReplayOpen,
+    due: settings.work_mode_onboarding_due,
+  });
   const closeOnboarding = () => {
     setOnboardingReplayOpen(false);
   };
@@ -1313,10 +1337,16 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
   useEffect(() => { pushAttentionRef.current(); }, [locale]);
 
   useEffect(() => {
-    const onFocus = () => void loadOverview();
+    const onFocus = () => {
+      void loadOverview();
+      // Re-read settings so another web window's completed/skipped guide also closes this window's guide.
+      void api.settings().then((data) => {
+        setSettings({ ...data, ...data.values });
+      }).catch(() => {});
+    };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [loadOverview]);
+  }, [loadOverview, setSettings]);
 
   const loadSession = useCallback(async (id: string) => {
     try {
@@ -6859,10 +6889,11 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
 
 
 /**
- * First-run work mode picker: a full-screen page under the title bar, shown after the splash once
- * the settings snapshot arrives (or reopened from Settings → Work mode). Left side carries the
- * brand, the question and the two steps; the right side has the two mode cards with three example
- * tasks each and the apps they pair with. Enter commits the selection; "set up later" keeps code.
+ * Work mode picker: a full-screen page under the title bar, shown after the splash once the
+ * settings snapshot arrives and this onboarding revision is due (or reopened from Settings → Work
+ * mode). Left side carries the brand, the question and the two steps; the right side has the two
+ * mode cards with three example tasks each and the apps they pair with. Enter commits the
+ * selection; "set up later" keeps the current mode and records this revision as seen.
  */
 function WorkModeOnboarding({ settings, changeSetting, onDone, replay }: {
   settings: Record<string, unknown>;
@@ -6871,16 +6902,22 @@ function WorkModeOnboarding({ settings, changeSetting, onDone, replay }: {
   replay?: boolean;
 }) {
   const { t } = useI18n();
-  const [selected, setSelected] = useState<"office" | "code">(
-    settings.work_mode_chosen === true && settings.work_mode === "code" ? "code" : "office",
-  );
+  const [selected, setSelected] = useState<"office" | "code">(settings.work_mode === "code" ? "code" : "office");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const revision = typeof settings.onboarding_revision === "string" ? settings.onboarding_revision : "";
+  const needsAck = settings.work_mode_onboarding_version !== revision;
+  const ackRevision = async (): Promise<string | null> => {
+    if (!needsAck || revision === "") return null;
+    return changeSetting("work_mode_onboarding_version", revision);
+  };
   const save = async (mode: "office" | "code") => {
     if (saving) return;
     setSaving(true);
     setError("");
-    const failed = await changeSetting("work_mode", mode);
+    // Never write work_mode when it already holds the person's choice (e.g. skipping keeps mode).
+    const failed = (replay || mode !== settings.work_mode ? await changeSetting("work_mode", mode) : null)
+      ?? (await ackRevision());
     setSaving(false);
     if (failed) {
       setError(failed);
@@ -6891,11 +6928,20 @@ function WorkModeOnboarding({ settings, changeSetting, onDone, replay }: {
   const enter = () => {
     void save(selected);
   };
-  // Reopening the guide and leaving it keeps the mode that was already chosen; first-run
-  // "set up later" records the default code mode so the guide does not return.
+  // Skipping (and reopening the guide and leaving it) keeps the current mode and records only
+  // that this guide revision has been seen, so it does not pop up again on next launch.
   const later = () => {
-    if (replay) onDone();
-    else void save("code");
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    void ackRevision().then((failed) => {
+      setSaving(false);
+      if (failed) {
+        setError(failed);
+        return;
+      }
+      onDone();
+    });
   };
   const modes = [
     {
@@ -6979,7 +7025,7 @@ function WorkModeOnboarding({ settings, changeSetting, onDone, replay }: {
                     {mode.icon}
                   </span>
                   <span className="text-[21px] font-semibold leading-tight text-foreground">{mode.title}</span>
-                  <span className="mb-3 mt-1 text-[11px] font-medium tracking-[0.3px] text-tertiary">{mode.english}</span>
+                  <span className="mb-3 mt-1 text-caption font-medium tracking-[0.3px] text-tertiary">{mode.english}</span>
                   <span className="mb-4 text-[13.5px] font-normal leading-[1.65] text-muted-foreground">{mode.hint}</span>
                   <span className="mb-2 text-[12px] text-tertiary">{t("workModeOnboardingExampleLabel")}</span>
                   <span className="flex w-full flex-col gap-1.5">

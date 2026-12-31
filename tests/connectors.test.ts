@@ -641,3 +641,54 @@ test("connector_cli tool checks installed state and policy treats writes as asks
   assert.equal(decideBuiltinTool("connector_cli", { connector: "feishu", args: ["mail", "send"] }, "full").action, "allow");
   assert.equal(decideBuiltinTool("connector_cli", { connector: "feishu", args: [] }, "full").action, "deny");
 });
+
+test("onboarding shows once per onboarding version for existing users and skipping keeps their mode", async (t) => {
+  const home = makeHome(t);
+  const { saveSettings } = await import("../src/session.js");
+  saveSettings({ work_mode: "office" }, home);
+  const { startServer } = await import("../src/server.js");
+  const { SessionStore } = await import("../src/session.js");
+  const store = new SessionStore(home);
+  store.create(path.join(home, "project"));
+
+  const start = async () => {
+    const running = await startServer({ store: new SessionStore(home), cwd: home, mcp: false });
+    const base = running.url.split("?")[0];
+    const auth = { Authorization: `Bearer ${new URL(running.url).searchParams.get("token")}`, "Content-Type": "application/json" };
+    return {
+      close: async () => { running.hub.close(); running.http.close(); running.http.closeAllConnections?.(); },
+      get: async () => (await (await fetch(`${base}api/settings`, { headers: auth })).json() as {
+        version: string;
+        onboarding_revision?: string;
+        work_mode_onboarding_due?: boolean;
+        values: Record<string, unknown>;
+      }),
+      post: async (key: string, value: unknown) => {
+        const res = await fetch(`${base}api/settings`, { method: "POST", headers: auth, body: JSON.stringify({ key, value }) });
+        return { status: res.status, body: await res.json() as { work_mode_onboarding_due?: boolean; values: Record<string, unknown> } };
+      },
+    };
+  };
+
+  const first = await start();
+  const initial = await first.get();
+  assert.equal(initial.work_mode_onboarding_due, true, "an existing user upgrading to this version sees the guide once");
+  assert.equal(initial.values.work_mode_onboarding_version, "");
+  assert.equal(initial.values.work_mode, "office");
+
+  const skipped = await first.post("work_mode_onboarding_version", initial.onboarding_revision);
+  assert.equal(skipped.status, 200);
+  assert.equal(skipped.body.work_mode_onboarding_due, false);
+  assert.equal(skipped.body.values.work_mode, "office");
+
+  await first.close();
+  const second = await start();
+  const afterRestart = await second.get();
+  assert.equal(afterRestart.work_mode_onboarding_due, false);
+  assert.equal(afterRestart.values.work_mode_onboarding_version, initial.onboarding_revision);
+  const stale = await second.post("work_mode_onboarding_version", "stale-revision");
+  assert.equal(stale.status, 400, "a client holding an older guide revision cannot mark the current one seen");
+  const bad = await second.post("work_mode_onboarding_version", 42);
+  assert.equal(bad.status, 400);
+  await second.close();
+});

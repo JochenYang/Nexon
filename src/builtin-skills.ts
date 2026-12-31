@@ -217,7 +217,7 @@ Do not delete branches, force-push, or rewrite history without explicit confirma
   {
     name: "nexon-guide",
     description:
-      "排查或解释 Nexon 自身配置（设置、MCP、插件、技能、钩子、连接器）时使用（Nexon self-help）：告诉你在哪个页面或哪个文件改，以及常见问题的原因。",
+      "排查或解释 Nexon 自身配置（设置、MCP、插件、技能、钩子、连接器）时使用（Use when troubleshooting or explaining Nexon settings）：告诉你在哪个页面或哪个文件改，以及常见问题的原因。",
     whenToUse: "Nexon 配置与排错 · self-help",
     searchKeywords: ["nexon", "设置", "配置", "mcp", "插件", "连接器", "排错", "self-help", "使用指南"],
     body: `# Nexon self-help
@@ -236,7 +236,7 @@ When diagnosing, read the file or call the status endpoint and quote the actual 
   {
     name: "skill-creator",
     description:
-      "创建、修改或整理可复用的 Nexon 技能（SKILL.md）时使用（Create or edit a SKILL.md skill）：写清何时触发、正文只写判断与流程，依赖放脚本或工具。",
+      "创建、修改或整理可复用的 Nexon 技能（SKILL.md）时使用（Use to create or edit a SKILL.md skill）：写清何时触发、正文只写判断与流程，依赖放脚本或工具。",
     whenToUse: "编写或修改 SKILL.md · skill authoring",
     searchKeywords: ["技能", "skill", "skill.md", "创建技能", "写技能", "技能创建器", "skill-creator"],
     body: `# Skill creator
@@ -272,7 +272,7 @@ keywords: [<extra search terms>]
   },
   {
     name: "pptx",
-    description: "生成或读取演示文稿（PPTX）时使用（Create or read slides with the office tool）：用 office create/read，先列提纲，每页一个论点。",
+    description: "生成或读取演示文稿（PPTX）时使用（Use to create or read slides with the office tool）：用 office create/read，先列提纲，每页一个论点。",
     whenToUse: "做演示文稿/PPT · slides",
     searchKeywords: ["ppt", "pptx", "演示文稿", "幻灯片", "slides", "deck", "汇报"],
     body: `# Slides (PPTX)
@@ -286,7 +286,7 @@ Use the \`office\` tool with \`action: "create"\` (format \`pptx\`) and \`action
   },
   {
     name: "docx",
-    description: "生成或读取 Word 文档（DOCX）时使用（Create or read Word documents with the office tool）：用 office create/read，标题、段落、要点与表格。",
+    description: "生成或读取 Word 文档（DOCX）时使用（Use to create or read Word documents with the office tool）：用 office create/read，标题、段落、要点与表格。",
     whenToUse: "Word 文档 / 报告 / 合同 · docx",
     searchKeywords: ["word", "docx", "文档", "报告", "合同", "doc"],
     body: `# Word documents (DOCX)
@@ -300,7 +300,7 @@ Use the \`office\` tool with \`action: "create"\` (format \`docx\`) and \`action
   },
   {
     name: "xlsx",
-    description: "生成或读取电子表格（XLSX）时使用（Create or read spreadsheets with the office tool）：用 office create/read，表头、多工作表与数值。",
+    description: "生成或读取电子表格（XLSX）时使用（Use to create or read spreadsheets with the office tool）：用 office create/read，表头、多工作表与数值。",
     whenToUse: "电子表格/Excel · spreadsheets",
     searchKeywords: ["excel", "xlsx", "表格", "工作表", "csv", "sheet"],
     body: `# Spreadsheets (XLSX)
@@ -314,7 +314,7 @@ Use the \`office\` tool with \`action: "create"\` (format \`xlsx\`) and \`action
   },
   {
     name: "pdf",
-    description: "生成或读取 PDF 文档时使用（Create or read PDFs with the office tool）：用 office create/read，中文自动嵌入系统字体，失败时明确报因。",
+    description: "生成或读取 PDF 文档时使用（Use to create or read PDFs with the office tool）：用 office create/read，中文自动嵌入系统字体，失败时明确报因。",
     whenToUse: "PDF 生成/提取文本 · pdf",
     searchKeywords: ["pdf", "报告", "导出", "提取", "字体"],
     body: `# PDF documents

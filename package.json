@@ -52,6 +52,7 @@
     "electron-updater": "^6.8.11",
     "exceljs": "^4.4.0",
     "imapflow": "^2.15.3",
+    "jszip": "^3.10.2",
     "koffi": "^2.16.4",
     "mailparser": "^3.15.17",
     "mammoth": "^1.13.1",

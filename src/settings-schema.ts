@@ -33,6 +33,8 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   scheduled_mode: { kind: "string", values: ["plan", "confirm", "autonomous", "full"], default: "autonomous" },
   /** How Nexon works with the person: office (documents, mail, connectors) or code (repositories, tests). */
   work_mode: { kind: "string", values: ["office", "code"], default: "code" },
+  /** Revision of the work-mode onboarding guide the person has completed or skipped; compared with ONBOARDING_REVISION. */
+  work_mode_onboarding_version: { kind: "string", default: "" },
   language: { kind: "string", default: "system", project: true },
   reasoning_effort: { kind: "string", values: ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"], default: "" },
   progress_updates: { kind: "boolean", default: true, project: true },
@@ -152,6 +154,17 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
 
 /** Every key accepted in `settings.json`, in schema order. */
 export const SETTING_KEYS: readonly string[] = Object.keys(SETTINGS_SCHEMA);
+
+/**
+ * Onboarding batch shown to every installation once. Bump this string (not the app version) only
+ * when a release must show the guide to every user again, including those who already saw it.
+ */
+export const ONBOARDING_REVISION = "1";
+
+/** True when this installation has not yet finished or skipped `ONBOARDING_REVISION`. */
+export function workModeOnboardingDue(settings: { work_mode_onboarding_version?: unknown }): boolean {
+  return settings.work_mode_onboarding_version !== ONBOARDING_REVISION;
+}
 
 /** Keys a trusted project `.nexon/settings.json` may override. */
 export const PROJECT_SETTING_KEYS: readonly string[] = SETTING_KEYS.filter((key) => SETTINGS_SCHEMA[key]?.project === true);

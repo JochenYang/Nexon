@@ -425,14 +425,13 @@ function cjkFontCandidates(): string[] {
       "/usr/share/fonts/truetype/arphic/uming.ttf",
     );
   }
-  // 仓库自带字体兜底（src/office 与 dist/office 到仓库根都是两级上级）。
-  try {
-    const repoFont = fileURLToPath(
-      new URL("../../desktop/renderer/public/fonts/MiSansVF.ttf", import.meta.url),
-    );
-    candidates.push(repoFont);
-  } catch {
-    // 无法解析模块路径时忽略该候选。
+  // 仓库自带字体兜底：打包产物只包含 `desktop/renderer/dist`（asar 内路径可读），开发环境再兼容 `public`。
+  for (const dir of ["dist", "public"]) {
+    try {
+      candidates.push(fileURLToPath(new URL(`../../desktop/renderer/${dir}/fonts/MiSansVF.ttf`, import.meta.url)));
+    } catch {
+      // 无法解析模块路径时忽略该候选。
+    }
   }
   return candidates;
 }

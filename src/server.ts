@@ -13,7 +13,7 @@ import {
 } from "./session.js";
 import { BRANCH_SUMMARY_FILE } from "./compact.js";
 import { HandoffError, makeHandoffRecord } from "./handoff.js";
-import { reviewSeconds, validateSettingValue } from "./settings-schema.js";
+import { ONBOARDING_REVISION, reviewSeconds, validateSettingValue, workModeOnboardingDue } from "./settings-schema.js";
 import { CodeReviewRequestError, CodeReviewService } from "./code-review/service.js";
 import type { FetchLike, PlatformId } from "./code-review/types.js";
 import { createSideSession, forkSession, ForkError } from "./fork.js";
@@ -2008,11 +2008,11 @@ export class WebHub {
           ? s.default_mode
           : "confirm",
         work_mode: s.work_mode === "office" ? "office" : "code",
-        // True once the person has chosen a mode (or skipped first-run setup); the onboarding
-        // reads this, because the default value alone cannot tell "chosen code" from "never asked".
-        // A home that already has conversations predates the guide and is not asked on upgrade.
+        // Work mode preference separate from onboarding; the guide's once-per-batch rule is
+        // `work_mode_onboarding_version` vs `ONBOARDING_REVISION` (surfaced as work_mode_onboarding_due).
         work_mode_chosen: s.work_mode === "office" || s.work_mode === "code"
           || this.store.list().some((record) => record.kind !== "assistant"),
+        work_mode_onboarding_version: typeof s.work_mode_onboarding_version === "string" ? s.work_mode_onboarding_version : "",
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
         model: cfg.model,
         provider: defaultProvider,
@@ -2125,6 +2125,8 @@ export class WebHub {
         update_channel: s.update_channel === "beta" ? "beta" : "stable",
         update_url: typeof s.update_url === "string" ? s.update_url : "",
       },
+      work_mode_onboarding_due: workModeOnboardingDue(s),
+      onboarding_revision: ONBOARDING_REVISION,
       mcp: [],
       skills: [],
       instructions: null,
@@ -5439,6 +5441,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "work_mode must be office, code, or null." });
       }
       saveSettings({ work_mode: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "work_mode_onboarding_version") {
+      if (value !== ONBOARDING_REVISION && value !== null) {
+        return json(res, 400, { error: "work_mode_onboarding_version must be the current onboarding revision or null." });
+      }
+      saveSettings({ work_mode_onboarding_version: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });

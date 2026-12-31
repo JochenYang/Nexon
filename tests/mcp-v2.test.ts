@@ -97,3 +97,71 @@ test("http: a 401 answer is classified as an auth failure and is not retried ove
   assert.match(status.error ?? "", /授权|认证/);
   assert.equal(requests, 1, "认证失败后不应再向 SSE 发第二次请求");
 });
+
+test("http: auto negotiation completes the modern 2026 handshake and calls tools", async (t) => {
+  let sawDiscover = false;
+  let sawLegacyInitialize = false;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const msg = body ? JSON.parse(body) as { method?: string; params?: { name?: string; arguments?: Record<string, unknown> }; id?: unknown } : {};
+      res.writeHead(200, { "content-type": "application/json" });
+      if (msg.method === "server/discover") {
+        sawDiscover = true;
+        assert.equal(req.headers["mcp-protocol-version"], "2026-07-28");
+        res.end(JSON.stringify({
+          jsonrpc: "2.0", id: msg.id,
+          result: {
+            resultType: "complete", ttlMs: 0, cacheScope: "private",
+            supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
+            serverInfo: { name: "modern-v2-server", version: "1.0.0" },
+          },
+        }));
+        return;
+      }
+      if (msg.method === "initialize") sawLegacyInitialize = true;
+      if (msg.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0", id: msg.id,
+          result: {
+            resultType: "complete", ttlMs: 0, cacheScope: "private",
+            tools: [{ name: "greet", description: "Greet a person", inputSchema: { type: "object", properties: { name: { type: "string" } } } }],
+          },
+        }));
+        return;
+      }
+      if (msg.method === "tools/call") {
+        const name = String(msg.params?.arguments?.name ?? "");
+        res.end(JSON.stringify({
+          jsonrpc: "2.0", id: msg.id,
+          result: { resultType: "complete", content: [{ type: "text", text: `hello ${name}` }] },
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? 1, result: {} }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("no port");
+
+  const config = parseServerConfig("test.json", "modern-http", {
+    type: "http",
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    versionNegotiation: "auto",
+  }, "user");
+  const registry = new McpRegistry([config]);
+  t.after(() => registry.close());
+  await registry.start();
+  assert.equal(registry.status()[0]?.state, "ready", registry.status()[0]?.error ?? "");
+  assert.ok(sawDiscover, "client probed server/discover for the modern era");
+  assert.equal(sawLegacyInitialize, false, "modern era does not fall back to legacy initialize");
+  const tools = await registry.listTools();
+  const greet = tools.find((tool) => tool.name === "greet");
+  assert.ok(greet, `modern server tools are listed: ${tools.map((tool) => tool.name).join(",")}`);
+  const called = await registry.callTool(greet.qualified, { name: "Nexon" });
+  assert.equal(called.isError, false, called.text);
+  assert.match(called.text, /hello Nexon/);
+});

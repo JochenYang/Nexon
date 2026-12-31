@@ -959,7 +959,8 @@ against accidents, not a security boundary; run untrusted work in a container.
   pairs and scores them, while English queries keep the name/description/body ranking and exact
   names still load directly.
 - **On-demand tools** (`src/tool-search.ts`) keeps lower-frequency built-in and MCP tools out of
-  the first request; the model calls `tool_search` with a query, exact names, a `namespace`
+  the first request (`office`, `mail` and `connector_cli` are lazy in both ordinary and assistant
+  sessions and named in the prompt's loaded-on-demand list); the model calls `tool_search` with a query, exact names, a `namespace`
   (`mcp__<server>`, which alone lists that server's tools by name), `select:<name>,<name>` or
   paging. Paging slices the ranked match list, so repeating the same query or namespace with
   `offset` continues where the last page ended even though loaded tools left the offered set.
@@ -1067,21 +1068,24 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   through the file tools' boundary and credential check, and `office`/`mail` have their own policy
   verdicts (reads allowed, writes follow the write rule, mail send always asks).
 - **Work mode** is the `work_mode` setting (`office` | `code`, default `code`, not project
-  overridable). It is read through `settings.json` in `Hub.settings()` (with `work_mode_chosen`,
-  which also counts a home that already has conversations so existing users are not asked on
-  upgrade), reflected in the Settings → Work mode page (two mode cards with the current badge, a
-  switch button and a "view the guide again" entry), added to the prompt suffix (`controller.ts`
-  builds the suffix every turn: skill catalogue, a short office note, project instructions) and
-  offered once on first run as a full-screen onboarding under the title bar right after the splash
-  — brand and two steps on the left, two mode cards with three example tasks and their apps on the
-  right, "set up later" on the footer. Enter saves the mode and closes only after the save
-  succeeds; "set up later" records `code`; reopening the guide and leaving it keeps the mode that
-  was already chosen. It never removes tools or changes permission settings;
-  `tool_surface: code_only` keeps working. The connectors page (`ConnectorsPage`) groups the
-  catalog into collaboration & docs and mail cards with local brand marks, state badges, an inline
-  mail form and inline errors; custom connectors are added, edited and deleted inline on the same
-  page (never in the MCP manager), with local-command connectors asking for a confirmation before
-  saving, and stored header/env values shown masked.
+  overridable). It is read through `settings.json` in `Hub.settings()`, reflected in the Settings →
+  Work mode page (two mode cards with the current badge, a switch button and a "view the guide
+  again" entry), added to the prompt suffix (`controller.ts` builds the suffix every turn: skill
+  catalogue, a short office note, project instructions) and offered as a full-screen onboarding
+  under the title bar right after the splash — brand and two steps on the left, two mode cards
+  with three example tasks and their apps on the right, "set up later" on the footer. The guide
+  is shown **once per guide batch**: `settings.work_mode_onboarding_version` is compared with
+  `ONBOARDING_REVISION` (`src/settings-schema.ts`, currently `"1"`), surfaced as
+  `work_mode_onboarding_due` plus `onboarding_revision` in `Hub.settings()`. To show the guide
+  to every installation again in a future release, bump `ONBOARDING_REVISION`. Enter saves the
+  selected mode and records the revision, closing only after the save succeeds; "set up later"
+  records only the revision and keeps the current `work_mode` unchanged; reopening from settings
+  is a manual replay (`onboardingReplayOpen`) and keeps the mode when leaving. It never removes
+  tools or changes permission settings; `tool_surface: code_only` keeps working. The connectors
+  page (`ConnectorsPage`) groups the catalog into collaboration & docs and mail cards with local
+  brand marks, state badges, an inline mail form and inline errors; custom connectors are added,
+  edited and deleted inline on the same page (never in the MCP manager), with local-command
+  connectors asking for a confirmation before saving, and stored header/env values shown masked.
 
 ## Runtime behaviour
 

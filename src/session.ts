@@ -1691,6 +1691,8 @@ export interface Settings {
   tool_surface?: "standard" | "code_only" | null;
   /** How Nexon works with the person: office or code. */
   work_mode?: "office" | "code" | null;
+  /** Onboarding revision the person has finished or skipped. */
+  work_mode_onboarding_version?: string | null;
   /** Model that writes compaction summaries; absent or empty means follow the session model. */
   compact_model?: string | null;
   /** Positive byte limit for one inline tool result; 0 means each tool's own default. */

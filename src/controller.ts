@@ -4249,7 +4249,7 @@ export class SessionController {
   private workModePromptBlock(): string {
     const mode = loadSettings(this.store.home).work_mode === "office" ? "office" : "code";
     return mode === "office"
-      ? "## Work mode: office\nPrefer producing deliverables the person can open and edit: documents, slides, spreadsheets and PDFs; use connected apps (docs, mail, calendar) when they help; route office work through the matching office skill before writing files. Keep all tools and permissions as configured."
+      ? "## Work mode: office\nPrefer producing deliverables the person can open and edit: documents, slides, spreadsheets and PDFs; use connected apps (docs, mail, calendar) when they help; route office work through the matching office skill before writing files. When on-demand tool loading is on, load `office` (documents, slides, spreadsheets, PDF), `mail` (email) or `connector_cli` (connected vendor apps) via `tool_search` first. Keep all tools and permissions as configured."
       : "";
   }
 

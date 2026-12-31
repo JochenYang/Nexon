@@ -660,13 +660,18 @@ const PROGRESS_MIN_BYTES = 256;
 
 /**
  * The built-in tools a session starts without and reaches through `tool_search`: the network
- * tools, the assistant-only scheduler and the cross-session search. The shell, the five file
- * tools and `memory` stay in every first request; `memory` is read during the work and its index
- * is already in the prompt.
+ * tools, office documents, mail, vendor connector CLIs, the assistant-only scheduler and
+ * cross-session search. The shell, the five file tools and `memory` stay in every first request;
+ * `memory` is read during the work and its index is already in the prompt.
  */
-const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "session_search", "schedule", "code_index_status"]);
+const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "fetch", "websearch", "session_search", "schedule", "code_index_status",
+  "office", "mail", "connector_cli",
+]);
 /** Assistant sessions keep fetch and websearch on the first request so lookups do not fall back to shell scripts. */
-const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["session_search", "schedule", "code_index_status"]);
+const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "session_search", "schedule", "code_index_status", "office", "mail", "connector_cli",
+]);
 
 /**
  * The tools that stay directly declared to the model in code-only mode: the program runner plus
@@ -2349,8 +2354,8 @@ export class Agent {
     if (!this.loadingOn()) return [];
     const loadable = this.loadableToolNames();
     const order = this.sessionKind === "assistant"
-      ? ["session_search", "schedule", "code_index_status"]
-      : ["fetch", "websearch", "session_search", "code_index_status"];
+      ? ["session_search", "schedule", "code_index_status", "office", "mail", "connector_cli"]
+      : ["fetch", "websearch", "session_search", "code_index_status", "office", "mail", "connector_cli"];
     return order
       .filter((name) => loadable.has(name) && !(this.denySessionSearch && name === "session_search"));
   }

@@ -48,7 +48,7 @@
 | W4 | P0 | 连接器 UI：侧栏「连接器 +」入口、独立设置页目录与连接卡片（分类、图标本地 SVG、连接状态机：未连接/已连接/需重连/需登录/依赖缺失/错误）、自定义 MCP 添加入口沿用现有 MCP 页不重复 | [~] |
 | W5 | P0 | 首批远程连接器：Notion、Linear、腾讯文档（含 on-demand 工具目录与 `tool_search` 联动、大型工具目录不撑爆上下文）；真实窗口端到端验收 | [ ] |
 | W6 | P0 | 工作模式：`work_mode` 设置（schema/session/server allowed/设置页/entries/strings）、模式切换入口落在设置 → 工作模式（按用户确认原型，侧栏不加切换器）、提示词后缀（统一后缀组装入口，切换下一轮生效，运行中保持原行为）、不覆盖 `code_only`；新增提示词后缀测试 | [~] |
-| W7 | P0 | 首次启动引导：启动动画后铺满整屏（title bar 下全屏），左品牌/说明/两步进度，右办公/编程两张卡各 3 个示例任务与连接器标签，底部状态 + 稍后设置（按 code）+ 荧光笔主按钮「进入 Nexon →」；已展示与选择持久化；设置 → 工作模式可「查看首次引导」再次打开。按用户确认原型已实现，真窗口验证通过 | [~] |
+| W7 | P0 | 工作模式引导：启动动画后铺满整屏（title bar 下全屏），左品牌/说明/两步进度，右办公/编程两张卡各 3 个示例任务与连接器标签，底部状态 + 稍后设置（保留当前模式）+ 荧光笔主按钮；按 `work_mode_onboarding_version` 对照 `ONBOARDING_REVISION` 每个引导批次全员展示一次并持久化；设置 → 工作模式可再次打开（重放不改模式） | [~] |
 | W4b | P1 | 连接器页 UI 重做：按用户确认原型实现协作与文档 / 邮箱分组双列卡片、本地品牌 SVG 图标、状态徽标、内联邮箱表单与错误、右上角「+ 添加自定义连接器」；自定义连接器在同一页内增改删（不进 MCP 管理器），本地命令保存前二次确认、密钥值脱敏存储；真窗口验证通过 | [~] |
 | W8 | P0 | 办公文档底座：共享文档处理模块（大小/页数/解压限制的格式适配器，公共 `read` 识别 pdf/docx/xlsx/pptx）+ 4 个独立技能（PPTX/PDF/DOCX/XLSX）+ 纯 JS 依赖随应用分发；PDF 生成/文本提取、PPTX 生成、DOCX 生成/提取、XLSX 读写；中文与可编辑性验收 | [~] |
 | W9 | P0 | 飞书连接器：`lark-cli` 按需安装到 Nexon 管理目录（不默认全局安装）、授权链接白名单提取、status 检查、退出登录、技能吸收（dry-run/写操作确认/退出码+JSON 校验），技能改名避免 `cli`/`setup` 撞名。Windows 上通过 npm 的 CLI 脚本 + node 启动安装；真实安装 `@larksuite/cli` 1.0.102 已验证 | [~] |
@@ -83,7 +83,7 @@
 | # | 用例 | 输入/操作 | 预期 | 验证方式 | 结果 |
 |---|------|-----------|------|----------|------|
 | 1 (W1) | 存量 v1 测试 MCP 服务器（stdio/HTTP） | `npx tsx --test tests/mcp.test.ts tests/mcp-api.test.ts tests/mcp-disclosure.test.ts` | 连接、分页列工具、调用、取消、关闭全过 | 命令 | PASS |
-| 2 (W1) | 新协议服务器现代握手 | v2 测试服务器 | 调用成功 | 命令 | pending |
+| 2 (W1) | 新协议服务器现代握手 | v2 测试服务器（本地 Streamable HTTP 响应 `server/discover` + `2026-07-28` 工具接口） | 调用成功 | 命令 | PASS（`tests/mcp-v2.test.ts` 新增用例：`server/discover` 探测成功、无 legacy `initialize` 回退、`listTools` 列出、`callTool` 返回 `hello Nexon`，4/4 通过） |
 | 3 (W1) | 存量 stdio 不额外启动探测进程 | 记录子进程启动次数 | 仍为一次 | 命令 | PASS |
 | 4 (W1) | 401/授权错误不降级 SSE | mock HTTP 返回 401 | 分类为 auth 错误，不触发 SSE 请求 | 命令 | PASS |
 | 5 (W2) | 同名项目配置不能覆盖受管连接器 | 写入项目 `.nexon/mcp.json` 同名 | 受管实例仍用自身配置，冲突报告来源 | 命令 | PASS |
@@ -91,12 +91,12 @@
 | 6b (W2) | MCP 写路由拒绝 `connector:` 命名空间（POST/PATCH/DELETE 均 409） | `tests/connectors.test.ts` 的 "MCP write routes refuse the connector namespace" | 409 | 命令 | PASS |
 | 7 (W3) | OAuth 授权绑定与刷新串行 | 并发刷新经 `connectorAuthProvider` 锁串行；端点不匹配拒绝旧授权；断开后迟到 `saveTokens` 不重建 grant | 只刷新一次，绑定与迟到写入拒绝 | 命令 | PASS |
 | 8 (W3) | 断开后旧会话调用被阻断 | `tests/connectors.test.ts` 的 "disconnect blocks an already-running managed connector from calling its tools" | 立即拒绝 | 命令 | PASS |
-| 9 (W4) | 连接器页面状态机 | 渲染各状态 | 未连接/已连接/需重连/需登录/依赖缺失/错误 | 命令 + 真窗口 | pending |
+| 9 (W4) | 连接器页面状态机 | 隔离真实后端实例在真窗口渲染各状态 | 未连接/已连接/需重连（需登录）/依赖缺失/错误/已停用 | 真窗口 | PASS（隔离 NEXON_HOME 预置真实实例、凭据与 CLI 状态缓存后启动真实 Electron 窗口：Notion「未连接」、QQ 邮箱「已连接 + demo@qq.com」、企业微信 `needs-reauth`「重新连接」、飞书「未安装 CLI」、钉钉 CLI `error` 与不可达自定义 MCP 连接器均显示「连接错误」并附后端错误详情、Linear「已停用」，六项 `allPass=true`） |
 | 10 (W5) | Notion/Linear/腾讯文档真实授权与读写 | 真窗口授权 | 查询本人测试内容成功，重启保持登录 | 真窗口 | pending |
 | 11 (W6) | work_mode 设置读写与校验 | POST /api/settings | 只接受 office/code，默认 code | 命令 | PASS |
-| 12 (W6) | 模式切换下一轮生效、不覆盖 code_only | 切换后发消息 | 提示词变化且 `code_only` 下办公任务可完成 | 命令 | pending（提示词后缀已验证：office 模式出现 office 注记、code 模式无；code_only 未实测） |
-| 13 (W7) | 首启引导可跳过且只展示一次 | 新用户目录启动 | 显示一屏、跳过按 code 运行、再启不再弹 | 真窗口 | PASS（真窗口：启动后全屏显示、Enter 保存 office/chosen、设置 → 工作模式「查看首次引导」重新打开） |
-| 14 (W8) | 中文 PPTX/PDF 生成与打开 | 生成周报 PPT/PDF | 文件可打开可编辑、中文无乱码、可复制文本 | 命令 + 真窗口 | pending（后端已生成并读回四种格式，真窗口待测） |
+| 12 (W6) | 模式切换下一轮生效、不覆盖 code_only | 切换后发消息 | 提示词变化且 `code_only` 下办公任务可完成 | 命令 | PASS（office 模式提示词出现 office 注记、code 模式无；`code_only` 端到端实跑：首轮只声明控制工具与 `code`，模型 `tool_search` 加载 `office` 后在 `code` 中调用生成中文 `报告.docx`（9698 字节），任务 status=done） |
+| 13 (W7) | 引导可跳过且每批次只展示一次 | 已有模式或历史会话的用户升级启动 | 启动动画后显示一屏、跳过保留当前模式并记录批次、再启不再弹 | 真窗口 | PASS（3.1.0 升级探针：三类隔离用户目录真实 Electron 窗口——已有 office 用户跳过保留 office、重启等待动画结束+`due=false`+持续 8s 不再弹；有会话未选模式用户弹出并保存所选模式、重启同样不再弹；新用户目录弹出） |
+| 14 (W8) | 中文 PPTX/PDF 生成与打开 | 生成中文 PPT/PDF 并在本机办公软件打开 | 文件可打开可编辑、中文无乱码、可复制文本 | 命令 + 真窗口 | PASS（后端生成 pptx/pdf/docx/xlsx 中文文件并读回成功；本机 WPS 演示打开 `验证文档.pptx` 截图确认标题与要点中文清晰无乱码、文本框可编辑，WPS PDF 打开 `验证文档.pdf` 截图确认中文无乱码，测试窗口已关闭并清理临时文件） |
 | 15 (W8) | 文档读取适配器限制 | 超限文件/损坏包 | 明确错误、不崩溃 | 命令 | PASS（office 模块临时脚本验证） |
 | 16 (W9) | 飞书 CLI 授权/状态/退出 | 真实 `lark-cli` | 连接、读测试文档、退出后显示未登录 | 真窗口 | pending |
 | 17 (W10) | QQ 邮箱登录/搜索/阅读/待发送 | 受控测试邮箱 | 成功；发送需确认且绑定内容；结果未知不重发 | 真窗口 | pending |

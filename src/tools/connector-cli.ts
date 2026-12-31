@@ -25,7 +25,7 @@ export const CONNECTOR_CLI_TOOL = {
   function: {
     name: "connector_cli",
     description:
-      "Run a connected vendor CLI for an external app: connector is feishu, wecom, dingtalk or "
+      "Run a connected vendor CLI (飞书、企业微信、钉钉、腾讯会议、连接器; lark, feishu, wecom, dingtalk, tencent-meeting): connector is feishu, wecom, dingtalk or "
       + "tencent-meeting; args are the CLI arguments as separate tokens (e.g. [\"mail\",\"search\",\"--help\"]). "
       + "Check the CLI's own --help or schema first; use it for tasks about the connected service.",
     parameters: {
