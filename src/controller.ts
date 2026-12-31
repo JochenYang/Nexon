@@ -4175,10 +4175,7 @@ export class SessionController {
       } else if (entry.carrier === "cli") {
         const program = connectorCliProgram(entry.id);
         if (!program) continue;
-        const hasSkill = entry.id === "feishu" || entry.id === "wecom";
-        lines.push(hasSkill
-          ? `- ${label}: vendor CLI \`${program}\` is installed and on PATH, also callable via the \`connector_cli\` tool (connector "${entry.id}"); load the \`${entry.id}\` skill first (skill_search) and prefer it over the browser for this service.`
-          : `- ${label}: vendor CLI \`${program}\` is installed and on PATH, also callable via the \`connector_cli\` tool (connector "${entry.id}"); run \`${program} --help\` before using it.`);
+        lines.push(`- ${label}: vendor CLI \`${program}\` is installed and on PATH, callable via the \`connector_cli\` tool (connector "${entry.id}"); check its sign-in (\`${program} auth status\` or \`${program} --help\`) and prefer it over the browser for this service.`);
       }
     }
     if (lines.length === 0) return "";

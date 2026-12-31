@@ -391,8 +391,6 @@ const BUILTIN_SKILL_ROUTES: ReadonlyArray<{ name: string; when: string }> = [
   { name: "simplify", when: "清理改动 diff cleanup" },
   { name: "plugin-creator", when: "创建/修改插件 plugin creation" },
   { name: "github", when: "GitHub PR/Issue gh" },
-  { name: "feishu", when: "飞书消息/文档/日历 lark-cli" },
-  { name: "wecom", when: "企业微信邮件/日程/会议 wecom-cli" },
   { name: "nexon-guide", when: "Nexon 配置排错" },
   { name: "skill-creator", when: "写 SKILL.md" },
   { name: "pptx", when: "演示文稿 PPT" },
