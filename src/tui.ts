@@ -525,7 +525,7 @@ class Tui {
       && !isFileTool(tool?.name ?? "") && this.allowedShapes.has(commandShape(command))) return "allow";
     const decision = await this.askApproval(
       command,
-      tool ? buildApprovalPreview(tool) : undefined,
+      tool ? buildApprovalPreview(tool, { home: this.home }) : undefined,
       tool?.name,
       verdict.manual === true,
     );

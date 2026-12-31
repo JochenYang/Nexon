@@ -5921,7 +5921,7 @@ export class SessionController {
     const answer = new Promise<ApprovalOutcome>((resolve) => {
       this.approvals.set(id, { command, resolve });
     });
-    const preview = tool ? buildApprovalPreview(tool) : undefined;
+    const preview = tool ? buildApprovalPreview(tool, { home: this.store.home }) : undefined;
     let description = tool ? `Built-in tool ${tool.name}` : "";
     // "Run this schedule now" says nothing on its own: the card names the prompt it would run and
     // the folder it would run in, so the answer is given to what is really about to happen.

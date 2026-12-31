@@ -6,6 +6,7 @@
  */
 
 import { stripControls } from "./text.js";
+import { listConnectorInstances } from "./connectors/store.js";
 
 export const MAX_PREVIEW_CHARS = 2000;
 export const MAX_PREVIEW_BLOCKS = 20;
@@ -36,11 +37,21 @@ function clip(value: unknown, state: { truncated: boolean }, max = MAX_PREVIEW_C
 }
 
 /** Build the preview for a write/edit or mail send call; other tools have nothing to preview. */
-export function buildApprovalPreview(tool: { name: string; args: unknown }): ApprovalPreview | undefined {
+export function buildApprovalPreview(tool: { name: string; args: unknown }, opts?: { home?: string }): ApprovalPreview | undefined {
   const args = asRecord(tool.args);
   const state = { truncated: false };
   if (tool.name === "mail") {
     if (args.action !== "send") return undefined;
+    // Show the sender account the send will use so the person sees the complete message identity.
+    let sender = "";
+    if (opts?.home) {
+      const requested = typeof args.account === "string" ? args.account : "";
+      const instances = listConnectorInstances(opts.home).filter((item) => item.enabled !== false);
+      const mail = requested
+        ? instances.find((item) => item.id === requested || item.connectorId === requested)
+        : instances.find((item) => /mail|foxmail/.test(item.connectorId));
+      sender = mail?.config?.address ?? mail?.label ?? "";
+    }
     const list = (value: unknown): string =>
       Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").join(", ") : "";
     const attachments = Array.isArray(args.attachments)
@@ -55,6 +66,7 @@ export function buildApprovalPreview(tool: { name: string; args: unknown }): App
     // never push the Bcc/attachments out of view; text and html both show because both are sent.
     const HEADER_MAX = 8000;
     const blocks: PreviewBlock[] = [];
+    if (opts?.home) blocks.push({ after: clip(`From: ${sender || "(未连接邮箱账号)"}`, state, HEADER_MAX) });
     blocks.push({ after: clip(`To: ${list(args.to)}`, state, HEADER_MAX) });
     if (args.cc !== undefined) blocks.push({ after: clip(`Cc: ${list(args.cc)}`, state, HEADER_MAX) });
     if (args.bcc !== undefined) blocks.push({ after: clip(`Bcc: ${list(args.bcc)}`, state, HEADER_MAX) });
