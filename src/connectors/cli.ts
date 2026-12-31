@@ -978,10 +978,6 @@ export async function logoutCli(
   execOrOptions: CliExec | CliCommandOptions = defaultCliExec,
 ): Promise<CliLogoutResult> {
   if (!spec.logoutArgs || spec.logoutArgs.length === 0) {
-    if (spec.program === "wecom-cli") {
-      const cleared = clearWecomCredentials();
-      return cleared.ok ? { ok: true } : { ok: false, error: `清除企业微信凭据失败：${cleared.error ?? "未知错误"}` };
-    }
     return { ok: false, unsupported: true, error: `${spec.program} 不支持命令行退出登录。` };
   }
   const options: CliCommandOptions =

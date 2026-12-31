@@ -58,15 +58,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function readConnectorsFile(home: string = resolveNexonHome()): ConnectorsFile {
+export function readConnectorsFile(home: string = resolveNexonHome(), strict = false): ConnectorsFile {
   const file = connectorsFile(home);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    // A missing file is an empty store; any other read error must not be treated as "no data" by a
+    // writer that would then overwrite the person's file.
+    if (!strict || (err as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, instances: [] };
+    throw err;
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
+    raw = JSON.parse(text);
+  } catch (err) {
+    if (strict) throw new Error(`connectors.json 无法解析：${err instanceof Error ? err.message : String(err)}`);
     return { version: 1, instances: [] };
   }
-  if (!isRecord(raw) || !Array.isArray(raw.instances)) return { version: 1, instances: [] };
+  if (!isRecord(raw) || !Array.isArray(raw.instances)) {
+    if (strict) throw new Error("connectors.json 格式不正确：instances 必须是数组");
+    return { version: 1, instances: [] };
+  }
   const instances: ConnectorInstance[] = [];
   for (const item of raw.instances) {
     if (!isRecord(item)) continue;
@@ -153,7 +166,7 @@ export function getConnectorInstance(
 }
 
 export function upsertConnectorInstance(home: string, instance: ConnectorInstance): void {
-  const file = readConnectorsFile(home);
+  const file = readConnectorsFile(home, true);
   const index = file.instances.findIndex((item) => item.id === instance.id);
   if (index >= 0) file.instances[index] = instance;
   else file.instances.push(instance);
@@ -161,7 +174,7 @@ export function upsertConnectorInstance(home: string, instance: ConnectorInstanc
 }
 
 export function removeConnectorInstance(id: string, home: string = resolveNexonHome()): boolean {
-  const file = readConnectorsFile(home);
+  const file = readConnectorsFile(home, true);
   const next = file.instances.filter((item) => item.id !== id);
   if (next.length === file.instances.length) return false;
   file.instances = next;

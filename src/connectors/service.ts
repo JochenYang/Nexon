@@ -419,10 +419,18 @@ export function updateCustomConnector(home: string, id: string, input: unknown):
   if (!sameTarget && hasUnfilledSecret(validated.spec)) {
     return { ok: false, error: "连接目标已变化，请重新填写请求头或环境变量的值。" };
   }
-  const { publicSpec, secret } = splitCustomSecrets(validated.spec, sameTarget ? readCustomSecret(home, id) : {});
+  const previousSecret = readCustomSecret(home, id);
+  const { publicSpec, secret } = splitCustomSecrets(validated.spec, sameTarget ? previousSecret : {});
   existing.custom = publicSpec;
   writeCustomSecret(home, id, secret);
-  upsertConnectorInstance(home, existing);
+  try {
+    upsertConnectorInstance(home, existing);
+  } catch (err) {
+    // The config write failed: put the previous secret back so no stale/new credential mismatch
+    // is left behind for a target that was never saved.
+    writeCustomSecret(home, id, previousSecret);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
   return { ok: true, instance: existing };
 }
 

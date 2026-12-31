@@ -51,16 +51,14 @@ export function buildApprovalPreview(tool: { name: string; args: unknown }): App
           return source ? `${name} (${source})` : name;
         }).join(", ")
       : "";
-    const header = [
-      `To: ${list(args.to)}`,
-      args.cc !== undefined ? `Cc: ${list(args.cc)}` : "",
-      args.bcc !== undefined ? `Bcc: ${list(args.bcc)}` : "",
-      `Subject: ${typeof args.subject === "string" ? args.subject : ""}`,
-      attachments ? `Attachments: ${attachments}` : "",
-    ].filter(Boolean).join("\n");
-    // Headers stay in their own block so a long body can never push the recipients or attachments
-    // out of view; text and html are both shown because the send path sends both parts.
-    const blocks: PreviewBlock[] = [{ after: clip(header, state) }];
+    // Each header field is its own block so a long recipient list, body or attachment list can
+    // never push the Bcc/attachments out of view; text and html both show because both are sent.
+    const blocks: PreviewBlock[] = [];
+    blocks.push({ after: clip(`To: ${list(args.to)}`, state) });
+    if (args.cc !== undefined) blocks.push({ after: clip(`Cc: ${list(args.cc)}`, state) });
+    if (args.bcc !== undefined) blocks.push({ after: clip(`Bcc: ${list(args.bcc)}`, state) });
+    blocks.push({ after: clip(`Subject: ${typeof args.subject === "string" ? args.subject : ""}`, state) });
+    if (attachments) blocks.push({ after: clip(`Attachments: ${attachments}`, state) });
     if (typeof args.text === "string") blocks.push({ after: clip(`text:\n${args.text}`, state) });
     if (typeof args.html === "string") blocks.push({ after: clip(`html:\n${args.html}`, state) });
     return {

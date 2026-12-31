@@ -80,14 +80,16 @@ export async function runConnectorCliTool(rawArgs: unknown, options: ConnectorCl
     const name = connectorEntry(connector)?.name["zh-CN"] ?? connector;
     return { ok: false, text: `[connector_cli] ${name} 连接器未启用或未连接；请在「设置 → 连接器」中连接。` };
   }
+  // Match the connection criterion: a managed install or the program on PATH are both usable;
+  // a missing executable comes back from the run as a clear failure.
   const resolved = resolveCliExecutable(spec, options.home);
-  if (!resolved.managed) {
-    const name = connectorEntry(connector)?.name["zh-CN"] ?? connector;
-    return { ok: false, text: `[connector_cli] ${name} 的 ${spec.program} 尚未安装；请在「设置 → 连接器」中重新连接。` };
-  }
   const result = await runCliCommand(spec, resolved.executable, argv, {
     ...(options.workdir ? { cwd: options.workdir } : {}),
   });
+  if (result.code === null && !result.stdout && /ENOENT|not found|无法执行/i.test(result.stderr)) {
+    const name = connectorEntry(connector)?.name["zh-CN"] ?? connector;
+    return { ok: false, text: `[connector_cli] ${name} 的 ${spec.program} 无法启动；请检查安装或重新连接。` };
+  }
   const combined = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
   const clipped = combined.length > MAX_OUTPUT_CHARS
     ? `${combined.slice(0, MAX_OUTPUT_CHARS)}\n…（输出已截断，共 ${combined.length} 字符）`
@@ -101,22 +103,36 @@ export async function runConnectorCliTool(rawArgs: unknown, options: ConnectorCl
   };
 }
 
-const READ_COMMANDS = new Set([
-  "help", "--help", "-h", "--version", "-V", "status", "show", "list", "search", "get", "read",
-  "schema", "doc", "--schema", "--doc", "agenda", "+agenda", "whoami", "doctor", "me", "query",
-]);
+const READ_COMMANDS = new Set(["auth", "config", "whoami", "doctor", "help", "version"]);
+
+/** Explicit read-only command prefixes per connector; anything else counts as a write. */
+const READ_PATHS: Record<string, readonly string[]> = {
+  feishu: ["auth status", "auth --help", "config show"],
+  wecom: ["auth show", "mail search", "mail get"],
+  dingtalk: ["auth status"],
+  "tencent-meeting": ["auth status"],
+};
 
 /** Rough read/write classification for the permission gate: unknown commands count as writes. */
-export function connectorCliArgsAreRead(args: readonly string[]): boolean {
+export function connectorCliArgsAreRead(args: readonly string[], connector?: string): boolean {
   // Normalise exactly like the tool runner does (trim and drop blanks), and also inspect every
   // whitespace-separated word so an argument like " send " cannot slip past the write check.
   const normalized = args.map((arg) => arg.trim()).filter((arg) => arg.length > 0);
   if (normalized.length === 0) return false;
-  if (normalized.some((arg) => arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V" || arg === "--schema" || arg === "--doc")) {
+  if (normalized.some((arg) => ["--help", "-h", "--version", "-V", "--schema", "--doc"].includes(arg))) {
     return true;
   }
   const tokens = normalized.flatMap((arg) => arg.toLowerCase().split(/\s+/)).filter(Boolean);
-  return tokens.some((token) => READ_COMMANDS.has(token)) && !tokens.some((token) => WRITE_WORDS.test(token));
+  if (tokens.some((token) => WRITE_WORDS.test(token.replace(/^\+/, "")))) return false;
+  if (tokens.length === 0) return false;
+  const joined = tokens.join(" ");
+  const paths = connector ? READ_PATHS[connector] ?? [] : [];
+  // Only an exact whitelisted command (optionally with simple flags) is a read. A generic read
+  // word buried among arguments does not count.
+  const allowed = paths.some((p) => joined === p || joined.startsWith(`${p} `));
+  if (allowed) return true;
+  // Domain discovery without a subcommand (e.g. `mail --help`) is handled by the flag branch above.
+  return tokens.length === 1 && READ_COMMANDS.has(tokens[0]!);
 }
 
-const WRITE_WORDS = /^(send|create|update|delete|remove|upload|import|reply|forward|cancel|set|add|move|rename|share|grant|revoke|mark|complete|init|logout|write|edit|submit|approve|reject|patch|post|put)$/;
+const WRITE_WORDS = /^(send|create|update|delete|remove|upload|import|reply|forward|cancel|set|add|move|rename|share|grant|revoke|mark|complete|init|logout|write|edit|submit|approve|reject|patch|post|put|publish|comment|like|pin|archive|download|enable|disable)$/;

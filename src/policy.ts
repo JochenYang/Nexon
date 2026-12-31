@@ -4112,7 +4112,8 @@ export function decideBuiltinTool(
       ? row.args.filter((value): value is string => typeof value === "string")
       : [];
     if (rawArgs.length === 0) return { action: "deny" };
-    if (connectorCliArgsAreRead(rawArgs)) return { action: "allow" };
+    const connector = typeof row.connector === "string" ? row.connector : undefined;
+    if (connectorCliArgsAreRead(rawArgs, connector)) return { action: "allow" };
     if (mode === "plan") return { action: "deny", reason: "plan" };
     if (mode === "full") return { action: "allow" };
     return { action: "ask", reason: "confirm" };
@@ -4212,7 +4213,8 @@ export function isReadOnlyToolCall(name: string, args?: unknown): boolean {
     const list = Array.isArray(row.args)
       ? row.args.filter((value): value is string => typeof value === "string")
       : [];
-    return connectorCliArgsAreRead(list);
+    const connector = typeof row.connector === "string" ? row.connector : undefined;
+    return connectorCliArgsAreRead(list, connector);
   }
   return READ_ONLY_TOOL_NAMES.has(name);
 }

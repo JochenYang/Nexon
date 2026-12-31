@@ -45,11 +45,11 @@ test("a mail send preview keeps recipients and attachments in their own block an
   });
   assert.ok(preview);
   assert.equal(preview.kind, "mail");
-  assert.equal(preview.blocks.length, 3);
-  const header = preview.blocks[0].after;
+  assert.equal(preview.blocks.length, 7);
+  const header = preview.blocks.map((block) => block.after).join("\n");
   assert.match(header, /Bcc: hidden@example\.com/);
   assert.match(header, /Attachments: report\.pdf \(out\/report\.pdf\)/);
-  assert.match(preview.blocks[1].after, /plain body/);
-  assert.match(preview.blocks[2].after, /<p>html body<\/p>/);
+  assert.match(preview.blocks[5].after, /plain body/);
+  assert.match(preview.blocks[6].after, /<p>html body<\/p>/);
   assert.equal(buildApprovalPreview({ name: "mail", args: { action: "search", query: "x" } }), undefined);
 });
