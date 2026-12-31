@@ -23,6 +23,7 @@ import {
   type CliExec,
   type CliExecResult,
 } from "../src/connectors/cli.js";
+import { resolveNpmInvocation } from "../src/connectors/cli-install.js";
 
 interface Call {
   program: string;
@@ -500,4 +501,17 @@ test("wecom, dingtalk and tencent-meeting CLI status parsers recognize their log
   assert.equal(tmeet.state, "connected");
   const out = await checkCliStatus(WECOM_CLI_SPEC, recordingExec({ code: 0, stdout: "not authorized\n", stderr: "" }));
   assert.equal(out.state, "signed-out");
+});
+
+test("npm installs run through npm's CLI script under node on Windows instead of a .cmd shim", () => {
+  const args = ["install", "--prefix", "/tmp/x", "@larksuite/cli@latest"];
+  const invocation = resolveNpmInvocation(args);
+  if (process.platform === "win32") {
+    assert.equal(/\.cmd$/i.test(invocation.program), false, "不能直接用 spawn 启动 .cmd（Windows 会 EINVAL）");
+    assert.ok(invocation.args.some((arg) => arg.endsWith("npm-cli.js")), "通过 npm-cli.js 运行 npm");
+    assert.deepEqual(invocation.args.slice(-args.length), args);
+  } else {
+    assert.equal(invocation.program, "npm");
+    assert.deepEqual(invocation.args, args);
+  }
 });

@@ -184,27 +184,60 @@ export function cliInstallCommand(spec: CliConnectorSpec, home?: string): string
   return `npm install --prefix "${prefix}" ${cliPackageSpecifier(spec)} --no-save --no-audit --no-fund --ignore-scripts`;
 }
 
-/**
- * npm invocation without a shell. Node cannot spawn a `.cmd` shim directly on Windows (EINVAL), so
- * prefer the npm CLI script next to the running node binary and only fall back to `npm.cmd`.
- */
-function npmInvocation(args: string[]): { program: string; args: string[] } {
-  if (process.platform === "win32") {
-    const npmCli = path.join(
-      path.dirname(process.execPath),
-      "node_modules",
-      "npm",
-      "bin",
-      "npm-cli.js",
-    );
-    if (existsSync(npmCli)) return { program: process.execPath, args: [npmCli, ...args] };
-    return { program: "npm.cmd", args };
+/** First existing file named `name` on PATH, with surrounding quotes stripped from entries. */
+function findOnPath(name: string): string | undefined {
+  const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+  for (const raw of pathEnv.split(path.delimiter)) {
+    const dir = raw.trim().replace(/^"|"$/g, "");
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    if (existsSync(candidate)) return candidate;
   }
-  return { program: "npm", args };
+  return undefined;
+}
+
+export interface NpmInvocation {
+  program: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+/**
+ * npm invocation without a shell. Node cannot spawn a `.cmd` shim directly on Windows (EINVAL),
+ * and the kernel runs under Electron's node binary where no npm-cli.js sits next to execPath, so
+ * look for npm's CLI script beside npm.cmd on PATH (or beside the running node) and run it with
+ * node.exe. Only when neither exists does it go through cmd.exe, which can run the .cmd shim.
+ */
+export function resolveNpmInvocation(args: string[]): NpmInvocation {
+  if (process.platform !== "win32") return { program: "npm", args };
+  const candidates: string[] = [];
+  const npmCmd = findOnPath("npm.cmd");
+  if (npmCmd) {
+    const dir = path.dirname(npmCmd);
+    candidates.push(path.join(dir, "node_modules", "npm", "bin", "npm-cli.js"));
+    const nodeExe = path.join(dir, "node.exe");
+    for (const npmCli of candidates) {
+      if (!existsSync(npmCli)) continue;
+      if (existsSync(nodeExe)) return { program: nodeExe, args: [npmCli, ...args] };
+      return {
+        program: process.execPath,
+        args: [npmCli, ...args],
+        env: { ELECTRON_RUN_AS_NODE: "1" },
+      };
+    }
+  }
+  const besideExec = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (existsSync(besideExec)) return { program: process.execPath, args: [besideExec, ...args] };
+  if (npmCmd) {
+    const comspec = process.env.ComSpec ?? "cmd.exe";
+    const quoted = args.map((arg) => (/[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg));
+    return { program: comspec, args: ["/d", "/s", "/c", `"${npmCmd}" ${quoted.join(" ")}`] };
+  }
+  return { program: "npm.cmd", args };
 }
 
 /** Spawn a command directly, capturing output and enforcing a timeout. */
-const defaultInstallExec: CliExec = (program, args, opts = {}) => {
+function spawnInstall(program: string, args: string[], opts: { timeoutMs?: number; cwd?: string; env?: Record<string, string> }): Promise<CliExecResult> {
   const timeoutMs =
     typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
@@ -232,6 +265,7 @@ const defaultInstallExec: CliExec = (program, args, opts = {}) => {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
       });
     } catch (err) {
       resolve({ code: null, stdout: "", stderr: errorMessage(err) });
@@ -258,6 +292,22 @@ const defaultInstallExec: CliExec = (program, args, opts = {}) => {
       }
       finish(null, `命令执行超时（${timeoutMs}ms）`);
     }, timeoutMs);
+  });
+}
+
+/** The default exec used when no test double is injected: resolves npm through node. */
+const defaultInstallExec: CliExec = (program, args, opts = {}) => {
+  if (program === "npm" || program === "npm.cmd") {
+    const invocation = resolveNpmInvocation(args);
+    return spawnInstall(invocation.program, invocation.args, {
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+      ...(invocation.env ? { env: invocation.env } : {}),
+    });
+  }
+  return spawnInstall(program, args, {
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
   });
 };
 
@@ -326,8 +376,9 @@ export async function ensureCliInstalled(
       error: `无法创建 CLI 管理目录 ${dir}：${summarize(errorMessage(err))}`,
     };
   }
-  const invocation = npmInvocation(cliInstallArgs(spec, home));
-  const installResult = await safeExec(exec, invocation.program, invocation.args, {
+  // Always ask for "npm": the default exec resolves it to npm's CLI script under node (the only
+  // form Windows can spawn without a shell), and an injected exec sees the plain command.
+  const installResult = await safeExec(exec, "npm", cliInstallArgs(spec, home), {
     timeoutMs: opts.timeoutMs ?? CLI_INSTALL_TIMEOUT_MS,
     cwd: dir,
   });
