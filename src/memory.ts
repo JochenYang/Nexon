@@ -620,7 +620,7 @@ export class MemoryStore {
    * name shape, description length, body size, index line count, then the
    * credential scan.
    */
-  write(input: MemoryEntryInput): MemoryEntry {
+  write(input: MemoryEntryInput, options: { preserveMetadata?: boolean } = {}): MemoryEntry {
     this.assertTrusted("saved");
     const name = String(input.name ?? "").trim();
     if (!isValidMemoryName(name)) {
@@ -679,15 +679,30 @@ export class MemoryStore {
     }
 
     const existing = this.list();
-    const already = existing.some((row) => row.name === name);
+    const current = existing.find((row) => row.name === name);
+    const already = current !== undefined;
     if (!already && existing.length >= MAX_INDEX_LINES) {
       throw new MemoryError(`The memory index already holds ${MAX_INDEX_LINES} entries; remove one first.`);
     }
 
     const metadata: Record<string, unknown> = { type };
-    if (source) metadata.source = source;
-    if (confirmed !== undefined) metadata.confirmed = confirmed;
-    if (anchor) metadata.anchor = anchor;
+    if (already && options.preserveMetadata === true && current) {
+      // Only a caller that owns the edit form may carry the existing provenance over; a model
+      // extraction must supply its own source and confirmation or they stay absent.
+      if (source !== undefined) metadata.source = source;
+      else if (current.source !== undefined) metadata.source = current.source;
+      if (confirmed !== undefined) metadata.confirmed = confirmed;
+      else if (current.confirmed !== undefined) metadata.confirmed = current.confirmed;
+      if (anchor !== undefined) metadata.anchor = anchor;
+      else if (current.anchor !== undefined) metadata.anchor = current.anchor;
+    } else {
+      if (source) metadata.source = source;
+      if (confirmed !== undefined) metadata.confirmed = confirmed;
+      if (anchor) metadata.anchor = anchor;
+    }
+    // A confirmation is only ever meaningful on the person's own words, including a preserved one
+    // whose source this write changed.
+    if (metadata.confirmed === true && metadata.source !== "user") delete metadata.confirmed;
     const frontmatter = stringifyYaml({ name, description, metadata });
     const content = `---\n${frontmatter}---\n\n${body.trim()}\n`;
     const bytes = Buffer.byteLength(content, "utf8");
@@ -695,7 +710,8 @@ export class MemoryStore {
       throw new MemoryError(`A memory entry may be at most ${MAX_ENTRY_BYTES} bytes (this one is ${bytes}).`);
     }
 
-    const secret = looksLikeCredential(`${description}\n${body}${anchor ? `\nexcerpt: ${anchor.excerpt}` : ""}`);
+    const keptAnchor = metadata.anchor as MemoryAnchor | undefined;
+    const secret = looksLikeCredential(`${description}\n${body}${keptAnchor ? `\nexcerpt: ${keptAnchor.excerpt}` : ""}`);
     if (secret) {
       throw new MemoryError(
         `This entry looks like it contains a ${secret}. Memory must not store credentials; remove it and try again.`,

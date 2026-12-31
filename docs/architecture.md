@@ -584,32 +584,32 @@ The reviewer's tokens are counted apart from the working session,
 and an unreachable reviewer is reported as unavailable, never treated as a clearance. Settings → Models & agents → Review picks the reviewer provider/model and exposes two mutually
 exclusive active modes alongside `off` (default): `on_demand` (the working model may call the
 `review` tool for a structured `Requirements` / `Risks` / `Earlier advice` check starting with
-`NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`). The `review` tool
+`NO_CONCERNS` or `CONCERNS`), and proactive advisor (`proactive_advisor: true`). Conversation review applies only to the ordinary main conversation: the assistant (Nex精灵, `sessionKind: "assistant"`), standalone no-project tasks (`project === null`), coordinator task conversations (`task_id`), scheduled runs, Team Workers (`team.role === "worker"`), one-off CLI runs, side branches and sub-agents (nested calls mark their inherited gate context `subagent: true`) never offer the `review` tool, never run advisor or legacy automatic checks, never run plan-change review, and never hand an approval to the automatic approval review (their approvals follow the normal permission rules; a project Team Lead keeps the ordinary conversation's review, and the ledger's own review stays separate). The `review` tool
 accepts optional `focus`, `question` and `targets` labels for matching existing evidence. Repeated
 identical requests with unchanged evidence reuse the last successful result within the turn. The
 advisor checks before delivery. With `review_every_steps` unset, edits and verification commands
 trigger background checks, coalesced while busy and spaced by at least three tool rounds after the
 first. Zero explicitly selects final only. A positive value sets a periodic interval. Legacy `review_mode: "auto"`
 remains accepted by the schema/API for backward compatibility, and is shown as proactive advisor in
-the settings UI. Plan-change safety (`reviewPlanChange`) runs unconditionally whenever a reviewer
-model is configured, independent of `review_mode`.
+the settings UI. Plan-change safety (`reviewPlanChange`) runs whenever a reviewer
+model is configured on an ordinary conversation, independent of `review_mode`.
 
 When `proactive_advisor` is on, the `review` tool is strictly disabled (never offered and refused
 if called) even if a legacy config still carries `review_mode: "on_demand"`. Approval auto-review
 (`reviewApproval`) runs when either `proactive_advisor` is true or `review_mode` is `on_demand` /
-`auto`. The advisor prompt asks for `CLEAR` or `HIT: <category>` with one of six fixed categories
+`auto` (ordinary conversations only). The advisor has one execution path (`launchAdvisorCheck` → `applyAdvisorSettlement`); the legacy automatic reviewer never runs in advisor mode. The advisor prompt asks for `CLEAR` or `HIT: <category>` with one of six fixed categories
 (`ignored_constraint`, `going_in_circles`, `candidate_as_fact`, `ignored_advice`,
-`misled_by_tool_result`, `answer_mismatch`); parsing is deterministic, aliases map to the same ids,
-and `CLEAR` stays silent. Empty, malformed, truncated or under-evidenced responses do not clear work.
-Unknown hit categories and legacy concerns remain silent. Only a structured hit
-with advice speaks: it passes an admission probe (about three characters per token against the
+`misled_by_tool_result`, `answer_mismatch`); parsing is deterministic, aliases map to the same ids
+(own properties only), and a bare `CLEAR` / `NO_CONCERNS` line is silent. The advisor prompt does not carry the strict-review `INSUFFICIENT_EVIDENCE` instruction; a model that answers it anyway is classified internally as `insufficient_evidence` and stays silent. Empty, malformed, truncated, contradictory, advice-less or under-evidenced replies yield no advice and no user-facing failure; only a structured hit with non-empty advice and complete evidence is injected. The hit
+passes an admission probe (about three characters per token against the
 remaining window), is appended to the transcript as a hidden `[nexon]` user advice message, records
 its review step row, and emits a `review_suggestion` event (`kind`, `hit`, `advice`) kept in the
-journal and drawn as one expandable localized line. A failure emits `review_suggestion` with one
-fixed cause and wording (`timeout`, `context_overflow`, `model_unavailable` or `inconclusive`, deduplicated per turn)
-and the turn carries on; a stop while the review is pending or before injection leaves no advice,
-suggestion or review row. An advisor switched on without a reviewer model reports the same fixed
-`model_unavailable` wording instead of staying silent.
+journal and drawn as one expandable localized line. Failures (`timeout`, `context_overflow`,
+`model_unavailable`, `empty`, `invalid_format`, `insufficient_evidence`) never appear as
+`review_suggestion` rows: they are recorded only in `review_check` (with a bounded redacted
+`detail` for model-side errors), and the turn carries on; a stop while the review is pending or
+before injection leaves no advice, suggestion or review row. A missing reviewer model is likewise
+recorded only in `review_check`.
 
 Automatic milestone checks run without waiting. Explicit intervals allow a short grace
 (`ADVISOR_GRACE_MS`, 750 ms). A check that answers within it is applied
@@ -620,13 +620,16 @@ flight and injects nothing from it afterwards; there is never more than one chec
 failed check (`timeout`, `model_unavailable`, `context_overflow`, `empty`) the next periodic interval in
 that turn doubles, up to eight times; a hit or a clear answer restores it, and a new turn starts at
 one. Every check leaves a `review_check` event in the journal (`kind`, `outcome` of `hit` / `clear` /
-`silent` / `timeout` / `model_unavailable` / `context_overflow` / `empty` / `aborted`, `durationMs`,
-`usage`, `inputChars`, `images`, `model`, and `effortSkipped` when the model's declared levels do not
-include the chosen one), and a failing `review_suggestion` also carries `durationMs`, `usage` and a
-bounded, redacted `detail` with the real cause. The page hears `advisor_check_start` /
+`silent` / `timeout` / `model_unavailable` / `context_overflow` / `empty` / `invalid_format` /
+`insufficient_evidence` / `aborted`, `durationMs`, `usage`, `inputChars`, `images`, `model`,
+`effortSkipped` when the model's declared levels do not include the chosen one, and a bounded
+redacted `detail` for model-side failures). The page hears `advisor_check_start` /
 `advisor_check_end` (not journalled) and reads `advisor_check` in the session state: the final check,
 which holds the reply, is a waiting line in the conversation, a periodic check is only named by the
-status line.
+status line. Historical `review_suggestion.failure` records are still read and drawn with neutral wording.
+The checkpoint advances only on a periodic `CLEAR` with complete evidence (latest request and last
+message unclipped and all blocks sent unchanged); an incomplete-evidence clear is recorded as
+`insufficient_evidence` and stays silent.
 
 The reviewer has its own tuning, apart from the working model's effort: `review_effort` (its ladder is
 `""` for the model's own default, `off`, `low`, `medium`, `high`, `xhigh`, `max`; unset or invalid reads
@@ -1558,7 +1561,9 @@ Memory entries also record `metadata.source` (`user` or `assistant`), an optiona
 `metadata.confirmed` boolean and an `metadata.anchor` (`sessionId`, `messageIndex`, `excerpt`) so
 the memory tool's read output keeps the person's own words, their confirmation and the assistant's
 inference apart. Extraction prompts give the day's date and ask for relative dates as absolute
-`YYYY-MM-DD`, and extraction asks for a short `evidence` quote; after parsing, an entry that claims
+`YYYY-MM-DD`, and each existing entry is listed with a bounded preview of its current body (400
+characters per entry, 12,000 in total) so an update under the same name keeps still-true details;
+extraction asks for a short `evidence` quote; after parsing, an entry that claims
 `source: user` or `confirmed: true` without the quote or any shared word/CJK bigram in the person's
 messages is downgraded to an unconfirmed `assistant` entry. A fact only a tool or the assistant
 printed therefore never becomes the person's own statement.

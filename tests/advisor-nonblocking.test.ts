@@ -477,14 +477,14 @@ test("W6: the final check gives up after review_timeout_s and the reply is deliv
     assert.equal(result.status, "done");
     assert.equal(result.reply, "Delivered anyway.");
     assert.ok(took >= 9_500 && took < 20_000, `the final check waited its configured limit (${took}ms)`);
-    const suggestion = events.find((event) => event.kind === "review_suggestion");
-    assert.ok(suggestion, "the timeout is reported");
-    assert.equal(suggestion.data.failure, "timeout");
-    assert.ok(typeof suggestion.data.durationMs === "number" && Number(suggestion.data.durationMs) >= 9_500);
+    // Failures stay out of the conversation stream: no suggestion row, only the diagnostic record.
+    assert.equal(events.some((event) => event.kind === "review_suggestion"), false, "a timeout is not shown as a suggestion");
     const check = events.find((event) => event.kind === "review_check");
     assert.ok(check);
     assert.equal(check.data.kind, "final");
     assert.equal(check.data.outcome, "timeout");
+    assert.ok(typeof check.data.durationMs === "number" && Number(check.data.durationMs) >= 9_500);
+    assert.match(String(check.data.detail ?? ""), /timed? ?out/i, "the diagnostic detail says why it timed out");
   } finally {
     await stub.close();
     cleanup(root);
@@ -538,10 +538,8 @@ test("W7: a failed periodic check doubles the next interval and a clear check re
     const checks = events.filter((event) => event.kind === "review_check");
     assert.deepEqual(checks.map((event) => event.data.outcome), ["model_unavailable", "clear", "clear", "clear"]);
     const suggestions = events.filter((event) => event.kind === "review_suggestion");
-    assert.equal(suggestions.length, 1);
-    assert.equal(suggestions[0]!.data.failure, "model_unavailable");
-    assert.equal(suggestions[0]!.data.text, "The advisor model could not be reached; the turn continued without it.");
-    const detail = String(suggestions[0]!.data.detail ?? "");
+    assert.equal(suggestions.length, 0, "a failed periodic check stays silent for the person");
+    const detail = String(checks[0]!.data.detail ?? "");
     assert.match(detail, /boom/);
     assert.equal(detail.includes("sk-secret"), false, "the diagnostic detail redacts key-shaped tokens");
     assert.equal(detail.includes("\n"), false, "the detail is a single line");
@@ -600,11 +598,8 @@ test("W8: the controller forwards advisor status events, keeps review_check in h
     assert.equal(checks.length, 2, "the periodic failure and the final clear check are both kept");
     assert.equal(checks[0]!.outcome, "model_unavailable");
     assert.equal(checks[0]!.model, "review-model");
-    const suggestion = history.find((event) => event.type === "review_suggestion");
-    assert.ok(suggestion, "the failure is in the record");
-    assert.equal(suggestion!.failure, "model_unavailable");
-    assert.equal(typeof suggestion!.durationMs, "number");
-    const detail = String(suggestion!.detail ?? "");
+    assert.equal(history.some((event) => event.type === "review_suggestion"), false, "a failed check leaves no suggestion row");
+    const detail = String(checks[0]!.detail ?? "");
     assert.match(detail, /gateway said no/);
     assert.equal(detail.includes("sk-secret"), false);
     assert.equal(detail.includes("\n"), false);

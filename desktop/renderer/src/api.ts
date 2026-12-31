@@ -2477,6 +2477,12 @@ export const api = {
   // of them.
   memory: (cwd?: string, scope?: "global") =>
     request<MemoryPayload>(`/api/memory${scope === "global" ? "?scope=global" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
+  memoryEntry: (name: string, cwd?: string, scope?: "global") => {
+    const params = new URLSearchParams({ name });
+    if (scope === "global") params.set("scope", "global");
+    else if (cwd) params.set("cwd", cwd);
+    return request<{ entry: MemoryEntry; body: string }>(`/api/memory/entry?${params.toString()}`);
+  },
   saveMemory: (draft: MemoryDraft) => request<{ entry: MemoryEntry }>("/api/memory", draft),
   deleteMemory: (name: string, cwd?: string, scope?: "global") =>
     request<{ ok: true }>(

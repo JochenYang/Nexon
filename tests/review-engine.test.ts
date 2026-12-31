@@ -104,3 +104,70 @@ test("malformed, incomplete and insufficient verdicts cannot clear a review", as
     assert.equal(result.clear, false);
   }
 });
+
+test("advisor verdicts tolerate formatting, stay silent on non-verdicts and never inject bare or truncated hits", async () => {
+  const run = async (content: string, extra: { cut?: "output-limit" } = {}) => {
+    let prompt = "";
+    const result = await runReview({ chat: async (messages) => {
+      prompt = messages.map((m) => String(m.content)).join("\n");
+      return { ...reply(content), ...(extra.cut ? { cut: extra.cut } : {}) };
+    } }, cfg, [], { kind: "final", advisor: true });
+    return { result, prompt };
+  };
+  // The strict review instruction (INSUFFICIENT_EVIDENCE) is not part of the advisor prompt.
+  const clear = await run("CLEAR");
+  assert.match(clear.prompt, /Reply with exactly CLEAR/);
+  assert.equal(clear.prompt.includes("If essential evidence is missing, start with INSUFFICIENT_EVIDENCE"), false);
+  assert.equal(clear.prompt.includes("Never reply INSUFFICIENT_EVIDENCE"), true, "the advisor prompt forbids that reply");
+  assert.equal(clear.result.clear, true);
+  assert.equal(clear.result.unavailable, undefined);
+  for (const text of ["clear", "**CLEAR**", "CLEAR.", "NO_CONCERNS"]) {
+    const out = await run(text);
+    assert.equal(out.result.clear, true, `${text} is a clearance`);
+    assert.equal(out.result.unavailable, undefined, `${text} is not a failure`);
+  }
+  for (const text of ["HIT: ignored_constraint\nRe-check the user's limit.", "HIT — going_in_circles\nStop repeating the read.", "**HIT:** candidate_as_fact\nThis claim is unverified."]) {
+    const out = await run(text);
+    assert.equal(out.result.clear, false, text);
+    assert.equal(out.result.unavailable, undefined, `${text} is a clean hit`);
+    assert.ok(out.result.hit, `${text} names a category`);
+    assert.ok(out.result.advice && out.result.advice.length > 0, `${text} carries advice`);
+  }
+  // Non-verdicts and malformed replies stay silent for the person: no hit and no user-facing failure.
+  for (const text of [
+    "CONCERNS\nThe work is not done yet.",
+    "Looks fine to me overall.",
+    "CLEAR but check the logs later.",
+    "HIT: ignored_constraint",
+    "HIT: constructor\nfed a prototype key",
+    "HIT: made_up_category\nsome advice",
+    "CLEAR\nHIT: answer_mismatch\ncontradiction",
+    "CLEAR\n- HIT: ignored_constraint\nRe-check the limit.",
+    "HIT: ignored_constraint\nRe-check the limit.\n- CLEAR",
+  ]) {
+    const out = await run(text);
+    assert.equal(out.result.clear, false, text);
+    assert.equal(out.result.hit, undefined, `${text}: nothing to inject`);
+    assert.equal(out.result.advice, undefined, `${text}: no advice`);
+    assert.equal(out.result.unavailable === "invalid_format" || out.result.unavailable === "insufficient_evidence" || out.result.unavailable === undefined, true, `${text}: ${out.result.unavailable}`);
+  }
+  const insufficient = await run("INSUFFICIENT_EVIDENCE\nmissing files");
+  assert.equal(insufficient.result.unavailable, "insufficient_evidence");
+  assert.equal(insufficient.result.hit, undefined);
+  // A reply cut by the output limit never yields a hit or a clearance.
+  const cutHit = await run("HIT: ignored_constraint\nRe-check", { cut: "output-limit" });
+  assert.equal(cutHit.result.unavailable, "insufficient_evidence");
+  assert.equal(cutHit.result.hit, undefined);
+  assert.equal(cutHit.result.clear, false);
+});
+
+test("advisor checks stay silent on malformed replies instead of raising a suggestion", async () => {
+  // Free prose or a truncated answer must not reach the model as advice, nor the person as an error.
+  const prose = await runReview({ chat: async () => reply("CONCERNS\nmaybe check this") }, cfg, [], { kind: "final", advisor: true });
+  assert.equal(prose.unavailable, undefined);
+  assert.equal(prose.clear, false);
+  assert.equal(prose.hit, undefined);
+  const cut = await runReview({ chat: async () => ({ ...reply("HIT: answer_mismatch\nfix it"), cut: "output-limit" }) }, cfg, [], { kind: "final", advisor: true });
+  assert.equal(cut.hit, undefined);
+  assert.equal(cut.unavailable, "insufficient_evidence");
+});

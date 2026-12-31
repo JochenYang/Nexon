@@ -314,7 +314,7 @@ test("proactive advisor keeps the periodic interval from review_every_steps", as
   }
 });
 
-test("an unreachable reviewer emits fixed model_unavailable wording and the turn carries on", async () => {
+test("an unreachable reviewer stays silent for the person, records model_unavailable, and the turn carries on", async () => {
   const home = tempHome();
   const work = path.join(home, "work");
   fs.mkdirSync(work, { recursive: true });
@@ -328,11 +328,11 @@ test("an unreachable reviewer emits fixed model_unavailable wording and the turn
     assert.equal(result.status, "done");
     assert.equal(result.reply, "Delivered anyway.");
     assert.equal(main.calls, 1, "no extra working-model call");
-    const suggestion = events.find((event) => event.kind === "review_suggestion");
-    assert.ok(suggestion);
-    assert.equal(suggestion.data.failure, "model_unavailable");
-    assert.equal(suggestion.data.text, ADVISOR_FAILURE_TEXT.model_unavailable);
-    assert.equal(suggestion.data.hit, undefined);
+    assert.equal(events.some((event) => event.kind === "review_suggestion"), false, "a failed check leaves no suggestion row");
+    const check = events.find((event) => event.kind === "review_check");
+    assert.ok(check, "the failure is kept as a diagnostic record");
+    assert.equal(check.data.outcome, "model_unavailable");
+    assert.equal(check.data.detail !== undefined, true);
     assert.equal(JSON.stringify(main.seen).includes("<advice>"), false);
   } finally {
     await stub.close();
@@ -340,7 +340,7 @@ test("an unreachable reviewer emits fixed model_unavailable wording and the turn
   }
 });
 
-test("admission probe skips advice that cannot fit the remaining context with fixed context_overflow wording", async () => {
+test("admission probe skips advice that cannot fit the remaining context and records context_overflow silently", async () => {
   const home = tempHome();
   const work = path.join(home, "work");
   fs.mkdirSync(work, { recursive: true });
@@ -356,11 +356,10 @@ test("admission probe skips advice that cannot fit the remaining context with fi
     assert.equal(result.status, "done");
     assert.equal(result.reply, "Delivered without the advice.");
     assert.equal(main.calls, 1);
-    const suggestion = events.find((event) => event.kind === "review_suggestion");
-    assert.ok(suggestion);
-    assert.equal(suggestion.data.failure, "context_overflow", JSON.stringify(events));
-    assert.equal(suggestion.data.text, ADVISOR_FAILURE_TEXT.context_overflow);
-    assert.equal(suggestion.data.hit, undefined, "no hit is announced for advice that was not admitted");
+    assert.equal(events.some((event) => event.kind === "review_suggestion"), false, "nothing is shown as a failure");
+    const check = events.find((event) => event.kind === "review_check");
+    assert.ok(check);
+    assert.equal(check.data.outcome, "context_overflow", JSON.stringify(events));
     assert.equal(JSON.stringify(main.seen).includes("<advice>"), false);
   } finally {
     await stub.close();
@@ -604,9 +603,13 @@ test("proactive advisor deduplicates repeated model_unavailable failures within 
     const agent = advisorAgent(home, work, "session-dedup-nomodel", main, events);
     const result = await agent.run();
     assert.equal(result.status, "done");
-    const suggestions = events.filter((event) => event.kind === "review_suggestion");
-    assert.equal(suggestions.length, 1, "periodic + final missing-model failures report only once per turn");
-    assert.equal(suggestions[0]?.data.failure, "model_unavailable");
+    assert.equal(events.some((event) => event.kind === "review_suggestion"), false, "a missing reviewer model is never a suggestion row");
+    const checks = events.filter((event) => event.kind === "review_check");
+    assert.ok(checks.length >= 1);
+    for (const check of checks) {
+      assert.equal(check.data.outcome, "model_unavailable");
+      assert.match(String(check.data.detail ?? ""), /no reviewer model|not configured|model/i);
+    }
   } finally {
     cleanup(home);
   }

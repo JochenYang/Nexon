@@ -468,3 +468,105 @@ test("memory API: projects are isolated and cwd is validated", async () => {
     server.close();
   }
 });
+
+test("memory API: one entry's body can be read for preview and an edit keeps provenance", async () => {
+  const server = await memoryServer();
+  try {
+    trustFolder(server.cwd, server.home);
+    // An assistant-extracted entry carries provenance the settings page must not drop on edit.
+    const store = new MemoryStore({ home: server.home, cwd: server.cwd });
+    store.write({
+      name: "pref-tabs", description: "Indent style", type: "feedback",
+      body: "Use tabs.", source: "assistant", confirmed: false,
+      anchor: { sessionId: "s-1", messageIndex: 3, excerpt: "use tabs please" },
+    });
+
+    const view = await (await fetch(`${server.origin}/api/memory/entry?name=pref-tabs`, { headers: server.headers })).json() as {
+      entry: { name: string; description: string; type: string }; body: string;
+    };
+    assert.equal(view.entry.name, "pref-tabs");
+    assert.equal(view.entry.type, "feedback");
+    assert.match(view.body, /Use tabs\./);
+
+    const missing = await fetch(`${server.origin}/api/memory/entry?name=never`, { headers: server.headers });
+    assert.equal(missing.status, 404);
+    const traversal = await fetch(`${server.origin}/api/memory/entry?name=..%2Fsecret`, { headers: server.headers });
+    assert.equal(traversal.status, 404);
+    const badScope = await fetch(`${server.origin}/api/memory/entry?name=pref-tabs&scope=elsewhere`, { headers: server.headers });
+    assert.equal(badScope.status, 400);
+
+    // Editing through the page's route updates description and body and keeps source, confirmed and anchor.
+    const edited = await fetch(`${server.origin}/api/memory`, {
+      method: "POST",
+      headers: server.headers,
+      body: JSON.stringify({ name: "pref-tabs", description: "Indent style (edited)", type: "project", body: "Use two spaces." }),
+    });
+    assert.equal(edited.status, 200);
+    const after = await (await fetch(`${server.origin}/api/memory/entry?name=pref-tabs`, { headers: server.headers })).json() as {
+      entry: { description: string; type: string; source?: string; confirmed?: boolean; anchor?: { sessionId: string } }; body: string;
+    };
+    assert.equal(after.entry.description, "Indent style (edited)");
+    assert.equal(after.entry.type, "project");
+    assert.match(after.body, /Use two spaces\./);
+    assert.equal(after.entry.source, "assistant", "source survives an edit");
+    assert.equal(after.entry.confirmed, false, "confirmation survives an edit");
+    assert.equal(after.entry.anchor?.sessionId, "s-1", "anchor survives an edit");
+
+    // Global scope reads its own entry and does not leak project entries.
+    const globalMissing = await fetch(`${server.origin}/api/memory/entry?name=pref-tabs&scope=global`, { headers: server.headers });
+    assert.equal(globalMissing.status, 404);
+    await fetch(`${server.origin}/api/memory`, {
+      method: "POST",
+      headers: server.headers,
+      body: JSON.stringify({ scope: "global", name: "global-note", description: "Global", type: "user", body: "Remember this." }),
+    });
+    const globalView = await (await fetch(`${server.origin}/api/memory/entry?name=global-note&scope=global`, { headers: server.headers })).json() as {
+      entry: { name: string }; body: string;
+    };
+    assert.equal(globalView.entry.name, "global-note");
+    assert.match(globalView.body, /Remember this\./);
+
+    // An untrusted project never reveals a body.
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-memory-untrusted-"));
+    try {
+      const untrusted = await fetch(`${server.origin}/api/memory/entry?name=pref-tabs&cwd=${encodeURIComponent(other)}`, { headers: server.headers });
+      assert.equal(untrusted.status, 404);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test("memory: only an explicit page edit keeps provenance, and a confirmation never outlives its source", () => {
+  const { store } = trustedStore();
+  store.write({
+    name: "pref-language", description: "Reply language", type: "user", body: "Reply in Chinese.",
+    source: "user", confirmed: true,
+    anchor: { sessionId: "s-1", messageIndex: 2, excerpt: "reply in chinese" },
+  });
+
+  // A model extraction rewriting the same name without provenance must not inherit the person's
+  // confirmation or source: the new body is the model's own claim.
+  const extracted = store.write({ name: "pref-language", description: "Reply language", type: "user", body: "Reply in English." });
+  assert.equal(extracted.source, undefined, "extraction does not inherit source");
+  assert.equal(extracted.confirmed, undefined, "extraction does not inherit confirmed");
+  assert.equal(extracted.anchor, undefined, "extraction does not inherit anchor");
+
+  store.write({ name: "pref-language", description: "Reply language", type: "user", body: "Reply in Chinese.", source: "user", confirmed: true });
+  // The page edit keeps provenance, but switching the source to the assistant drops confirmation.
+  const changedSource = store.write(
+    { name: "pref-language", description: "Reply language", type: "user", body: "Reply in Japanese.", source: "assistant" },
+    { preserveMetadata: true },
+  );
+  assert.equal(changedSource.source, "assistant");
+  assert.notEqual(changedSource.confirmed, true, "confirmed must not survive an assistant source");
+
+  const kept = store.write(
+    { name: "pref-language", description: "Reply language (edited)", type: "user", body: "Reply in Chinese, please." },
+    { preserveMetadata: true },
+  );
+  assert.equal(kept.source, "assistant");
+  assert.equal(kept.description, "Reply language (edited)");
+});

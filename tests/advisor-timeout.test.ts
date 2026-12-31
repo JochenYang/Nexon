@@ -232,10 +232,8 @@ test("W7/W8/W9: a small explicit final wait returns timeout with diagnostics and
     assert.equal(check.data.phase, "response");
     assert.ok(typeof check.data.durationMs === "number" && Number(check.data.durationMs) >= 4_500,
       `durationMs reflects the wait (${String(check.data.durationMs)})`);
-    const suggestion = events.find((event) => event.kind === "review_suggestion");
-    assert.ok(suggestion, "the timeout is reported");
-    assert.equal(suggestion.data.failure, "timeout");
-    assert.equal(suggestion.data.kind, "final");
+    assert.match(String(check.data.detail ?? ""), /timed? ?out/i, "the diagnostic detail says why it timed out");
+    assert.equal(events.some((event) => event.kind === "review_suggestion"), false, "a timeout is not shown as a suggestion");
   } finally {
     await stub.close();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

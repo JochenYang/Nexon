@@ -667,6 +667,8 @@ export async function runWithAgent(
     configOverride: override,
     resume: fs.existsSync(path.join(sessionDir, "transcript.json")),
     home,
+    // A scheduled run is unattended task work: no conversation review or advisor checks.
+    reviewExcluded: true,
     ...(providerId ? { providerId } : {}),
     // The user's hooks guard scheduled work too: a PreToolUse hook written to stop a command must
     // not stop applying the moment nobody is watching.

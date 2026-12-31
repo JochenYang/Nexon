@@ -3986,6 +3986,25 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       working_ledger: loadSettings(hub.store.home).working_ledger === true,
     });
   }
+  if (parts.join("/") === "api/memory/entry") {
+    // One entry's full body, for the page's preview and edit form. Same scope rules as /api/memory.
+    const scope = q.get("scope");
+    if (scope !== null && scope !== "project" && scope !== "global") {
+      return json(res, 400, { error: "The memory scope must be project or global." });
+    }
+    let store: MemoryStore;
+    if (scope === "global") {
+      store = hub.globalMemory();
+    } else {
+      const folder = memoryFolder(hub, q.get("cwd"));
+      if ("error" in folder) return json(res, 400, { error: folder.error });
+      store = hub.memory(folder.cwd);
+    }
+    if (!store.trusted) return json(res, 404, { error: "No such memory entry." });
+    const found = store.read(q.get("name") ?? "");
+    if (!found) return json(res, 404, { error: "No such memory entry." });
+    return json(res, 200, { entry: found.entry, body: found.body });
+  }
   if (parts.join("/") === "api/memory/ledger") {
     const scope = q.get("scope");
     if (scope !== null && scope !== "project" && scope !== "global") {
@@ -5478,13 +5497,23 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       store = hub.memory(folder.cwd);
     }
     try {
-      if (loadSettings(hub.store.home).working_ledger === true) {
-        const ledger = scope === "global" ? hub.globalMemoryLedger() : hub.memoryLedger(store.cwd);
-        const kind = resolveLedgerKind(data.kind, data.type);
-        const name = String(data.name ?? "").trim();
-        const description = typeof data.description === "string" ? data.description : "";
-        const body = String(data.body ?? "");
-        const review = hub.ledgerReviewer(scope === "global" ? undefined : store.cwd);
+      // Editing an existing entry rewrites that entry in place; the append-only ledger only
+      // takes new writes, so a saved edit is visible in the entry list at once. While the ledger
+      // is on, an edit still passes its pre-write review and leaves the same review log line.
+      const editingExisting = store.list().some((row) => row.name === String(data.name ?? "").trim());
+      const ledger = scope === "global" ? hub.globalMemoryLedger() : hub.memoryLedger(store.cwd);
+      const kind = resolveLedgerKind(data.kind, data.type);
+      const name = String(data.name ?? "").trim();
+      const description = typeof data.description === "string" ? data.description : "";
+      const body = String(data.body ?? "");
+      const review = hub.ledgerReviewer(scope === "global" ? undefined : store.cwd);
+      if (loadSettings(hub.store.home).working_ledger === true && editingExisting) {
+        await ledger.reviewDirectEdit(
+          { kind: kind ?? "correction", name, description, body },
+          { reviewer: review },
+        );
+      }
+      if (loadSettings(hub.store.home).working_ledger === true && !editingExisting) {
         const row = await ledger.append({
           operationId: typeof data.operationId === "string" && data.operationId.trim()
             ? data.operationId
@@ -5516,7 +5545,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         description: typeof data.description === "string" ? data.description : "",
         type: data.type === undefined ? "user" : String(data.type),
         body: String(data.body ?? ""),
-      });
+      }, { preserveMetadata: editingExisting });
       return json(res, 200, { entry });
     } catch (err) {
       return json(res, err instanceof MemoryError || err instanceof LedgerError ? err.status : 500, { error: errorText(err) });

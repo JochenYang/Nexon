@@ -8,6 +8,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
@@ -65,6 +66,11 @@ export function MemoryPage({ projects, current, settings, change }: {
   const [ledgerBusy, setLedgerBusy] = useState(false);
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ name: "", description: "", type: "project" as MemoryKind, body: "" });
+  // One entry's full body, read on demand for its preview and edit form.
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [preview, setPreview] = useState<Record<string, { loading?: boolean; body?: string; error?: string }>>({});
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState({ description: "", type: "project" as MemoryKind, body: "" });
   const [askDelete, setAskDelete] = useState<string | null>(null);
   const [error, setError] = useState("");
   const missing = !global && folders.find((row) => row.path === folder)?.missing === true;
@@ -110,8 +116,71 @@ export function MemoryPage({ projects, current, settings, change }: {
   useEffect(() => {
     setError("");
     setAdding(false);
+    setExpanded(null);
+    setPreview({});
+    setEditing(null);
     void reload();
   }, [reload]);
+
+  /** Read one entry's full body; null when it could not be read (the error is shown). */
+  const loadEntry = useCallback(async (name: string): Promise<{ entry: MemoryEntry; body: string } | null> => {
+    setPreview((current) => ({ ...current, [name]: { ...current[name], loading: true, error: undefined } }));
+    try {
+      const res = await api.memoryEntry(name, global ? undefined : folder, global ? "global" : undefined);
+      setPreview((current) => ({ ...current, [name]: { body: res.body } }));
+      return res;
+    } catch (failure) {
+      setError(messageOf(failure));
+      setPreview((current) => ({ ...current, [name]: { error: messageOf(failure) } }));
+      return null;
+    }
+  }, [global, folder]);
+
+  const togglePreview = (name: string): void => {
+    if (expanded === name) {
+      setExpanded(null);
+      return;
+    }
+    setExpanded(name);
+    if (preview[name]?.body === undefined) void loadEntry(name);
+  };
+
+  const startEdit = async (entry: MemoryEntry): Promise<void> => {
+    setAdding(false);
+    setAskDelete(null);
+    setError("");
+    // Always read the entry fresh before editing: extraction or the memory tool may have changed
+    // it since the preview was cached, and editing stale text would overwrite that change.
+    const loaded = await loadEntry(entry.name);
+    if (!loaded) return;
+    setEditForm({ description: loaded.entry.description, type: loaded.entry.type, body: loaded.body });
+    setEditing(entry.name);
+    setExpanded(entry.name);
+  };
+
+  const saveEdit = async (): Promise<boolean> => {
+    const name = editing;
+    if (!name) return false;
+    let failure: unknown = null;
+    try {
+      await api.saveMemory({
+        name,
+        description: editForm.description.trim(),
+        type: editForm.type,
+        body: editForm.body,
+        ...(global ? { scope: "global" as const } : { cwd: folder }),
+      });
+    } catch (error) {
+      failure = error;
+    }
+    const reloaded = await reload();
+    if (reloaded) setError(failure === null ? "" : messageOf(failure));
+    if (failure === null) {
+      setEditing(null);
+      void loadEntry(name);
+    }
+    return failure === null && reloaded;
+  };
 
   const create = async (): Promise<boolean> => {
     let failure: unknown = null;
@@ -142,6 +211,15 @@ export function MemoryPage({ projects, current, settings, change }: {
     }
     const reloaded = await reload();
     if (reloaded) setError(failure === null ? "" : messageOf(failure));
+    if (failure === null) {
+      if (editing === name) setEditing(null);
+      if (expanded === name) setExpanded(null);
+      setPreview((current) => {
+        const next = { ...current };
+        delete next[name];
+        return next;
+      });
+    }
     return failure === null && reloaded;
   };
 
@@ -205,26 +283,103 @@ export function MemoryPage({ projects, current, settings, change }: {
         <Empty>{trusted ? t("memoryEmpty") : t("memoryUntrusted")}</Empty>
       ) : null}
 
-      {entries.map((entry) => (
-        <div key={entry.name} data-memory-name={entry.name}>
-          <Row label={entry.name} hint={`${t(KIND_LABELS[entry.type])} · ${t("memorySize", { bytes: entry.bytes })}`}>
-            <div className="flex items-center gap-2">
-              <span className="max-w-72 truncate text-caption text-tertiary">{entry.description}</span>
-              <Button variant="ghost" size="sm" data-testid="memory-delete" onClick={() => setAskDelete(entry.name)}>
-                {t("providersDelete")}
-              </Button>
-            </div>
-          </Row>
-          {askDelete === entry.name ? (
-            <div className="flex items-center gap-2 px-4 pb-3" data-testid="memory-delete-ask">
-              <span className="text-caption text-muted-foreground">{t("memoryDeleteAsk")}</span>
-              <Button variant="ghost" size="sm" onClick={() => setAskDelete(null)}>{t("providersCancel")}</Button>
-              <ActionButton variant="outline" size="sm" className="text-destructive" data-testid="memory-delete-confirm"
-                onAction={() => remove(entry.name)}>{t("providersDelete")}</ActionButton>
-            </div>
-          ) : null}
-        </div>
-      ))}
+      {entries.map((entry) => {
+        const open = expanded === entry.name;
+        const detail = preview[entry.name];
+        return (
+          <div key={entry.name} data-memory-name={entry.name}>
+            <Row
+              label={
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  data-testid="memory-toggle"
+                  onClick={() => togglePreview(entry.name)}
+                  className="inline-flex max-w-full min-w-0 items-center gap-1 rounded text-left outline-none hover:text-primary focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <span className="min-w-0 truncate">{entry.name}</span>
+                  {open
+                    ? <ChevronDown className="size-3.5 shrink-0 text-tertiary" aria-hidden="true" />
+                    : <ChevronRight className="size-3.5 shrink-0 text-tertiary" aria-hidden="true" />}
+                </button>
+              }
+              hint={`${t(KIND_LABELS[entry.type])} · ${t("memorySize", { bytes: entry.bytes })}`}
+            >
+              <div className="flex items-center gap-2">
+                <span className="max-w-72 truncate text-caption text-tertiary">{entry.description}</span>
+                {writable ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid="memory-edit"
+                    onClick={() => void startEdit(entry)}
+                  >
+                    {t("memoryEdit")}
+                  </Button>
+                ) : null}
+                <Button variant="ghost" size="sm" data-testid="memory-delete" onClick={() => setAskDelete(entry.name)}>
+                  {t("providersDelete")}
+                </Button>
+              </div>
+            </Row>
+            {open && editing !== entry.name ? (
+              detail?.error ? (
+                <p role="alert" className="px-4 pb-3 text-caption text-pen-pink" data-testid="memory-preview-error">{detail.error}</p>
+              ) : detail?.body === undefined ? (
+                <p className="px-4 pb-3 text-caption text-tertiary" data-testid="memory-preview-loading">{t("memoryLoading")}</p>
+              ) : (
+                <pre
+                  className="mx-4 mb-3 max-h-72 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 px-3 py-2 font-sans text-caption text-foreground scrollbar-visible"
+                  data-testid="memory-preview"
+                >
+                  {detail.body}
+                </pre>
+              )
+            ) : null}
+            {editing === entry.name ? (
+              <div className="space-y-3 px-4 pb-3" data-testid="memory-edit-form">
+                <div className="grid gap-3 md:grid-cols-2">
+                  <Field label={t("memoryDescription")}>
+                    <Input
+                      data-testid="memory-edit-description"
+                      value={editForm.description}
+                      onChange={(value) => setEditForm((current) => ({ ...current, description: value }))}
+                    />
+                  </Field>
+                  <Field label={t("memoryType")}>
+                    <Select value={editForm.type} onValueChange={(value) => setEditForm((current) => ({ ...current, type: value as MemoryKind }))}>
+                      <SelectTrigger compact className="w-full" aria-label={t("memoryType")} data-testid="memory-edit-type"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {KINDS.map((kind) => <SelectItem key={kind} value={kind}>{t(KIND_LABELS[kind])}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                </div>
+                <Textarea
+                  label={t("memoryBody")}
+                  data-testid="memory-edit-body"
+                  value={editForm.body}
+                  onChange={(value) => setEditForm((current) => ({ ...current, body: value }))}
+                />
+                <div className="flex gap-2">
+                  <ActionButton size="sm" data-testid="memory-edit-save" onAction={saveEdit}>{t("providersSave")}</ActionButton>
+                  <Button variant="ghost" size="sm" data-testid="memory-edit-cancel" onClick={() => setEditing(null)}>
+                    {t("providersCancel")}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+            {askDelete === entry.name ? (
+              <div className="flex items-center gap-2 px-4 pb-3" data-testid="memory-delete-ask">
+                <span className="text-caption text-muted-foreground">{t("memoryDeleteAsk")}</span>
+                <Button variant="ghost" size="sm" onClick={() => setAskDelete(null)}>{t("providersCancel")}</Button>
+                <ActionButton variant="outline" size="sm" className="text-destructive" data-testid="memory-delete-confirm"
+                  onAction={() => remove(entry.name)}>{t("providersDelete")}</ActionButton>
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
 
       {truncated ? (
         <p className="px-4 pb-3 text-caption text-tertiary">{t("memoryTruncated", { count: entries.length })}</p>
