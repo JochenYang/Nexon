@@ -422,6 +422,9 @@ export async function runOfficeTool(rawArgs: unknown, options: OfficeToolOptions
   // create
   if (!givenFormat) return { ok: false, text: "[office] create 需要 format（pdf | docx | pptx | xlsx）。" };
   let outputPath = resolved.absolute;
+  if (outputPath === workdir || resolved.relative === "." || resolved.relative === "") {
+    return { ok: false, text: "[office] 输出路径不能是工作目录本身，请填写文件名。" };
+  }
   const ext = path.extname(outputPath);
   if (ext === "") {
     outputPath = `${outputPath}.${givenFormat}`;

@@ -28,11 +28,11 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function clip(value: unknown, state: { truncated: boolean }): string {
+function clip(value: unknown, state: { truncated: boolean }, max = MAX_PREVIEW_CHARS): string {
   if (typeof value !== "string") return "";
-  if (value.length <= MAX_PREVIEW_CHARS) return value;
+  if (value.length <= max) return value;
   state.truncated = true;
-  return value.slice(0, MAX_PREVIEW_CHARS);
+  return value.slice(0, max);
 }
 
 /** Build the preview for a write/edit or mail send call; other tools have nothing to preview. */
@@ -53,12 +53,13 @@ export function buildApprovalPreview(tool: { name: string; args: unknown }): App
       : "";
     // Each header field is its own block so a long recipient list, body or attachment list can
     // never push the Bcc/attachments out of view; text and html both show because both are sent.
+    const HEADER_MAX = 8000;
     const blocks: PreviewBlock[] = [];
-    blocks.push({ after: clip(`To: ${list(args.to)}`, state) });
-    if (args.cc !== undefined) blocks.push({ after: clip(`Cc: ${list(args.cc)}`, state) });
-    if (args.bcc !== undefined) blocks.push({ after: clip(`Bcc: ${list(args.bcc)}`, state) });
-    blocks.push({ after: clip(`Subject: ${typeof args.subject === "string" ? args.subject : ""}`, state) });
-    if (attachments) blocks.push({ after: clip(`Attachments: ${attachments}`, state) });
+    blocks.push({ after: clip(`To: ${list(args.to)}`, state, HEADER_MAX) });
+    if (args.cc !== undefined) blocks.push({ after: clip(`Cc: ${list(args.cc)}`, state, HEADER_MAX) });
+    if (args.bcc !== undefined) blocks.push({ after: clip(`Bcc: ${list(args.bcc)}`, state, HEADER_MAX) });
+    blocks.push({ after: clip(`Subject: ${typeof args.subject === "string" ? args.subject : ""}`, state, HEADER_MAX) });
+    if (attachments) blocks.push({ after: clip(`Attachments: ${attachments}`, state, HEADER_MAX) });
     if (typeof args.text === "string") blocks.push({ after: clip(`text:\n${args.text}`, state) });
     if (typeof args.html === "string") blocks.push({ after: clip(`html:\n${args.html}`, state) });
     return {

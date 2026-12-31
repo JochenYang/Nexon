@@ -426,8 +426,12 @@ export function updateCustomConnector(home: string, id: string, input: unknown):
   try {
     upsertConnectorInstance(home, existing);
   } catch (err) {
-    // The config write failed: put the previous secret back so no stale/new credential mismatch
-    // is left behind for a target that was never saved.
+    // The write may have replaced the file and then failed while tightening permissions. Leave
+    // the new secret only when the new target really reached disk; otherwise restore the old one.
+    const persisted = getConnectorInstance(id, home);
+    if (persisted?.custom && sameCustomTarget(persisted.custom, publicSpec)) {
+      return { ok: true, instance: persisted };
+    }
     writeCustomSecret(home, id, previousSecret);
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

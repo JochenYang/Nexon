@@ -82,8 +82,10 @@ export function readConnectorsFile(home: string = resolveNexonHome(), strict = f
   }
   const instances: ConnectorInstance[] = [];
   for (const item of raw.instances) {
-    if (!isRecord(item)) continue;
-    if (typeof item.id !== "string" || typeof item.connectorId !== "string") continue;
+    if (!isRecord(item) || typeof item.id !== "string" || typeof item.connectorId !== "string") {
+      if (strict) throw new Error("connectors.json 中存在无效的连接器记录");
+      continue;
+    }
     const instance: ConnectorInstance = {
       id: item.id,
       connectorId: item.connectorId,
@@ -104,6 +106,9 @@ export function readConnectorsFile(home: string = resolveNexonHome(), strict = f
     if (isRecord(item.custom)) {
       const custom = parseCustomSpec(item.custom);
       if (custom) instance.custom = custom;
+      else if (strict) throw new Error(`connectors.json 中连接器 ${item.id} 的 custom 配置无效`);
+    } else if (item.custom !== undefined && strict) {
+      throw new Error(`connectors.json 中连接器 ${item.id} 的 custom 配置无效`);
     }
     instances.push(instance);
   }

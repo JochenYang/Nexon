@@ -119,17 +119,22 @@ export function connectorCliArgsAreRead(args: readonly string[], connector?: str
   // whitespace-separated word so an argument like " send " cannot slip past the write check.
   const normalized = args.map((arg) => arg.trim()).filter((arg) => arg.length > 0);
   if (normalized.length === 0) return false;
+  const tokens = normalized.flatMap((arg) => arg.toLowerCase().split(/\s+/)).filter(Boolean);
+  // A write-looking command is never read, even when a help flag is attached.
+  if (tokens.some((token) => WRITE_WORDS.test(token.replace(/^\+/, "")))) return false;
   if (normalized.some((arg) => ["--help", "-h", "--version", "-V", "--schema", "--doc"].includes(arg))) {
     return true;
   }
-  const tokens = normalized.flatMap((arg) => arg.toLowerCase().split(/\s+/)).filter(Boolean);
-  if (tokens.some((token) => WRITE_WORDS.test(token.replace(/^\+/, "")))) return false;
   if (tokens.length === 0) return false;
   const joined = tokens.join(" ");
   const paths = connector ? READ_PATHS[connector] ?? [] : [];
-  // Only an exact whitelisted command (optionally with simple flags) is a read. A generic read
-  // word buried among arguments does not count.
-  const allowed = paths.some((p) => joined === p || joined.startsWith(`${p} `));
+  // Only an exact whitelisted command (optionally with flags) is a read. A generic read word
+  // buried among arguments does not count.
+  const allowed = paths.some((p) => {
+    if (joined !== p && !joined.startsWith(`${p} `)) return false;
+    const rest = joined.slice(p.length).trim();
+    return rest === "" || rest.split(/\s+/).every((part) => part.startsWith("-"));
+  });
   if (allowed) return true;
   // Domain discovery without a subcommand (e.g. `mail --help`) is handled by the flag branch above.
   return tokens.length === 1 && READ_COMMANDS.has(tokens[0]!);
