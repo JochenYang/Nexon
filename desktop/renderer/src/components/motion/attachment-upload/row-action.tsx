@@ -113,7 +113,7 @@ export function RowAction({
         onClick={onClick}
         whileTap={reduce ? undefined : { scale: 0.92 }}
         transition={SPRING_PRESS}
-        className="grid size-9 shrink-0 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground  "
+        className="grid size-9 shrink-0 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-hover hover:text-foreground  "
       >
         <X className="size-4" />
       </motion.button>

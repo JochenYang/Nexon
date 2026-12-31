@@ -386,7 +386,7 @@ export function AttachmentUpload({
         }}
         className={cn(
           "group relative isolate flex min-h-52 w-full flex-col items-center justify-center overflow-hidden rounded-3xl bg-muted/65 p-2 text-center outline-none",
-          "transition-colors duration-200 hover:bg-muted/85",
+          "transition-colors duration-200 hover:bg-hover",
           "   ",
           "data-[dragging=true]:bg-muted",
           "disabled:pointer-events-none disabled:opacity-55",
@@ -408,7 +408,7 @@ export function AttachmentUpload({
                 }
           }
           transition={ITEM_TRANSITION}
-          className="mb-3 grid size-11 place-items-center rounded-full bg-muted text-foreground transition-colors duration-200 group-hover:bg-muted/80 group-data-[dragging=true]:bg-primary group-data-[dragging=true]:text-primary-foreground"
+          className="mb-3 grid size-11 place-items-center rounded-full bg-muted text-foreground transition-colors duration-200 group-hover:bg-hover group-data-[dragging=true]:bg-primary group-data-[dragging=true]:text-primary-foreground"
         >
           <Upload className="size-[18px]" />
         </motion.span>

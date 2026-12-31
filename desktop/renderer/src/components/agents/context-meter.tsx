@@ -394,7 +394,7 @@ export function ContextMeter({
             aria-label={compacting ? t("compacting") : t("compact")}
             onClick={onCompact}
             className={cn(
-              "inline-flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground    disabled:pointer-events-none",
+              "inline-flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-hover hover:text-foreground    disabled:pointer-events-none",
               level !== "normal" && LEVEL_TEXT[level],
             )}
           >

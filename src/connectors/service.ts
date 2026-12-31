@@ -626,24 +626,25 @@ export async function disconnectConnector(home: string, connectorId: string, exe
   if (entry?.carrier === "cli") {
     const spec = cliSpecOf(entry.id);
     if (spec) clearCliFlow(home, entry.id);
-    if (spec?.logoutArgs && spec.logoutArgs.length > 0) {
+    if (spec) {
       // Disconnect signs this account out only; the managed CLI package stays installed until
       // the connector is explicitly removed/uninstalled.
       const result = await logoutCli(spec, { ...(exec ? { exec } : {}), home });
-      if (!result.ok) return { ok: false, error: result.error ?? "退出登录失败" };
-      rememberCliState(home, entry.id, "needs-auth");
-    } else if (spec) {
-      // No logout command: disconnect only switches the connector off in Nexon (its CLI skill and
-      // commands stop being available), while the vendor account stays signed in. A vendor login
-      // that predates Nexon's own instance still gets a disabled row instead of a 404.
-      const target: ConnectorInstance = instance ?? {
-        id: entry.id,
-        connectorId: entry.id,
-        enabled: false,
-        createdAt: Date.now(),
-      };
-      target.enabled = false;
-      upsertConnectorInstance(home, target);
+      if (result.ok) {
+        rememberCliState(home, entry.id, "needs-auth");
+      } else if (result.unsupported) {
+        // No logout command at all: disconnect only switches the connector off in Nexon.
+        const target: ConnectorInstance = instance ?? {
+          id: entry.id,
+          connectorId: entry.id,
+          enabled: false,
+          createdAt: Date.now(),
+        };
+        target.enabled = false;
+        upsertConnectorInstance(home, target);
+      } else {
+        return { ok: false, error: result.error ?? "退出登录失败" };
+      }
     }
   } else if (entry?.carrier === "mail") {
     if (!instance) return { ok: false, error: "没有这个连接器实例。" };

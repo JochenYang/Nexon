@@ -10,6 +10,9 @@
  * error message is redacted first.
  */
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   cliInstallCommand,
   ensureCliInstalled,
@@ -946,6 +949,28 @@ export async function checkCliStatus(
 export interface CliLogoutResult {
   ok: boolean;
   error?: string;
+  /** True when the CLI has no logout command and no known credential cleanup. */
+  unsupported?: boolean;
+}
+
+/** Where wecom-cli keeps its encrypted account credentials on this machine. */
+export function wecomCredentialDir(userHome: string = os.homedir()): string {
+  return path.join(userHome, ".config", "wecom");
+}
+
+/**
+ * wecom-cli has no logout subcommand: signing out means removing its stored credential and cache
+ * files, so `auth show --status` no longer reports authorized. The folder is a fixed per-user path.
+ */
+export function clearWecomCredentials(userHome: string = os.homedir()): { ok: boolean; error?: string } {
+  const dir = wecomCredentialDir(userHome);
+  try {
+    fs.rmSync(path.join(dir, "credentials.enc"), { force: true });
+    fs.rmSync(path.join(dir, "cache"), { recursive: true, force: true });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: summarize(errorMessage(err)) };
+  }
 }
 
 export async function logoutCli(
@@ -953,7 +978,11 @@ export async function logoutCli(
   execOrOptions: CliExec | CliCommandOptions = defaultCliExec,
 ): Promise<CliLogoutResult> {
   if (!spec.logoutArgs || spec.logoutArgs.length === 0) {
-    return { ok: false, error: `${spec.program} 不支持命令行退出登录，请在连接器中停用该连接器。` };
+    if (spec.program === "wecom-cli") {
+      const cleared = clearWecomCredentials();
+      return cleared.ok ? { ok: true } : { ok: false, error: `清除企业微信凭据失败：${cleared.error ?? "未知错误"}` };
+    }
+    return { ok: false, unsupported: true, error: `${spec.program} 不支持命令行退出登录。` };
   }
   const options: CliCommandOptions =
     typeof execOrOptions === "function" ? { exec: execOrOptions } : execOrOptions;

@@ -87,7 +87,7 @@ export const MetallicButton = forwardRef<
 
       <span
         aria-hidden="true"
-        className="pointer-events-none absolute inset-[2px] z-[2] rounded-[inherit] bg-background transition-colors group-hover:bg-muted/40"
+        className="pointer-events-none absolute inset-[2px] z-[2] rounded-[inherit] bg-background transition-colors group-hover:bg-hover"
       />
 
       <span

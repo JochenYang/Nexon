@@ -238,7 +238,7 @@ export function AttachmentRow({
                 target="_blank"
                 rel="noreferrer noopener"
                 aria-label={t("open", { name: item.name })}
-                className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground  "
+                className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-hover hover:text-foreground  "
               >
                 <ExternalLink className="size-4" />
               </a>

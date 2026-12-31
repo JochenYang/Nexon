@@ -16,6 +16,7 @@ import {
   extractAuthUrl,
   startCliAuth,
   larkNeedsConfig,
+  clearWecomCredentials,
   checkCliStatus,
   logoutCli,
   activeCliAuthPids,
@@ -533,6 +534,23 @@ test("larkNeedsConfig reads config show ok and falls back to exit code", async (
     await larkNeedsConfig(recordingExec({ code: 1, stdout: "", stderr: "boom" })),
     true,
   );
+});
+
+test("clearWecomCredentials removes the stored account credentials and cache", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "nexon-wecom-home-"));
+  try {
+    const dir = path.join(home, ".config", "wecom");
+    mkdirSync(path.join(dir, "cache"), { recursive: true });
+    writeFileSync(path.join(dir, "credentials.enc"), "encrypted");
+    writeFileSync(path.join(dir, "cache", "catalog.json"), "{}");
+    assert.deepEqual(clearWecomCredentials(home), { ok: true });
+    assert.equal(existsSync(path.join(dir, "credentials.enc")), false);
+    assert.equal(existsSync(path.join(dir, "cache")), false);
+    // Nothing stored is still a successful sign-out.
+    assert.deepEqual(clearWecomCredentials(home), { ok: true });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("uninstallManagedCli removes only the managed tools directory", () => {

@@ -100,7 +100,7 @@ function ImageLightbox({ items, activeId, srcOf, onSelect, onClose, t }: {
                     variant="secondary"
                     size="icon"
                     onClick={() => step(-1)}
-                    className="absolute left-2 top-1/2 -translate-y-1/2 border-border bg-card text-foreground shadow-md hover:border-border-hover hover:bg-muted hover:text-foreground"
+                    className="absolute left-2 top-1/2 -translate-y-1/2 border-border bg-card text-foreground shadow-md hover:border-border-hover hover:bg-hover hover:text-foreground"
                   >
                     <ChevronLeft className="size-4" aria-hidden="true" />
                   </TooltipButton>
@@ -110,7 +110,7 @@ function ImageLightbox({ items, activeId, srcOf, onSelect, onClose, t }: {
                     variant="secondary"
                     size="icon"
                     onClick={() => step(1)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 border-border bg-card text-foreground shadow-md hover:border-border-hover hover:bg-muted hover:text-foreground"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 border-border bg-card text-foreground shadow-md hover:border-border-hover hover:bg-hover hover:text-foreground"
                   >
                     <ChevronRight className="size-4" aria-hidden="true" />
                   </TooltipButton>

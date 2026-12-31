@@ -251,7 +251,7 @@ export function ResourceRow({
       onDrop={onDrop}
       className={cn(
         "group/resource relative flex min-h-9 min-w-0 cursor-pointer items-center gap-2.5 rounded-xl pr-3 text-sm outline-none",
-        "text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
+        "text-muted-foreground transition-colors hover:bg-hover hover:text-foreground",
         "focus-visible:bg-muted/70   ",
         "data-[menu-open=true]:bg-muted data-[menu-open=true]:text-foreground",
         "data-[dragging=true]:opacity-40",

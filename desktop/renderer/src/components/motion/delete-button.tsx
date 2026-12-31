@@ -236,7 +236,7 @@ export function DeleteButton({
               aria-label={t("cancel")}
               data-testid={testId ? `${testId}-cancel` : undefined}
               onClick={() => go("idle")}
-              className={cn(round, "text-muted-foreground hover:bg-muted hover:text-foreground")}
+              className={cn(round, "text-muted-foreground hover:bg-hover hover:text-foreground")}
               {...side(SPREAD)}
             >
               <X aria-hidden="true" className="size-4" />

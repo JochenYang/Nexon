@@ -113,7 +113,7 @@ export function TableMenu({
                     "flex w-full items-center gap-2.5 rounded-full px-3 py-1.5 text-left text-sm transition-colors [&_svg]:h-4 [&_svg]:w-4",
                     item.destructive
                       ? "text-rose-500 hover:bg-rose-500/10"
-                      : "text-foreground hover:bg-muted",
+                      : "text-foreground hover:bg-hover",
                   )}
                 >
                   {item.icon}

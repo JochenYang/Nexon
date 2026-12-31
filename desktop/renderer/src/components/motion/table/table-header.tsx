@@ -333,7 +333,7 @@ export function TableHeader<T>({
                   onPointerUp={onResizeEnd}
                   onPointerCancel={onResizeEnd}
                   className={cn(
-                    "absolute top-0 right-0 h-full w-1.5 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-muted",
+                    "absolute top-0 right-0 h-full w-1.5 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-hover",
                     // Same for the resize drag: the handle drives it end to end.
                     TOUCH_GESTURE_CLASS,
                   )}
