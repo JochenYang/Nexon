@@ -1428,6 +1428,7 @@ export interface ConnectorRow {
   /** CLI login in progress: link to open next and which step it is. */
   authorizationUrl?: string;
   authStep?: "config" | "login";
+  cliInstalled?: boolean;
   custom?: CustomConnectorInput;
 }
 

@@ -42,6 +42,7 @@ import {
   probeCli,
   startCliAuth,
   stopActiveCliAuth,
+  resolveCliExecutable,
   type CliAuthState,
   type CliExec,
 } from "./cli.js";
@@ -81,6 +82,8 @@ export interface ConnectorRow {
   /** CLI login in progress: the URL the page should open next and which step it is. */
   authorizationUrl?: string;
   authStep?: "config" | "login";
+  /** True when Nexon has a managed CLI package installed under <home>/tools/<program>. */
+  cliInstalled?: boolean;
 }
 
 function catalogNames(entry: ConnectorCatalogEntry): Record<string, string> {
@@ -158,6 +161,8 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       }
     } else if (entry.carrier === "cli") {
       // A CLI connector is connected when the vendor CLI reports a signed-in account.
+      const spec = cliSpecOf(entry.id);
+      if (spec) row.cliInstalled = resolveCliExecutable(spec, home).managed;
       if (instance && !instance.enabled) row.state = "disabled";
       else row.state = cliStateOf(home, entry.id);
       const flow = cliAuthFlows.get(cliFlowKey(home, entry.id));
@@ -519,6 +524,10 @@ function cliSpecOf(connectorId: string) {
   if (connectorId === "dingtalk") return DINGTALK_CLI_SPEC;
   if (connectorId === "tencent-meeting") return TMEET_CLI_SPEC;
   return undefined;
+}
+
+export function connectorCliProgram(connectorId: string): string | undefined {
+  return cliSpecOf(connectorId)?.program;
 }
 
 function cliHostsOf(connectorId: string): string[] {

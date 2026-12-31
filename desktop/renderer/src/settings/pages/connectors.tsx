@@ -505,7 +505,7 @@ export function ConnectorsPage() {
                 <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
                   {row.enabled ? t("connectorDisable") : t("connectorEnable")}
                 </Button>
-                {row.carrier === "cli" && row.state !== "dependency-missing" ? (
+                {row.carrier === "cli" && row.cliInstalled === true ? (
                   <ConfirmButton
                     armed={uninstallArmed === row.connectorId}
                     label={t("connectorUninstall")}

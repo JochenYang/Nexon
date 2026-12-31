@@ -22,6 +22,11 @@ import {
 } from "./policy.js";
 import { approvalOutcomeAllows, normalizeApprovalOutcome, type ApprovalOutcome } from "./harness-contracts.js";
 import { resolveGateAction, recheckAfterApproval } from "./permission-gate.js";
+import { connectorEntry } from "./connectors/catalog.js";
+import { connectorCliProgram } from "./connectors/service.js";
+import { listConnectorInstances } from "./connectors/store.js";
+import { readConnectorGrant } from "./connectors/oauth.js";
+import { connectorServerName } from "./connectors/runtime.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { approvalGrantKey, describeApproval, type ApprovalDescription } from "./approval-description.js";
 import {
@@ -4142,9 +4147,47 @@ export class SessionController {
       : "";
   }
 
+  /**
+   * Lists the connectors the person has switched on so the model knows which external apps it can
+   * reach in this turn. MCP connectors appear as tools; mail goes through the mail tool; CLI
+   * connectors are vendor CLIs on PATH, with a skill where one exists.
+   */
+  private connectedConnectorsPromptBlock(): string {
+    const home = this.store.home;
+    const lines: string[] = [];
+    for (const instance of listConnectorInstances(home)) {
+      if (!instance.enabled) continue;
+      if (instance.custom) {
+        lines.push(`- ${instance.custom.name}: custom MCP connector (server ${connectorServerName(instance.id)}; its tools appear in the tool list when running).`);
+        continue;
+      }
+      const entry = connectorEntry(instance.connectorId);
+      if (!entry) continue;
+      const label = `${entry.name["zh-CN"]} / ${entry.name["en"]}`;
+      if (entry.carrier === "mcp-oauth") {
+        if (readConnectorGrant(home, instance.id)?.tokens) {
+          lines.push(`- ${label}: connected MCP server ${connectorServerName(instance.id)}; its tools are in the tool list.`);
+        }
+      } else if (entry.carrier === "mail") {
+        if (instance.credentialRef && instance.config?.address) {
+          lines.push(`- ${label} (${instance.config.address}): use the mail tool (actions accounts, mailboxes, search, read, send).`);
+        }
+      } else if (entry.carrier === "cli") {
+        const program = connectorCliProgram(entry.id);
+        if (!program) continue;
+        const hasSkill = entry.id === "feishu" || entry.id === "wecom";
+        lines.push(hasSkill
+          ? `- ${label}: vendor CLI \`${program}\` is installed and on PATH; load the \`${entry.id}\` skill first (skill_search), check sign-in with \`${program}\`, and prefer it over the browser for this service.`
+          : `- ${label}: vendor CLI \`${program}\` is installed and on PATH; run \`${program} --help\` before using it.`);
+      }
+    }
+    if (lines.length === 0) return "";
+    return `## Connected connectors\nThe person connected these apps in Settings → Connectors; use them for tasks about those services instead of browser workarounds:\n${lines.join("\n")}`;
+  }
+
   /** The prompt suffix for one turn: skill catalog, work mode note, then project instructions. */
   private buildPromptSuffix(skillBlock: string, instructions: string): string {
-    return [skillBlock, this.workModePromptBlock(), instructions].filter(Boolean).join("\n\n");
+    return [skillBlock, this.workModePromptBlock(), this.connectedConnectorsPromptBlock(), instructions].filter(Boolean).join("\n\n");
   }
 
   /** The context window that sizes the frozen skill catalog window. */
