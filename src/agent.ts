@@ -40,6 +40,7 @@ import { loadSettings, loadEffectiveSettings, disabledTools, isTrusted, nexonHom
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, userSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
 import { reviewSeconds } from "./settings-schema.js";
+import { managedCliBinDirs } from "./connectors/cli-install.js";
 import { reviewEvidence, reviewRequest, reviewMilestone, ReviewCheckpoint } from "./review-policy.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, isReviewEnabled, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type AdvisorOutcome, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
@@ -6523,6 +6524,10 @@ export class Agent {
     // a path, and cap the depth. Still one tool, one loop.
     const depth = this.depth + 1;
     const self = process.argv[1] ?? "";
+    // Connected CLI connectors are installed under <home>/tools/<program>; their .bin folders go
+    // first on PATH so the vendor CLI is reachable from the shell tool.
+    const cliBinDirs = managedCliBinDirs(this.home);
+    const inheritedPath = process.env.PATH ?? process.env.Path ?? "";
     const env = filterEnv(process.env, {
       inherit: "all",
       ignoreDefaultExcludes: false, // drop *KEY*/*SECRET*/*TOKEN* by default
@@ -6530,6 +6535,9 @@ export class Agent {
       // otherwise dropped as secret-shaped. Only the names travel; no value is read here.
       keep: this.delegatedEnvKeys(),
       set: {
+        ...(cliBinDirs.length > 0
+          ? { PATH: [...cliBinDirs, inheritedPath].filter(Boolean).join(path.delimiter) }
+          : {}),
         NEXON_SESSION: this.sessionDir,
         NEXON_SELF: self,
         NEXON_DEPTH: String(depth),

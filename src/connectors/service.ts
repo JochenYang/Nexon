@@ -27,6 +27,7 @@ import { connectorServerName } from "./runtime.js";
 import {
   LARK_AUTH_HOSTS,
   LARK_CLI_SPEC,
+  LARK_CONFIG_INIT_ARGS,
   WECOM_CLI_SPEC,
   WECOM_AUTH_HOSTS,
   DINGTALK_CLI_SPEC,
@@ -36,12 +37,15 @@ import {
   checkCliStatus,
   cliInstallCommand,
   ensureCliInstalled,
+  larkNeedsConfig,
   logoutCli,
   probeCli,
   startCliAuth,
+  stopActiveCliAuth,
   type CliAuthState,
   type CliExec,
 } from "./cli.js";
+import { uninstallManagedCli } from "./cli-install.js";
 import { resolveNexonHome } from "../profile.js";
 import { getMailPreset, testConnection, type MailPresetId } from "../mail/index.js";
 import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "../providers/store.js";
@@ -74,6 +78,9 @@ export interface ConnectorRow {
   tools?: number;
   /** Definition of a custom connector (editable on the connectors page). */
   custom?: CustomConnectorSpec;
+  /** CLI login in progress: the URL the page should open next and which step it is. */
+  authorizationUrl?: string;
+  authStep?: "config" | "login";
 }
 
 function catalogNames(entry: ConnectorCatalogEntry): Record<string, string> {
@@ -153,6 +160,15 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       // A CLI connector is connected when the vendor CLI reports a signed-in account.
       if (instance && !instance.enabled) row.state = "disabled";
       else row.state = cliStateOf(home, entry.id);
+      const flow = cliAuthFlows.get(cliFlowKey(home, entry.id));
+      if (flow) {
+        row.authorizationUrl = flow.url;
+        row.authStep = flow.step;
+        if (flow.error) {
+          row.state = "error";
+          row.error = flow.error;
+        }
+      }
     } else if (entry.carrier === "mail") {
       if (instance && !instance.enabled) row.state = "disabled";
       else if (!instance) row.state = "needs-auth";
@@ -417,6 +433,31 @@ const CLI_STATE_TTL_MS = 15_000;
 /** In-flight checks per home+connector so repeated GETs do not spawn parallel CLI probes. */
 const cliRefreshing = new Map<string, Promise<CliAuthState>>();
 
+/** CLI login steps in progress (link to open now, error when a step failed). */
+interface CliAuthFlow {
+  url: string;
+  step: "config" | "login";
+  error?: string;
+}
+const cliAuthFlows = new Map<string, CliAuthFlow>();
+
+function cliFlowKey(home: string, connectorId: string): string {
+  return `${home}\u0000${connectorId}`;
+}
+
+function setCliFlow(home: string | undefined, connectorId: string, flow: CliAuthFlow): void {
+  if (!home) return;
+  cliAuthFlows.set(cliFlowKey(home, connectorId), flow);
+}
+
+function setCliFlowError(home: string | undefined, connectorId: string, url: string, step: "config" | "login", error: string): void {
+  setCliFlow(home, connectorId, { url, step, error });
+}
+
+function clearCliFlow(home: string, connectorId: string): void {
+  cliAuthFlows.delete(cliFlowKey(home, connectorId));
+}
+
 function cliStateOf(home: string, connectorId: string): ConnectorState {
   const cached = cliStateCache.get(`${home}\u0000${connectorId}`);
   // Keep the last known state when the TTL expired: a stale answer beats flickering to needs-auth
@@ -524,11 +565,14 @@ export async function disconnectConnector(home: string, connectorId: string, exe
   }
   if (entry?.carrier === "cli") {
     const spec = cliSpecOf(entry.id);
+    if (spec) clearCliFlow(home, entry.id);
     if (spec?.logoutArgs && spec.logoutArgs.length > 0) {
+      // Disconnect signs this account out only; the managed CLI package stays installed until
+      // the connector is explicitly removed/uninstalled.
       const result = await logoutCli(spec, { ...(exec ? { exec } : {}), home });
       if (!result.ok) return { ok: false, error: result.error ?? "退出登录失败" };
       cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
-    } else {
+    } else if (spec) {
       // No logout command: disconnect only switches the connector off in Nexon (its CLI skill and
       // commands stop being available), while the vendor account stays signed in. A vendor login
       // that predates Nexon's own instance still gets a disabled row instead of a 404.
@@ -551,6 +595,44 @@ export async function disconnectConnector(home: string, connectorId: string, exe
     revokeConnectorGrant(home, instance.id);
   }
   return { ok: true };
+}
+
+/**
+ * Remove a CLI connector completely: stop any pending login, sign out when the CLI supports it,
+ * delete the managed tools directory and drop the instance.
+ */
+export async function uninstallCliConnector(
+  home: string,
+  connectorId: string,
+  exec?: CliExec,
+): Promise<{ ok: boolean; error?: string; removed: boolean }> {
+  const spec = cliSpecOf(connectorId);
+  if (!spec) return { ok: false, error: `连接器 "${connectorId}" 不是 CLI 连接器。`, removed: false };
+  clearCliFlow(home, connectorId);
+  stopActiveCliAuth(spec.program);
+  if (spec.logoutArgs && spec.logoutArgs.length > 0) {
+    const loggedOut = await logoutCli(spec, { ...(exec ? { exec } : {}), home });
+    if (!loggedOut.ok) {
+      // A signed-out account has nothing to log out from; other failures stop the removal.
+      const stillSignedIn = await checkCliStatus(spec, {
+        ...(exec ? { exec } : {}),
+        home,
+      });
+      if (stillSignedIn.state === "connected") {
+        return { ok: false, error: loggedOut.error ?? "退出登录失败，未卸载。", removed: false };
+      }
+    }
+  }
+  const removed = uninstallManagedCli(spec, home);
+  if (removed.error) return { ok: false, error: `卸载 ${spec.program} 失败：${removed.error}`, removed: false };
+  const instance = getConnectorInstance(connectorId, home)
+    ?? listConnectorInstances(home).find((item) => item.connectorId === connectorId);
+  if (instance) removeConnectorInstance(instance.id, home);
+  cliStateCache.set(`${home}\u0000${connectorId}`, {
+    state: removed.removed ? "dependency-missing" : "needs-auth",
+    at: Date.now(),
+  });
+  return { ok: true, removed: removed.removed };
 }
 
 /** Connect a mail connector: store the address and authorization code, then test the login. */
@@ -639,16 +721,10 @@ export async function connectCliConnector(
     }
     executable = ensured.executable ?? executable;
   }
-  const auth = await startCliAuth(spec, {
-    allowedHosts: cliHostsOf(connectorId),
-    ...(exec ? { exec } : {}),
-    ...(effectiveHome ? { home: effectiveHome } : {}),
-    ...(executable ? { executable } : {}),
-  });
-  if (!auth.ok) return { ok: false, error: auth.error };
-  // Record the connector instance so disabling it in Nexon can be told apart from the vendor
-  // account itself and a later disconnect has a row to act on.
-  if (effectiveHome) {
+  const recordInstance = (): void => {
+    // Record the connector instance so disabling it in Nexon can be told apart from the vendor
+    // account itself and a later disconnect has a row to act on.
+    if (!effectiveHome) return;
     const existing = listConnectorInstances(effectiveHome).find((item) => item.connectorId === connectorId);
     const instance: ConnectorInstance = existing ?? {
       id: connectorId,
@@ -658,7 +734,73 @@ export async function connectCliConnector(
     };
     instance.enabled = true;
     upsertConnectorInstance(effectiveHome, instance);
+  };
+  const common = {
+    allowedHosts: cliHostsOf(connectorId),
+    ...(exec ? { exec } : {}),
+    ...(effectiveHome ? { home: effectiveHome } : {}),
+    ...(executable ? { executable } : {}),
+  };
+  const watchCompletion = (url: string, step: "config" | "login", done: Promise<{ code: number | null }> | undefined): void => {
+    if (!done || !effectiveHome) return;
+    void (async () => {
+      const outcome = await done;
+      // The vendor CLI's status is the authority: some CLIs exit non-zero after a successful
+      // browser round trip, so a connected status wins over the exit code.
+      const state = await refreshCliState(effectiveHome, connectorId);
+      if (state === "connected") {
+        clearCliFlow(effectiveHome, connectorId);
+        return;
+      }
+      if (outcome.code !== 0) {
+        const label = step === "config" ? "应用配置" : "登录";
+        setCliFlowError(effectiveHome, connectorId, url, step, `${spec.program} ${label}未完成（退出码 ${outcome.code ?? "无"}）`);
+      }
+    })();
+  };
+  if (connectorId === "feishu") {
+    const needsConfig = await larkNeedsConfig({
+      ...(exec ? { exec } : {}),
+      ...(effectiveHome ? { home: effectiveHome } : {}),
+      ...(executable ? { executable } : {}),
+    });
+    if (needsConfig) {
+      // lark-cli needs its app created in the browser (`config init --new`) before `auth login`;
+      // the two steps run in sequence and the page opens each link as it is produced.
+      const init = await startCliAuth(spec, { ...common, args: LARK_CONFIG_INIT_ARGS, keepAliveMs: 10 * 60_000 });
+      if (!init.ok) return { ok: false, error: init.error };
+      setCliFlow(effectiveHome, connectorId, { url: init.authorizationUrl, step: "config" });
+      recordInstance();
+      if (init.done) {
+        void (async () => {
+          const first = await init.done!;
+          const stillNeedsConfig = await larkNeedsConfig({
+            ...(exec ? { exec } : {}),
+            ...(effectiveHome ? { home: effectiveHome } : {}),
+            ...(executable ? { executable } : {}),
+          });
+          if (stillNeedsConfig) {
+            const reason = first.code === 0 ? "" : `（退出码 ${first.code ?? "无"}）`;
+            setCliFlowError(effectiveHome, connectorId, init.authorizationUrl, "config", `飞书应用配置未完成${reason}，请重新连接。`);
+            return;
+          }
+          const login = await startCliAuth(spec, common);
+          if (!login.ok) {
+            setCliFlowError(effectiveHome, connectorId, init.authorizationUrl, "config", login.error);
+            return;
+          }
+          setCliFlow(effectiveHome, connectorId, { url: login.authorizationUrl, step: "login" });
+          watchCompletion(login.authorizationUrl, "login", login.done);
+        })();
+      }
+      return { ok: true, authorizationUrl: init.authorizationUrl };
+    }
   }
+  const auth = await startCliAuth(spec, common);
+  if (!auth.ok) return { ok: false, error: auth.error };
+  setCliFlow(effectiveHome, connectorId, { url: auth.authorizationUrl, step: "login" });
+  watchCompletion(auth.authorizationUrl, "login", auth.done);
+  recordInstance();
   return { ok: true, authorizationUrl: auth.authorizationUrl };
 }
 

@@ -50,7 +50,7 @@ import { insideRoot } from "./boundary.js";
 import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, isReservedConnectorName, type McpTool } from "./mcp.js";
-import { listConnectorRows, setConnectorEnabled, disconnectConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState, addCustomConnector, updateCustomConnector, removeCustomConnector } from "./connectors/service.js";
+import { listConnectorRows, setConnectorEnabled, disconnectConnector, uninstallCliConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState, addCustomConnector, updateCustomConnector, removeCustomConnector } from "./connectors/service.js";
 import { connectorEntry as connectorEntryOf } from "./connectors/catalog.js";
 import { networkAllowlist } from "./policy.js";
 import { SUBAGENT_ID, readRuns, summaryOf, type SubagentSummary } from "./subagent-runs.js";
@@ -5079,6 +5079,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       if (!row) return json(res, 404, { error: "No such connector." });
       hub.startMcpInBackground();
       return json(res, 200, { connector: row });
+    }
+    if (data.action === "uninstall") {
+      const result = await uninstallCliConnector(hub.store.home, connectorId);
+      if (!result.ok) return json(res, 400, { error: result.error ?? "卸载失败" });
+      return json(res, 200, { ok: true, removed: result.removed });
     }
     if (data.action === "disconnect") {
       const flowKey = connectorFlowKey(hub.store.home, connectorId);

@@ -62,11 +62,14 @@ export interface CliConnectorSpec {
 export const LARK_CLI_SPEC: CliConnectorSpec = {
   program: "lark-cli",
   packageName: "@larksuite/cli",
-  authArgs: ["auth", "login", "--json"],
+  authArgs: ["auth", "login", "--recommend", "--json"],
   statusArgs: ["auth", "status", "--verify", "--json"],
   logoutArgs: ["auth", "logout", "--json"],
   versionArgs: ["--version"],
 };
+
+/** First-time setup: creates an app in the browser before `auth login` can run. */
+export const LARK_CONFIG_INIT_ARGS: string[] = ["config", "init", "--new"];
 
 /** Authorization pages are only opened on these hosts unless the caller supplies its own list. */
 export const LARK_AUTH_HOSTS: string[] = [
@@ -395,11 +398,20 @@ export interface StartCliAuthOptions {
   executable?: string;
   allowedHosts?: string[];
   timeoutMs?: number;
+  /** Overrides the spec's authArgs (used for lark's first-time `config init --new` step). */
+  args?: string[];
+  /** Lifetime of the kept-alive process after its URL was returned. */
+  keepAliveMs?: number;
   cwd?: string;
 }
 
 export type StartCliAuthResult =
-  | { ok: true; authorizationUrl: string }
+  | {
+      ok: true;
+      authorizationUrl: string;
+      /** Resolves when the kept-alive process exits (code null when killed or unavailable). */
+      done?: Promise<{ code: number | null }>;
+    }
   | { ok: false; error: string };
 
 function looksLikeTimeout(text: string): boolean {
@@ -426,7 +438,7 @@ export async function startCliAuth(
   const execOpts: CliExecOptions = {};
   if (opts.timeoutMs !== undefined) execOpts.timeoutMs = opts.timeoutMs;
   if (opts.cwd !== undefined) execOpts.cwd = opts.cwd;
-  const result = await safeExec(opts.exec, executable, spec.authArgs, execOpts);
+  const result = await safeExec(opts.exec, executable, opts.args ?? spec.authArgs, execOpts);
   // Extract the URL from raw output before redaction: it is meant to be opened in a browser.
   const authorizationUrl = extractAuthUrl(
     `${result.stdout}\n${result.stderr}`,
@@ -498,6 +510,8 @@ function streamCliAuth(
   opts: StartCliAuthOptions,
 ): Promise<StartCliAuthResult> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+  const keepAliveMs = opts.keepAliveMs ?? STREAM_KEEPALIVE_MS;
+  const args = opts.args ?? spec.authArgs;
   return new Promise<StartCliAuthResult>((resolve) => {
     // A second click starts a fresh login: the old waiting process is replaced.
     stopActiveCliAuth(spec.program);
@@ -507,6 +521,14 @@ function streamCliAuth(
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let keepTimer: ReturnType<typeof setTimeout> | undefined;
     let child: ReturnType<typeof spawn> | undefined;
+    let resolveDone: ((value: { code: number | null }) => void) | undefined;
+    const done = new Promise<{ code: number | null }>((res) => { resolveDone = res; });
+    let doneSettled = false;
+    const settleDone = (code: number | null): void => {
+      if (doneSettled) return;
+      doneSettled = true;
+      resolveDone?.({ code });
+    };
     const killChild = (): void => {
       if (!child) return;
       try {
@@ -524,7 +546,7 @@ function streamCliAuth(
       resolve(result);
     };
     try {
-      child = spawnProgram(executable, spec.authArgs, opts.cwd ? { cwd: opts.cwd } : {});
+      child = spawnProgram(executable, args, opts.cwd ? { cwd: opts.cwd } : {});
     } catch (err) {
       finish({ ok: false, error: `${spec.program} 启动失败：${summarize(errorMessage(err))}` });
       return;
@@ -546,20 +568,22 @@ function streamCliAuth(
         keepTimer = setTimeout(() => {
           if (activeCliAuth.get(spec.program) === running) activeCliAuth.delete(spec.program);
           killChild();
-        }, STREAM_KEEPALIVE_MS);
+        }, keepAliveMs);
         keepTimer.unref?.();
         // The URL arrived: the wait timer is no longer needed.
         if (waitTimer) clearTimeout(waitTimer);
-        finish({ ok: true, authorizationUrl: url });
+        finish({ ok: true, authorizationUrl: url, done });
       }
     };
     running.stdout?.on("data", (chunk: Buffer | string) => onChunk(chunk, "stdout"));
     running.stderr?.on("data", (chunk: Buffer | string) => onChunk(chunk, "stderr"));
     running.on("error", (err: Error) => {
       killChild();
+      settleDone(null);
       finish({ ok: false, error: `${spec.program} 启动失败：${summarize(errorMessage(err))}` });
     });
     running.on("close", (code: number | null) => {
+      settleDone(code);
       if (activeCliAuth.get(spec.program) === running) activeCliAuth.delete(spec.program);
       if (settled) return;
       const rawSummary = stderr.trim() || stdout.trim();
@@ -586,6 +610,24 @@ function streamCliAuth(
     }, timeoutMs);
     waitTimer.unref?.();
   });
+}
+
+/**
+ * Whether lark-cli still needs its first-time `config init --new` app setup before `auth login`.
+ * `config show` answers JSON with `ok: true` once an app is configured.
+ */
+export async function larkNeedsConfig(
+  execOrOptions: CliExec | CliCommandOptions = defaultCliExec,
+): Promise<boolean> {
+  const options: CliCommandOptions =
+    typeof execOrOptions === "function" ? { exec: execOrOptions } : execOrOptions;
+  const exec = options.exec ?? defaultCliExec;
+  const { executable } = resolveCommandProgram(LARK_CLI_SPEC, options);
+  const result = await safeExec(exec, executable, ["config", "show"], {});
+  const parsed = parseJsonLoose(`${result.stdout}\n${result.stderr}`);
+  if (isRecord(parsed) && parsed.ok === true) return false;
+  if (isRecord(parsed) && parsed.ok === false) return true;
+  return result.code !== 0;
 }
 
 export type CliAuthState =
@@ -687,6 +729,53 @@ function findVerifiedFalse(value: unknown, depth: number): boolean {
   );
 }
 
+/**
+ * Reads a vendor status shape like `{ identities: { user: { status: "ready", available: true,
+ * userName: "..." } } }`. Returns whether any identity is ready, and the first usable label.
+ */
+function findReadyIdentity(value: unknown, depth: number): { ready: boolean; saw: boolean; label?: string } | undefined {
+  if (depth > 4 || value === null || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findReadyIdentity(item, depth + 1);
+      if (found?.saw) return found;
+    }
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const identities = record.identities;
+  if (isRecord(identities)) {
+    let saw = false;
+    let ready = false;
+    let label: string | undefined;
+    for (const entry of Object.values(identities)) {
+      if (!isRecord(entry)) continue;
+      saw = true;
+      const status = typeof entry.status === "string" ? entry.status.toLowerCase() : "";
+      const entryReady = entry.available === true || status === "ready" || status === "authorized" || status === "valid";
+      if (!entryReady) continue;
+      ready = true;
+      if (!label) {
+        for (const key of ["userName", "displayName", "name", "email", "openId"]) {
+          const candidate = entry[key];
+          if (typeof candidate === "string" && candidate.trim()) {
+            label = summarize(candidate.trim(), 80);
+            break;
+          }
+        }
+      }
+    }
+    if (saw) return { ready, saw: true, ...(label ? { label } : {}) };
+  }
+  for (const child of Object.values(record)) {
+    if (child !== null && typeof child === "object") {
+      const found = findReadyIdentity(child, depth + 1);
+      if (found?.saw) return found;
+    }
+  }
+  return undefined;
+}
+
 function findUserLabel(value: unknown, depth: number): string | undefined {
   if (depth > 4 || value === null || typeof value !== "object") return undefined;
   if (Array.isArray(value)) {
@@ -731,7 +820,11 @@ export async function checkCliStatus(
     if (findVerifiedFalse(parsed, 0)) return { ok: true, state: "unverified" };
     const signal = findAuthBoolean(parsed, 0);
     if (signal === false) return { ok: true, state: "signed-out" };
-    const success = signal === true || (signal === undefined && hasNonEmptyUser(parsed, 0));
+    const identity = findReadyIdentity(parsed, 0);
+    if (identity?.saw && !identity.ready) return { ok: true, state: "signed-out" };
+    const success = signal === true
+      || identity?.ready === true
+      || (signal === undefined && identity === undefined && hasNonEmptyUser(parsed, 0));
     if (success) {
       // A non-zero exit is a failed check even when the JSON carries a success-looking field.
       if (result.code !== 0) {
@@ -744,7 +837,7 @@ export async function checkCliStatus(
             `${spec.program} 状态检查失败（退出码 ${result.code === null ? "无" : result.code}）`,
         };
       }
-      const label = findUserLabel(parsed, 0);
+      const label = identity?.label ?? findUserLabel(parsed, 0);
       return label ? { ok: true, state: "connected", detail: label } : { ok: true, state: "connected" };
     }
     if (result.code !== 0) {

@@ -1425,6 +1425,9 @@ export interface ConnectorRow {
   serverName?: string;
   error?: string;
   tools?: number;
+  /** CLI login in progress: link to open next and which step it is. */
+  authorizationUrl?: string;
+  authStep?: "config" | "login";
   custom?: CustomConnectorInput;
 }
 
@@ -1683,6 +1686,8 @@ export const api = {
     ),
   disconnectConnector: (connectorId: string) =>
     request<{ ok: true }>("/api/connectors", { connectorId, action: "disconnect" }),
+  uninstallCliConnector: (connectorId: string) =>
+    request<{ ok: true; removed: boolean }>("/api/connectors", { connectorId, action: "uninstall" }),
   addCustomConnector: (custom: CustomConnectorInput) =>
     request<{ connector: ConnectorRow }>("/api/connectors", { action: "add-custom", custom }),
   updateCustomConnector: (connectorId: string, custom: CustomConnectorInput) =>

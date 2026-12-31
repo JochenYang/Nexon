@@ -2,7 +2,7 @@
 // an injected exec; one case runs the default exec against the current Node binary.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -15,6 +15,7 @@ import {
   managedCliDir,
   extractAuthUrl,
   startCliAuth,
+  larkNeedsConfig,
   checkCliStatus,
   logoutCli,
   activeCliAuthPids,
@@ -23,7 +24,7 @@ import {
   type CliExec,
   type CliExecResult,
 } from "../src/connectors/cli.js";
-import { resolveNpmInvocation } from "../src/connectors/cli-install.js";
+import { resolveNpmInvocation, uninstallManagedCli } from "../src/connectors/cli-install.js";
 
 interface Call {
   program: string;
@@ -65,7 +66,7 @@ function writeManagedShim(spec: CliConnectorSpec, home: string): string {
 test("LARK_CLI_SPEC describes the lark-cli commands", () => {
   assert.equal(LARK_CLI_SPEC.program, "lark-cli");
   assert.equal(LARK_CLI_SPEC.packageName, "@larksuite/cli");
-  assert.deepEqual(LARK_CLI_SPEC.authArgs, ["auth", "login", "--json"]);
+  assert.deepEqual(LARK_CLI_SPEC.authArgs, ["auth", "login", "--recommend", "--json"]);
   assert.deepEqual(LARK_CLI_SPEC.statusArgs, ["auth", "status", "--verify", "--json"]);
   assert.deepEqual(LARK_CLI_SPEC.logoutArgs, ["auth", "logout", "--json"]);
   assert.deepEqual(LARK_CLI_SPEC.versionArgs, ["--version"]);
@@ -282,7 +283,7 @@ test("startCliAuth extracts the authorization URL from stdout", async () => {
     ok: true,
     authorizationUrl: "https://open.feishu.cn/auth?state=xyz&code=1",
   });
-  assert.deepEqual(calls, [{ program: "lark-cli", args: ["auth", "login", "--json"] }]);
+  assert.deepEqual(calls, [{ program: "lark-cli", args: ["auth", "login", "--recommend", "--json"] }]);
 });
 
 test("startCliAuth ignores URLs outside the allowed hosts", async () => {
@@ -515,6 +516,65 @@ test("npm installs run through npm's CLI script under node on Windows instead of
     assert.equal(invocation.program, "npm");
     assert.deepEqual(invocation.args, args);
   }
+});
+
+test("larkNeedsConfig reads config show ok and falls back to exit code", async () => {
+  const calls: Call[] = [];
+  assert.equal(
+    await larkNeedsConfig(recordingExec({ code: 0, stdout: JSON.stringify({ ok: false, error: { type: "config" } }), stderr: "" }, calls)),
+    true,
+  );
+  assert.deepEqual(calls, [{ program: "lark-cli", args: ["config", "show"] }]);
+  assert.equal(
+    await larkNeedsConfig(recordingExec({ code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" })),
+    false,
+  );
+  assert.equal(
+    await larkNeedsConfig(recordingExec({ code: 1, stdout: "", stderr: "boom" })),
+    true,
+  );
+});
+
+test("uninstallManagedCli removes only the managed tools directory", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "nexon-cli-uninstall-"));
+  try {
+    const dir = managedCliDir(LARK_CLI_SPEC, home);
+    mkdirSync(path.join(dir, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(path.join(dir, "node_modules", ".bin", "lark-cli.cmd"), "@echo off\r\n");
+    assert.equal(uninstallManagedCli(LARK_CLI_SPEC, home).removed, true);
+    assert.equal(existsSync(dir), false);
+    // Nothing installed: reported as not removed instead of an error.
+    assert.deepEqual(uninstallManagedCli(LARK_CLI_SPEC, home), { removed: false });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("checkCliStatus reads lark identities.status ready as connected and missing ready as signed out", async () => {
+  const connected = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({
+      code: 0,
+      stdout: JSON.stringify({
+        identities: { bot: { status: "ready", available: true }, user: { status: "ready", available: true, userName: "Alice" } },
+        verified: true,
+      }),
+      stderr: "",
+    }),
+  );
+  assert.equal(connected.ok, true);
+  assert.equal(connected.state, "connected");
+  assert.equal(connected.detail, "Alice");
+  const signedOut = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({
+      code: 0,
+      stdout: JSON.stringify({ identities: { user: { status: "expired", available: false } } }),
+      stderr: "",
+    }),
+  );
+  assert.equal(signedOut.ok, true);
+  assert.equal(signedOut.state, "signed-out");
 });
 
 test("checkCliStatus treats a non-zero exit with JSON success fields as an error", async () => {

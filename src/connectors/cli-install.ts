@@ -8,7 +8,7 @@
  * output echoed back to the caller is redacted first.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { CliConnectorSpec, CliExec, CliExecResult } from "./cli.js";
 import { resolveNexonHome } from "../profile.js";
@@ -76,6 +76,50 @@ function compareSemver(left: string, right: string): number {
 /** Managed directory for one CLI: `<home>/tools/<program>/`. */
 export function managedCliDir(spec: CliConnectorSpec, home: string): string {
   return path.join(home, "tools", spec.program);
+}
+
+/**
+ * `.bin` directories of every CLI Nexon has installed under `<home>/tools/<program>`. The shell
+ * environment prepends them to PATH so a connected vendor CLI is reachable as `lark-cli` and the
+ * built-in skills can drive it through the normal shell tool.
+ */
+export function managedCliBinDirs(home: string): string[] {
+  const toolsDir = path.join(home, "tools");
+  let entries: Array<{ name: string; isDirectory: () => boolean }>;
+  try {
+    entries = readdirSync(toolsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const dirs: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const bin = path.join(toolsDir, entry.name, "node_modules", ".bin");
+    if (existsSync(bin)) dirs.push(bin);
+  }
+  return dirs;
+}
+
+/**
+ * Remove the managed install of one CLI (only inside `<home>/tools/<program>`). Used when the
+ * person disconnects a CLI connector so Nexon does not leave a vendor package behind.
+ */
+export function uninstallManagedCli(
+  spec: CliConnectorSpec,
+  home: string,
+): { removed: boolean; error?: string } {
+  const dir = path.resolve(managedCliDir(spec, home));
+  const toolsRoot = path.resolve(home, "tools");
+  if (!dir.startsWith(`${toolsRoot}${path.sep}`)) {
+    return { removed: false, error: "管理目录不在 Nexon 工具目录内，未删除。" };
+  }
+  if (!existsSync(dir)) return { removed: false };
+  try {
+    rmSync(dir, { recursive: true, force: true });
+    return { removed: true };
+  } catch (err) {
+    return { removed: false, error: summarize(errorMessage(err)) };
+  }
 }
 
 function managedPackageJson(spec: CliConnectorSpec, home: string): string {
@@ -237,6 +281,10 @@ export function resolveNpmInvocation(args: string[]): NpmInvocation {
 }
 
 /** Spawn a command directly, capturing output and enforcing a timeout. */
+function quoteCmdArg(value: string): string {
+  return /[\s"&|<>^()]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+}
+
 function spawnInstall(program: string, args: string[], opts: { timeoutMs?: number; cwd?: string; env?: Record<string, string> }): Promise<CliExecResult> {
   const timeoutMs =
     typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
@@ -260,13 +308,23 @@ function spawnInstall(program: string, args: string[], opts: { timeoutMs?: numbe
     };
     let child: ReturnType<typeof spawn> | undefined;
     try {
-      child = spawn(program, args, {
-        shell: false,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-        ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
-      });
+      // Node cannot spawn a `.cmd`/`.bat` shim directly on Windows (EINVAL); run it through
+      // cmd.exe with each token quoted. Managed CLI executables are `.cmd` shims produced by npm.
+      const isCmdShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(program);
+      const comspec = process.env.ComSpec ?? "cmd.exe";
+      const command = [program, ...args].map(quoteCmdArg).join(" ");
+      child = spawn(
+        isCmdShim ? comspec : program,
+        isCmdShim ? ["/d", "/s", "/c", `"${command}"`] : args,
+        {
+          shell: false,
+          windowsHide: true,
+          ...(isCmdShim ? { windowsVerbatimArguments: true } : {}),
+          stdio: ["ignore", "pipe", "pipe"],
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+        },
+      );
     } catch (err) {
       resolve({ code: null, stdout: "", stderr: errorMessage(err) });
       return;

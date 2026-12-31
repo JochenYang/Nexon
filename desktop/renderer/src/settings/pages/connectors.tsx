@@ -196,6 +196,7 @@ export function ConnectorsPage() {
   /** A local command connector is saved only after the person confirms it will run a program. */
   const [stdioArmed, setStdioArmed] = useState(false);
   const [deleteArmed, setDeleteArmed] = useState<string | null>(null);
+  const [uninstallArmed, setUninstallArmed] = useState<string | null>(null);
   // Any edit to the form drops the stdio confirmation: the warning must match what is saved.
   useEffect(() => {
     setStdioArmed(false);
@@ -261,11 +262,13 @@ export function ConnectorsPage() {
         await load();
         return;
       }
+      let openedUrl = flow.authorizationUrl ?? "";
       if (flow.authorizationUrl) openExternalUrl(flow.authorizationUrl);
       setAuthorizing((prev) => ({ ...prev, [row.connectorId]: true }));
       // The browser callback completes asynchronously: poll until the row reports connected or
-      // error, for up to three minutes, instead of a single fixed wait that usually misses it.
-      const deadline = Date.now() + 3 * 60 * 1000;
+      // error, for up to ten minutes. A multi-step CLI login (first-time app setup, then sign-in)
+      // publishes the next link on the row, which the poll opens in turn.
+      const deadline = Date.now() + 10 * 60 * 1000;
       const poll = async (): Promise<void> => {
         while (Date.now() < deadline) {
           await new Promise((resolve) => window.setTimeout(resolve, 2500));
@@ -273,6 +276,10 @@ export function ConnectorsPage() {
             const result = await api.connectors();
             setRows(result.connectors);
             const current = result.connectors.find((item) => item.connectorId === row.connectorId);
+            if (current?.authorizationUrl && current.authorizationUrl !== openedUrl) {
+              openedUrl = current.authorizationUrl;
+              openExternalUrl(current.authorizationUrl);
+            }
             if (current && (current.state === "connected" || current.state === "error")) {
               setAuthorizing((prev) => ({ ...prev, [row.connectorId]: false }));
               return;
@@ -298,6 +305,20 @@ export function ConnectorsPage() {
     clearRowError(row.connectorId);
     try {
       await api.disconnectConnector(row.connectorId);
+      await load();
+    } catch (err) {
+      setRowErrors((prev) => ({ ...prev, [row.connectorId]: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const uninstallCli = async (row: ConnectorRow): Promise<void> => {
+    setBusy(row.connectorId);
+    clearRowError(row.connectorId);
+    try {
+      await api.uninstallCliConnector(row.connectorId);
+      setUninstallArmed(null);
       await load();
     } catch (err) {
       setRowErrors((prev) => ({ ...prev, [row.connectorId]: err instanceof Error ? err.message : String(err) }));
@@ -484,6 +505,19 @@ export function ConnectorsPage() {
                 <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
                   {row.enabled ? t("connectorDisable") : t("connectorEnable")}
                 </Button>
+                {row.carrier === "cli" && row.state !== "dependency-missing" ? (
+                  <ConfirmButton
+                    armed={uninstallArmed === row.connectorId}
+                    label={t("connectorUninstall")}
+                    confirmLabel={t("connectorUninstallConfirm")}
+                    onArm={() => setUninstallArmed(row.connectorId)}
+                    onDisarm={() => setUninstallArmed(null)}
+                    onConfirm={() => void uninstallCli(row)}
+                    testId={`connector-uninstall-${row.connectorId}`}
+                    confirmTestId={`connector-uninstall-confirm-${row.connectorId}`}
+                    disabled={busy === row.connectorId}
+                  />
+                ) : null}
               </>
             )}
           </div>
