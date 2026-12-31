@@ -447,7 +447,7 @@ export function ConnectorsPage() {
                   placeholder={t("connectorMailSecret")}
                   aria-label={t("connectorMailSecret")}
                   className="min-w-0 flex-1"
-                  inputClassName="h-8 text-body"
+                  inputClassName="h-8 rounded-lg bg-transparent font-sans text-body"
                 />
               </div>
               {rowError ? (

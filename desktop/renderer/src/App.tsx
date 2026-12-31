@@ -4488,6 +4488,10 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
                   { key: "workTemplatePpt", icon: Presentation },
                   { key: "workTemplateMail", icon: Mail },
                   { key: "workTemplateSheet", icon: Table2 },
+                  { key: "workTemplateDoc", icon: FileText },
+                  { key: "workTemplateMeeting", icon: ClipboardList },
+                  { key: "workTemplateResearch", icon: FileSearch },
+                  { key: "workTemplateTranslate", icon: PenLine },
                 ] as const).map(({ key, icon: Icon }) => (
                   <Button
                     key={key}
@@ -4496,7 +4500,9 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
                     data-testid={`office-template-${key}`}
                     onClick={() => {
                       const prompt = t(key as never);
-                      composerRef.current?.setDraft(prompt, prompt.length);
+                      // Wait one frame so the button's click focus finishes first; otherwise the
+                      // textarea focus + caret placement can be undone and land at offset 0.
+                      requestAnimationFrame(() => composerRef.current?.setDraft(prompt, prompt.length));
                     }}
                     className="gap-1.5 text-caption font-normal text-muted-foreground hover:text-foreground"
                   >

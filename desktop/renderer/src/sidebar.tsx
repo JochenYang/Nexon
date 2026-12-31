@@ -36,10 +36,21 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
 import { MenuItemHighlight } from "@/components/motion/menu/menu-item-highlight";
+
+/**
+ * One hovered row per sidebar list, held at the sidebar root so moving between rows replaces the
+ * highlight in a single render and motion can glide it there.
+ */
+const SidebarRowHoverContext = createContext<{ key: string | null; setKey: (key: string | null) => void }>({
+  key: null,
+  setKey: () => undefined,
+});
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -371,6 +382,7 @@ export function Sidebar({
   const canTouch = useTouchCapable();
   const needle = search.trim().toLowerCase();
   const searching = needle.length > 0;
+  const [rowHover, setRowHover] = useState<string | null>(null);
 
   const { projects, tasks, dispatched, tasksSummary, parentOf, taskIds } = useMemo(() => {
     const parentOf = new Map<string, string>();
@@ -758,11 +770,13 @@ export function Sidebar({
   );
 
   return (
+    <SidebarRowHoverContext.Provider value={{ key: rowHover, setKey: setRowHover }}>
     <AnimatedSidebar
       data-testid="sidebar"
       collapsible="offcanvas"
       className="bg-sidebar shadow-none"
       panelClassName="relative h-full border-sidebar-border bg-sidebar"
+      onMouseLeave={() => setRowHover(null)}
     >
       <ResizeHandle
         side="right"
@@ -1095,6 +1109,7 @@ export function Sidebar({
         </AnimatedSidebarMenu>
       </AnimatedSidebarFooter>
     </AnimatedSidebar>
+    </SidebarRowHoverContext.Provider>
   );
 }
 
@@ -1140,6 +1155,8 @@ function WorkspaceHeaderRow({
   const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
   const reduce = useReducedMotion() === true;
+  const rowHover = useContext(SidebarRowHoverContext);
+  const rowHoverKey = `project:${id}`;
 
   const label = (
     <MarqueeLabel active={hovered || menuOpen}>{name}</MarqueeLabel>
@@ -1164,7 +1181,7 @@ function WorkspaceHeaderRow({
         event.preventDefault();
         onMenuOpenChange(true);
       }}
-      onMouseEnter={() => setHovered(true)}
+      onMouseEnter={() => { setHovered(true); rowHover.setKey(rowHoverKey); }}
       onMouseLeave={() => setHovered(false)}
       className={cn(
         "group/resource relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-xl px-2 text-body outline-none transition-colors",
@@ -1174,7 +1191,7 @@ function WorkspaceHeaderRow({
         missing && "opacity-70",
       )}
     >
-      {hovered && !menuOpen ? <MenuItemHighlight layoutId="sidebar-row-hover" reduce={reduce} /> : null}
+      {rowHover.key === rowHoverKey && !menuOpen ? <MenuItemHighlight layoutId="sidebar-row-hover" reduce={reduce} /> : null}
       {/* Disclosure chevron + folder icon stay non-button spans so the actions trigger remains the
           first button in DOM order for row automation and keyboard order. */}
       <span aria-hidden="true" className="flex shrink-0 items-center gap-1 text-muted-foreground">
@@ -1317,6 +1334,8 @@ function SessionTreeRow({
   const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
   const rowReduce = useReducedMotion() === true;
+  const rowHover = useContext(SidebarRowHoverContext);
+  const rowHoverKey = `session:${row.id}`;
   const [draft, setDraft] = useState(displayTitle);
   const inputRef = useRef<HTMLInputElement>(null);
   const skipBlurRef = useRef(false);
@@ -1373,7 +1392,7 @@ function SessionTreeRow({
         event.preventDefault();
         onMenuOpenChange(true);
       }}
-      onMouseEnter={() => setHovered(true)}
+      onMouseEnter={() => { setHovered(true); rowHover.setKey(rowHoverKey); }}
       onMouseLeave={() => setHovered(false)}
       className={cn(
         "group/resource relative flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-xl px-2 text-body outline-none transition-colors",
@@ -1383,7 +1402,7 @@ function SessionTreeRow({
         active && "bg-surface-active font-medium text-foreground",
       )}
     >
-      {hovered && !active && !menuOpen ? <MenuItemHighlight layoutId="sidebar-row-hover" reduce={rowReduce} /> : null}
+      {rowHover.key === rowHoverKey && !active && !menuOpen ? <MenuItemHighlight layoutId="sidebar-row-hover" reduce={rowReduce} /> : null}
       <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center">
         {statusIcon}
       </span>
