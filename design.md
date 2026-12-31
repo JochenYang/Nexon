@@ -114,6 +114,12 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 | `action-accent`（`--accent`） | `--highlighter-400` | `--highlighter-400` | 荧光笔强调（每屏 ≤1 处） |
 | `border-subtle`（`--border`） | `--grid-300` | `--night-line` | 分隔线、控件描边 |
 | `border-strong`（`--border-strong`） | `rgb(35 38 45 / .16)` | `rgb(245 242 232 / .12)` | 需明确边界的控件 |
+
+**Hover 分层规则（2026-12-31 定稿）**：一个 hover 单元里，容器与内部填充块最多只有一层可以改底色，否则 `--secondary` 的标签/示例块会与容器融成一片。
+- 静态卡片不响应 hover；可点击或可选中的大卡片（引导页模式卡、市场卡片、模型选择卡）用 `card-hover` 只加强边框到 `--border-hover`，底色保持 `--card` 不变；选中态 hover 保持 `--foreground` 边框。
+- 卡片内的标签、示例块用 `inset-block`（`--secondary` 底 + 1px `--border` 60% 边），保证在任何卡片底色和暗色主题下都有边界。
+- 按钮与列表行按既有 `--hover` / `--hover-strong` ink wash；全站不使用 `hover:bg-secondary`、`hover:bg-muted`、`hover:bg-accent` 作为 hover 底色。
+- 纸面语言不加位移、阴影或缩放；hover 只改颜色与边框，过渡 150ms。
 | `feedback-error`（`--destructive`） | `#b3261e` | `#ff8a80` | 错误 |
 | `feedback-success`（`--success`） | `--pen-green` | `#5ad68f` | 成功 |
 | `feedback-warning`（`--warning`） | `--pen-orange` | `#ff9b5c` | 警告 |

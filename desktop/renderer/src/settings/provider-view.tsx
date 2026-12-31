@@ -310,7 +310,7 @@ export function ProviderView({
                     "gap-2 text-foreground transition-colors",
                     active
                       ? "bg-card font-medium shadow-xs ring-1 ring-border"
-                      : "hover:bg-muted/60",
+                      : "hover:bg-hover",
                   )}
                 >
                   <ProviderLogo logoKey={row.logoKey} name={row.name} providerId={row.id} />
@@ -1539,7 +1539,7 @@ function ProviderDetail({
                 className={cn(
                   // A row is dragged by pressing on it, so its text must not turn into a selection
                   // that follows the pointer instead.
-                  "group min-h-16 select-none px-3 py-2.5 transition-colors hover:bg-muted/35",
+                  "group min-h-16 select-none px-3 py-2.5 transition-colors hover:bg-hover",
                   // The whole row is the drag source; its own buttons keep their clicks. A row
                   // that is dragged follows the pointer at once, the others slide aside.
                   lifted ? "relative z-10 cursor-grabbing bg-card shadow-elevation-high" : "cursor-grab",

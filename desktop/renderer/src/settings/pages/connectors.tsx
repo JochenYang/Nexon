@@ -225,10 +225,22 @@ export function ConnectorsPage() {
 
   useEffect(() => {
     let alive = true;
+    let settle: number | undefined;
     void api.connectors()
-      .then((result) => { if (alive) { setRows(result.connectors); setError(""); } })
+      .then((result) => {
+        if (!alive) return;
+        setRows(result.connectors);
+        setError("");
+        // CLI statuses refresh in the background after the first read: re-read once shortly so
+        // the card settles to the real signed-in state without reopening the page.
+        if (result.connectors.some((row) => row.carrier === "cli" && row.enabled)) {
+          settle = window.setTimeout(() => {
+            void api.connectors().then((next) => { if (alive) setRows(next.connectors); }).catch(() => undefined);
+          }, 1400);
+        }
+      })
       .catch(() => { if (alive) setError(t("connectorsLoadFailed")); });
-    return () => { alive = false; };
+    return () => { alive = false; if (settle !== undefined) window.clearTimeout(settle); };
     // Mount-time read; state changes come from this page's own actions.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

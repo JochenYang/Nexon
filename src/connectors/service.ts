@@ -6,6 +6,8 @@
  * instance exists, needs re-authorization when the grant is missing or rejected, and reports a
  * missing CLI dependency for CLI carriers.
  */
+import fs from "node:fs";
+import path from "node:path";
 import { connectorEntry, CONNECTOR_CATALOG, type ConnectorCatalogEntry } from "./catalog.js";
 import {
   deleteConnectorGrant,
@@ -437,6 +439,48 @@ const cliStateCache = new Map<string, { state: ConnectorState; at: number }>();
 const CLI_STATE_TTL_MS = 15_000;
 /** In-flight checks per home+connector so repeated GETs do not spawn parallel CLI probes. */
 const cliRefreshing = new Map<string, Promise<CliAuthState>>();
+/** Last known CLI states persisted per home so the first page open after a restart is instant. */
+const cliDiskCache = new Map<string, Record<string, { state: ConnectorState; at: number }>>();
+
+function cliStateFile(home: string): string {
+  return path.join(home, "connector-cli-state.json");
+}
+
+function diskCliStates(home: string): Record<string, { state: ConnectorState; at: number }> {
+  const cached = cliDiskCache.get(home);
+  if (cached) return cached;
+  let states: Record<string, { state: ConnectorState; at: number }> = {};
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(cliStateFile(home), "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const raw = (parsed as { states?: unknown }).states;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+          const row = entry as Record<string, unknown>;
+          if (typeof row.state === "string") states[id] = { state: row.state as ConnectorState, at: typeof row.at === "number" ? row.at : 0 };
+        }
+      }
+    }
+  } catch {
+    states = {};
+  }
+  cliDiskCache.set(home, states);
+  return states;
+}
+
+function rememberCliState(home: string, connectorId: string, state: ConnectorState): void {
+  const entry = { state, at: Date.now() };
+  cliStateCache.set(`${home}\u0000${connectorId}`, entry);
+  const states = diskCliStates(home);
+  states[connectorId] = entry;
+  try {
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(cliStateFile(home), JSON.stringify({ version: 1, states }), "utf8");
+  } catch {
+    // A write failure only costs the next start one probe; the in-memory state still stands.
+  }
+}
 
 /** CLI login steps in progress (link to open now, error when a step failed). */
 interface CliAuthFlow {
@@ -464,10 +508,17 @@ function clearCliFlow(home: string, connectorId: string): void {
 }
 
 function cliStateOf(home: string, connectorId: string): ConnectorState {
-  const cached = cliStateCache.get(`${home}\u0000${connectorId}`);
+  const key = `${home}\u0000${connectorId}`;
+  const cached = cliStateCache.get(key);
+  if (cached) return cached.state;
+  const persisted = diskCliStates(home)[connectorId];
+  if (persisted) {
+    cliStateCache.set(key, persisted);
+    return persisted.state;
+  }
   // Keep the last known state when the TTL expired: a stale answer beats flickering to needs-auth
   // while the background refresh is on its way.
-  return cached?.state ?? "needs-auth";
+  return "needs-auth";
 }
 
 /** Refresh the CLI status for one connector (async) and update the row cache. */
@@ -491,11 +542,11 @@ export async function refreshCliState(
       home,
     });
     if (!probe.ok || !probe.installed) {
-      cliStateCache.set(key, { state: "dependency-missing", at: Date.now() });
+      rememberCliState(home, connectorId, "dependency-missing");
       return "unconfigured";
     }
     if (probe.meetsMin === false) {
-      cliStateCache.set(key, { state: "dependency-missing", at: Date.now() });
+      rememberCliState(home, connectorId, "dependency-missing");
       return "unconfigured";
     }
     const status = await checkCliStatus(spec, {
@@ -507,7 +558,7 @@ export async function refreshCliState(
       status.state === "connected" ? "connected"
         : status.state === "signed-out" || status.state === "unconfigured" ? "needs-auth"
           : status.state === "error" ? "error" : "needs-reauth";
-    cliStateCache.set(key, { state: mapped, at: Date.now() });
+    rememberCliState(home, connectorId, mapped);
     return status.state;
   })();
   cliRefreshing.set(key, run);
@@ -580,7 +631,7 @@ export async function disconnectConnector(home: string, connectorId: string, exe
       // the connector is explicitly removed/uninstalled.
       const result = await logoutCli(spec, { ...(exec ? { exec } : {}), home });
       if (!result.ok) return { ok: false, error: result.error ?? "退出登录失败" };
-      cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
+      rememberCliState(home, entry.id, "needs-auth");
     } else if (spec) {
       // No logout command: disconnect only switches the connector off in Nexon (its CLI skill and
       // commands stop being available), while the vendor account stays signed in. A vendor login
@@ -637,10 +688,7 @@ export async function uninstallCliConnector(
   const instance = getConnectorInstance(connectorId, home)
     ?? listConnectorInstances(home).find((item) => item.connectorId === connectorId);
   if (instance) removeConnectorInstance(instance.id, home);
-  cliStateCache.set(`${home}\u0000${connectorId}`, {
-    state: removed.removed ? "dependency-missing" : "needs-auth",
-    at: Date.now(),
-  });
+  rememberCliState(home, connectorId, removed.removed ? "dependency-missing" : "needs-auth");
   return { ok: true, removed: removed.removed };
 }
 

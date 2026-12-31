@@ -832,6 +832,22 @@ html.dark[data-theme="dusk"] {
     }
 }
 
+/* Clickable cards signal hover by strengthening the border only: changing the fill would collide
+   with the secondary/muted blocks inside the card (tags, examples, badges) and erase their edge. */
+@utility card-hover {
+    transition: border-color var(--duration-fast) var(--easing-standard);
+    &:hover {
+        border-color: var(--border-hover);
+    }
+}
+
+/* A fill block inside a card: secondary wash plus a hairline border so it stays distinct on any
+   card surface, including the dark theme and every colour palette. */
+@utility inset-block {
+    background: var(--secondary);
+    border: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
+}
+
 /* —— design.md §2.5 z-index 档位（Tailwind v4 没有 --z-index-* 命名空间，用 @utility 暴露） —— */
 @utility z-base {
     z-index: var(--z-base);

@@ -3317,15 +3317,14 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // the servers, the skills and the hooks are read from the files, and nothing is started.
   if (parts.join("/") === "api/mcp") return json(res, 200, mcpPayloadWithoutSession(hub));
   if (parts.join("/") === "api/connectors") {
-    // The CLI status is cached per connector; wait for a stale or missing entry on the first
-    // read so a restarted page shows the real signed-in state instead of a fleeting "connect".
+    // Return the last known state at once (persisted across restarts); refresh CLI statuses in
+    // the background so the page opens immediately and settles on the next short poll.
     const rows = listConnectorRows(hub.store.home, hub.mcp?.registry ?? null);
-    await Promise.all(
-      ["feishu", "wecom", "dingtalk", "tencent-meeting"]
-        .filter((id) => rows.some((row) => row.connectorId === id && row.enabled && row.carrier === "cli"))
-        .map((id) => refreshCliState(hub.store.home, id).catch(() => undefined)),
-    );
-    return json(res, 200, { connectors: listConnectorRows(hub.store.home, hub.mcp?.registry ?? null) });
+    for (const id of ["feishu", "wecom", "dingtalk", "tencent-meeting"]) {
+      const enabled = rows.some((row) => row.connectorId === id && row.enabled && row.carrier === "cli");
+      if (enabled) void refreshCliState(hub.store.home, id).catch(() => undefined);
+    }
+    return json(res, 200, { connectors: rows });
   }
   // What other agents' config folders on this machine hold, for the data page's import card.
   if (parts.join("/") === "api/import/agents") {

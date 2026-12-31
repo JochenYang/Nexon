@@ -6780,8 +6780,10 @@ function WorkModeOnboarding({ settings, changeSetting, onDone, replay }: {
                   data-selected={active ? "true" : undefined}
                   onClick={() => setSelected(mode.id)}
                   className={cn(
-                    "flex h-auto min-h-[400px] flex-col items-start justify-start gap-0 rounded-2xl border-[1.5px] p-6 text-left hover:bg-hover",
-                    active ? "border-foreground bg-card" : "border-border bg-card/60 hover:border-border-strong",
+                    "flex h-auto min-h-[400px] flex-col items-start justify-start gap-0 rounded-2xl border-[1.5px] bg-card p-6 text-left transition-colors hover:bg-transparent",
+                    active
+                      ? "border-foreground hover:border-foreground"
+                      : "border-border hover:border-border-hover",
                   )}
                 >
                   <span className={cn("mb-4 inline-flex size-11 items-center justify-center rounded-xl", mode.iconClass)}>
@@ -6793,14 +6795,14 @@ function WorkModeOnboarding({ settings, changeSetting, onDone, replay }: {
                   <span className="mb-2 text-[12px] text-tertiary">{t("workModeOnboardingExampleLabel")}</span>
                   <span className="flex w-full flex-col gap-1.5">
                     {mode.examples.map((example) => (
-                      <span key={example} className="rounded-lg bg-secondary px-2.5 py-2 text-[12.5px] font-normal leading-snug text-muted-foreground">
+                      <span key={example} className="inset-block rounded-lg px-2.5 py-2 text-[12.5px] font-normal leading-snug text-muted-foreground">
                         {example}
                       </span>
                     ))}
                   </span>
                   <span className="mt-auto flex w-full flex-wrap gap-1.5 pt-5">
                     {mode.tags.split(" · ").map((tag, index) => (
-                      <span key={tag} className="inline-flex items-center gap-1.5 rounded-md bg-secondary px-2 py-1 text-[11.5px] font-normal text-muted-foreground">
+                      <span key={tag} className="inset-block inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-normal text-muted-foreground">
                         <span className={cn("inline-block size-2 rounded-sm", tagTones[index % tagTones.length])} />
                         {tag}
                       </span>

@@ -158,7 +158,7 @@ export function MarketCard({ entry, source, badges, testId, onOpen, children }: 
       data-testid={testId ?? `marketplace-card-${entry.id}`}
       className={cn(
         "relative flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-3.5 transition-colors",
-        onOpen !== undefined && "cursor-pointer hover:border-border-hover hover:bg-hover",
+        onOpen !== undefined && "card-hover cursor-pointer",
       )}
     >
       {onOpen !== undefined ? (
@@ -229,7 +229,7 @@ export function MarketRow({ entry, busy, labels, useName, actions }: {
               {labels.updateAvailable}
             </span>
           ) : installed ? (
-            <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-none text-tertiary">
+            <span className="shrink-0 rounded-full border border-border bg-card px-1.5 py-0.5 text-[11px] leading-none text-tertiary">
               {labels.installed}
             </span>
           ) : null}
@@ -322,7 +322,7 @@ export function FeaturedPluginHero({
                 aria-pressed={isActive}
                 onClick={() => setSelectedId(item.id)}
                 className={cn(
-                  "h-auto flex-col gap-0 rounded-2xl border bg-background p-2.5 transition-colors hover:bg-background",
+                  "h-auto flex-col gap-0 rounded-2xl border bg-background p-2.5 transition-colors",
                   isActive
                     ? "border-foreground/35 shadow-elevation-low"
                     : "border-border/80 opacity-85 hover:opacity-100",

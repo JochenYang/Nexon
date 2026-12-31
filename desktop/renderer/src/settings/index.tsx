@@ -361,7 +361,10 @@ export function SettingsWindow({
                     size="sm"
                     data-testid={`settings-page-${row.id}`}
                     aria-current={page === row.id ? "page" : undefined}
-                    className={cn("h-7 w-full shrink-0 justify-start gap-2 rounded-md px-2", page === row.id && "bg-sidebar-accent text-foreground")}
+                    className={cn(
+                      "h-7 w-full shrink-0 justify-start gap-2 rounded-md px-2",
+                      page === row.id ? "bg-sidebar-accent text-foreground hover:bg-sidebar-accent" : "hover:bg-hover",
+                    )}
                     onClick={() => changePage(row.id)}
                   >
                     <row.icon className="size-icon-s" aria-hidden="true" />

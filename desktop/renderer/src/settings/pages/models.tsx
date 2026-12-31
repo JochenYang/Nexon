@@ -454,7 +454,7 @@ function TabCard({ selected, testId, panelId, tabIndex, icon, title, hint, badge
         "h-auto min-w-0 flex-1 justify-start gap-3 rounded-lg px-4 py-3 text-left",
         selected
           ? "border-foreground/45 bg-secondary hover:border-foreground/45 hover:bg-secondary"
-          : "bg-background hover:bg-hover",
+          : "bg-background transition-colors hover:border-border-hover",
       )}
     >
       <span className={cn(
