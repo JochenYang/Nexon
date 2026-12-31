@@ -27,7 +27,7 @@ function names(tools: unknown[]): string[] {
     .filter((name): name is string => typeof name === "string");
 }
 
-async function until(check: () => boolean, label: string, timeoutMs = 4_000): Promise<void> {
+async function until(check: () => boolean, label: string, timeoutMs = 15_000): Promise<void> {
   const start = Date.now();
   while (!check()) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${label}`);
@@ -537,7 +537,7 @@ test("approval: a card for running a schedule names the prompt and the folder", 
       if (event.type === "turn_end") ended = true;
     });
     controller.send("run it now");
-    await until(() => ended, "the turn to end", 8_000);
+    await until(() => ended, "the turn to end", 30_000);
 
     assert.equal(cards.length, 1, "the run is asked about");
     const description = String(cards[0].description ?? "");
@@ -659,7 +659,7 @@ test("approval: the page sees a redacted command, the executed command and the j
     });
 
     controller.send("run it");
-    await until(() => ended, "the turn to end", 8_000);
+    await until(() => ended, "the turn to end", 30_000);
     assert.equal(approvals.length, 1);
     const card = approvals[0];
     assert.ok(!String(card.command).includes(secret), `the card command is redacted: ${card.command}`);

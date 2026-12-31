@@ -7,6 +7,28 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- 侧边栏：恢复统一的共享悬停滑块（顶部导航、项目与会话共用同一块滑动高亮），去掉重复的悬停底色与逐行底色，修复悬停高亮生硬、不跟随滑动的问题。
+- 开屏与引导：启动动画结束后直接淡出衔接到工作模式引导页，不再先闪现主界面。
+- 协调任务：修复任务在轮次结束后的快照清理期间被当作忙碌丢弃且不再结算、导致任务永久停在运行中的问题。
+- 快照：新建快照改用独立临时索引并原子替换共享索引，修复创建快照期间并发读取变更时报文件被删除的假象。
+- 创建工作树：对非 Git 目录返回正确的「不在 git 仓库中」错误。
+- 图片提示词补充 data:/http(s) URL 说明；子智能体抽屉与密码显隐控件补齐多语言文案。
+- `/compact` 斜杠命令改为直接触发手动压缩上下文（与上下文面板的压缩按钮相同），不再作为普通提示词发送到会话区，也不显示提示词展开预览。
+
+### English
+
+#### Fixed
+- Sidebar: restored the single shared hover pill across top navigation, project rows and session rows, removing duplicate hover backgrounds and per-row clearing so the highlight glides instead of snapping.
+- Launch: the splash now fades directly into the work-mode guide instead of briefly flashing the main workspace first.
+- Coordinator tasks: fixed tasks being dropped as busy during post-turn snapshot cleanup and never settling, leaving them stuck in running.
+- Snapshots: new snapshots build in a private temp index and atomically replace the shared index, fixing transient "deleted file" reports during concurrent change reads.
+- Worktree creation: non-Git folders now report the proper not-in-a-git-repository error.
+- Image prompt now states the data:/http(s) URL form; sub-agent drawer and password reveal controls now carry translations in all locales.
+- Typing `/compact` now runs manual context compaction directly (the same action as the context meter's Compact button) instead of sending a prompt into the conversation, and no longer shows a prompt expansion preview.
+
 ## [3.1.0] - 2026-12-31
 
 ### 中文

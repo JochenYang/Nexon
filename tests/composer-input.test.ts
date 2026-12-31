@@ -4,7 +4,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  builtinCompactActive,
   caretHasCommandToken,
+  composerActionOf,
   displayedCaretAfterEdit,
   leadingChipPrefixOf,
   resolveComposerPublication,
@@ -171,4 +173,30 @@ test("composer input: caret reports only around tokens and scroll state only tra
   assert.match(source, /caretHasCommandToken\(/, "uses the token check");
   assert.match(source, /lastCaretHadTokenRef/, "remembers whether the previous caret was inside a token");
   assert.match(source, /onScroll=\{\(event\) => \{[\s\S]{0,180}ghost[\s\S]{0,180}setInputScrollTop/, "scroll state only updates while a prediction is shown");
+});
+
+test("composer input: page-side slash actions are recognised before they become messages", () => {
+  assert.deepEqual(composerActionOf("/compact"), { kind: "compact", args: "" });
+  assert.deepEqual(composerActionOf("  /COMPACT  "), { kind: "compact", args: "" });
+  assert.deepEqual(composerActionOf("/compact 多余的话"), { kind: "compact", args: "多余的话" }, "arguments are returned, not dropped");
+  assert.deepEqual(composerActionOf("/compact\n第二行"), { kind: "compact", args: "第二行" }, "multiline arguments are kept too");
+  assert.deepEqual(composerActionOf("/handoff 先跑剩下的测试"), { kind: "handoff", instruction: "先跑剩下的测试" });
+  assert.deepEqual(composerActionOf("/handoff"), { kind: "handoff", instruction: "" });
+  assert.deepEqual(composerActionOf("/worktree fix login"), { kind: "worktree", text: "fix login" });
+  assert.equal(composerActionOf("/compactish"), null, "a longer word is not the compact command");
+  assert.equal(composerActionOf("please /compact this"), null, "only a leading command is an action");
+  const app = read("App.tsx");
+  assert.match(app, /composerActionOf\(clean\)/, "the page routes sent lines through the action parser");
+  assert.match(app, /action\?\.kind === "compact" && builtinCompactActive\(commands\)/, "only the built-in /compact is the page's direct compaction action");
+  assert.match(app, /action\.args !== ""[\s\S]{0,160}compactNoArgs/, "arguments after /compact are refused and kept");
+  assert.match(app, /api\.compact\(targetId\)/, "manual compaction goes through the service route");
+  assert.match(app, /result\.reason[\s\S]{0,220}compact-failed/, "an explicit service rejection is shown as a failure");
+  const composer = read("components/agents/conversation-composer.tsx");
+  assert.match(composer, /builtinCompactActive\(commands\)/, "only the built-in compact skips the prompt expansion preview");
+  // A same-name user, project or plugin command replaces the built-in one.
+  assert.equal(builtinCompactActive([{ value: "compact", source: "builtin" }]), true);
+  assert.equal(builtinCompactActive([{ value: "compact", source: "project" }]), false);
+  assert.equal(builtinCompactActive([{ value: "compact", source: "user" }]), false);
+  assert.equal(builtinCompactActive([{ value: "compact", source: "plugin" }]), false);
+  assert.equal(builtinCompactActive([{ value: "init", source: "builtin" }]), false);
 });

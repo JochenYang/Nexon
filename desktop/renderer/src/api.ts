@@ -2081,7 +2081,7 @@ export const api = {
    * call, no tools, no approval, and nothing is sent as a message.
    */
   compact: (id: string) =>
-    request<{ removed: number; summaryChars: number; tokens: number }>(
+    request<{ removed: number; summaryChars: number; tokens: number; reason?: string }>(
       `/api/sessions/${encodeURIComponent(id)}/compact`, {},
     ),
   resetSession: (id: string) =>

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
+import { splashExitTiming } from "@/lib/onboarding-gate";
 
 /**
  * The Nexon mark: one continuous stroke up the left stem, across the diagonal and up the right
@@ -27,20 +28,26 @@ export function BrandMark({ className }: { className?: string }) {
  * first frame and never swaps at the end. Its easing keeps smooth arrival speed through the final
  * stem instead of stalling into sub-pixel steps, and the splash container is layer-isolated so
  * background service hydration cannot hitch the final frames.
+ *
+ * The splash sits above everything, including the first-run guide (z-[70] over the guide's 60):
+ * the guide mounts underneath while the splash is still up, so the fade-out reveals the guide
+ * directly instead of flashing the main workspace for a moment. Exit waits for `ready` (the
+ * settings snapshot) so a slow service cannot let the workspace show through the fading splash.
  */
-const SPLASH_HOLD_MS = 550;
-const SPLASH_FADE_MS = 500;
 const SPLASH_FALLBACK_START_MS = 3000;
 
-export function Splash({ tagline, onDone }: { tagline: string; onDone: () => void }) {
+export function Splash({ tagline, onDone, ready = true }: { tagline: string; onDone: () => void; ready?: boolean }) {
   const [gone, setGone] = useState(false);
   // The caller's `onDone` is a fresh arrow on every render; a ref keeps the timers from restarting.
   const done = useRef(onDone);
   done.current = onDone;
   const exitingRef = useRef(false);
   const timersRef = useRef<number[]>([]);
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
+  const pendingExitRef = useRef<{ holdMs: number; fadeMs: number } | null>(null);
 
-  const scheduleExit = (holdMs: number, fadeMs = SPLASH_FADE_MS) => {
+  const scheduleExit = (holdMs: number, fadeMs = splashExitTiming(false).fadeMs) => {
     if (exitingRef.current) return;
     exitingRef.current = true;
     for (const id of timersRef.current) window.clearTimeout(id);
@@ -50,17 +57,37 @@ export function Splash({ tagline, onDone }: { tagline: string; onDone: () => voi
     ];
   };
 
+  // Hold the fade until the workspace state (settings snapshot) is known, so the guide is
+  // already mounted beneath the splash when it starts fading out.
+  const requestExit = (holdMs: number, fadeMs = splashExitTiming(false).fadeMs) => {
+    if (!readyRef.current) {
+      pendingExitRef.current = { holdMs, fadeMs };
+      return;
+    }
+    scheduleExit(holdMs, fadeMs);
+  };
+
   useEffect(() => {
+    if (!ready) return;
+    const pending = pendingExitRef.current;
+    if (!pending) return;
+    pendingExitRef.current = null;
+    scheduleExit(pending.holdMs, pending.fadeMs);
+  }, [ready]);
+
+  useEffect(() => {
+    // Safety net for both motion modes when the window is hidden (CSS animations paused) or the
+    // exit was never requested: never leave the splash up forever. The settings read itself has a
+    // deadline (SETTINGS_LOAD_TIMEOUT_MS) so `ready` settles before this fires.
+    timersRef.current = [
+      window.setTimeout(() => scheduleExit(0), SPLASH_FALLBACK_START_MS),
+    ];
     // Reduced motion shows the finished lockup at once, so it must not hold the app for the animation.
     const reduce = typeof window !== "undefined"
       && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
     if (reduce) {
-      scheduleExit(250, 350);
-    } else {
-      // Safety net when the window is hidden and CSS animations pause before firing `animationend`.
-      timersRef.current = [
-        window.setTimeout(() => scheduleExit(0), SPLASH_FALLBACK_START_MS),
-      ];
+      const timing = splashExitTiming(true);
+      requestExit(timing.holdMs, timing.fadeMs);
     }
     return () => {
       for (const id of timersRef.current) window.clearTimeout(id);
@@ -72,7 +99,7 @@ export function Splash({ tagline, onDone }: { tagline: string; onDone: () => voi
     <div
       style={{ contain: "strict" }}
       className={cn(
-        "fixed inset-0 z-50 flex items-center justify-center bg-paper transition-opacity duration-500 transform-gpu will-change-[opacity]",
+        "fixed inset-0 z-[70] flex items-center justify-center bg-paper transition-opacity duration-500 transform-gpu will-change-[opacity]",
         "dark:bg-background",
         gone && "pointer-events-none opacity-0",
       )}
@@ -157,7 +184,7 @@ export function Splash({ tagline, onDone }: { tagline: string; onDone: () => voi
           className="nexon-motto pointer-events-none absolute inset-x-0 bottom-10 flex justify-center sm:bottom-12"
           onAnimationEnd={(event) => {
             if (event.animationName === "nexon-fade-up" && event.currentTarget.classList.contains("nexon-motto")) {
-              scheduleExit(SPLASH_HOLD_MS);
+              requestExit(splashExitTiming(false).holdMs);
             }
           }}
         >

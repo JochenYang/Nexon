@@ -44,6 +44,45 @@ export function resolveComposerPublication(params: {
   };
 }
 
+/** What a sent composer line asks the page to do instead of sending a chat message. */
+export type ComposerAction =
+  | { kind: "handoff"; instruction: string }
+  | { kind: "compact"; args: string }
+  | { kind: "worktree"; text: string };
+
+/**
+ * The page-side slash actions the composer sends directly: `/handoff` hands the conversation to
+ * a new one, `/compact` folds the context in place (the same action as the context meter button;
+ * it takes no arguments, and whatever follows the command is returned so the page can say so
+ * instead of dropping it), and `/worktree` opens this task in a fresh worktree. Anything else is
+ * an ordinary message.
+ */
+export function composerActionOf(text: string): ComposerAction | null {
+  const clean = text.trim();
+  const handoff = /^\/handoff(?:\s+([\s\S]*))?$/i.exec(clean);
+  if (handoff) return { kind: "handoff", instruction: (handoff[1] ?? "").trim() };
+  const compact = /^\/compact(?:\s+([\s\S]*))?$/i.exec(clean);
+  if (compact) return { kind: "compact", args: (compact[1] ?? "").trim() };
+  const worktree = /^\/worktree(?:\s+([\s\S]*))?$/i.exec(clean);
+  if (worktree) return { kind: "worktree", text: (worktree[1] ?? "").trim() };
+  return null;
+}
+
+/** A command's name and where it came from in the catalog. */
+export interface CommandOrigin {
+  value: string;
+  source?: string;
+}
+
+/**
+ * Whether `/compact` resolves to Nexon's built-in command. A user, project or plugin command of
+ * the same name replaces the built-in one (the catalog reports the replacing source), and then
+ * `/compact` is that command's prompt and not the page's compaction action.
+ */
+export function builtinCompactActive(commands: ReadonlyArray<CommandOrigin>): boolean {
+  return commands.some((row) => row.value === "compact" && row.source === "builtin");
+}
+
 /** A slash command, mention or skill token ends right before the caret. */
 export function caretHasCommandToken(text: string, caret: number): boolean {
   const clamped = Math.max(0, Math.min(text.length, caret));

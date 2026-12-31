@@ -785,3 +785,132 @@ test("coordinator end-to-end: a scripted assistant dispatches through task_creat
   assert.ok(reportEvent, "the report is recorded in the assistant conversation as a task message");
   assert.match(JSON.stringify(reportEvent), /task reply: wrote result\.txt/);
 });
+
+/** Deterministic task-session controller fake for turn-settlement tests. */
+function settleHarness(prefix: string) {
+  const root = tempDir(prefix);
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { recursive: true });
+  const task: CoordinatorTask = {
+    id: "task_0000000000000011", title: "Settlement", brief: "b", user_words: "", done_when: "d",
+    project: "/work", space_id: null, attachments: [], worktree: false, session_id: "sess-settle",
+    cwd: "/work", status: "running", closed: false, stop_reason: null, created_at: 1, updated_at: 1,
+    queued_at: 1, started_at: 1, ended_at: null, round: 1, last_reply: "", report: null, summary: null,
+    pending_messages: [],
+  };
+  fs.writeFileSync(taskStorePath(home), JSON.stringify({ version: 1, tasks: [task] }), "utf8");
+  let subscriber: ((event: unknown) => void) | null = null;
+  let activeWork = true;
+  let reply = "first reply";
+  let replyFailures = 0;
+  const controller = {
+    id: "sess-settle",
+    subscribe: (fn: (event: unknown) => void) => { subscriber = fn; return () => undefined; },
+    busy: true,
+    approvalOnlyPending: 0,
+    askPending: 0,
+    state: () => ({ queued_messages: [] }),
+    lastTurnReply: () => {
+      if (replyFailures > 0) {
+        replyFailures -= 1;
+        throw new Error("transient reply read failure");
+      }
+      return reply;
+    },
+    hasActiveWork: () => activeWork,
+    sendExternal: () => ({ result: "started" }),
+  } as unknown as SessionController;
+  const service = new CoordinatorTaskService({
+    home,
+    store: new SessionStore(home),
+    createSession: () => { throw new Error("unused"); },
+    getRecord: () => null,
+    patchSession: () => null,
+    controller: (id) => id === "sess-settle" ? controller : null,
+    assistant: () => ({ id: "assistant" }),
+  }, { slots: 1, settlePoll: { fastMs: 2, slowMs: 2, idleMs: 5, fastPolls: 2, maxPolls: 4 } });
+  service.attachController(controller);
+  return {
+    root,
+    home,
+    task,
+    service,
+    fire: (event: unknown) => subscriber?.(event),
+    setActive: (value: boolean) => { activeWork = value; },
+    setReply: (value: string) => { reply = value; },
+    failReplies: (count: number) => { replyFailures = count; },
+    roundDoneEvents: () => {
+      try {
+        return fs.readFileSync(path.join(home, "tasks-events.jsonl"), "utf8").trim().split("\n")
+          .map((line) => JSON.parse(line) as { action: string; task_id: string })
+          .filter((row) => row.task_id === task.id && row.action === "round_done").length;
+      } catch {
+        return 0;
+      }
+    },
+    cleanup: () => {
+      service.close();
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    },
+  };
+}
+
+test("task settlement waits out controller cleanup, keeps pending past the poll cap, and recovers without an extra event", async () => {
+  const harness = settleHarness("nexon-task-settle-cap-");
+  try {
+    harness.fire({ type: "turn_end", status: "done" });
+    // Polls run out while the controller still has cleanup work: the task must not settle yet.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(harness.service.get(harness.task.id)?.status, "running", "no premature settlement while the controller has work");
+    assert.equal(harness.roundDoneEvents(), 0, "no report is delivered while cleanup runs");
+
+    // The controller finishes with no further event (a long TurnEnd hook emits none): the slow
+    // heartbeat still settles the kept pending turn.
+    harness.setActive(false);
+    harness.setReply("after cleanup");
+    await until(() => harness.service.get(harness.task.id)?.status === "done", "the task to settle after the poll cap");
+    assert.match(harness.service.get(harness.task.id)?.report?.text ?? "", /after cleanup/);
+    assert.equal(harness.roundDoneEvents(), 1, "exactly one report");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a settlement that fails while persisting keeps the pending turn status and retries", async () => {
+  const harness = settleHarness("nexon-task-settle-retry-");
+  try {
+    harness.setActive(false);
+    harness.setReply("recovered reply");
+    harness.failReplies(1);
+    harness.fire({ type: "turn_end", status: "done" });
+    await until(() => harness.service.get(harness.task.id)?.status === "done", "the retried settlement to finish");
+    assert.match(harness.service.get(harness.task.id)?.report?.text ?? "", /recovered reply/);
+    assert.equal(harness.roundDoneEvents(), 1, "the retry settles the same turn once");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a steered continuation overwrites the pending turn status and reports once with the latest reply", async () => {
+  const harness = settleHarness("nexon-task-settle-steer-");
+  try {
+    harness.fire({ type: "turn_end", status: "done" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(harness.service.get(harness.task.id)?.status, "running", "waits while the controller is finishing");
+
+    // The controller handed the unread steer into another turn, which ended with a new reply.
+    harness.setReply("steered continuation reply");
+    harness.fire({ type: "turn_end", status: "done" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(harness.service.get(harness.task.id)?.status, "running", "still waits for the continuation cleanup");
+
+    harness.setActive(false);
+    harness.fire({ type: "idle" });
+    await until(() => harness.service.get(harness.task.id)?.status === "done", "the task to settle after the steered continuation");
+    const report = harness.service.get(harness.task.id)?.report?.text ?? "";
+    assert.match(report, /steered continuation reply/);
+    assert.equal(harness.roundDoneEvents(), 1, "the round is reported once with the latest reply");
+  } finally {
+    harness.cleanup();
+  }
+});

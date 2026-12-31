@@ -502,7 +502,9 @@ Under the input sit the permission mode, the model and the context meter.
   reasoning field out, "no reasoning" (an empty level list) offers only the off stop, and Off
   explicitly stops reasoning.
 - **`/`** opens a panel with Nexon's own commands (`/init` writes an `AGENTS.md` for the project,
-  `/compact` has the model summarize and shorten its context, `/team`, `/browser`), the person's
+  `/compact` folds the conversation's context in place like the context meter button — a page
+  action sent as a command, never a user message, `/handoff` hands the conversation to a new one,
+  `/team`, `/browser`), the person's
   commands, and the skills the agent knows; typing narrows every group (there is no separate
   search field, and a slash-prefixed line echoes what was typed), and Enter or Tab puts the choice
   into the prompt. The panel floats above the composer within the room available there, scrolling

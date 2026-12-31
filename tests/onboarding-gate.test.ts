@@ -3,14 +3,15 @@ import assert from "node:assert/strict";
 
 import {
   isWorkModeOnboardingOpen,
+  loadSettingsWithTimeout,
   settingWriteIsOptimistic,
   settingsAfterFailedWrite,
+  splashExitTiming,
 } from "../desktop/renderer/src/lib/onboarding-gate.js";
 
-test("onboarding visibility waits for splash and only opens when due or replayed", () => {
-  const base = { splashed: true, settingsLoaded: true, settingsLoadFailed: false, replayOpen: false, due: true };
+test("onboarding mounts under the splash once settings load, only when due or replayed", () => {
+  const base = { settingsLoaded: true, settingsLoadFailed: false, replayOpen: false, due: true };
   assert.equal(isWorkModeOnboardingOpen(base), true);
-  assert.equal(isWorkModeOnboardingOpen({ ...base, splashed: false }), false);
   assert.equal(isWorkModeOnboardingOpen({ ...base, settingsLoaded: false }), false);
   assert.equal(isWorkModeOnboardingOpen({ ...base, settingsLoadFailed: true }), false);
   assert.equal(isWorkModeOnboardingOpen({ ...base, due: false }), false);
@@ -53,4 +54,35 @@ test("onboarding writes are never optimistic and retry after POST+GET failure st
   failNetwork = true;
   assert.ok(write("notify", "off") !== null);
   assert.equal(local.notify, server.notify);
+});
+
+test("settings read resolves within the deadline and rejects after it", async () => {
+  const resolved = await loadSettingsWithTimeout(() => Promise.resolve({ work_mode: "office" }), 50);
+  assert.deepEqual(resolved, { ok: true, data: { work_mode: "office" } });
+
+  const failed = await loadSettingsWithTimeout(() => Promise.reject(new Error("offline")), 50);
+  assert.deepEqual(failed, { ok: false });
+
+  // Hung read: the deadline turns it into the recoverable failed state.
+  const hung = await loadSettingsWithTimeout(() => new Promise<never>(() => undefined), 15);
+  assert.deepEqual(hung, { ok: false });
+});
+
+test("a slow settings read that arrives after the deadline is ignored", async () => {
+  const started = Date.now();
+  const outcome = await loadSettingsWithTimeout(
+    () => new Promise<{ due: boolean }>((resolve) => setTimeout(() => resolve({ due: true }), 60)),
+    15,
+  );
+  assert.deepEqual(outcome, { ok: false });
+  assert.ok(Date.now() - started < 60, "deadline wins before the slow response arrives");
+  assert.equal("data" in outcome, false, "the late value is not surfaced");
+});
+
+test("splash exit timing shortens for reduced motion and keeps both phases positive", () => {
+  const normal = splashExitTiming(false);
+  const reduced = splashExitTiming(true);
+  assert.ok(normal.holdMs > 0 && normal.fadeMs > 0);
+  assert.ok(reduced.holdMs > 0 && reduced.fadeMs > 0);
+  assert.ok(reduced.holdMs < normal.holdMs && reduced.fadeMs < normal.fadeMs);
 });

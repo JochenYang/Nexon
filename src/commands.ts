@@ -89,7 +89,7 @@ export const BUILTIN_COMMANDS: readonly UserCommand[] = [
   },
   {
     name: "compact",
-    description: "Have the model summarize the conversation so far and shorten its own context",
+    description: "Compact this conversation's context now",
     path: "",
     source: "builtin",
     body: [

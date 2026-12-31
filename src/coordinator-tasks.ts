@@ -132,7 +132,18 @@ export interface TaskServiceOptions {
   /** Override the global execution slots (tests); absent reads the `task_slots` setting. */
   slots?: number;
   now?: () => number;
+  /** Turn-settlement poll timings (tests override for speed). */
+  settlePoll?: { fastMs?: number; slowMs?: number; idleMs?: number; fastPolls?: number; maxPolls?: number };
 }
+
+/** Turn settlement polling after turn_end: fast ticks cover a normal async turn snapshot, slower
+ *  ticks cover one long git command, and a low-frequency heartbeat stays alive afterwards so a
+ *  long TurnEnd hook that emits no further event still settles when the controller finishes. */
+const SETTLE_FAST_POLL_MS = 25;
+const SETTLE_SLOW_POLL_MS = 250;
+const SETTLE_IDLE_POLL_MS = 1000;
+const SETTLE_FAST_POLLS = 40;
+const SETTLE_MAX_POLLS = 280;
 
 export interface CreateTaskInput {
   title: unknown;
@@ -338,6 +349,7 @@ export class CoordinatorTaskService {
   private readonly unsubscribes = new Map<string, () => void>();
   private readonly settling = new Set<string>();
   private readonly pendingTurnStatus = new Map<string, string>();
+  private readonly settlePoll: { fastMs: number; slowMs: number; idleMs: number; fastPolls: number; maxPolls: number };
   private pumping = false;
   private closed = false;
 
@@ -346,6 +358,13 @@ export class CoordinatorTaskService {
     this.home = deps.home;
     this.slotsOverride = opts.slots;
     this.now = opts.now ?? (() => Date.now());
+    this.settlePoll = {
+      fastMs: opts.settlePoll?.fastMs ?? SETTLE_FAST_POLL_MS,
+      slowMs: opts.settlePoll?.slowMs ?? SETTLE_SLOW_POLL_MS,
+      idleMs: opts.settlePoll?.idleMs ?? SETTLE_IDLE_POLL_MS,
+      fastPolls: opts.settlePoll?.fastPolls ?? SETTLE_FAST_POLLS,
+      maxPolls: opts.settlePoll?.maxPolls ?? SETTLE_MAX_POLLS,
+    };
   }
 
   close(): void {
@@ -847,15 +866,13 @@ export class CoordinatorTaskService {
       }
       if (type === "approval_request" || type === "ask_request" || type === "approval_result"
         || type === "ask_result" || type === "state" || type === "idle" || type === "queue_changed") {
-        if (type === "idle" && this.settling.has(task.id)) {
-          const latest = this.pendingTurnStatus.get(task.id);
-          if (latest !== undefined) {
-            this.settling.delete(task.id);
-            this.pendingTurnStatus.delete(task.id);
-            try { this.settleTurn(task.id, latest); } catch { /* the poll timer can recover */ }
-          }
-        }
         this.syncWaiting(task.id, controller);
+        // A pending settlement that stopped polling after its cap resumes on the next controller
+        // event; while the controller still has work the poll simply keeps waiting.
+        const pending = this.pendingTurnStatus.get(task.id);
+        if (pending !== undefined && !this.settling.has(task.id)) {
+          this.settleSoon(task.id, pending);
+        }
       }
     });
     this.unsubscribes.set(controller.id, off);
@@ -887,66 +904,88 @@ export class CoordinatorTaskService {
     if (next === "waiting_approval" || next === "waiting_answer") this.pumpQueue();
   }
 
-  /** After turn_end: wait for controller cleanup (async turn snapshots run after turn_end). */
-  private settleSoon(taskId: string, turnStatus: string, attempts = 0): void {
+  /** After turn_end: wait until the controller has finished its turn cleanup, then settle. */
+  private settleSoon(taskId: string, turnStatus: string): void {
     if (this.closed) return;
     // A later turn_end inside the same window replaces the earlier status instead of being lost.
     this.pendingTurnStatus.set(taskId, turnStatus);
-    if (this.settling.has(taskId)) return;
+    this.scheduleSettlePoll(taskId, 0);
+  }
+
+  private scheduleSettlePoll(taskId: string, attempts: number): void {
+    if (this.closed || this.settling.has(taskId)) return;
     this.settling.add(taskId);
+    const delay = attempts < this.settlePoll.fastPolls
+      ? this.settlePoll.fastMs
+      : attempts < this.settlePoll.maxPolls ? this.settlePoll.slowMs : this.settlePoll.idleMs;
     const timer = setTimeout(() => {
       this.settling.delete(taskId);
-      const latest = this.pendingTurnStatus.get(taskId) ?? turnStatus;
       if (this.closed) return;
-      const task = this.get(taskId);
-      // turn_end is emitted while the controller is still busy creating the turn-end snapshot
-      // and running TurnEnd hooks. Returning here without rescheduling used to lose settlement
-      // forever, leaving a finished task stuck in running and holding its slot.
-      const controller = task?.session_id ? this.deps.controller(task.session_id) : undefined;
-      const stillBusy = Boolean(controller && (controller.busy || (Array.isArray(controller.state().queued_messages) && (controller.state().queued_messages as unknown[]).length > 0)));
-      if (stillBusy && attempts < 600) {
-        this.settleSoon(taskId, latest, attempts + 1);
-        return;
-      }
-      this.pendingTurnStatus.delete(taskId);
-      try { this.settleTurn(taskId, latest); } catch { /* the next event or poll can recover */ }
-    }, 25);
+      let outcome: "settled" | "wait" = "wait";
+      try { outcome = this.trySettle(taskId); } catch { outcome = "wait"; }
+      // After the cap the heartbeat keeps polling slowly: a TurnEnd hook that runs for minutes
+      // emits no event when it finishes, so the pending turn must still settle without one.
+      if (outcome === "wait") this.scheduleSettlePoll(taskId, attempts + 1);
+    }, delay);
     timer.unref?.();
   }
 
-  private settleTurn(taskId: string, turnStatus: string): void {
-    if (this.closed) return;
+  /** Settle the task once the controller is really free; "wait" while it still has work. */
+  private trySettle(taskId: string): "settled" | "wait" {
+    const turnStatus = this.pendingTurnStatus.get(taskId);
+    if (turnStatus === undefined) return "settled";
     const task = this.get(taskId);
-    if (!task || !task.session_id) return;
-    if (task.closed) return;
     // Only a coordinator round settles; a turn the person ran themselves in a done/failed/stopped
     // task conversation does not overwrite its report or send a duplicate report.
-    if (task.status !== "running" && task.status !== "waiting_approval" && task.status !== "waiting_answer") return;
+    if (!task || !task.session_id || task.closed
+      || (task.status !== "running" && task.status !== "waiting_approval" && task.status !== "waiting_answer")) {
+      this.pendingTurnStatus.delete(taskId);
+      return "settled";
+    }
     const controller = this.deps.controller(task.session_id);
     if (!controller) {
-      // The task session no longer exists: close the task instead of leaving it holding a slot.
-      const now = this.now();
-      this.mutate((data) => {
-        const row = data.tasks.find((entry) => entry.id === taskId);
-        if (!row || row.closed) return;
-        row.status = "failed";
-        row.closed = true;
-        row.stop_reason = "session_missing";
-        row.ended_at = now;
-        row.updated_at = now;
-      });
-      logTaskEvent(this.home, "session_missing", task);
-      this.pumpQueue();
-      return;
+      this.pendingTurnStatus.delete(taskId);
+      this.closeMissingSession(taskId, task);
+      return "settled";
     }
-    if (controller.busy) return;
-    const state = controller.state() as { queued_messages?: unknown[] };
-    const queued = Array.isArray(state.queued_messages) ? state.queued_messages.length : 0;
-    if (queued > 0) return;
     if (controller.approvalOnlyPending > 0 || controller.askPending > 0) {
+      // Keep the pending turn status while the person decides: the resumed turn reports its own
+      // turn_end, and the poll pauses until an approval/ask event retries it.
       this.syncWaiting(taskId, controller);
-      return;
+      return "settled";
     }
+    // turn_end is emitted before the controller finishes its cleanup: async turn snapshots,
+    // TurnEnd hooks and the steer/queue handoff. Settling in that window either dropped the
+    // settlement or reported a round done before a steered continuation ran.
+    const active = typeof controller.hasActiveWork === "function"
+      ? controller.hasActiveWork()
+      : (controller.busy || Boolean(Array.isArray(controller.state().queued_messages) && (controller.state().queued_messages as unknown[]).length > 0));
+    if (active) return "wait";
+    this.settleTurn(taskId, turnStatus, controller);
+    // Only clear the pending status after settlement is persisted; a thrown write keeps it so
+    // the next poll retries instead of treating the missing pending as already settled.
+    this.pendingTurnStatus.delete(taskId);
+    return "settled";
+  }
+
+  private closeMissingSession(taskId: string, task: CoordinatorTask): void {
+    // The task session no longer exists: close the task instead of leaving it holding a slot.
+    const now = this.now();
+    this.mutate((data) => {
+      const row = data.tasks.find((entry) => entry.id === taskId);
+      if (!row || row.closed) return;
+      row.status = "failed";
+      row.closed = true;
+      row.stop_reason = "session_missing";
+      row.ended_at = now;
+      row.updated_at = now;
+    });
+    logTaskEvent(this.home, "session_missing", task);
+    this.pumpQueue();
+  }
+
+  private settleTurn(taskId: string, turnStatus: string, controller: SessionController): void {
+    if (this.closed) return;
     const now = this.now();
     const reply = controller.lastTurnReply();
     let status: CoordinatorTaskStatus;

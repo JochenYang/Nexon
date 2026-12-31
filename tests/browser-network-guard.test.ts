@@ -292,11 +292,17 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     }
   };
 
+  // The extension's background page keeps a heartbeat interval alive; its timers are unref'd so
+  // the test process can exit once the tests finish (they still fire while tests run).
+  const unrefTimer = <T extends { unref?: () => unknown }>(timer: T): T => {
+    timer.unref?.();
+    return timer;
+  };
   const sandbox: Record<string, unknown> = {
     console,
-    setTimeout,
+    setTimeout: (...args: Parameters<typeof setTimeout>) => unrefTimer(setTimeout(...args)),
     clearTimeout,
-    setInterval,
+    setInterval: (...args: Parameters<typeof setInterval>) => unrefTimer(setInterval(...args)),
     clearInterval,
     URL,
     AbortSignal,

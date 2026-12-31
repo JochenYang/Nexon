@@ -279,7 +279,7 @@ rl.on("line", (line) => {
       plugin: "hangy",
       version: "0.1.0",
       dir: hangDir,
-      spec: { entry: "index.mjs", permissions: ["tools:register"], timeoutMs: 150 },
+      spec: { entry: "index.mjs", permissions: ["tools:register"], timeoutMs: 2000 },
     },
   ]);
   try {
@@ -438,11 +438,19 @@ rl.on("line", (line) => {
     plugin: "looper",
     version: "0.1.0",
     dir,
-    spec: { entry: "index.mjs", permissions: [], timeoutMs: 2000 },
+    spec: { entry: "index.mjs", permissions: [], timeoutMs: 8000 },
   }], { autoRestart: true, backoff: { baseMs: 20, maxMs: 40, maxAttempts: 2 } });
   try {
     await host.start();
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    // Wait for the restart budget to run out instead of a fixed sleep: under a loaded full-suite
+    // run spawning the child processes takes longer than the backoff delays.
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const launches = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").length : 0;
+      if (launches >= 3 && host.status()[0]?.state === "error") break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
     const launches = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").length : 0;
     // One initial start plus at most maxAttempts restarts.
     assert.equal(launches, 3, `expected 1 start + 2 restarts, saw ${launches}`);

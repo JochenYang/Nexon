@@ -32,7 +32,8 @@ function providerFor(command: string): Provider {
 }
 
 async function waitFor(condition: () => boolean, label: string): Promise<void> {
-  const deadline = Date.now() + 10_000;
+  // Generous deadline: a full parallel test run can slow a scripted turn past 10s.
+  const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     if (condition()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));

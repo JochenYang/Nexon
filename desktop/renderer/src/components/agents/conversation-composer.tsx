@@ -27,6 +27,7 @@ import { TeamTemplatePanel } from "@/components/teams/team-template-panel";
 import { PromptInput } from "./prompt-input";
 import { useI18n } from "@/i18n";
 import { deriveMentionFolders, findMentionMatch, insertMentionToken } from "@/lib/mentions";
+import { builtinCompactActive } from "@/lib/composer-input";
 import { cn } from "@/lib/utils";
 
 export interface SlashCommand {
@@ -270,7 +271,12 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
     const [commandPreview, setCommandPreview] = useState<{ name: string; text: string; error?: string } | null>(null);
     useEffect(() => {
       const match = /^\/([A-Za-z0-9._-]+)[ \t]+([^\n]*)$/.exec(draft.trim());
-      const command = match ? commands.find((row) => row.value === match[1] && row.expandable) : null;
+      // The built-in `/compact` is a page action (it compacts directly) and never expands into a
+      // sent prompt; a same-name user, project or plugin command still previews like any other.
+      const builtinCompact = builtinCompactActive(commands);
+      const command = match
+        ? commands.find((row) => row.value === match[1] && row.expandable && !(row.value === "compact" && builtinCompact))
+        : null;
       if (!match || !command) {
         setCommandPreview(null);
         return;

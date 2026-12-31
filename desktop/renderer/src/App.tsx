@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import { MotionConfig, motion, useReducedMotion } from "motion/react";
 import { codeFontFamily, customFontFamily, resolveTerminalFont } from "./lib/fonts";
 import { greetingKeys } from "./lib/greeting";
-import { isWorkModeOnboardingOpen, settingWriteIsOptimistic, settingsAfterFailedWrite } from "./lib/onboarding-gate";
+import { isWorkModeOnboardingOpen, loadSettingsWithTimeout, settingWriteIsOptimistic, settingsAfterFailedWrite } from "./lib/onboarding-gate";
 import {
   Archive,
   CalendarClock,
@@ -55,6 +55,7 @@ import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { ApprovalRow, RowTriangle, STEP_LINE, StatusLine, StepGroup, StepRow, ThoughtRow, isActiveStepRun } from "@/components/thread-steps";
 import { clearAgentCodeCache } from "@/components/agents/agent-code";
 import { dropSessionCaches, pruneSessionCaches } from "@/lib/cache-budget";
+import { builtinCompactActive, composerActionOf } from "@/lib/composer-input";
 import { Citations, type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
@@ -480,15 +481,23 @@ export default function App() {
   const [onboardingReplay, setOnboardingReplay] = useState(0);
 
   useEffect(() => {
-    api.settings().then((data) => {
-      setSettings({ ...data, ...data.values });
-      setLocale(resolveLocale(data.values.language as string | undefined));
-      setSettingsLoaded(true);
-    }).catch(() => {
-      setLocale(resolveLocale());
-      setSettingsLoadFailed(true);
-      setSettingsLoaded(true);
+    let cancelled = false;
+    // The read has a deadline: a hung service falls into the recoverable failed state instead of
+    // leaving the splash up forever, and a late answer cannot reopen the guide afterwards.
+    void loadSettingsWithTimeout(() => api.settings()).then((result) => {
+      if (cancelled) return;
+      if (result.ok) {
+        const data = result.data;
+        setSettings({ ...data, ...data.values });
+        setLocale(resolveLocale(data.values.language as string | undefined));
+        setSettingsLoaded(true);
+      } else {
+        setLocale(resolveLocale());
+        setSettingsLoadFailed(true);
+        setSettingsLoaded(true);
+      }
     });
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
@@ -513,6 +522,7 @@ export default function App() {
       const merged = { ...data, ...data.values };
       settingsRef.current = merged;
       setSettings(merged);
+      setSettingsLoadFailed(false);
       return null;
     } catch (failure) {
       // A refused save must not look like a saved one: the control goes back to what the service
@@ -546,7 +556,7 @@ export default function App() {
         </Suspense>
       ) : (
         <>
-          {!splashed && <SplashGate onDone={() => {
+          {!splashed && <SplashGate ready={settingsLoaded} onDone={() => {
             sessionStorage.setItem("nexon.splashed", "1");
             setSplashed(true);
           }} />}
@@ -556,7 +566,7 @@ export default function App() {
             setSettings={(value) => setSettings(value)}
             settingsLoaded={settingsLoaded}
             settingsLoadFailed={settingsLoadFailed}
-            splashed={splashed}
+            onSettingsRecovered={() => { setSettingsLoadFailed(false); setSettingsLoaded(true); }}
             onboardingReplay={onboardingReplay}
             onReplayOnboarding={() => setOnboardingReplay((value) => value + 1)}
           />
@@ -575,7 +585,7 @@ function withTokenTrailingSpace(text: string): string {
   return /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+$/.test(trimmed) ? `${trimmed} ` : text;
 }
 
-function Workbench({ settings, changeSetting, setSettings, settingsLoaded, settingsLoadFailed, splashed, onboardingReplay, onReplayOnboarding }: {
+function Workbench({ settings, changeSetting, setSettings, settingsLoaded, settingsLoadFailed, onSettingsRecovered, onboardingReplay, onReplayOnboarding }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
@@ -585,8 +595,8 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
   settingsLoaded?: boolean;
   /** True when the settings read failed; the onboarding must not pop over an empty snapshot. */
   settingsLoadFailed?: boolean;
-  /** True once the launch splash has finished so the guide never covers it. */
-  splashed?: boolean;
+  /** Clears the failed-settings state once a later read succeeds, so the guide can be reopened. */
+  onSettingsRecovered?: () => void;
   /** Incremented each time the settings window asks to show the onboarding again. */
   onboardingReplay?: number;
   /** Lets the settings window reopen the full-screen onboarding. */
@@ -657,6 +667,7 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
   const composerRef = useRef<ComposerHandle>(null);
   const handoffBusyRef = useRef(false);
   const handoffOperationRef = useRef<{ key: string; id: string } | null>(null);
+  const compactBusyRef = useRef(false);
   const [worktreeMode, setWorktreeMode] = useState(false);
   // A plugin's default prompt reaches the composer through this event, with settings closed.
   useEffect(() => {
@@ -901,7 +912,6 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
     if ((onboardingReplay ?? 0) > 0) setOnboardingReplayOpen(true);
   }, [onboardingReplay]);
   const onboardingOpen = isWorkModeOnboardingOpen({
-    splashed: splashed === true,
     settingsLoaded: settingsLoaded === true,
     settingsLoadFailed: settingsLoadFailed === true,
     replayOpen: onboardingReplayOpen,
@@ -1085,10 +1095,11 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
     try {
       const data = await api.settings();
       setSettings({ ...data, ...data.values });
+      onSettingsRecovered?.();
     } catch {
       // A failed re-read keeps what is shown; the next save or reopen reads again.
     }
-  }, [setSettings]);
+  }, [setSettings, onSettingsRecovered]);
   const notifyRef = useRef<unknown>(settings.notify);
   const notifyTasksRef = useRef<unknown>(settings.notify_tasks);
   const notifySoundRef = useRef<unknown>(settings.notify_sound);
@@ -1933,14 +1944,65 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
     newTask();
   }, [newTask]);
 
+  /**
+   * Fold this conversation's older messages on the service side. Both the context meter's
+   * Compact button and the typed `/compact` command go through here: nothing is sent as a
+   * message, and the compaction events drive the pending line and the fold note in the thread.
+   */
+  const runCompact = useCallback(async (targetId: string): Promise<boolean> => {
+    if (compactBusyRef.current) return false;
+    compactBusyRef.current = true;
+    setCompacting(true);
+    try {
+      const result = await api.compact(targetId);
+      // A fold the service explicitly rejected (for example one that would not shrink the
+      // request) comes back as HTTP 200 with a reason: it is a failure, not a quiet skip.
+      if (typeof result.reason === "string" && result.reason.trim() !== "") {
+        if (sessionIdRef.current === targetId) {
+          setItems((current) => [...current, {
+            id: nextId("n"), kind: "note", note: "compact-failed",
+            text: result.reason ?? "",
+          }]);
+        }
+        return false;
+      }
+      setSession((current) => {
+        if (!current || current.id !== targetId || typeof result.tokens !== "number" || !Number.isFinite(result.tokens)) {
+          return current;
+        }
+        return {
+          ...current,
+          context_tokens: result.tokens,
+          ...(current.context_window > 0
+            ? { context_share: Math.min(1, result.tokens / current.context_window) }
+            : {}),
+        };
+      });
+      if (sessionIdRef.current === targetId) void api.context(targetId).then(setBreakdown, () => undefined);
+      return true;
+    } catch (failure: unknown) {
+      // The refusal is about this conversation, so it is shown in it.
+      if (sessionIdRef.current === targetId) {
+        setItems((current) => [...current, {
+          id: nextId("n"), kind: "note", note: "compact-failed",
+          text: failure instanceof Error ? failure.message : String(failure),
+        }]);
+      }
+      return false;
+    } finally {
+      compactBusyRef.current = false;
+      setCompacting(false);
+    }
+  }, []);
+
   /** What Enter does while a turn is running; the General settings page chooses it. Ctrl+Enter does the other. */
   const runningMode: "steer" | "queue" = settings.send_while_running === "queue" ? "queue" : "steer";
   const send = useCallback(async (text: string, sendMode?: "steer" | "queue") => {
     const clean = text.trim();
     if (!clean) return;
     clearPrediction();
-    const handoffMatch = /^\/handoff(?:\s+([\s\S]*))?$/i.exec(clean);
-    if (handoffMatch) {
+    const action = composerActionOf(clean);
+    if (action?.kind === "handoff") {
       // Handing off needs a conversation to read; a blank page has nothing to summarize yet.
       if (!sessionId || session?.id !== sessionId) {
         showToast({ title: t("handoffFailed"), description: t("handoffNeedsSession"), status: "error" });
@@ -1949,7 +2011,7 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
       if (handoffBusyRef.current) return;
       handoffBusyRef.current = true;
       const sourceId = sessionId;
-      const instruction = (handoffMatch[1] ?? "").trim();
+      const instruction = action.instruction;
       // A retry of the same request reuses its operation id, so a response lost on the wire
       // returns the conversation the service already made instead of creating a second one.
       const opKey = `${sourceId}\n${clean}`;
@@ -1997,16 +2059,36 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
       }
       return;
     }
-    const worktreeMatch = /^\/worktree(?:\s+([\s\S]*))?$/i.exec(clean);
+    // `/compact` is a manual compaction action, not a prompt: it folds the context straight away
+    // and never puts a user message in the conversation. Only the built-in command does this; a
+    // user, project or plugin command of the same name replaces it and is sent as usual.
+    if (action?.kind === "compact" && builtinCompactActive(commands)) {
+      // The compact command takes nothing after it; words written there are not silently dropped.
+      if (action.args !== "") {
+        showToast({ title: t("compactNoArgs"), status: "error" });
+        return;
+      }
+      if (!sessionId || session?.id !== sessionId) {
+        showToast({ title: t("compactNeedsSession"), status: "error" });
+        return;
+      }
+      if (compactBusyRef.current) return;
+      composerRef.current?.clearIfClean(clean);
+      setSuggestions([]);
+      const ok = await runCompact(sessionId);
+      if (!ok && sessionIdRef.current === sessionId) composerRef.current?.restoreIfEmpty(clean);
+      return;
+    }
+    const worktreeAction = action?.kind === "worktree" ? action : null;
     const chosen = sendMode ?? runningMode;
-    const open = worktreeMatch ? null : sessionId;
-    const outbound = worktreeMatch ? (worktreeMatch[1] ?? "").trim() : clean;
+    const open = worktreeAction ? null : sessionId;
+    const outbound = worktreeAction ? worktreeAction.text : clean;
     let id = open;
     // The words leave the composer once, when they are sent, and only if they are still what was
     // sent: nothing that comes back later may clear what the person has typed since.
     const clearSent = () => composerRef.current?.clearIfClean(clean);
     if (!id) {
-      id = await create(worktreeMatch ? { worktree: true } : undefined);
+      id = await create(worktreeAction ? { worktree: true } : undefined);
       if (!id) return;
       // A conversation made by this message: its words leave the composer once it exists.
       clearSent();
@@ -2063,7 +2145,7 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
     // while the request was on its way — a message queued, a title — must not be overwritten by
     // the state this call started with.
     setSession((current) => (current ? { ...current, busy: true } : current));
-  }, [sessionId, session, create, pendingItems, runningMode, showToast, t, clearPrediction, loadOverview]);
+  }, [sessionId, session, create, pendingItems, runningMode, showToast, t, clearPrediction, loadOverview, locale, runCompact, commands]);
 
   /** The plus panel's file row, and a picture pasted into the prompt: what comes back goes to the service. */
   const uploadAttachments = useCallback(async (files: File[]) => {
@@ -4383,33 +4465,7 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
                             // The service folds the older messages into a summary on its own: no model
                             // call, no tools, no approval, and nothing is sent as a message of the
                             // person's. The note that says what was folded arrives with the event.
-                            onCompact={sessionId ? () => {
-                              setCompacting(true);
-                              void api.compact(sessionId)
-                                .then((result) => {
-                                  setSession((current) => {
-                                    if (!current || typeof result.tokens !== "number" || !Number.isFinite(result.tokens)) {
-                                      return current;
-                                    }
-                                    return {
-                                      ...current,
-                                      context_tokens: result.tokens,
-                                      ...(current.context_window > 0
-                                        ? { context_share: Math.min(1, result.tokens / current.context_window) }
-                                        : {}),
-                                    };
-                                  });
-                                  return api.context(sessionId).then(setBreakdown, () => undefined);
-                                })
-                                .catch((failure: unknown) => {
-                                  // The refusal is about this conversation, so it is shown in it.
-                                  setItems((current) => [...current, {
-                                    id: nextId("n"), kind: "note", note: "compact-failed",
-                                    text: failure instanceof Error ? failure.message : String(failure),
-                                  }]);
-                                })
-                                .finally(() => setCompacting(false));
-                            } : undefined}
+                            onCompact={sessionId ? () => void runCompact(sessionId) : undefined}
                             compacting={compacting}
                             compactDisabled={busy && !compacting}
                             className="shrink-0 @max-[420px]:hidden"
@@ -4984,9 +5040,9 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
 }
 
 /** The opening lockup, with its tagline in the app's language; it sits inside the provider, which owns the language. */
-function SplashGate({ onDone }: { onDone: () => void }) {
+function SplashGate({ ready, onDone }: { ready: boolean; onDone: () => void }) {
   const { t } = useI18n();
-  return <Splash tagline={t("welcomeTagline")} onDone={onDone} />;
+  return <Splash tagline={t("welcomeTagline")} ready={ready} onDone={onDone} />;
 }
 
 /** The keys shown under the composer, each with what it does. The keys are the same in every language. */
