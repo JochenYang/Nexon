@@ -4993,7 +4993,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, { state: "connected", address: result.address });
       }
       if (carrier === "cli") {
-        const result = await connectCliConnector(connectorId);
+        const result = await connectCliConnector(connectorId, undefined, hub.store.home);
         if (!result.ok) return json(res, 400, { error: result.error });
         return json(res, 200, { state: "waiting", authorizationUrl: result.authorizationUrl });
       }

@@ -10,6 +10,27 @@
  * error message is redacted first.
  */
 import { spawn } from "node:child_process";
+import {
+  cliInstallCommand,
+  ensureCliInstalled,
+  isManagedCliPath,
+  managedCliDir,
+  resolveCliExecutable,
+  type EnsureCliInstalledOptions,
+  type EnsureCliInstalledResult,
+  type ResolvedCliExecutable,
+} from "./cli-install.js";
+import { resolveNexonHome } from "../profile.js";
+
+export {
+  cliInstallCommand,
+  ensureCliInstalled,
+  managedCliDir,
+  resolveCliExecutable,
+  type EnsureCliInstalledOptions,
+  type EnsureCliInstalledResult,
+  type ResolvedCliExecutable,
+};
 
 export interface CliExecResult {
   code: number | null;
@@ -94,6 +115,37 @@ async function safeExec(
   }
 }
 
+function quoteCmdArg(value: string): string {
+  return /[\s"&|<>^()]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+}
+
+/**
+ * Spawn a command directly (never through a shell). On Windows npm writes `.cmd` shims for managed
+ * installs and Node cannot spawn those directly (EINVAL), so invoke cmd.exe explicitly with each
+ * token quoted; the tokens come from the static connector spec, not from user input.
+ */
+function spawnProgram(
+  program: string,
+  args: string[],
+  opts: { cwd?: string } = {},
+): ReturnType<typeof spawn> {
+  const base = {
+    shell: false,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"] as Array<"ignore" | "pipe">,
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+  };
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(program)) {
+    const comspec = process.env.ComSpec ?? "cmd.exe";
+    const command = [program, ...args].map(quoteCmdArg).join(" ");
+    return spawn(comspec, ["/d", "/s", "/c", `"${command}"`], {
+      ...base,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawn(program, args, base);
+}
+
 function parseVersion(text: string): string | undefined {
   const match = /\bv?(\d+\.\d+(?:\.\d+)?)\b/.exec(text);
   return match?.[1];
@@ -162,55 +214,142 @@ export interface ProbeCliResult {
   installed: boolean;
   version?: string;
   meetsMin?: boolean;
+  /** True when the executable came from Nexon's managed tools directory. */
+  managed: boolean;
+  executable?: string;
   error?: string;
+}
+
+export interface ProbeCliOptions {
+  exec?: CliExec;
+  home?: string;
+  execPath?: string;
+}
+
+function tryResolveHome(): string | undefined {
+  try {
+    return resolveNexonHome();
+  } catch {
+    // An invalid NEXON_PROFILE must not break probing; fall back to the program on PATH.
+    return undefined;
+  }
+}
+
+/**
+ * Pick the executable for a probe: an explicit `execPath` wins, otherwise the managed copy is
+ * preferred whenever a home is known. An injected exec without an explicit home keeps the legacy
+ * behaviour (probe `spec.program` on PATH) so existing tests and callers stay isolated.
+ */
+function resolveProbeProgram(
+  spec: CliConnectorSpec,
+  options: ProbeCliOptions,
+  explicitExec: boolean,
+): ResolvedCliExecutable {
+  if (options.execPath) {
+    return {
+      executable: options.execPath,
+      managed:
+        options.home !== undefined && isManagedCliPath(spec, options.home, options.execPath),
+    };
+  }
+  if (options.home !== undefined || !explicitExec) {
+    const home = options.home ?? tryResolveHome();
+    if (home) return resolveCliExecutable(spec, home);
+  }
+  return { executable: spec.program, managed: false };
 }
 
 export async function probeCli(
   spec: CliConnectorSpec,
-  exec: CliExec = defaultCliExec,
+  execOrOptions: CliExec | ProbeCliOptions = defaultCliExec,
 ): Promise<ProbeCliResult> {
+  const options: ProbeCliOptions =
+    typeof execOrOptions === "function" ? { exec: execOrOptions } : execOrOptions;
+  const explicitExec = typeof execOrOptions === "function" || options.exec !== undefined;
+  const exec = options.exec ?? defaultCliExec;
+  const { executable, managed } = resolveProbeProgram(spec, options, explicitExec);
   const versionArgs = spec.versionArgs ?? ["--version"];
-  const result = await safeExec(exec, spec.program, versionArgs, {});
+  const result = await safeExec(exec, executable, versionArgs, {});
   const version =
     result.code === 0 ? parseVersion(`${result.stdout}\n${result.stderr}`) : undefined;
   const installed = result.code === 0 || version !== undefined;
   if (!installed) {
     const summary = summarize(result.stderr || result.stdout);
-    const hint = `npm install -g ${spec.packageName}`;
+    const home = options.home ?? (explicitExec ? undefined : tryResolveHome());
+    const hint = cliInstallCommand(spec, home);
     return {
       ok: false,
       installed: false,
-      error: `${spec.program} 未安装或无法执行，请先安装：${hint}${summary ? `（${summary}）` : ""}`,
+      managed,
+      executable,
+      error: `${spec.program} 未安装或无法执行，将按需安装到 Nexon 管理目录。也可手动运行：${hint}${summary ? `（${summary}）` : ""}`,
     };
   }
   if (!spec.minVersion) {
-    const result: ProbeCliResult = { ok: true, installed: true };
+    const result: ProbeCliResult = { ok: true, installed: true, managed, executable };
     if (version) result.version = version;
     return result;
   }
   if (!version) {
+    const home = options.home ?? (explicitExec ? undefined : tryResolveHome());
     return {
       ok: false,
       installed: true,
       meetsMin: false,
-      error: `无法识别 ${spec.program} 的版本，要求 >= ${spec.minVersion}。请升级：npm install -g ${spec.packageName}`,
+      managed,
+      executable,
+      error: `无法识别 ${spec.program} 的版本，要求 >= ${spec.minVersion}。请重新安装：${cliInstallCommand(spec, home)}`,
     };
   }
   const meetsMin = compareSemver(version, spec.minVersion) >= 0;
   if (!meetsMin) {
+    const home = options.home ?? (explicitExec ? undefined : tryResolveHome());
     return {
       ok: false,
       installed: true,
       version,
       meetsMin: false,
-      error: `${spec.program} 版本 ${version} 低于要求的 ${spec.minVersion}，请升级：npm install -g ${spec.packageName}`,
+      managed,
+      executable,
+      error: `${spec.program} 版本 ${version} 低于要求的 ${spec.minVersion}，请重新安装：${cliInstallCommand(spec, home)}`,
     };
   }
-  return { ok: true, installed: true, version, meetsMin: true };
+  return { ok: true, installed: true, version, meetsMin: true, managed, executable };
+}
+
+export interface CliCommandOptions {
+  exec?: CliExec;
+  home?: string;
+  executable?: string;
+}
+
+/**
+ * Resolve the program a status/logout/auth command should run. An explicit `executable` wins; a
+ * known home prefers the managed copy; an injected exec without a home keeps the legacy PATH
+ * behaviour so existing tests stay isolated from the machine's Nexon home.
+ */
+function resolveCommandProgram(
+  spec: CliConnectorSpec,
+  options: CliCommandOptions,
+): ResolvedCliExecutable {
+  if (options.executable) {
+    return {
+      executable: options.executable,
+      managed:
+        options.home !== undefined && isManagedCliPath(spec, options.home, options.executable),
+    };
+  }
+  if (options.home !== undefined || options.exec === undefined) {
+    const home = options.home ?? tryResolveHome();
+    if (home) return resolveCliExecutable(spec, home);
+  }
+  return { executable: spec.program, managed: false };
 }
 
 export interface StartCliAuthOptions {
   exec?: CliExec;
+  home?: string;
+  executable?: string;
   allowedHosts?: string[];
   timeoutMs?: number;
   cwd?: string;
@@ -229,16 +368,22 @@ export async function startCliAuth(
   opts: StartCliAuthOptions = {},
 ): Promise<StartCliAuthResult> {
   const allowedHosts = opts.allowedHosts ?? LARK_AUTH_HOSTS;
+  const commandOptions: CliCommandOptions = {
+    ...(opts.exec !== undefined ? { exec: opts.exec } : {}),
+    ...(opts.home !== undefined ? { home: opts.home } : {}),
+    ...(opts.executable !== undefined ? { executable: opts.executable } : {}),
+  };
+  const { executable } = resolveCommandProgram(spec, commandOptions);
   // With a real CLI the login command usually keeps running while waiting for the browser: read
   // its output as it streams and resolve the moment a whitelisted authorization URL appears,
   // leaving the process running (a test-injected exec keeps the wait-for-exit path).
   if (opts.exec === undefined) {
-    return await streamCliAuth(spec, allowedHosts, opts);
+    return await streamCliAuth(spec, executable, allowedHosts, opts);
   }
   const execOpts: CliExecOptions = {};
   if (opts.timeoutMs !== undefined) execOpts.timeoutMs = opts.timeoutMs;
   if (opts.cwd !== undefined) execOpts.cwd = opts.cwd;
-  const result = await safeExec(opts.exec, spec.program, spec.authArgs, execOpts);
+  const result = await safeExec(opts.exec, executable, spec.authArgs, execOpts);
   // Extract the URL from raw output before redaction: it is meant to be opened in a browser.
   const authorizationUrl = extractAuthUrl(
     `${result.stdout}\n${result.stderr}`,
@@ -305,6 +450,7 @@ export function stopActiveCliAuth(program?: string): number {
  */
 function streamCliAuth(
   spec: CliConnectorSpec,
+  executable: string,
   allowedHosts: string[],
   opts: StartCliAuthOptions,
 ): Promise<StartCliAuthResult> {
@@ -332,12 +478,7 @@ function streamCliAuth(
       resolve(result);
     };
     try {
-      child = spawn(spec.program, spec.authArgs, {
-        shell: false,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      });
+      child = spawnProgram(executable, spec.authArgs, opts.cwd ? { cwd: opts.cwd } : {});
     } catch (err) {
       finish({ ok: false, error: `${spec.program} 启动失败：${summarize(errorMessage(err))}` });
       return;
@@ -516,9 +657,13 @@ function findUserLabel(value: unknown, depth: number): string | undefined {
 
 export async function checkCliStatus(
   spec: CliConnectorSpec,
-  exec: CliExec = defaultCliExec,
+  execOrOptions: CliExec | CliCommandOptions = defaultCliExec,
 ): Promise<CliStatusResult> {
-  const result = await safeExec(exec, spec.program, spec.statusArgs, {});
+  const options: CliCommandOptions =
+    typeof execOrOptions === "function" ? { exec: execOrOptions } : execOrOptions;
+  const exec = options.exec ?? defaultCliExec;
+  const { executable } = resolveCommandProgram(spec, options);
+  const result = await safeExec(exec, executable, spec.statusArgs, {});
   const stdoutText = result.stdout.trim();
   const stderrText = result.stderr.trim();
   let parsed = parseJsonLoose(stdoutText);
@@ -591,10 +736,14 @@ export interface CliLogoutResult {
 
 export async function logoutCli(
   spec: CliConnectorSpec,
-  exec: CliExec = defaultCliExec,
+  execOrOptions: CliExec | CliCommandOptions = defaultCliExec,
 ): Promise<CliLogoutResult> {
   if (!spec.logoutArgs || spec.logoutArgs.length === 0) return { ok: true };
-  const result = await safeExec(exec, spec.program, spec.logoutArgs, {});
+  const options: CliCommandOptions =
+    typeof execOrOptions === "function" ? { exec: execOrOptions } : execOrOptions;
+  const exec = options.exec ?? defaultCliExec;
+  const { executable } = resolveCommandProgram(spec, options);
+  const result = await safeExec(exec, executable, spec.logoutArgs, {});
   if (result.code === 0) return { ok: true };
   const rawSummary = result.stderr.trim() || result.stdout.trim();
   const summary = summarize(rawSummary);
@@ -637,12 +786,7 @@ export const defaultCliExec: CliExec = (program, args, opts = {}) => {
     };
     let child: ReturnType<typeof spawn> | undefined;
     try {
-      child = spawn(program, args, {
-        shell: false,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-      });
+      child = spawnProgram(program, args, opts.cwd ? { cwd: opts.cwd } : {});
     } catch (err) {
       resolve({ code: null, stdout: "", stderr: errorMessage(err) });
       return;

@@ -27,12 +27,15 @@ import {
   LARK_AUTH_HOSTS,
   LARK_CLI_SPEC,
   checkCliStatus,
+  cliInstallCommand,
+  ensureCliInstalled,
   logoutCli,
   probeCli,
   startCliAuth,
   type CliAuthState,
   type CliExec,
 } from "./cli.js";
+import { resolveNexonHome } from "../profile.js";
 import { getMailPreset, testConnection, type MailPresetId } from "../mail/index.js";
 import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "../providers/store.js";
 
@@ -150,7 +153,10 @@ export async function refreshCliState(
   const run = (async (): Promise<CliAuthState> => {
     const spec = cliSpecOf(connectorId);
     if (!spec) return "unconfigured";
-    const probe = await probeCli(spec, exec);
+    const probe = await probeCli(spec, {
+      ...(exec ? { exec } : {}),
+      home,
+    });
     if (!probe.ok || !probe.installed) {
       cliStateCache.set(key, { state: "dependency-missing", at: Date.now() });
       return "unconfigured";
@@ -159,7 +165,11 @@ export async function refreshCliState(
       cliStateCache.set(key, { state: "dependency-missing", at: Date.now() });
       return "unconfigured";
     }
-    const status = await checkCliStatus(spec, exec);
+    const status = await checkCliStatus(spec, {
+      ...(exec ? { exec } : {}),
+      home,
+      ...(probe.executable ? { executable: probe.executable } : {}),
+    });
     const mapped: ConnectorState =
       status.state === "connected" ? "connected"
         : status.state === "signed-out" || status.state === "unconfigured" ? "needs-auth"
@@ -206,7 +216,7 @@ export async function disconnectConnector(home: string, connectorId: string, exe
   if (entry?.carrier === "cli") {
     const spec = cliSpecOf(entry.id);
     if (spec) {
-      const result = await logoutCli(spec, exec);
+      const result = await logoutCli(spec, { ...(exec ? { exec } : {}), home });
       if (!result.ok) return { ok: false, error: result.error ?? "退出登录失败" };
     }
     cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
@@ -260,21 +270,58 @@ export function mailPresetOf(connectorId: string): MailPresetId | undefined {
   return undefined;
 }
 
-/** Start a CLI connector's sign-in and return the authorization link for the page to open. */
+function tryResolveNexonHome(): string | undefined {
+  try {
+    return resolveNexonHome();
+  } catch {
+    // An invalid NEXON_PROFILE must not break connector setup; the probe still falls back to PATH.
+    return undefined;
+  }
+}
+
+/**
+ * Start a CLI connector's sign-in and return the authorization link for the page to open.
+ * When the CLI is missing (or too old) it is installed on demand into Nexon's managed tools
+ * directory instead of asking the person to install it globally.
+ */
 export async function connectCliConnector(
   connectorId: string,
   exec?: CliExec,
+  home?: string,
 ): Promise<{ ok: true; authorizationUrl: string } | { ok: false; error: string }> {
   const spec = cliSpecOf(connectorId);
   if (!spec) return { ok: false, error: `连接器 "${connectorId}" 不是 CLI 连接器。` };
-  const probe = await probeCli(spec, exec);
-  if (!probe.ok || !probe.installed) {
-    return { ok: false, error: probe.error ?? `未安装 ${spec.program}，请先运行 npm install -g ${spec.packageName}。` };
+  // An injected exec without an explicit home keeps the legacy PATH-only path (tests stay
+  // isolated from the machine's Nexon home).
+  const effectiveHome = home ?? (exec === undefined ? tryResolveNexonHome() : undefined);
+  const probe = await probeCli(spec, {
+    ...(exec ? { exec } : {}),
+    ...(effectiveHome ? { home: effectiveHome } : {}),
+  });
+  let executable = probe.executable;
+  const ready = probe.ok && probe.installed && probe.meetsMin !== false;
+  if (!ready) {
+    if (!effectiveHome) {
+      return { ok: false, error: probe.error ?? `未找到 ${spec.program}，请先安装 ${spec.packageName}。` };
+    }
+    const ensured = await ensureCliInstalled(spec, {
+      home: effectiveHome,
+      ...(exec ? { exec } : {}),
+    });
+    if (!ensured.ok || !ensured.installed) {
+      return {
+        ok: false,
+        error: `无法使用 ${spec.program}：${ensured.error ?? probe.error ?? "未安装"}。可手动安装：${cliInstallCommand(spec, effectiveHome)}`,
+      };
+    }
+    executable = ensured.executable ?? executable;
   }
-  if (probe.meetsMin === false) {
-    return { ok: false, error: `${spec.program} 版本过低，请升级：npm install -g ${spec.packageName}@latest。` };
-  }
-  const auth = await startCliAuth(spec, { allowedHosts: LARK_AUTH_HOSTS, exec });
+  const auth = await startCliAuth(spec, {
+    allowedHosts: LARK_AUTH_HOSTS,
+    ...(exec ? { exec } : {}),
+    ...(effectiveHome ? { home: effectiveHome } : {}),
+    ...(executable ? { executable } : {}),
+  });
   if (!auth.ok) return { ok: false, error: auth.error };
   return { ok: true, authorizationUrl: auth.authorizationUrl };
 }

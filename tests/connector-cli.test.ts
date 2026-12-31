@@ -2,11 +2,17 @@
 // an injected exec; one case runs the default exec against the current Node binary.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 import {
   LARK_CLI_SPEC,
   defaultCliExec,
   probeCli,
+  ensureCliInstalled,
+  resolveCliExecutable,
+  managedCliDir,
   extractAuthUrl,
   startCliAuth,
   checkCliStatus,
@@ -32,6 +38,29 @@ function recordingExec(result: CliExecResult, calls?: Call[]): CliExec {
 
 const TOKEN = `tok_${"a".repeat(40)}`;
 
+async function withTempHome(fn: (home: string) => Promise<void> | void): Promise<void> {
+  const home = mkdtempSync(path.join(tmpdir(), "nexon-cli-home-"));
+  try {
+    await fn(home);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+function managedShimPath(spec: CliConnectorSpec, home: string): string {
+  const binDir = path.join(managedCliDir(spec, home), "node_modules", ".bin");
+  const name = process.platform === "win32" ? `${spec.program}.cmd` : spec.program;
+  return path.join(binDir, name);
+}
+
+/** Create the npm shim a real install would leave behind; returns its path. */
+function writeManagedShim(spec: CliConnectorSpec, home: string): string {
+  const shim = managedShimPath(spec, home);
+  mkdirSync(path.dirname(shim), { recursive: true });
+  writeFileSync(shim, "");
+  return shim;
+}
+
 test("LARK_CLI_SPEC describes the lark-cli commands", () => {
   assert.equal(LARK_CLI_SPEC.program, "lark-cli");
   assert.equal(LARK_CLI_SPEC.packageName, "@larksuite/cli");
@@ -53,7 +82,7 @@ test("probeCli reports an installed CLI that meets minVersion", async () => {
   assert.deepEqual(calls, [{ program: "lark-cli", args: ["--version"] }]);
 });
 
-test("probeCli treats a spawn failure as not installed and suggests the install command", async () => {
+test("probeCli treats a spawn failure as not installed and suggests the managed install command", async () => {
   const exec = recordingExec({
     code: null,
     stdout: "",
@@ -62,7 +91,10 @@ test("probeCli treats a spawn failure as not installed and suggests the install 
   const result = await probeCli(LARK_CLI_SPEC, exec);
   assert.equal(result.ok, false);
   assert.equal(result.installed, false);
-  assert.match(result.error ?? "", /npm install -g @larksuite\/cli/);
+  assert.equal(result.managed, false);
+  assert.match(result.error ?? "", /管理目录/);
+  assert.match(result.error ?? "", /@larksuite\/cli/);
+  assert.equal(result.error?.includes("npm install -g"), false);
 });
 
 test("probeCli rejects a version below minVersion", async () => {
@@ -74,7 +106,8 @@ test("probeCli rejects a version below minVersion", async () => {
   assert.equal(result.version, "0.9.3");
   assert.equal(result.meetsMin, false);
   assert.match(result.error ?? "", /0\.9\.3/);
-  assert.match(result.error ?? "", /npm install -g @larksuite\/cli/);
+  assert.match(result.error ?? "", /@larksuite\/cli/);
+  assert.equal(result.error?.includes("npm install -g"), false);
 });
 
 test("probeCli accepts an installed CLI without minVersion and does not throw on exec rejection", async () => {
@@ -89,7 +122,119 @@ test("probeCli accepts an installed CLI without minVersion and does not throw on
   const failed = await probeCli(spec, failing);
   assert.equal(failed.ok, false);
   assert.equal(failed.installed, false);
-  assert.match(failed.error ?? "", /npm install -g @larksuite\/cli/);
+  assert.match(failed.error ?? "", /@larksuite\/cli/);
+});
+
+test("probeCli prefers the managed executable when the managed directory is installed", async () => {
+  await withTempHome(async (home) => {
+    const shim = writeManagedShim(LARK_CLI_SPEC, home);
+    const calls: Call[] = [];
+    const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, minVersion: "1.0.0" };
+    const exec = recordingExec({ code: 0, stdout: "lark-cli 1.4.2\n", stderr: "" }, calls);
+    const result = await probeCli(spec, { home, exec });
+    assert.equal(result.ok, true);
+    assert.equal(result.installed, true);
+    assert.equal(result.managed, true);
+    assert.equal(result.executable, shim);
+    assert.equal(result.version, "1.4.2");
+    assert.deepEqual(calls, [{ program: shim, args: ["--version"] }]);
+    assert.equal(calls.some((call) => call.program === "lark-cli"), false);
+  });
+});
+
+test("resolveCliExecutable falls back to PATH when nothing is installed in the managed directory", async () => {
+  await withTempHome(async (home) => {
+    assert.deepEqual(resolveCliExecutable(LARK_CLI_SPEC, home), {
+      executable: "lark-cli",
+      managed: false,
+    });
+    const calls: Call[] = [];
+    const exec = recordingExec({ code: 0, stdout: "lark-cli 1.4.2\n", stderr: "" }, calls);
+    const result = await probeCli(LARK_CLI_SPEC, { home, exec });
+    assert.equal(result.ok, true);
+    assert.equal(result.installed, true);
+    assert.equal(result.managed, false);
+    assert.equal(result.executable, "lark-cli");
+    assert.deepEqual(calls, [{ program: "lark-cli", args: ["--version"] }]);
+  });
+});
+
+test("probeCli reports meetsMin:false for a managed install below the minimum version", async () => {
+  await withTempHome(async (home) => {
+    writeManagedShim(LARK_CLI_SPEC, home);
+    const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, minVersion: "1.0.0" };
+    const result = await probeCli(spec, {
+      home,
+      exec: recordingExec({ code: 0, stdout: "v0.9.3\n", stderr: "" }),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.installed, true);
+    assert.equal(result.managed, true);
+    assert.equal(result.version, "0.9.3");
+    assert.equal(result.meetsMin, false);
+  });
+});
+
+test("ensureCliInstalled installs into the managed directory with --prefix when missing", async () => {
+  await withTempHome(async (home) => {
+    const calls: Call[] = [];
+    const installExec: CliExec = async (program, args) => {
+      calls.push({ program, args });
+      if (args.includes("install")) {
+        assert.ok(args.includes("--prefix"));
+        assert.equal(args[args.indexOf("--prefix") + 1], managedCliDir(LARK_CLI_SPEC, home));
+        assert.ok(args.some((arg) => arg.startsWith("@larksuite/cli@")));
+        assert.ok(args.includes("--no-save"));
+        assert.ok(args.includes("--ignore-scripts"));
+        writeManagedShim(LARK_CLI_SPEC, home);
+        return { code: 0, stdout: "added 1 package", stderr: "" };
+      }
+      return { code: 0, stdout: "lark-cli 1.5.0\n", stderr: "" };
+    };
+    const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, minVersion: "1.0.0" };
+    const result = await ensureCliInstalled(spec, { home, exec: installExec });
+    assert.equal(result.ok, true);
+    assert.equal(result.installed, true);
+    assert.equal(result.version, "1.5.0");
+    assert.equal(result.executable, managedShimPath(spec, home));
+    assert.ok(calls.some((call) => call.args.includes("install")));
+    assert.equal(calls.some((call) => call.args.includes("-g")), false);
+  });
+});
+
+test("ensureCliInstalled returns a readable redacted error when npm fails", async () => {
+  await withTempHome(async (home) => {
+    const calls: Call[] = [];
+    const installExec: CliExec = async (program, args) => {
+      calls.push({ program, args });
+      return { code: 1, stdout: "", stderr: `npm ERR! 401 Unauthorized for token ${TOKEN}` };
+    };
+    const result = await ensureCliInstalled(LARK_CLI_SPEC, { home, exec: installExec });
+    assert.equal(result.ok, false);
+    assert.equal(result.installed, false);
+    assert.match(result.error ?? "", /安装 @larksuite\/cli 到/);
+    assert.match(result.error ?? "", /退出码 1/);
+    assert.match(result.error ?? "", /\[redacted\]/);
+    assert.equal((result.error ?? "").includes(TOKEN), false);
+    assert.ok(calls.some((call) => call.args.includes("install")));
+  });
+});
+
+test("ensureCliInstalled reuses a managed install that already meets the minimum", async () => {
+  await withTempHome(async (home) => {
+    const shim = writeManagedShim(LARK_CLI_SPEC, home);
+    const calls: Call[] = [];
+    const exec: CliExec = async (program, args) => {
+      calls.push({ program, args });
+      return { code: 0, stdout: "lark-cli 1.5.0\n", stderr: "" };
+    };
+    const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, minVersion: "1.0.0" };
+    const result = await ensureCliInstalled(spec, { home, exec });
+    assert.equal(result.ok, true);
+    assert.equal(result.version, "1.5.0");
+    assert.equal(result.executable, shim);
+    assert.deepEqual(calls, [{ program: shim, args: ["--version"] }]);
+  });
 });
 
 test("extractAuthUrl accepts whitelisted hosts and rejects everything else", () => {
