@@ -4,14 +4,16 @@
  * Connectors: the host-managed catalog of external apps, grouped into collaboration & docs and
  * mail. Each card shows its brand mark, state badge and the actions that fit that state; a mail
  * card keeps its address + authorization code form inline and only reports Connected after the
- * service verified the login. Custom MCP servers stay on the MCP servers page (linked from here).
+ * service verified the login. Custom connectors (a remote URL or a local command) are added,
+ * edited and deleted on this page and never appear in the MCP manager.
  */
 
 import { useEffect, useState } from "react";
 import { AlertCircle, Check } from "lucide-react";
-import { api, type ConnectorRow } from "../../api";
+import { api, type ConnectorRow, type CustomConnectorInput } from "../../api";
 import { Button } from "@/components/motion/button";
-import { Card, Empty, Input } from "../shared";
+import { Card, ConfirmButton, Empty, Input } from "../shared";
+import { Textarea } from "@/components/motion/textarea";
 import { useSettingsStrings } from "../use-settings-strings";
 import { ConnectorIcon } from "./connector-icons";
 
@@ -30,6 +32,80 @@ function labelOf(row: ConnectorRow, locale: string): string {
 
 function descriptionOf(row: ConnectorRow, locale: string): string {
   return row.description[locale] ?? row.description["zh-CN"] ?? "";
+}
+
+interface CustomFormState {
+  /** Set when editing an existing custom connector. */
+  id?: string;
+  name: string;
+  description: string;
+  transport: "http" | "stdio";
+  url: string;
+  headersText: string;
+  command: string;
+  argsText: string;
+  envText: string;
+}
+
+const EMPTY_CUSTOM_FORM: CustomFormState = {
+  name: "",
+  description: "",
+  transport: "http",
+  url: "",
+  headersText: "",
+  command: "",
+  argsText: "",
+  envText: "",
+};
+
+function parseKeyValueLines(text: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const at = line.search(/[:=]/);
+    if (at <= 0) continue;
+    const key = line.slice(0, at).trim();
+    const value = line.slice(at + 1).trim();
+    if (key && value) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function customToForm(custom: CustomConnectorInput | undefined, id?: string): CustomFormState {
+  if (!custom) return { ...EMPTY_CUSTOM_FORM, id };
+  return {
+    id,
+    name: custom.name,
+    description: custom.description ?? "",
+    transport: custom.transport,
+    url: custom.url ?? "",
+    headersText: custom.headers ? Object.entries(custom.headers).map(([k, v]) => `${k}: ${v}`).join("\n") : "",
+    command: custom.command ?? "",
+    argsText: (custom.args ?? []).join(" "),
+    envText: custom.env ? Object.entries(custom.env).map(([k, v]) => `${k}=${v}`).join("\n") : "",
+  };
+}
+
+function formToCustom(form: CustomFormState): { ok: true; value: CustomConnectorInput } | { ok: false; error: "name" | "url" | "command" } {
+  const name = form.name.trim();
+  if (!name) return { ok: false, error: "name" };
+  const description = form.description.trim();
+  const base = { name, ...(description ? { description } : {}) };
+  if (form.transport === "http") {
+    const url = form.url.trim();
+    if (!url) return { ok: false, error: "url" };
+    const headers = parseKeyValueLines(form.headersText);
+    return { ok: true, value: { ...base, transport: "http", url, ...(headers ? { headers } : {}) } };
+  }
+  const command = form.command.trim();
+  if (!command) return { ok: false, error: "command" };
+  const args = form.argsText.trim() ? form.argsText.trim().split(/\s+/) : undefined;
+  const env = parseKeyValueLines(form.envText);
+  return {
+    ok: true,
+    value: { ...base, transport: "stdio", command, ...(args ? { args } : {}), ...(env ? { env } : {}) },
+  };
 }
 
 function Badge({ row, t, authorizing }: { row: ConnectorRow; t: (key: string, values?: Record<string, string | number>) => string; authorizing: boolean }) {
@@ -60,7 +136,7 @@ function Badge({ row, t, authorizing }: { row: ConnectorRow; t: (key: string, va
   return <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">{t("connectorNeedsAuth")}</span>;
 }
 
-export function ConnectorsPage({ onOpenMcp }: { onOpenMcp?: () => void }) {
+export function ConnectorsPage() {
   const { t } = useSettingsStrings();
   const [rows, setRows] = useState<ConnectorRow[] | null>(null);
   const [error, setError] = useState("");
@@ -70,6 +146,10 @@ export function ConnectorsPage({ onOpenMcp }: { onOpenMcp?: () => void }) {
   const [mailSecret, setMailSecret] = useState<Record<string, string>>({});
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [lastFailed, setLastFailed] = useState<Record<string, boolean>>({});
+  const [customForm, setCustomForm] = useState<CustomFormState | null>(null);
+  const [customError, setCustomError] = useState("");
+  const [savingCustom, setSavingCustom] = useState(false);
+  const [deleteArmed, setDeleteArmed] = useState<string | null>(null);
   const locale = typeof document !== "undefined" && document.documentElement.lang ? document.documentElement.lang : "zh-CN";
 
   const load = async (): Promise<void> => {
@@ -178,9 +258,52 @@ export function ConnectorsPage({ onOpenMcp }: { onOpenMcp?: () => void }) {
     }
   };
 
+  const saveCustom = async (): Promise<void> => {
+    if (!customForm || savingCustom) return;
+    const parsed = formToCustom(customForm);
+    if (!parsed.ok) {
+      setCustomError(t(parsed.error === "name" ? "customConnectorNameRequired" : parsed.error === "url" ? "customConnectorUrlRequired" : "customConnectorCommandRequired"));
+      return;
+    }
+    setSavingCustom(true);
+    setCustomError("");
+    try {
+      if (customForm.id) await api.updateCustomConnector(customForm.id, parsed.value);
+      else await api.addCustomConnector(parsed.value);
+      setCustomForm(null);
+      await load();
+    } catch (err) {
+      setCustomError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingCustom(false);
+    }
+  };
+
+  const deleteCustom = async (row: ConnectorRow): Promise<void> => {
+    setBusy(row.connectorId);
+    try {
+      await api.deleteCustomConnector(row.connectorId);
+      setDeleteArmed(null);
+      await load();
+    } catch (err) {
+      setRowErrors((prev) => ({ ...prev, [row.connectorId]: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setBusy("");
+    }
+  };
+
   const noteFor = (row: ConnectorRow): string => {
     if (authorizing[row.connectorId]) return t("connectorAuthInBrowser");
-    if (row.carrier === "cli") return row.state === "connected" ? labelOf(row, locale) : t("connectorFeishuNote");
+    if (row.carrier === "custom") {
+      const custom = row.custom;
+      if (!custom) return "";
+      return custom.transport === "http"
+        ? custom.url ?? ""
+        : [custom.command, ...(custom.args ?? [])].filter(Boolean).join(" ");
+    }
+    if (row.carrier === "cli") {
+      return row.state === "connected" ? labelOf(row, locale) : t("connectorCliNote", { name: labelOf(row, locale) });
+    }
     if (row.carrier === "mail") {
       if (row.state === "connected") return row.label ?? "";
       if (lastFailed[row.connectorId]) return t("connectorLastVerifyFailed");
@@ -243,27 +366,59 @@ export function ConnectorsPage({ onOpenMcp }: { onOpenMcp?: () => void }) {
         <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3">
           <span className="truncate text-[11.5px] text-tertiary">{noteFor(row)}</span>
           <div className="flex shrink-0 items-center gap-2">
-            {isConnected ? (
-              <Button size="sm" variant="outline" disabled={busy === row.connectorId} onClick={() => void disconnect(row)}>
-                {t("connectorDisconnect")}
-              </Button>
+            {row.carrier === "custom" ? (
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy === row.connectorId}
+                  onClick={() => {
+                    setCustomError("");
+                    setCustomForm(customToForm(row.custom, row.connectorId));
+                  }}
+                >
+                  {t("customConnectorEdit")}
+                </Button>
+                <ConfirmButton
+                  armed={deleteArmed === row.connectorId}
+                  label={t("customConnectorDelete")}
+                  confirmLabel={t("customConnectorDeleteConfirm")}
+                  onArm={() => setDeleteArmed(row.connectorId)}
+                  onDisarm={() => setDeleteArmed(null)}
+                  onConfirm={() => deleteCustom(row)}
+                  testId={`custom-delete-${row.connectorId}`}
+                  confirmTestId={`custom-delete-confirm-${row.connectorId}`}
+                  disabled={busy === row.connectorId}
+                />
+                <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
+                  {row.enabled ? t("connectorDisable") : t("connectorEnable")}
+                </Button>
+              </>
             ) : (
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={busy === row.connectorId || !row.enabled}
-                onClick={() => void connect(row)}
-              >
-                {busy === row.connectorId
-                  ? t("actionLoading")
-                  : row.carrier === "mail" && lastFailed[row.connectorId]
-                    ? t("connectorRetryConnect")
-                    : t("connectorConnect")}
-              </Button>
+              <>
+                {isConnected ? (
+                  <Button size="sm" variant="outline" disabled={busy === row.connectorId} onClick={() => void disconnect(row)}>
+                    {t("connectorDisconnect")}
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={busy === row.connectorId || !row.enabled}
+                    onClick={() => void connect(row)}
+                  >
+                    {busy === row.connectorId
+                      ? t("actionLoading")
+                      : row.carrier === "mail" && lastFailed[row.connectorId]
+                        ? t("connectorRetryConnect")
+                        : t("connectorConnect")}
+                  </Button>
+                )}
+                <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
+                  {row.enabled ? t("connectorDisable") : t("connectorEnable")}
+                </Button>
+              </>
             )}
-            <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
-              {row.enabled ? t("connectorDisable") : t("connectorEnable")}
-            </Button>
           </div>
         </div>
       </Card>
@@ -288,12 +443,112 @@ export function ConnectorsPage({ onOpenMcp }: { onOpenMcp?: () => void }) {
               variant="outline"
               className="ml-auto"
               data-testid="connector-add-custom"
-              disabled={!onOpenMcp}
-              onClick={() => onOpenMcp?.()}
+              onClick={() => {
+                setCustomError("");
+                setCustomForm({ ...EMPTY_CUSTOM_FORM });
+              }}
             >
               {t("connectorAddCustom")}
             </Button>
           </div>
+          {customForm ? (
+            <Card className="mb-4">
+              <div className="flex flex-col gap-3 p-4">
+                <h4 className="text-[14px] font-semibold text-foreground">
+                  {customForm.id ? t("customConnectorEditTitle") : t("customConnectorAddTitle")}
+                </h4>
+                <div className="flex gap-2">
+                  <Input
+                    value={customForm.name}
+                    onChange={(value) => setCustomForm({ ...customForm, name: value })}
+                    placeholder={t("customConnectorName")}
+                  />
+                  <Input
+                    value={customForm.description}
+                    onChange={(value) => setCustomForm({ ...customForm, description: value })}
+                    placeholder={t("customConnectorDescription")}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[12px] text-muted-foreground">{t("customConnectorTransport")}</span>
+                  <Button
+                    size="sm"
+                    variant={customForm.transport === "http" ? "primary" : "outline"}
+                    onClick={() => setCustomForm({ ...customForm, transport: "http" })}
+                  >
+                    {t("customConnectorTransportHttp")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={customForm.transport === "stdio" ? "primary" : "outline"}
+                    onClick={() => setCustomForm({ ...customForm, transport: "stdio" })}
+                  >
+                    {t("customConnectorTransportStdio")}
+                  </Button>
+                </div>
+                {customForm.transport === "http" ? (
+                  <>
+                    <Input
+                      value={customForm.url}
+                      onChange={(value) => setCustomForm({ ...customForm, url: value })}
+                      placeholder={t("customConnectorUrl")}
+                    />
+                    <Textarea
+                      value={customForm.headersText}
+                      onChange={(value) => setCustomForm({ ...customForm, headersText: value })}
+                      placeholder={t("customConnectorHeaders")}
+                      className="min-h-0"
+                      rows={2}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <div className="flex gap-2">
+                      <Input
+                        value={customForm.command}
+                        onChange={(value) => setCustomForm({ ...customForm, command: value })}
+                        placeholder={t("customConnectorCommand")}
+                      />
+                      <Input
+                        value={customForm.argsText}
+                        onChange={(value) => setCustomForm({ ...customForm, argsText: value })}
+                        placeholder={t("customConnectorArgs")}
+                      />
+                    </div>
+                    <Textarea
+                      value={customForm.envText}
+                      onChange={(value) => setCustomForm({ ...customForm, envText: value })}
+                      placeholder={t("customConnectorEnv")}
+                      className="min-h-0"
+                      rows={2}
+                    />
+                  </>
+                )}
+                {customError ? (
+                  <p className="flex items-start gap-1.5 text-[12px] text-pen-pink">
+                    <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                    <span>{customError}</span>
+                  </p>
+                ) : null}
+                <div className="flex items-center justify-end gap-2">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={savingCustom}
+                    onClick={() => {
+                      setCustomForm(null);
+                      setCustomError("");
+                    }}
+                  >
+                    {t("customConnectorCancel")}
+                  </Button>
+                  <Button size="sm" variant="primary" data-testid="custom-connector-save" disabled={savingCustom} onClick={() => void saveCustom()}>
+                    {savingCustom ? t("customConnectorSaving") : t("customConnectorSave")}
+                  </Button>
+                </div>
+              </div>
+            </Card>
+          ) : null}
           <div className="mb-6 grid grid-cols-1 gap-3.5 lg:grid-cols-2">
             {collaboration.map(renderCard)}
           </div>

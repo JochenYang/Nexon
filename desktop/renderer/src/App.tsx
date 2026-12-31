@@ -6761,7 +6761,7 @@ function WorkModeOnboarding({ settings, changeSetting, onDone }: {
                   data-selected={active ? "true" : undefined}
                   onClick={() => setSelected(mode.id)}
                   className={cn(
-                    "flex h-auto min-h-[400px] flex-col items-start justify-start gap-0 rounded-2xl border-[1.5px] p-6 text-left",
+                    "flex h-auto min-h-[400px] flex-col items-start justify-start gap-0 rounded-2xl border-[1.5px] p-6 text-left hover:bg-card",
                     active ? "border-foreground bg-card" : "border-border bg-card/60 hover:border-border-strong",
                   )}
                 >

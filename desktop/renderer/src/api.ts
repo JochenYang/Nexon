@@ -1400,19 +1400,32 @@ export interface ComputerGrantRow {
 }
 
 /** One connector in the catalog with this installation's connection state. */
+export interface CustomConnectorInput {
+  name: string;
+  description?: string;
+  transport: "http" | "stdio";
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+}
+
 export interface ConnectorRow {
   id: string;
   connectorId: string;
   name: Record<string, string>;
   description: Record<string, string>;
   category: "collaboration" | "mail" | "developer";
-  carrier: "mcp-oauth" | "cli" | "mail";
+  carrier: "mcp-oauth" | "cli" | "mail" | "custom";
   state: "connected" | "needs-auth" | "needs-reauth" | "disabled" | "dependency-missing" | "error";
   enabled: boolean;
   label?: string;
   serverName?: string;
   error?: string;
   tools?: number;
+  custom?: CustomConnectorInput;
 }
 
 /** One standing approval the person chose to remember across sessions. */
@@ -1670,6 +1683,12 @@ export const api = {
     ),
   disconnectConnector: (connectorId: string) =>
     request<{ ok: true }>("/api/connectors", { connectorId, action: "disconnect" }),
+  addCustomConnector: (custom: CustomConnectorInput) =>
+    request<{ connector: ConnectorRow }>("/api/connectors", { action: "add-custom", custom }),
+  updateCustomConnector: (connectorId: string, custom: CustomConnectorInput) =>
+    request<{ connector: ConnectorRow }>("/api/connectors", { action: "update-custom", connectorId, custom }),
+  deleteCustomConnector: (connectorId: string) =>
+    request<{ ok: true }>("/api/connectors", { action: "delete-custom", connectorId }),
   clearComputerGrants: (filter: { session_id?: string; key?: string } = {}) =>
     request<{ ok: true; removed: number; grants: ComputerGrantRow[] }>("/api/computer/grants/clear", filter),
   ask: (

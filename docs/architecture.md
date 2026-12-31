@@ -997,10 +997,16 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   send always asks).
 - **Work mode** is the `work_mode` setting (`office` | `code`, default `code`, not project
   overridable). It is read through `settings.json` in `Hub.settings()` (with `work_mode_chosen` for
-  the onboarding decision), reflected in the Settings → Work mode page, added to the prompt suffix
+  the onboarding decision), reflected in the Settings → Work mode page (two mode cards with the
+  current badge, a switch button and a "view the guide again" entry), added to the prompt suffix
   (`controller.ts` builds the suffix every turn: skill catalogue, a short office note, project
-  instructions) and offered once on first run as a two-card onboarding that can be skipped. It
-  never removes tools or changes permission settings; `tool_surface: code_only` keeps working.
+  instructions) and offered once on first run as a full-screen onboarding under the title bar right
+  after the splash — brand and two steps on the left, two mode cards with three example tasks and
+  their apps on the right, "set up later" on the footer; Enter saves the mode and "set up later"
+  keeps `code`. It never removes tools or changes permission settings; `tool_surface: code_only`
+  keeps working. The connectors page (`ConnectorsPage`) groups the catalog into collaboration &
+  docs and mail cards with local brand marks, state badges, an inline mail form and inline errors;
+  "add custom connector" jumps to the MCP servers page.
 
 ## Runtime behaviour
 
