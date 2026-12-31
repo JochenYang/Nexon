@@ -9,6 +9,7 @@ import { shellMountsDrivesAtSlash } from "./shell-kind.js";
 import { isBlockedAddress, isForbiddenTarget } from "./providers/probe.js";
 import { computerBatchForbidden, computerBatchRisk, parseComputerBatch } from "./computer.js";
 import { NEXON_CONFIG_READ_ACTIONS, NEXON_CONFIG_WRITE_ACTIONS } from "./tools/nexon-config.js";
+import { connectorCliArgsAreRead } from "./tools/connector-cli.js";
 
 export type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 
@@ -3934,7 +3935,7 @@ const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
   "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
   "ask", "render_widget", "present_plan", "ssh_read", "ssh_write", "ssh_exec", "plugin", "update_steps", "nexon_config",
-  "office", "mail",
+  "office", "mail", "connector_cli",
   "code_index_status", "code_index_lookup", "code_index_map",
   // The assistant's configuration tool: its reads are allowed in every mode, a write follows the
   // mode's rule, and an unknown action is refused.
@@ -4104,6 +4105,18 @@ export function decideBuiltinTool(
     // final recipients, body and attachments.
     return { action: "ask", reason: "confirm", manual: true };
   }
+  if (name === "connector_cli") {
+    // Vendor CLI commands: help/version/status/read-style commands are reads; everything else is
+    // treated as a write that plan mode refuses and confirm/autonomous ask about.
+    const rawArgs = Array.isArray(row.args)
+      ? row.args.filter((value): value is string => typeof value === "string")
+      : [];
+    if (rawArgs.length === 0) return { action: "deny" };
+    if (connectorCliArgsAreRead(rawArgs)) return { action: "allow" };
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "full") return { action: "allow" };
+    return { action: "ask", reason: "confirm" };
+  }
   if (name === "nexon_config") {
     // A read of the person's own configuration changes nothing, so it is allowed in every mode.
     // A write follows the write rule below; an action this build does not know is refused rather
@@ -4191,6 +4204,15 @@ export function isReadOnlyToolCall(name: string, args?: unknown): boolean {
       ? args as Record<string, unknown>
       : {};
     return row.action !== "send";
+  }
+  if (name === "connector_cli") {
+    const row = args && typeof args === "object" && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : {};
+    const list = Array.isArray(row.args)
+      ? row.args.filter((value): value is string => typeof value === "string")
+      : [];
+    return connectorCliArgsAreRead(list);
   }
   return READ_ONLY_TOOL_NAMES.has(name);
 }

@@ -418,6 +418,57 @@ function looksLikeTimeout(text: string): boolean {
   return /timed?\s*out|timeout|超时|ETIMEDOUT/i.test(text);
 }
 
+/** Run one vendor CLI command directly (no shell), capturing output with a timeout. */
+export function runCliCommand(
+  spec: CliConnectorSpec,
+  executable: string,
+  args: string[],
+  opts: { timeoutMs?: number; cwd?: string } = {},
+): Promise<CliExecResult> {
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+  return new Promise<CliExecResult>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    const finish = (code: number | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    };
+    try {
+      child = spawnProgram(executable, args, opts.cwd ? { cwd: opts.cwd } : {});
+    } catch (err) {
+      resolve({ code: null, stdout: "", stderr: errorMessage(err) });
+      return;
+    }
+    const running = child;
+    running.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+    running.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+    running.on("error", (err: Error) => {
+      stderr = stderr ? `${stderr}\n${errorMessage(err)}` : errorMessage(err);
+      finish(null);
+    });
+    running.on("close", (code: number | null) => finish(code));
+    timer = setTimeout(() => {
+      try {
+        running.kill();
+      } catch {
+        // already exited
+      }
+      stderr = stderr ? `${stderr}\n${spec.program} 执行超时（${timeoutMs}ms）` : `${spec.program} 执行超时（${timeoutMs}ms）`;
+      finish(null);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+}
+
 export async function startCliAuth(
   spec: CliConnectorSpec,
   opts: StartCliAuthOptions = {},

@@ -4177,8 +4177,8 @@ export class SessionController {
         if (!program) continue;
         const hasSkill = entry.id === "feishu" || entry.id === "wecom";
         lines.push(hasSkill
-          ? `- ${label}: vendor CLI \`${program}\` is installed and on PATH; load the \`${entry.id}\` skill first (skill_search), check sign-in with \`${program}\`, and prefer it over the browser for this service.`
-          : `- ${label}: vendor CLI \`${program}\` is installed and on PATH; run \`${program} --help\` before using it.`);
+          ? `- ${label}: vendor CLI \`${program}\` is installed and on PATH, also callable via the \`connector_cli\` tool (connector "${entry.id}"); load the \`${entry.id}\` skill first (skill_search) and prefer it over the browser for this service.`
+          : `- ${label}: vendor CLI \`${program}\` is installed and on PATH, also callable via the \`connector_cli\` tool (connector "${entry.id}"); run \`${program} --help\` before using it.`);
       }
     }
     if (lines.length === 0) return "";

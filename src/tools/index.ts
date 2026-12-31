@@ -56,6 +56,7 @@ import {
 import type { MemoryOptions } from "../memory.js";
 import { OFFICE_TOOL, runOfficeTool } from "../office/index.js";
 import { MAIL_TOOL, runMailTool } from "./mail.js";
+import { CONNECTOR_CLI_TOOL, runConnectorCliTool } from "./connector-cli.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
 export { WEBSEARCH_TOOL, runWebsearch, searchEndpointOf } from "./websearch.js";
@@ -139,6 +140,7 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   // always defined; the runner answers when nothing is connected or the folder is unavailable.
   OFFICE_TOOL,
   MAIL_TOOL,
+  CONNECTOR_CLI_TOOL,
   // Offered only when the code index is turned on and the session's folder can be indexed; the
   // filter below decides per session, like websearch and memory.
   ...CODE_INDEX_TOOL_DEFINITIONS,
@@ -202,7 +204,7 @@ export function isBuiltinTool(name: string): boolean {
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
     || name === "ask" || name === "render_widget" || name === "present_plan"
     || name === "plugin" || name === "update_steps" || name === "nexon_config"
-    || name === "office" || name === "mail"
+    || name === "office" || name === "mail" || name === "connector_cli"
     || isCodeIndexTool(name)
     || SSH_TOOL_NAMES.has(name) || SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
@@ -548,6 +550,8 @@ export interface BuiltinToolOptions {
   plugin?: Pick<PluginToolOptions, "home">;
   /** Where the mail tool reads connected accounts from. */
   mail?: { home: string };
+  /** Where connector_cli finds connected vendor CLIs; absent means the tool cannot run. */
+  connectorCli?: { home: string };
   /** The desktop app's browser bridge, when this service was started by the desktop app. */
   browser?: {
     bridge: BrowserBridge | null;
@@ -649,6 +653,16 @@ export async function runBuiltinTool(
       home: options.mail.home,
       ...(options.workdir ? { workdir: options.workdir } : {}),
       ...(options.extraDirs ? { extraDirs: options.extraDirs } : {}),
+    });
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "connector_cli") {
+    if (!options.connectorCli) {
+      return { ok: false, text: "[connector_cli] 连接器命令行工具只在运行中的服务里可用。" };
+    }
+    const outcome = await runConnectorCliTool(args, {
+      home: options.connectorCli.home,
+      ...(options.workdir ? { workdir: options.workdir } : {}),
     });
     return { ok: outcome.ok, text: outcome.text };
   }

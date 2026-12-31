@@ -625,3 +625,19 @@ test("user MCP entries whose sanitized name collides with connector: are skipped
   assert.equal(configs.some((config) => config.name === "connector:broken"), false);
   assert.equal(configs.some((config) => config.name === "keep"), true);
 });
+
+test("connector_cli tool checks installed state and policy treats writes as asks", async (t) => {
+  const { decideBuiltinTool } = await import("../src/policy.js");
+  const { runConnectorCliTool } = await import("../src/tools/connector-cli.js");
+  const home = makeHome(t);
+  upsertConnectorInstance(home, { id: "feishu", connectorId: "feishu", enabled: true, createdAt: Date.now() });
+  const outcome = await runConnectorCliTool({ connector: "feishu", args: ["mail", "search"] }, { home });
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text, /尚未安装/);
+  const help = decideBuiltinTool("connector_cli", { connector: "feishu", args: ["mail", "--help"] }, "confirm");
+  assert.equal(help.action, "allow");
+  assert.equal(decideBuiltinTool("connector_cli", { connector: "feishu", args: ["mail", "send", "--to", "a@b"] }, "confirm").action, "ask");
+  assert.equal(decideBuiltinTool("connector_cli", { connector: "feishu", args: ["mail", "send"] }, "plan").action, "deny");
+  assert.equal(decideBuiltinTool("connector_cli", { connector: "feishu", args: ["mail", "send"] }, "full").action, "allow");
+  assert.equal(decideBuiltinTool("connector_cli", { connector: "feishu", args: [] }, "full").action, "deny");
+});

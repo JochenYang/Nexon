@@ -1,0 +1,119 @@
+/**
+ * `connector_cli`: run a connected vendor CLI (Feishu, WeCom, DingTalk, Tencent Meeting) directly
+ * as a tool so a signed-in connector is usable without relying on the shell PATH or a skill first.
+ *
+ * The tool takes a connector id and argv tokens; it never goes through a shell. It refuses when
+ * the connector is disabled or its managed CLI is not installed, and reports the exit code plus
+ * bounded output so the model can tell success from failure.
+ */
+import { connectorEntry } from "../connectors/catalog.js";
+import { listConnectorInstances } from "../connectors/store.js";
+import {
+  LARK_CLI_SPEC,
+  WECOM_CLI_SPEC,
+  DINGTALK_CLI_SPEC,
+  TMEET_CLI_SPEC,
+  runCliCommand,
+  resolveCliExecutable,
+  type CliConnectorSpec,
+} from "../connectors/cli.js";
+
+const MAX_OUTPUT_CHARS = 60_000;
+
+export const CONNECTOR_CLI_TOOL = {
+  type: "function",
+  function: {
+    name: "connector_cli",
+    description:
+      "Run a connected vendor CLI for an external app: connector is feishu, wecom, dingtalk or "
+      + "tencent-meeting; args are the CLI arguments as separate tokens (e.g. [\"mail\",\"search\",\"--help\"]). "
+      + "Check the CLI's own --help or schema first; use it for tasks about the connected service.",
+    parameters: {
+      type: "object",
+      properties: {
+        connector: { type: "string", enum: ["feishu", "wecom", "dingtalk", "tencent-meeting"] },
+        args: { type: "array", items: { type: "string" }, description: "Arguments passed to the vendor CLI, one per token." },
+      },
+      required: ["connector", "args"],
+    },
+  },
+};
+
+export interface ConnectorCliOptions {
+  home: string;
+  workdir?: string;
+}
+
+export interface ConnectorCliOutcome {
+  ok: boolean;
+  text: string;
+}
+
+export function connectorCliSpec(connectorId: string): CliConnectorSpec | undefined {
+  if (connectorId === "feishu") return LARK_CLI_SPEC;
+  if (connectorId === "wecom") return WECOM_CLI_SPEC;
+  if (connectorId === "dingtalk") return DINGTALK_CLI_SPEC;
+  if (connectorId === "tencent-meeting") return TMEET_CLI_SPEC;
+  return undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export async function runConnectorCliTool(rawArgs: unknown, options: ConnectorCliOptions): Promise<ConnectorCliOutcome> {
+  const args = asRecord(rawArgs);
+  const connector = typeof args.connector === "string" ? args.connector : "";
+  const spec = connectorCliSpec(connector);
+  if (!spec) {
+    return { ok: false, text: "[connector_cli] connector 必须是 feishu、wecom、dingtalk 或 tencent-meeting。" };
+  }
+  if (!Array.isArray(args.args) || !args.args.every((item) => typeof item === "string")) {
+    return { ok: false, text: "[connector_cli] args 必须是字符串数组。" };
+  }
+  const argv = (args.args as string[]).map((item) => item.trim()).filter((item) => item.length > 0);
+  if (argv.length === 0 || argv.length > 100) {
+    return { ok: false, text: "[connector_cli] args 不能为空，且不超过 100 个。" };
+  }
+  const instance = listConnectorInstances(options.home).find((item) => item.connectorId === connector);
+  if (!instance || !instance.enabled) {
+    const name = connectorEntry(connector)?.name["zh-CN"] ?? connector;
+    return { ok: false, text: `[connector_cli] ${name} 连接器未启用或未连接；请在「设置 → 连接器」中连接。` };
+  }
+  const resolved = resolveCliExecutable(spec, options.home);
+  if (!resolved.managed) {
+    const name = connectorEntry(connector)?.name["zh-CN"] ?? connector;
+    return { ok: false, text: `[connector_cli] ${name} 的 ${spec.program} 尚未安装；请在「设置 → 连接器」中重新连接。` };
+  }
+  const result = await runCliCommand(spec, resolved.executable, argv, {
+    ...(options.workdir ? { cwd: options.workdir } : {}),
+  });
+  const combined = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
+  const clipped = combined.length > MAX_OUTPUT_CHARS
+    ? `${combined.slice(0, MAX_OUTPUT_CHARS)}\n…（输出已截断，共 ${combined.length} 字符）`
+    : combined;
+  if (result.code === 0) {
+    return { ok: true, text: clipped || `[connector_cli] ${spec.program} 退出码 0（无输出）。` };
+  }
+  return {
+    ok: false,
+    text: `[connector_cli] ${spec.program} 退出码 ${result.code === null ? "无" : result.code}${clipped ? `：\n${clipped}` : ""}`,
+  };
+}
+
+const READ_COMMANDS = new Set([
+  "help", "--help", "-h", "--version", "-V", "status", "show", "list", "search", "get", "read",
+  "schema", "doc", "--schema", "--doc", "agenda", "+agenda", "whoami", "doctor", "me", "query",
+]);
+
+/** Rough read/write classification for the permission gate: unknown commands count as writes. */
+export function connectorCliArgsAreRead(args: readonly string[]): boolean {
+  if (args.length === 0) return false;
+  if (args.some((arg) => arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V" || arg === "--schema" || arg === "--doc")) {
+    return true;
+  }
+  const tokens = args.map((arg) => arg.toLowerCase());
+  return tokens.some((token) => READ_COMMANDS.has(token)) && !tokens.some((token) => WRITE_WORDS.test(token));
+}
+
+const WRITE_WORDS = /^(send|create|update|delete|remove|upload|import|reply|forward|cancel|set|add|move|rename|share|grant|revoke|mark|complete|init|logout|write|edit|submit|approve|reject|patch|post|put)$/;

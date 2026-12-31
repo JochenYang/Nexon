@@ -2324,7 +2324,7 @@ export class Agent {
     for (const name of this.promptOnDemandNames()) names.add(name);
     const order = [
       "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "computer", "browser", "bash", "code", "read", "write", "edit",
-      "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin", "nexon_config", "update_steps", "office", "mail",
+      "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin", "nexon_config", "update_steps", "office", "mail", "connector_cli",
       "code_index_lookup", "code_index_map", "code_index_status",
       "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
       "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
@@ -3915,6 +3915,7 @@ export class Agent {
             sessionSearch: { home: this.home, requireSessionId: this.sessionKind !== "assistant" },
             plugin: { home: this.home },
             mail: { home: this.home },
+            connectorCli: { home: this.home },
             updateSteps: (todos) => {
               if (this.applyTodos(todos)) this.planChangedThisTurn = true;
             },
