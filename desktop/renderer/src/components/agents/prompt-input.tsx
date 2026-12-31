@@ -226,9 +226,16 @@ export function PromptInput({
   // chip, ghost and button states, while the parent draft is only published after ordinary
   // edits and at the end of an IME composition, never for intermediate composing text.
   const initialText = value ?? defaultValue;
-  const initialDisplay = initialText.slice(
-    leadingChipPrefixOf(initialText, leadingChip ? leadingChipPrefix : undefined).length,
-  );
+  // The textarea is uncontrolled, so its `defaultValue` must stay the value it mounted with.
+  // Recomputing it from `value` on later renders makes React rewrite the default text node, which
+  // resets Chromium's selection to offset 0 on every render (template fill, then click at end).
+  const initialDisplayRef = useRef<string | null>(null);
+  if (initialDisplayRef.current === null) {
+    initialDisplayRef.current = initialText.slice(
+      leadingChipPrefixOf(initialText, leadingChip ? leadingChipPrefix : undefined).length,
+    );
+  }
+  const initialDisplay = initialDisplayRef.current;
   const [draftText, setDraftText] = useState(initialText);
   const draftTextRef = useRef(initialText);
   const composingRef = useRef(false);

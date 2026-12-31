@@ -784,43 +784,36 @@ export function Sidebar({
         onDrag={(delta) => onWidth(limit(widthAtDragStart.current + delta))}
       />
       <AnimatedSidebarHeader className="gap-2 px-3 pb-2 pt-3">
-        <AnimatedSidebarMenu>
-          <AnimatedSidebarMenuItem data-testid="nav-assistant">
-            <AnimatedSidebarMenuButton icon={<Origami className="size-icon-s" />} isActive={assistantOpen} onSelect={onAssistant}>
-              {t("assistantTitle")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-new">
-            <AnimatedSidebarMenuButton icon={<SquarePen className="size-icon-s" />} onSelect={() => onNew()}>
-              {t("newTask")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-schedules">
-            <AnimatedSidebarMenuButton icon={<CalendarClock className="size-icon-s" />} isActive={schedulesOpen} onSelect={onSchedules}>
-              {t("scheduledTasks")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-automations">
-            <AnimatedSidebarMenuButton icon={<Zap className="size-icon-s" />} isActive={automationsOpen} onSelect={onAutomations}>
-              {t("automations")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-plugins">
-            <AnimatedSidebarMenuButton icon={<LayoutGrid className="size-icon-s" />} isActive={pluginsOpen} onSelect={onPlugins}>
-              {t("plugins")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-connectors">
-            <AnimatedSidebarMenuButton icon={<Plug className="size-icon-s" />} onSelect={onConnectors}>
-              {t("connectorsNav")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-          <AnimatedSidebarMenuItem data-testid="nav-folder">
-            <AnimatedSidebarMenuButton icon={<FolderOpen className="size-icon-s" />} onSelect={onAddProject}>
-              {t("openFolder")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-        </AnimatedSidebarMenu>
+        <div className="flex w-full flex-col gap-0.5">
+          {([
+            { testId: "nav-assistant", label: t("assistantTitle"), icon: <Origami className="size-icon-s" />, active: assistantOpen, onSelect: onAssistant },
+            { testId: "nav-new", label: t("newTask"), icon: <SquarePen className="size-icon-s" />, active: false, onSelect: () => onNew() },
+            { testId: "nav-schedules", label: t("scheduledTasks"), icon: <CalendarClock className="size-icon-s" />, active: schedulesOpen, onSelect: onSchedules },
+            { testId: "nav-automations", label: t("automations"), icon: <Zap className="size-icon-s" />, active: automationsOpen, onSelect: onAutomations },
+            { testId: "nav-plugins", label: t("plugins"), icon: <LayoutGrid className="size-icon-s" />, active: pluginsOpen, onSelect: onPlugins },
+            { testId: "nav-connectors", label: t("connectorsNav"), icon: <Plug className="size-icon-s" />, active: false, onSelect: onConnectors },
+            { testId: "nav-folder", label: t("openFolder"), icon: <FolderOpen className="size-icon-s" />, active: false, onSelect: onAddProject },
+          ] as const).map((item) => (
+            <div
+              key={item.testId}
+              data-testid={item.testId}
+              className="relative"
+              onMouseEnter={() => setRowHover(`nav:${item.testId}`)}
+            >
+              {rowHover === `nav:${item.testId}` && !item.active ? (
+                <motion.span
+                  layoutId="sidebar-nav-hover"
+                  transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                  className="pointer-events-none absolute inset-0 rounded-full bg-foreground/[0.07]"
+                  aria-hidden="true"
+                />
+              ) : null}
+              <AnimatedSidebarMenuButton icon={item.icon} isActive={item.active} onSelect={item.onSelect} className="hover:bg-transparent">
+                {item.label}
+              </AnimatedSidebarMenuButton>
+            </div>
+          ))}
+        </div>
         <Input
           id="session-search"
           value={search}

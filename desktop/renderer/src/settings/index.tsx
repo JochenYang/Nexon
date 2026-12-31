@@ -11,6 +11,7 @@
  */
 
 import { Fragment, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { motion } from "motion/react";
 import {
   Archive,
   ArrowLeft,
@@ -177,6 +178,8 @@ export function SettingsWindow({
 }: SettingsWindowProps): JSX.Element {
   const { t } = useSettingsStrings();
   const [page, setPage] = useState<SettingsPageId>(initialPage ?? "general");
+  /** Hovered settings page row, so one shared pill glides between the rows. */
+  const [hoverNav, setHoverNav] = useState<SettingsPageId | null>(null);
   const [deepLinkTab, setDeepLinkTab] = useState<string | undefined>(initialTab);
   /** Where a setting search result points inside the page, for the row scroll/highlight. */
   const [focusRequest, setFocusRequest] = useState<{
@@ -341,6 +344,7 @@ export function SettingsWindow({
           <nav
             ref={navScrollRef}
             aria-label={t("settingsSections")}
+            onMouseLeave={() => setHoverNav(null)}
             className="scrollbar-hide flex h-full flex-col gap-0.5 overflow-y-auto px-2.5 pb-3 pt-1"
           >
             {PAGES.map((row, index) => {
@@ -361,12 +365,21 @@ export function SettingsWindow({
                     size="sm"
                     data-testid={`settings-page-${row.id}`}
                     aria-current={page === row.id ? "page" : undefined}
+                    onMouseEnter={() => setHoverNav(row.id)}
                     className={cn(
-                      "h-7 w-full shrink-0 justify-start gap-2 rounded-md px-2",
-                      page === row.id ? "bg-sidebar-accent text-foreground hover:bg-sidebar-accent" : "hover:bg-hover",
+                      "relative isolate h-7 w-full shrink-0 justify-start gap-2 rounded-md px-2",
+                      page === row.id ? "bg-sidebar-accent text-foreground hover:bg-sidebar-accent" : "hover:bg-transparent",
                     )}
                     onClick={() => changePage(row.id)}
                   >
+                    {page !== row.id && hoverNav === row.id ? (
+                      <motion.span
+                        layoutId="settings-nav-hover"
+                        transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                        className="absolute inset-0 -z-10 rounded-md bg-foreground/[0.07]"
+                        aria-hidden="true"
+                      />
+                    ) : null}
                     <row.icon className="size-icon-s" aria-hidden="true" />
                     <span className="truncate">{t(row.title)}</span>
                   </Button>

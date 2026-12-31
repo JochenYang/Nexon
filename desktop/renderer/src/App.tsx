@@ -4484,30 +4484,28 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
             {!sessionId && settings.work_mode === "office" ? (
               <div className="mx-auto mt-3 flex w-full max-w-[var(--conversation-width)] flex-wrap items-center justify-center gap-2" data-testid="office-templates">
                 {([
-                  { key: "workTemplateWeekly", icon: FileText },
-                  { key: "workTemplatePpt", icon: Presentation },
-                  { key: "workTemplateMail", icon: Mail },
-                  { key: "workTemplateSheet", icon: Table2 },
-                  { key: "workTemplateDoc", icon: FileText },
-                  { key: "workTemplateMeeting", icon: ClipboardList },
-                  { key: "workTemplateResearch", icon: FileSearch },
-                  { key: "workTemplateTranslate", icon: PenLine },
-                ] as const).map(({ key, icon: Icon }) => (
+                  { label: "workTemplateWeeklyLabel", prompt: "workTemplateWeekly", icon: FileText },
+                  { label: "workTemplatePptLabel", prompt: "workTemplatePpt", icon: Presentation },
+                  { label: "workTemplateMailLabel", prompt: "workTemplateMail", icon: Mail },
+                  { label: "workTemplateSheetLabel", prompt: "workTemplateSheet", icon: Table2 },
+                  { label: "workTemplateDocLabel", prompt: "workTemplateDoc", icon: FileText },
+                  { label: "workTemplateMeetingLabel", prompt: "workTemplateMeeting", icon: ClipboardList },
+                  { label: "workTemplateResearchLabel", prompt: "workTemplateResearch", icon: FileSearch },
+                  { label: "workTemplateTranslateLabel", prompt: "workTemplateTranslate", icon: PenLine },
+                ] as const).map(({ label, prompt: promptKey, icon: Icon }) => (
                   <Button
-                    key={key}
+                    key={promptKey}
                     variant="outline"
                     size="sm"
-                    data-testid={`office-template-${key}`}
+                    data-testid={`office-template-${promptKey}`}
                     onClick={() => {
-                      const prompt = t(key as never);
-                      // Wait one frame so the button's click focus finishes first; otherwise the
-                      // textarea focus + caret placement can be undone and land at offset 0.
-                      requestAnimationFrame(() => composerRef.current?.setDraft(prompt, prompt.length));
+                      const prompt = t(promptKey as never);
+                      composerRef.current?.setDraft(prompt, prompt.length);
                     }}
                     className="gap-1.5 text-caption font-normal text-muted-foreground hover:text-foreground"
                   >
                     <Icon className="size-icon-xs shrink-0" aria-hidden="true" />
-                    {t(key as never)}
+                    {t(label as never)}
                   </Button>
                 ))}
               </div>

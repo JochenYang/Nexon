@@ -114,9 +114,6 @@ function writeRecent(key: string, ids: string[]) {
 const PANEL_IN = { duration: 0.18, ease: EASE_OUT } as const;
 const PANEL_OUT = { duration: 0.14, ease: EASE_OUT } as const;
 const DROP_PX = 8;
-// The active row's tint follows arrow keys; a short tween keeps it on the row
-// without lag or overshoot.
-const HIGHLIGHT = { duration: 0.15, ease: EASE_OUT } as const;
 
 // Fixed sizes the list height is computed from; keep in step with the
 // classes below (p-2, label pt-1.5 pb-1 with a 16px line, mb-2, h-9 rows).
@@ -527,9 +524,9 @@ export function CommandPalette({
                               {isActive ? (
                                 <motion.span
                                   layoutId="active"
-                                  // A light tint of the text colour, not a gray fill.
-                                  className="absolute inset-0 z-0 rounded-lg bg-foreground/[0.06]"
-                                  transition={reduce ? { duration: 0 } : HIGHLIGHT}
+                                  // Same tint and spring glide as the beUI select/dropdown highlight.
+                                  className="absolute inset-0 z-0 rounded-lg bg-foreground/[0.07]"
+                                  transition={reduce ? { duration: 0 } : { type: "spring", stiffness: 420, damping: 34 }}
                                 />
                               ) : null}
                               {Icon ? (

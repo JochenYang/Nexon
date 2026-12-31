@@ -13,6 +13,7 @@
  */
 
 import { useEffect, useRef, useState, type JSX } from "react";
+import { motion } from "motion/react";
 import { Plus, X } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
@@ -54,6 +55,8 @@ export function PanelTabs({
   const { t } = usePanelStrings();
   const viewport = useRef<HTMLDivElement>(null);
   const [fade, setFade] = useState({ left: false, right: false });
+  /** Hovered tab, so one shared pill glides between the tabs of the strip. */
+  const [hoverTab, setHoverTab] = useState<PanelId | null>(null);
 
   // The fade follows what the strip can scroll to, on its own size and on every scroll.
   useEffect(() => {
@@ -95,6 +98,7 @@ export function PanelTabs({
         ref={viewport}
         data-testid="panel-tabs-viewport"
         className="scrollbar-hide flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        onMouseLeave={() => setHoverTab(null)}
         style={{ maskImage: mask, WebkitMaskImage: mask }}
       >
         {panels.map((row) => {
@@ -115,18 +119,27 @@ export function PanelTabs({
               // A middle click closes the pill; without this the browser would start its own
               // autoscroll on the press.
               onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+              onMouseEnter={() => setHoverTab(row.id)}
               onAuxClick={(event) => {
                 if (event.button !== 1) return;
                 event.preventDefault();
                 onCloseTab(row.id);
               }}
               className={cn(
-                "group relative flex h-7 min-w-[4rem] max-w-[9.75rem] flex-1 basis-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 outline-none transition-colors",
+                "group relative isolate flex h-7 min-w-[4rem] max-w-[9.75rem] flex-1 basis-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 outline-none transition-colors",
                 selected
                   ? "bg-sidebar-accent text-foreground shadow-sm"
-                  : "text-muted-foreground hover:bg-hover hover:text-foreground",
+                  : "text-muted-foreground hover:text-foreground",
               )}
             >
+              {!selected && hoverTab === row.id ? (
+                <motion.span
+                  layoutId="panel-tab-hover"
+                  transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                  className="pointer-events-none absolute inset-0 rounded-lg bg-foreground/[0.07]"
+                  aria-hidden="true"
+                />
+              ) : null}
               <row.icon className="size-icon-s shrink-0" aria-hidden="true" />
               {/* The size sits here, not on the pill: the pill's own classes carry a text colour, and
                   merging the two would drop one of them. */}
