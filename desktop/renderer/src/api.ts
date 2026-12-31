@@ -1419,7 +1419,7 @@ export interface ConnectorRow {
   description: Record<string, string>;
   category: "collaboration" | "mail" | "developer";
   carrier: "mcp-oauth" | "cli" | "mail" | "custom";
-  state: "connected" | "needs-auth" | "needs-reauth" | "disabled" | "dependency-missing" | "error";
+  state: "connected" | "starting" | "needs-auth" | "needs-reauth" | "disabled" | "dependency-missing" | "error";
   enabled: boolean;
   label?: string;
   serverName?: string;

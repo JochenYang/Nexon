@@ -20,6 +20,14 @@ application. The licence requires this notice: this software uses the MiSans fon
   licensed under MIT or Unlicense; the binaries are unmodified official releases and their licence
   texts travel in `resources/native-search/`.
 
+## Connector marks
+
+The connectors page shows each service's mark to identify the connector. Each mark is the property
+of its owner and is used here only to identify the corresponding service; no licence to them is
+granted by this project, and some marks come from third-party icon sets (Simple Icons, CC0) or the
+services' own sites. Anyone redistributing this application is responsible for confirming the right
+to use each mark.
+
 ## Third-party provider marks
 
 The provider picker shows an icon for each built-in provider. Each mark is the property of its

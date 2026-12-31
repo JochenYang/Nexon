@@ -388,6 +388,9 @@ export interface StartConnectorOAuthOptions {
   onAuthorized?: () => void;
 }
 
+/** The authorization flow currently waiting for a callback, per home+instance. */
+const activeFlows = new Map<string, () => void>();
+
 /**
  * Run one authorization round trip on a temporary loopback listener: `auth()` runs discovery and
  * dynamic client registration and yields the authorization URL; the callback's code is exchanged
@@ -415,7 +418,11 @@ export async function startConnectorAuthorization(
   // A new authorization invalidates every in-flight refresh/provider from before it, so an old
   // refresh that finishes later cannot overwrite the new account's tokens. The previous grant
   // stays in place until the new one is saved (a failed attempt does not log the person out).
+  const flowKey = generationKey(opts.home, opts.instanceId);
+  // A second connect replaces the first waiting listener instead of leaving both open.
+  activeFlows.get(flowKey)?.();
   bumpConnectorGeneration(opts.home, opts.instanceId);
+  const myGeneration = connectorGeneration(opts.home, opts.instanceId);
   const redirectUri = `http://127.0.0.1:${port}/callback`;
   const provider = new ConnectorOAuthProvider({
     home: opts.home,
@@ -432,9 +439,10 @@ export async function startConnectorAuthorization(
     server.closeAllConnections?.();
     server.close();
   };
-  // Discovery + client registration + the redirect URL (the provider records it).
+  // Discovery + client registration + the redirect URL (the provider records it). Reconnecting
+  // always goes through a fresh authorization: a stored refresh token must not skip the page.
   try {
-    await auth(provider, { serverUrl: opts.endpoint, scope: opts.scope });
+    await auth(provider, { serverUrl: opts.endpoint, scope: opts.scope, forceReauthorization: true });
   } catch (err) {
     closeServer();
     throw err;
@@ -444,6 +452,11 @@ export async function startConnectorAuthorization(
     closeServer();
     throw new Error("该服务没有返回授权地址");
   }
+  const closeFlow = (): void => {
+    closeServer();
+    if (activeFlows.get(flowKey) === closeFlow) activeFlows.delete(flowKey);
+  };
+  activeFlows.set(flowKey, closeFlow);
   opts.openUrl?.(authorizationUrl);
   void (async () => {
     try {
@@ -467,16 +480,19 @@ export async function startConnectorAuthorization(
     } catch {
       // The caller reads state from the credential store; a cancelled or refused flow writes nothing.
     } finally {
-      closeServer();
+      closeFlow();
     }
   })();
   return {
     state: "waiting",
     authorizationUrl,
     cancel: () => {
-      closeServer();
-      // Cancel only stops this flow from writing; it must not delete an already-valid grant.
-      bumpConnectorGeneration(opts.home, opts.instanceId);
+      closeFlow();
+      // Cancel only stops this flow from writing; it must not delete an already-valid grant, and
+      // a stale cancel must not invalidate a newer flow that replaced this one.
+      if (connectorGeneration(opts.home, opts.instanceId) === myGeneration) {
+        bumpConnectorGeneration(opts.home, opts.instanceId);
+      }
     },
   };
 }

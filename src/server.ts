@@ -1949,7 +1949,9 @@ export class WebHub {
         work_mode: s.work_mode === "office" ? "office" : "code",
         // True once the person has chosen a mode (or skipped first-run setup); the onboarding
         // reads this, because the default value alone cannot tell "chosen code" from "never asked".
-        work_mode_chosen: s.work_mode === "office" || s.work_mode === "code",
+        // A home that already has conversations predates the guide and is not asked on upgrade.
+        work_mode_chosen: s.work_mode === "office" || s.work_mode === "code"
+          || this.store.list().some((record) => record.kind !== "assistant"),
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
         model: cfg.model,
         provider: defaultProvider,
@@ -2727,6 +2729,13 @@ function bootScript(hub: WebHub): string {
     "})();",
     "",
   ].join("\n");
+}
+
+/** Pending connector authorization flows, so disconnect or a second connect can cancel them. */
+const pendingConnectorFlows = new Map<string, () => void>();
+
+function connectorFlowKey(home: string, connectorId: string): string {
+  return `${home}\u0000${connectorId}`;
 }
 
 async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub): Promise<void> {
@@ -5025,14 +5034,27 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, { state: "waiting", authorizationUrl: result.authorizationUrl });
       }
       try {
+        const flowKey = connectorFlowKey(hub.store.home, connectorId);
+        pendingConnectorFlows.get(flowKey)?.();
         const flow = await connectConnector(hub.store.home, connectorId, undefined, () => {
           // The callback saved tokens: start the managed MCP server so its tools appear at once.
+          pendingConnectorFlows.delete(flowKey);
           hub.startMcpInBackground();
         });
+        pendingConnectorFlows.set(flowKey, flow.cancel);
         return json(res, 200, { state: flow.state, authorizationUrl: flow.authorizationUrl });
       } catch (err) {
         return json(res, 400, { error: errorText(err) });
       }
+    }
+    if (data.action === "cancel") {
+      const flowKey = connectorFlowKey(hub.store.home, connectorId);
+      const cancel = pendingConnectorFlows.get(flowKey);
+      if (cancel) {
+        pendingConnectorFlows.delete(flowKey);
+        cancel();
+      }
+      return json(res, 200, { ok: true });
     }
     if (data.action === "refresh") {
       if (carrier === "cli") {
@@ -5048,6 +5070,12 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { connector: row });
     }
     if (data.action === "disconnect") {
+      const flowKey = connectorFlowKey(hub.store.home, connectorId);
+      const cancel = pendingConnectorFlows.get(flowKey);
+      if (cancel) {
+        pendingConnectorFlows.delete(flowKey);
+        cancel();
+      }
       const result = await disconnectConnector(hub.store.home, connectorId);
       if (!result.ok) return json(res, result.error === "没有这个连接器实例。" ? 404 : 400, { error: result.error ?? "No such connector." });
       hub.startMcpInBackground();

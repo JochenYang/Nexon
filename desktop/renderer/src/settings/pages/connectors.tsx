@@ -72,6 +72,47 @@ function parseKeyValueLines(text: string): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** Split a command line of arguments, keeping quoted runs (including spaces) in one token. */
+function parseArgsLine(text: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        i += 1;
+        current += text[i]!;
+      } else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        out.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) out.push(current);
+  return out;
+}
+
+/** Quote an argument for display in the args field when it contains whitespace or quotes. */
+function quoteArg(arg: string): string {
+  return /[\s"']/.test(arg) ? `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : arg;
+}
+
 function customToForm(custom: CustomConnectorInput | undefined, id?: string): CustomFormState {
   if (!custom) return { ...EMPTY_CUSTOM_FORM, id };
   return {
@@ -82,7 +123,7 @@ function customToForm(custom: CustomConnectorInput | undefined, id?: string): Cu
     url: custom.url ?? "",
     headersText: custom.headers ? Object.entries(custom.headers).map(([k, v]) => `${k}: ${v}`).join("\n") : "",
     command: custom.command ?? "",
-    argsText: (custom.args ?? []).join(" "),
+    argsText: (custom.args ?? []).map(quoteArg).join(" "),
     envText: custom.env ? Object.entries(custom.env).map(([k, v]) => `${k}=${v}`).join("\n") : "",
   };
 }
@@ -100,7 +141,7 @@ function formToCustom(form: CustomFormState): { ok: true; value: CustomConnector
   }
   const command = form.command.trim();
   if (!command) return { ok: false, error: "command" };
-  const args = form.argsText.trim() ? form.argsText.trim().split(/\s+/) : undefined;
+  const args = form.argsText.trim() ? parseArgsLine(form.argsText.trim()) : undefined;
   const env = parseKeyValueLines(form.envText);
   return {
     ok: true,
@@ -120,6 +161,9 @@ function Badge({ row, t, authorizing }: { row: ConnectorRow; t: (key: string, va
   }
   if (state === "authorizing") {
     return <span className="rounded-full bg-pen-orange/10 px-2 py-0.5 text-[11px] font-medium text-pen-orange">{t("connectorAuthInProgress")}</span>;
+  }
+  if (state === "starting") {
+    return <span className="rounded-full bg-pen-orange/10 px-2 py-0.5 text-[11px] font-medium text-pen-orange">{t("connectorStarting")}</span>;
   }
   if (state === "disabled") {
     return <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">{t("connectorDisabled")}</span>;
@@ -149,7 +193,13 @@ export function ConnectorsPage() {
   const [customForm, setCustomForm] = useState<CustomFormState | null>(null);
   const [customError, setCustomError] = useState("");
   const [savingCustom, setSavingCustom] = useState(false);
+  /** A local command connector is saved only after the person confirms it will run a program. */
+  const [stdioArmed, setStdioArmed] = useState(false);
   const [deleteArmed, setDeleteArmed] = useState<string | null>(null);
+  // Any edit to the form drops the stdio confirmation: the warning must match what is saved.
+  useEffect(() => {
+    setStdioArmed(false);
+  }, [customForm]);
   const locale = typeof document !== "undefined" && document.documentElement.lang ? document.documentElement.lang : "zh-CN";
 
   const load = async (): Promise<void> => {
@@ -265,12 +315,19 @@ export function ConnectorsPage() {
       setCustomError(t(parsed.error === "name" ? "customConnectorNameRequired" : parsed.error === "url" ? "customConnectorUrlRequired" : "customConnectorCommandRequired"));
       return;
     }
+    // A stdio connector runs a local program with the user's own permissions and environment;
+    // the first click only shows the warning, the second confirms.
+    if (parsed.value.transport === "stdio" && !stdioArmed) {
+      setStdioArmed(true);
+      return;
+    }
     setSavingCustom(true);
     setCustomError("");
     try {
       if (customForm.id) await api.updateCustomConnector(customForm.id, parsed.value);
       else await api.addCustomConnector(parsed.value);
       setCustomForm(null);
+      setStdioArmed(false);
       await load();
     } catch (err) {
       setCustomError(err instanceof Error ? err.message : String(err));
@@ -524,6 +581,12 @@ export function ConnectorsPage() {
                     />
                   </>
                 )}
+                {customForm.transport === "stdio" ? (
+                  <p className="flex items-start gap-1.5 rounded-lg bg-pen-orange/10 px-3 py-2 text-[12px] text-pen-orange" data-testid="custom-connector-stdio-warning">
+                    <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                    <span>{stdioArmed ? t("customConnectorStdioConfirmWarning") : t("customConnectorStdioWarning")}</span>
+                  </p>
+                ) : null}
                 {customError ? (
                   <p className="flex items-start gap-1.5 text-[12px] text-pen-pink">
                     <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
@@ -538,12 +601,17 @@ export function ConnectorsPage() {
                     onClick={() => {
                       setCustomForm(null);
                       setCustomError("");
+                      setStdioArmed(false);
                     }}
                   >
                     {t("customConnectorCancel")}
                   </Button>
                   <Button size="sm" variant="primary" data-testid="custom-connector-save" disabled={savingCustom} onClick={() => void saveCustom()}>
-                    {savingCustom ? t("customConnectorSaving") : t("customConnectorSave")}
+                    {savingCustom
+                      ? t("customConnectorSaving")
+                      : customForm.transport === "stdio" && stdioArmed
+                        ? t("customConnectorStdioConfirm")
+                        : t("customConnectorSave")}
                   </Button>
                 </div>
               </div>

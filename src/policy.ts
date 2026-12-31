@@ -36,6 +36,12 @@ export interface Verdict {
    * every mode).
    */
   message?: string;
+  /**
+   * Set on an `ask`: the question is asked once per call and cannot be answered by a stored allow
+   * rule, an always-allow tool policy or a standing grant. Used for a mail send, where the person
+   * has to see the final recipients and body every time.
+   */
+  manual?: true;
 }
 
 export interface CommandFacts {
@@ -4094,7 +4100,9 @@ export function decideBuiltinTool(
     }
     if (action !== "send") return { action: "deny" };
     if (mode === "plan") return { action: "deny", reason: "plan" };
-    return { action: "ask", reason: "confirm" };
+    // Always asked per call: no allow rule or always-allow policy may skip the person's look at the
+    // final recipients, body and attachments.
+    return { action: "ask", reason: "confirm", manual: true };
   }
   if (name === "nexon_config") {
     // A read of the person's own configuration changes nothing, so it is allowed in every mode.

@@ -5695,7 +5695,7 @@ export class SessionController {
     // A session or standing grant answers only the mode's ordinary ask: an explicit deny, an
     // always-ask tool policy, a stored ask rule and plan mode still decide before it.
     if (ruled.action === "ask" && ruled.source === "policy" && decided === undefined
-      && toolPolicy !== "always_ask" && mode !== "plan") {
+      && toolPolicy !== "always_ask" && mode !== "plan" && ruled.manual !== true) {
       const grant = this.grantDecision(command, tool, described);
       if (grant.allowed) return "allow";
       if (grant.stale) grantStale = true;
@@ -5721,7 +5721,7 @@ export class SessionController {
     // and so does an action whose content cannot be shown to the reviewer whole.
     const reviewSettings = loadSettings(this.store.home);
     const reviewEnabled = isReviewEnabled(reviewSettings);
-    if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && reviewEnabled && reviewSettings.auto_review_approvals === true) {
+    if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && ruled.manual !== true && reviewEnabled && reviewSettings.auto_review_approvals === true) {
       const detail = approvalReviewDetail(tool ? { name: toolName, args: tool.args } : undefined);
       if (detail.complete) {
         const reviewed = await this.agent.reviewApproval({

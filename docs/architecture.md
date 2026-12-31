@@ -969,44 +969,57 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   401/403 and authorization errors are classified and reported instead of retried. Config stays in
   `~/.nexon/mcp.json`, enabled plugins' `mcpServers`, and `<cwd>/.nexon/mcp.json` (trusted only).
 - **Connectors** are host-managed external apps (`src/connectors/`): a built-in catalog
-  (`catalog.ts`) names the carrier — remote MCP with OAuth (`notion`, `linear`, `tencent-docs`),
-  vendor CLI (`feishu`), or the built-in mail adapter (QQ, Foxmail, 163). User instances live in
-  `~/.nexon/connectors.json` (never in `mcp.json`), secrets in the credential store under
-  `connector:<id>`; an OAuth grant is stored there too and is bound to the instance, its endpoint
-  and client id. `runtime.ts` turns an authorized instance into a `connector:<id>` MCP server at
-  startup; those names are unshadowable (user, plugin and project entries with a `connector:` name
-  are ignored) and MCP write routes refuse them. OAuth (`oauth.ts`) uses a temporary `127.0.0.1`
-  loopback callback with PKCE and dynamic client registration from the SDK; a per-instance
-  generation makes every write from an in-flight refresh or a cancelled callback a no-op after a
-  disconnect, refreshes run under a per-instance lock, and `callTool` refuses a managed connector
-  whose grant was deleted or whose instance was disabled. The CLI carrier (`cli.ts`) probes the
-  program, streams the login output and returns the authorization URL the moment an allow-listed
-  HTTPS link appears (the login process keeps running for the browser callback), checks status and
-  logs out. `/api/connectors` lists the catalog with derived state (connected, needs auth,
-  needs-reauth, disabled, dependency-missing, error), and `connect`/`disconnect`/`enabled`/`refresh`
-  actions drive the carriers.
+  (`catalog.ts`) names the carrier — remote MCP with OAuth (`notion`, `linear`, `tencent-docs`,
+  `atlassian`, `airtable`), vendor CLI (`feishu`, `wecom`, `dingtalk`, `tencent-meeting`), or the
+  built-in mail adapter (QQ, Foxmail, 163). User instances (including custom HTTP/stdio connectors
+  defined on the connectors page) live in `~/.nexon/connectors.json` (never in `mcp.json`); secrets —
+  OAuth grants, mail authorization codes and a custom connector's headers/env — live in the
+  credential store under `connector:<id>`, and `connectors.json` keeps only key names or masked
+  values for custom headers/env. `runtime.ts` turns an authorized instance into a `connector:<id>`
+  MCP server at startup; those names and the `connector_` sanitized form are reserved (user, plugin
+  and project entries with either form are skipped before parsing) and MCP write routes refuse them.
+  OAuth (`oauth.ts`) uses a temporary `127.0.0.1` loopback callback with PKCE and dynamic client
+  registration from the SDK; every connect forces a fresh authorization, a second connect replaces
+  the waiting listener, cancel is scoped to its generation, a per-instance generation makes every
+  write from an in-flight refresh or a cancelled callback a no-op after a disconnect, and refreshes
+  run under a per-instance lock; `callTool` refuses a managed connector whose grant was deleted or
+  whose instance was disabled. The CLI carrier (`cli.ts`) probes the program (installing the
+  vendor package into `<home>/tools/<program>` on demand through npm's CLI script under node),
+  streams the login output and returns the authorization URL the moment an allow-listed HTTPS link
+  appears (the login process keeps running under a separate keep-alive timer), checks status
+  (including a `verified: false` answer and a non-zero exit code) and logs out when the CLI
+  supports it — otherwise disconnect only switches the connector off in Nexon. `/api/connectors`
+  lists the catalog plus custom rows with derived state (connected, starting, needs auth,
+  needs-reauth, disabled, dependency-missing, error), and
+  `connect`/`cancel`/`disconnect`/`enabled`/`refresh` plus `add-custom`/`update-custom`/
+  `delete-custom` actions drive the carriers.
 - **Office documents** (`src/office/`) are one tool, `office` (`action: read | create`), over
   pdf/docx/xlsx/pptx with size, page and zip-entry limits; the public `read` tool also routes
   pdf/docx/xlsx/pptx through the same reader. PDF generation embeds a CJK font found on the machine
   (or `NEXON_CJK_FONT`) and refuses rather than producing garbled text; the `pptx`, `docx`, `xlsx`
   and `pdf` built-in skills guide when to use it. **Mail** is the `mail` tool (`src/tools/mail.ts` +
   `src/mail/`): accounts, mailboxes, search, read and send over IMAP/SMTP using the connected
-  instance's stored authorization code. Sending always asks (plan denies; an approval is allow-once,
-  never remembered), attachment paths go through the file tools' boundary and credential check, and
-  `office`/`mail` have their own policy verdicts (reads allowed, writes follow the write rule, mail
-  send always asks).
+  instance's stored authorization code. Sending always asks and the question is manual — a stored
+  allow rule, an always-allow tool policy, a standing grant or auto-review cannot skip it; the
+  approval card previews the final recipients, subject, body and attachments. Attachment paths go
+  through the file tools' boundary and credential check, and `office`/`mail` have their own policy
+  verdicts (reads allowed, writes follow the write rule, mail send always asks).
 - **Work mode** is the `work_mode` setting (`office` | `code`, default `code`, not project
-  overridable). It is read through `settings.json` in `Hub.settings()` (with `work_mode_chosen` for
-  the onboarding decision), reflected in the Settings → Work mode page (two mode cards with the
-  current badge, a switch button and a "view the guide again" entry), added to the prompt suffix
-  (`controller.ts` builds the suffix every turn: skill catalogue, a short office note, project
-  instructions) and offered once on first run as a full-screen onboarding under the title bar right
-  after the splash — brand and two steps on the left, two mode cards with three example tasks and
-  their apps on the right, "set up later" on the footer; Enter saves the mode and "set up later"
-  keeps `code`. It never removes tools or changes permission settings; `tool_surface: code_only`
-  keeps working. The connectors page (`ConnectorsPage`) groups the catalog into collaboration &
-  docs and mail cards with local brand marks, state badges, an inline mail form and inline errors;
-  "add custom connector" jumps to the MCP servers page.
+  overridable). It is read through `settings.json` in `Hub.settings()` (with `work_mode_chosen`,
+  which also counts a home that already has conversations so existing users are not asked on
+  upgrade), reflected in the Settings → Work mode page (two mode cards with the current badge, a
+  switch button and a "view the guide again" entry), added to the prompt suffix (`controller.ts`
+  builds the suffix every turn: skill catalogue, a short office note, project instructions) and
+  offered once on first run as a full-screen onboarding under the title bar right after the splash
+  — brand and two steps on the left, two mode cards with three example tasks and their apps on the
+  right, "set up later" on the footer. Enter saves the mode and closes only after the save
+  succeeds; "set up later" records `code`; reopening the guide and leaving it keeps the mode that
+  was already chosen. It never removes tools or changes permission settings;
+  `tool_surface: code_only` keeps working. The connectors page (`ConnectorsPage`) groups the
+  catalog into collaboration & docs and mail cards with local brand marks, state badges, an inline
+  mail form and inline errors; custom connectors are added, edited and deleted inline on the same
+  page (never in the MCP manager), with local-command connectors asking for a confirmation before
+  saving, and stored header/env values shown masked.
 
 ## Runtime behaviour
 

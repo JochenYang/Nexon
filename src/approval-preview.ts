@@ -18,7 +18,7 @@ export interface PreviewBlock {
 }
 
 export interface ApprovalPreview {
-  kind: "write" | "edit";
+  kind: "write" | "edit" | "mail";
   path: string;
   blocks: PreviewBlock[];
   truncated: boolean;
@@ -35,11 +35,38 @@ function clip(value: unknown, state: { truncated: boolean }): string {
   return value.slice(0, MAX_PREVIEW_CHARS);
 }
 
-/** Build the preview for a write/edit call; other tools have nothing to preview. */
+/** Build the preview for a write/edit or mail send call; other tools have nothing to preview. */
 export function buildApprovalPreview(tool: { name: string; args: unknown }): ApprovalPreview | undefined {
-  if (tool.name !== "write" && tool.name !== "edit") return undefined;
   const args = asRecord(tool.args);
   const state = { truncated: false };
+  if (tool.name === "mail") {
+    if (args.action !== "send") return undefined;
+    const list = (value: unknown): string =>
+      Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").join(", ") : "";
+    const attachments = Array.isArray(args.attachments)
+      ? args.attachments.map((raw) => {
+          const item = asRecord(raw);
+          const name = typeof item.filename === "string" ? item.filename : "(unnamed)";
+          const source = typeof item.path === "string" ? item.path : typeof item.content === "string" ? "inline content" : "";
+          return source ? `${name} (${source})` : name;
+        }).join(", ")
+      : "";
+    const header = [
+      `To: ${list(args.to)}`,
+      args.cc !== undefined ? `Cc: ${list(args.cc)}` : "",
+      args.bcc !== undefined ? `Bcc: ${list(args.bcc)}` : "",
+      `Subject: ${typeof args.subject === "string" ? args.subject : ""}`,
+      attachments ? `Attachments: ${attachments}` : "",
+    ].filter(Boolean).join("\n");
+    const body = typeof args.text === "string" ? args.text : typeof args.html === "string" ? args.html : "";
+    return {
+      kind: "mail",
+      path: typeof args.subject === "string" ? args.subject : "",
+      blocks: [{ after: clip(`${header}\n\n${body}`, state) }],
+      truncated: state.truncated,
+    };
+  }
+  if (tool.name !== "write" && tool.name !== "edit") return undefined;
   const pathValue = typeof args.path === "string" ? args.path : "";
   if (tool.name === "write") {
     return {
@@ -66,6 +93,9 @@ export function formatApprovalPreview(preview: ApprovalPreview): string {
   const lines: string[] = [];
   if (preview.kind === "write") {
     lines.push(`写入 ${stripControls(preview.path)}`);
+    lines.push(stripControls(preview.blocks[0]?.after ?? ""));
+  } else if (preview.kind === "mail") {
+    lines.push(`发送邮件 ${stripControls(preview.path)}`);
     lines.push(stripControls(preview.blocks[0]?.after ?? ""));
   } else {
     lines.push(`修改 ${stripControls(preview.path)}（${preview.blocks.length} 处）`);

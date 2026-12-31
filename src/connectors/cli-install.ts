@@ -400,6 +400,14 @@ export async function ensureCliInstalled(
     };
   }
   const probed = await probeManagedVersion(exec, installed.executable, versionArgs);
+  if (!probed.ok) {
+    return {
+      ok: false,
+      installed: false,
+      executable: installed.executable,
+      error: `已安装 ${spec.packageName}，但 ${spec.program} 无法运行。`,
+    };
+  }
   return {
     ok: true,
     installed: true,

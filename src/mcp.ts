@@ -363,7 +363,8 @@ export function readMcpConfig(opts?: {
   // ignored instead of started alongside or replacing the managed config.
   const managedConfigs = readManagedConnectorConfigs(home);
   const managedNames = new Set(managedConfigs.map((config) => config.name));
-  const isManagedName = (name: string): boolean => managedNames.has(name) || name.startsWith("connector:");
+  const isManagedName = (name: string): boolean =>
+    managedNames.has(name) || name.startsWith("connector:") || name.startsWith("connector_");
 
   /** Parse one file's entries; a non-strict file drops an entry that does not parse. */
   const entriesOf = (
@@ -381,6 +382,9 @@ export function readMcpConfig(opts?: {
     }
     const out: Array<[string, McpServerConfig]> = [];
     for (const [name, raw] of Object.entries(servers)) {
+      // A managed connector name is skipped before parsing: a malformed leftover entry must not
+      // fail the whole file, and the runtime config comes only from connectors.json.
+      if (isManagedName(name)) continue;
       try {
         out.push([name, parseServerConfig(file, name, raw, scope)]);
       } catch (err) {

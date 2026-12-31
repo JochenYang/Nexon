@@ -19,6 +19,8 @@ export interface GateDecisionInput {
   message?: string;
   terminal?: boolean;
   stale?: boolean;
+  /** Set on an ask that no stored allow rule or always-allow policy may answer. */
+  manual?: boolean;
 }
 
 export interface GateRuleInput {
@@ -51,6 +53,7 @@ export interface ResolvedGate {
   message?: string;
   terminal?: boolean;
   stale?: boolean;
+  manual?: boolean;
 }
 
 function copy(verdict: GateDecisionInput, source: GateSource): ResolvedGate {
@@ -61,6 +64,7 @@ function copy(verdict: GateDecisionInput, source: GateSource): ResolvedGate {
     ...(verdict.message !== undefined ? { message: verdict.message } : {}),
     ...(verdict.terminal ? { terminal: true } : {}),
     ...(verdict.stale ? { stale: true } : {}),
+    ...(verdict.manual ? { manual: true } : {}),
   };
 }
 
@@ -69,8 +73,9 @@ export function resolveGateAction(input: ResolveGateInput): ResolvedGate {
   // A terminal category is refused in every mode, whatever a rule or policy says.
   if (verdict.terminal === true && verdict.action === "deny") return copy(verdict, "policy");
   // Rules sit on top: a deny rule refuses anything; an allow rule only answers a question and
-  // never turns a policy refusal into an allow.
-  const ruleAnswers = rule !== undefined && !(rule.action === "allow" && verdict.action !== "ask");
+  // never turns a policy refusal into an allow. A manual ask is answered by the person alone.
+  const ruleAnswers = rule !== undefined
+    && !(rule.action === "allow" && (verdict.action !== "ask" || verdict.manual === true));
   const ruled: GateDecisionInput = ruleAnswers
     ? { action: rule!.action, ...(rule!.message ? { message: rule!.message } : {}), ...(rule!.reason ? { reason: rule!.reason } : {}) }
     : verdict;
@@ -96,7 +101,7 @@ export function resolveGateAction(input: ResolveGateInput): ResolvedGate {
     return { action: "ask", source: "tool_policy", reason: "confirm" };
   }
   // Plan mode's network question is kept: the mode is the person's read-only promise.
-  if (ruled.action === "ask" && toolPolicy === "always_allow" && mode !== "plan") {
+  if (ruled.action === "ask" && toolPolicy === "always_allow" && mode !== "plan" && verdict.manual !== true) {
     return { action: "allow", source: "tool_policy" };
   }
   // The person already approved this call: the answer stands unless a fresh check refuses it.

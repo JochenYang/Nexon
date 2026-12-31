@@ -48,11 +48,15 @@ import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "../provide
 
 export type ConnectorState =
   | "connected"
+  | "starting"
   | "needs-auth"
   | "needs-reauth"
   | "disabled"
   | "dependency-missing"
   | "error";
+
+/** Placeholder shown instead of a stored custom connector header or env value. */
+export const CUSTOM_SECRET_MASK = "••••••";
 
 export interface ConnectorRow {
   id: string;
@@ -145,10 +149,10 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       },
       category: "developer",
       carrier: "custom",
-      state: "connected",
+      state: "starting",
       enabled: instance.enabled,
       serverName,
-      custom: instance.custom,
+      custom: maskCustomSpec(instance.custom),
     };
     if (!instance.enabled) {
       row.state = "disabled";
@@ -158,6 +162,8 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
     } else if (status?.state === "failed") {
       row.state = "error";
       row.error = status.error;
+    } else if (status?.state === "starting") {
+      row.state = "starting";
     }
     rows.push(row);
   }
@@ -227,17 +233,110 @@ function newCustomConnectorId(home: string): string {
   return `custom-${Date.now().toString(16)}`;
 }
 
+/** Mask stored header/env values so the page never receives a custom connector's secrets. */
+function maskCustomSpec(spec: CustomConnectorSpec): CustomConnectorSpec {
+  const mask = (map: Record<string, string> | undefined): Record<string, string> | undefined => {
+    if (!map) return undefined;
+    const out: Record<string, string> = {};
+    for (const key of Object.keys(map)) out[key] = CUSTOM_SECRET_MASK;
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+  const copy: CustomConnectorSpec = { ...spec };
+  const headers = mask(spec.headers);
+  if (headers) copy.headers = headers; else delete copy.headers;
+  const env = mask(spec.env);
+  if (env) copy.env = env; else delete copy.env;
+  return copy;
+}
+
+/** Custom connector headers/env live in the credential store; connectors.json keeps only key names. */
+function readCustomSecret(home: string, id: string): { headers?: Record<string, string>; env?: Record<string, string> } {
+  const raw = getStoredSecret(home, connectorCredentialRef(id));
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const row = parsed as Record<string, unknown>;
+    const pick = (value: unknown): Record<string, string> | undefined => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+      const out: Record<string, string> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (typeof entry === "string" && entry !== "") out[key] = entry;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+    const headers = pick(row.headers);
+    const env = pick(row.env);
+    return { ...(headers ? { headers } : {}), ...(env ? { env } : {}) };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Split a validated spec into the public part (keys only) and the secret values. Blank or masked
+ * values keep the previously stored secret for that key; a removed key drops it.
+ */
+function splitCustomSecrets(
+  spec: CustomConnectorSpec,
+  previous: { headers?: Record<string, string>; env?: Record<string, string> },
+): { publicSpec: CustomConnectorSpec; secret: { headers?: Record<string, string>; env?: Record<string, string> } } {
+  const publicSpec: CustomConnectorSpec = { ...spec };
+  const resolve = (
+    input: Record<string, string> | undefined,
+    stored: Record<string, string> | undefined,
+  ): { publicKeys: Record<string, string> | undefined; values: Record<string, string> | undefined } => {
+    if (!input) return { publicKeys: undefined, values: undefined };
+    const publicKeys: Record<string, string> = {};
+    const values: Record<string, string> = {};
+    for (const [key, value] of Object.entries(input)) {
+      publicKeys[key] = "";
+      if (value === "" || value === CUSTOM_SECRET_MASK) {
+        if (stored && stored[key]) values[key] = stored[key];
+      } else {
+        values[key] = value;
+      }
+    }
+    return {
+      publicKeys: Object.keys(publicKeys).length > 0 ? publicKeys : undefined,
+      values: Object.keys(values).length > 0 ? values : undefined,
+    };
+  };
+  const headers = resolve(spec.headers, previous.headers);
+  const env = resolve(spec.env, previous.env);
+  if (headers.publicKeys) publicSpec.headers = headers.publicKeys; else delete publicSpec.headers;
+  if (env.publicKeys) publicSpec.env = env.publicKeys; else delete publicSpec.env;
+  return {
+    publicSpec,
+    secret: {
+      ...(headers.values ? { headers: headers.values } : {}),
+      ...(env.values ? { env: env.values } : {}),
+    },
+  };
+}
+
+function writeCustomSecret(home: string, id: string, secret: { headers?: Record<string, string>; env?: Record<string, string> }): void {
+  const ref = connectorCredentialRef(id);
+  if (!secret.headers && !secret.env) {
+    deleteStoredSecret(home, ref);
+    return;
+  }
+  putStoredSecret(home, ref, JSON.stringify(secret));
+}
+
 export function addCustomConnector(home: string, input: unknown): { ok: true; instance: ConnectorInstance } | { ok: false; error: string } {
   const validated = validateCustomConnector(input);
   if (!validated.ok) return validated;
+  const id = newCustomConnectorId(home);
+  const { publicSpec, secret } = splitCustomSecrets(validated.spec, {});
   const instance: ConnectorInstance = {
-    id: newCustomConnectorId(home),
-    connectorId: "",
+    id,
+    connectorId: id,
     enabled: true,
-    custom: validated.spec,
+    custom: publicSpec,
     createdAt: Date.now(),
   };
-  instance.connectorId = instance.id;
+  writeCustomSecret(home, id, secret);
   upsertConnectorInstance(home, instance);
   return { ok: true, instance };
 }
@@ -247,7 +346,9 @@ export function updateCustomConnector(home: string, id: string, input: unknown):
   if (!existing || !existing.custom) return { ok: false, error: "没有这个自定义连接器。" };
   const validated = validateCustomConnector(input);
   if (!validated.ok) return validated;
-  existing.custom = validated.spec;
+  const { publicSpec, secret } = splitCustomSecrets(validated.spec, readCustomSecret(home, id));
+  existing.custom = publicSpec;
+  writeCustomSecret(home, id, secret);
   upsertConnectorInstance(home, existing);
   return { ok: true, instance: existing };
 }
@@ -256,6 +357,7 @@ export function removeCustomConnector(home: string, id: string): boolean {
   const existing = getConnectorInstance(id, home);
   if (!existing || !existing.custom) return false;
   revokeConnectorGrant(home, id);
+  deleteStoredSecret(home, connectorCredentialRef(id));
   return removeConnectorInstance(id, home);
 }
 
@@ -341,9 +443,12 @@ export function setConnectorEnabled(
   connectorId: string,
   enabled: boolean,
 ): ConnectorRow | undefined {
+  const existing = listConnectorInstances(home).find(
+    (item) => item.connectorId === connectorId || item.id === connectorId,
+  );
   const entry = connectorEntry(connectorId);
-  if (!entry) return undefined;
-  const existing = listConnectorInstances(home).find((item) => item.connectorId === connectorId);
+  // Custom connectors are addressed by their instance id; catalog entries by their catalog id.
+  if (!entry && !existing?.custom) return undefined;
   const instance: ConnectorInstance = existing ?? {
     id: connectorId,
     connectorId,
@@ -352,25 +457,41 @@ export function setConnectorEnabled(
   };
   instance.enabled = enabled;
   upsertConnectorInstance(home, instance);
-  return listConnectorRows(home).find((row) => row.connectorId === connectorId);
+  return listConnectorRows(home).find((row) => row.id === instance.id);
 }
 
 export async function disconnectConnector(home: string, connectorId: string, exec?: CliExec): Promise<{ ok: boolean; error?: string }> {
   const instance = getConnectorInstance(connectorId, home)
     ?? listConnectorInstances(home).find((item) => item.connectorId === connectorId);
-  if (!instance) return { ok: false, error: "没有这个连接器实例。" };
-  const entry = connectorEntry(instance.connectorId);
+  const entry = connectorEntry(instance?.connectorId ?? connectorId);
+  if (!instance && !entry) return { ok: false, error: "没有这个连接器实例。" };
+  if (instance?.custom) {
+    // Removing a custom connector's access is switching it off; the definition stays for editing.
+    instance.enabled = false;
+    upsertConnectorInstance(home, instance);
+    revokeConnectorGrant(home, instance.id);
+    return { ok: true };
+  }
   if (entry?.carrier === "cli") {
     const spec = cliSpecOf(entry.id);
-    if (spec) {
+    if (spec?.logoutArgs && spec.logoutArgs.length > 0) {
       const result = await logoutCli(spec, { ...(exec ? { exec } : {}), home });
       if (!result.ok) return { ok: false, error: result.error ?? "退出登录失败" };
+      cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
+    } else if (instance) {
+      // The vendor CLI has no logout command: disconnect only switches the connector off in Nexon
+      // (its CLI skill and commands stop being available), while the vendor account stays signed in.
+      instance.enabled = false;
+      upsertConnectorInstance(home, instance);
+    } else {
+      return { ok: false, error: "没有这个连接器实例。" };
     }
-    cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
   } else if (entry?.carrier === "mail") {
+    if (!instance) return { ok: false, error: "没有这个连接器实例。" };
     deleteStoredSecret(home, connectorCredentialRef(instance.id));
     if (instance.credentialRef) deleteStoredSecret(home, instance.credentialRef);
   } else {
+    if (!instance) return { ok: false, error: "没有这个连接器实例。" };
     // Bumps the generation so any in-flight refresh or authorization write becomes a no-op.
     revokeConnectorGrant(home, instance.id);
   }
@@ -470,6 +591,19 @@ export async function connectCliConnector(
     ...(executable ? { executable } : {}),
   });
   if (!auth.ok) return { ok: false, error: auth.error };
+  // Record the connector instance so disabling it in Nexon can be told apart from the vendor
+  // account itself and a later disconnect has a row to act on.
+  if (effectiveHome) {
+    const existing = listConnectorInstances(effectiveHome).find((item) => item.connectorId === connectorId);
+    const instance: ConnectorInstance = existing ?? {
+      id: connectorId,
+      connectorId,
+      enabled: true,
+      createdAt: Date.now(),
+    };
+    instance.enabled = true;
+    upsertConnectorInstance(effectiveHome, instance);
+  }
   return { ok: true, authorizationUrl: auth.authorizationUrl };
 }
 

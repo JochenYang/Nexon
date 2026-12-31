@@ -80,7 +80,7 @@ export const WECOM_CLI_SPEC: CliConnectorSpec = {
   program: "wecom-cli",
   packageName: "@wecom/cli",
   authArgs: ["auth", "init", "--noninteractive", "--no-browser"],
-  statusArgs: ["auth", "show"],
+  statusArgs: ["auth", "show", "--status"],
   versionArgs: ["--version"],
 };
 
@@ -504,6 +504,7 @@ function streamCliAuth(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let keepTimer: ReturnType<typeof setTimeout> | undefined;
     let child: ReturnType<typeof spawn> | undefined;
     const killChild = (): void => {
@@ -517,7 +518,9 @@ function streamCliAuth(
     const finish = (result: StartCliAuthResult): void => {
       if (settled) return;
       settled = true;
-      if (keepTimer) clearTimeout(keepTimer);
+      // Only the wait-for-URL timer ends here; the keep-alive timer belongs to the still-running
+      // login process and must stay armed until it fires or the child exits.
+      if (waitTimer) clearTimeout(waitTimer);
       resolve(result);
     };
     try {
@@ -545,6 +548,8 @@ function streamCliAuth(
           killChild();
         }, STREAM_KEEPALIVE_MS);
         keepTimer.unref?.();
+        // The URL arrived: the wait timer is no longer needed.
+        if (waitTimer) clearTimeout(waitTimer);
         finish({ ok: true, authorizationUrl: url });
       }
     };
@@ -574,12 +579,12 @@ function streamCliAuth(
             : `${spec.program} 授权失败（退出码 ${code}）${summary ? `：${summary}` : ""}`,
       });
     });
-    keepTimer = setTimeout(() => {
+    waitTimer = setTimeout(() => {
       if (settled) return;
       killChild();
       finish({ ok: false, error: `${spec.program} 授权超时（${timeoutMs}ms 内未输出授权链接）` });
     }, timeoutMs);
-    keepTimer.unref?.();
+    waitTimer.unref?.();
   });
 }
 
@@ -671,6 +676,17 @@ function hasNonEmptyUser(value: unknown, depth: number): boolean {
   );
 }
 
+/** A nested `verified: false` means the stored token did not pass the vendor's own check. */
+function findVerifiedFalse(value: unknown, depth: number): boolean {
+  if (depth > 4 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((item) => findVerifiedFalse(item, depth + 1));
+  const record = value as Record<string, unknown>;
+  if (record.verified === false) return true;
+  return Object.values(record).some(
+    (child) => child !== null && typeof child === "object" && findVerifiedFalse(child, depth + 1),
+  );
+}
+
 function findUserLabel(value: unknown, depth: number): string | undefined {
   if (depth > 4 || value === null || typeof value !== "object") return undefined;
   if (Array.isArray(value)) {
@@ -712,6 +728,7 @@ export async function checkCliStatus(
   let parsed = parseJsonLoose(stdoutText);
   if (parsed === undefined) parsed = parseJsonLoose(stderrText);
   if (parsed !== undefined) {
+    if (findVerifiedFalse(parsed, 0)) return { ok: true, state: "unverified" };
     const signal = findAuthBoolean(parsed, 0);
     if (signal === true) {
       const label = findUserLabel(parsed, 0);
@@ -752,12 +769,8 @@ export async function checkCliStatus(
   ) {
     return { ok: true, state: "signed-out" };
   }
-  if (/\bauthori[sz]ed\b|\bauthenticated\b|\blogged\s+in\b|已登录|登录成功|已授权/i.test(text)) {
-    return { ok: true, state: "connected" };
-  }
-  if (/unverified|not\s+verified|未验证/i.test(text)) {
-    return { ok: true, state: "unverified" };
-  }
+  // A non-zero exit is a failed status check even when its output happens to contain a
+  // success-looking word; only an explicit signed-out/unconfigured answer above wins over it.
   if (result.code !== 0) {
     const summary = summarize(stderrText || stdoutText);
     return {
@@ -767,6 +780,12 @@ export async function checkCliStatus(
         summary ||
         `${spec.program} 状态检查失败（退出码 ${result.code === null ? "无" : result.code}）`,
     };
+  }
+  if (/\bauthori[sz]ed\b|\bauthenticated\b|\blogged\s+in\b|已登录|登录成功|已授权/i.test(text)) {
+    return { ok: true, state: "connected" };
+  }
+  if (/unverified|not\s+verified|未验证/i.test(text)) {
+    return { ok: true, state: "unverified" };
   }
   const detail = summarize(text);
   return detail ? { ok: true, state: "unverified", detail } : { ok: true, state: "unverified" };
@@ -781,7 +800,9 @@ export async function logoutCli(
   spec: CliConnectorSpec,
   execOrOptions: CliExec | CliCommandOptions = defaultCliExec,
 ): Promise<CliLogoutResult> {
-  if (!spec.logoutArgs || spec.logoutArgs.length === 0) return { ok: true };
+  if (!spec.logoutArgs || spec.logoutArgs.length === 0) {
+    return { ok: false, error: `${spec.program} 不支持命令行退出登录，请在连接器中停用该连接器。` };
+  }
   const options: CliCommandOptions =
     typeof execOrOptions === "function" ? { exec: execOrOptions } : execOrOptions;
   const exec = options.exec ?? defaultCliExec;

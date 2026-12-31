@@ -240,6 +240,24 @@ test("office reads and mail reads follow the read rule; create follows the write
   });
 });
 
+test("a mail send ask is manual: allow rules and always_allow cannot skip it", async () => {
+  const { decideBuiltinTool } = await import("../src/policy.js");
+  const { resolveGateAction } = await import("../src/permission-gate.js");
+  const verdict = decideBuiltinTool("mail", { action: "send", to: ["a@b.com"], subject: "s", text: "t" }, "full");
+  assert.equal(verdict.action, "ask");
+  assert.equal(verdict.manual, true);
+  const ruleAllow = resolveGateAction({
+    verdict,
+    rule: { action: "allow" },
+    toolPolicy: "always_allow",
+    mode: "full",
+  });
+  assert.equal(ruleAllow.action, "ask");
+  // An explicit deny rule still wins.
+  const ruleDeny = resolveGateAction({ verdict, rule: { action: "deny" }, toolPolicy: "auto", mode: "full" });
+  assert.equal(ruleDeny.action, "deny");
+});
+
 test("mail attachments cannot escape the workdir or name a credential file", async (t) => {
   const { runMailTool } = await import("../src/tools/mail.js");
   const { putStoredSecret } = await import("../src/providers/store.js");
@@ -494,6 +512,25 @@ test("custom connectors are added, edited and deleted on the connectors page onl
   assert.ok(row);
   assert.equal(row.carrier, "custom");
   assert.equal(row.name["zh-CN"], "内部文档");
+  // The page never receives the stored header value, and connectors.json keeps only the key.
+  assert.equal(row.custom?.headers?.Authorization, "••••••");
+  const rawFile = fs.readFileSync(path.join(home, "connectors.json"), "utf8");
+  assert.equal(rawFile.includes("token-value"), false);
+  // A blank or masked value on edit keeps the stored secret.
+  const renamed = updateCustomConnector(home, id, {
+    name: "内部文档 v2",
+    transport: "http",
+    url: "https://mcp.example.com/mcp",
+    headers: { Authorization: "••••••" },
+  });
+  assert.equal(renamed.ok, true);
+  const kept = readMcpConfig({ home, cwd: home, trusted: false }).find((config) => config.managedConnectorId === id);
+  assert.equal(kept?.headers?.Authorization, "Bearer token-value");
+  // Custom connectors can be switched off and on by their instance id.
+  const disabledRow = setConnectorEnabled(home, id, false);
+  assert.equal(disabledRow?.state, "disabled");
+  const reenabledRow = setConnectorEnabled(home, id, true);
+  assert.equal(reenabledRow?.enabled, true);
   // Edit.
   const edited = updateCustomConnector(home, id, { name: "内部文档 v2", transport: "stdio", command: "npx", args: ["-y", "demo-mcp"] });
   assert.equal(edited.ok, true);
@@ -503,6 +540,9 @@ test("custom connectors are added, edited and deleted on the connectors page onl
   // Delete.
   assert.equal(removeCustomConnector(home, id), true);
   assert.equal(readMcpConfig({ home, cwd: home, trusted: false }).some((config) => config.managedConnectorId === id), false);
+  // The stored secret is removed with the connector.
+  const { getStoredSecret } = await import("../src/providers/store.js");
+  assert.equal(getStoredSecret(home, connectorCredentialRef(id)), null);
 });
 
 test("the MCP payload hides connector-managed servers from the MCP manager", async (t) => {

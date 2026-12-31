@@ -424,14 +424,15 @@ test("logoutCli reports success and failure with redacted output", async () => {
   assert.equal((failed.error ?? "").includes(TOKEN), false);
 });
 
-test("logoutCli is a no-op when the spec has no logout command", async () => {
+test("logoutCli reports when the spec has no logout command instead of claiming success", async () => {
   const spec: CliConnectorSpec = { ...LARK_CLI_SPEC, logoutArgs: undefined };
   const calls: Call[] = [];
   const result = await logoutCli(
     spec,
     recordingExec({ code: 1, stdout: "", stderr: "should not run" }, calls),
   );
-  assert.deepEqual(result, { ok: true });
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /不支持命令行退出登录/);
   assert.equal(calls.length, 0);
 });
 

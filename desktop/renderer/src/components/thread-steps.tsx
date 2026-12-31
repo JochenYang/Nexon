@@ -885,7 +885,11 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
       preview={item.preview ? (
         <div className="grid gap-2" data-testid="approval-preview">
           <div className="text-xs font-medium text-foreground">
-            {item.preview.kind === "write" ? t("approvalPreviewWrite") : t("approvalPreviewEdit")}
+            {item.preview.kind === "write"
+              ? t("approvalPreviewWrite")
+              : item.preview.kind === "mail"
+                ? t("approvalPreviewMail")
+                : t("approvalPreviewEdit")}
           </div>
           {item.preview.blocks.map((block, at) => (
             <div key={at} className="grid gap-1">
@@ -896,7 +900,9 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
                 </div>
               ) : null}
               <div className="grid gap-1">
-                <span className="text-caption text-muted-foreground">{t("approvalPreviewAfter")}</span>
+                {item.preview?.kind === "mail" ? null : (
+                  <span className="text-caption text-muted-foreground">{t("approvalPreviewAfter")}</span>
+                )}
                 <ToolApprovalCode code={block.after} language="text" />
               </div>
             </div>

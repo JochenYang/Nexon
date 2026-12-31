@@ -180,9 +180,9 @@ export type Item =
   // started it to the event that says how it ended.
   | SubagentRow;
 
-/** What a `write` or an `edit` is about to change: shown on the approval card, never stored. */
+/** What a `write`, an `edit` or a mail send is about to do: shown on the approval card, never stored. */
 export interface ApprovalPreview {
-  kind: "write" | "edit";
+  kind: "write" | "edit" | "mail";
   path: string;
   blocks: { before?: string; after: string }[];
   truncated: boolean;
@@ -192,7 +192,7 @@ export interface ApprovalPreview {
 export function approvalPreview(value: unknown): ApprovalPreview | undefined {
   if (!value || typeof value !== "object") return undefined;
   const row = value as Record<string, unknown>;
-  if (row.kind !== "write" && row.kind !== "edit") return undefined;
+  if (row.kind !== "write" && row.kind !== "edit" && row.kind !== "mail") return undefined;
   const blocks = Array.isArray(row.blocks)
     ? row.blocks.flatMap((block) => {
       if (!block || typeof block !== "object") return [];

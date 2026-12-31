@@ -857,19 +857,15 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, onboa
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models" | "code-index" | "connectors"; tab?: string; nonce: number } | null>(null);
   // First-run onboarding: full screen under the title bar once the splash has finished and the
-  // settings snapshot has arrived; a stored choice counts as already onboarded.
-  const [onboardingDismissed, setOnboardingDismissed] = useState(
-    () => localStorage.getItem("nexon.workModeOnboarding") === "1",
-  );
+  // settings snapshot has arrived; the choice lives in the home's settings (`work_mode_chosen`),
+  // so a second window or a cleared browser cache does not ask again.
   const [onboardingReplayOpen, setOnboardingReplayOpen] = useState(false);
   useEffect(() => {
     if ((onboardingReplay ?? 0) > 0) setOnboardingReplayOpen(true);
   }, [onboardingReplay]);
   const onboardingOpen = settingsLoaded === true
-    && (onboardingReplayOpen || (!onboardingDismissed && settings.work_mode_chosen !== true));
+    && (onboardingReplayOpen || settings.work_mode_chosen !== true);
   const closeOnboarding = () => {
-    localStorage.setItem("nexon.workModeOnboarding", "1");
-    setOnboardingDismissed(true);
     setOnboardingReplayOpen(false);
   };
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
@@ -4617,6 +4613,7 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, onboa
           settings={settings}
           changeSetting={changeSetting}
           onDone={closeOnboarding}
+          replay={onboardingReplayOpen}
         />
       ) : null}
       </div>
@@ -6672,22 +6669,38 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
  * brand, the question and the two steps; the right side has the two mode cards with three example
  * tasks each and the apps they pair with. Enter commits the selection; "set up later" keeps code.
  */
-function WorkModeOnboarding({ settings, changeSetting, onDone }: {
+function WorkModeOnboarding({ settings, changeSetting, onDone, replay }: {
   settings: Record<string, unknown>;
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
   onDone: () => void;
+  replay?: boolean;
 }) {
   const { t } = useI18n();
   const [selected, setSelected] = useState<"office" | "code">(
     settings.work_mode_chosen === true && settings.work_mode === "code" ? "code" : "office",
   );
-  const enter = () => {
-    void changeSetting("work_mode", selected);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const save = async (mode: "office" | "code") => {
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    const failed = await changeSetting("work_mode", mode);
+    setSaving(false);
+    if (failed) {
+      setError(failed);
+      return;
+    }
     onDone();
   };
+  const enter = () => {
+    void save(selected);
+  };
+  // Reopening the guide and leaving it keeps the mode that was already chosen; first-run
+  // "set up later" records the default code mode so the guide does not return.
   const later = () => {
-    void changeSetting("work_mode", "code");
-    onDone();
+    if (replay) onDone();
+    else void save("code");
   };
   const modes = [
     {
@@ -6794,11 +6807,15 @@ function WorkModeOnboarding({ settings, changeSetting, onDone }: {
         </div>
       </div>
       <div className="flex items-center justify-between gap-4 border-t border-border px-8 py-5 lg:px-16">
-        <div className="text-[13px] text-muted-foreground">
-          {t("workModeOnboardingSelected", { mode: selected === "office" ? t("workModeOnboardingOffice") : t("workModeOnboardingCode") })}
+        <div className="min-w-0 text-[13px] text-muted-foreground">
+          {error ? (
+            <span className="text-pen-pink" data-testid="work-mode-error">{error}</span>
+          ) : (
+            t("workModeOnboardingSelected", { mode: selected === "office" ? t("workModeOnboardingOffice") : t("workModeOnboardingCode") })
+          )}
         </div>
         <div className="flex items-center gap-3">
-          <Button variant="ghost" size="md" data-testid="work-mode-later" onClick={later}>
+          <Button variant="ghost" size="md" data-testid="work-mode-later" onClick={later} disabled={saving}>
             {t("workModeOnboardingLater")}
           </Button>
           <Button
@@ -6806,6 +6823,7 @@ function WorkModeOnboarding({ settings, changeSetting, onDone }: {
             size="md"
             data-testid="work-mode-enter"
             onClick={enter}
+            disabled={saving}
             className="bg-highlighter font-semibold text-ink hover:bg-highlighter/90"
           >
             {t("workModeOnboardingEnter")}
