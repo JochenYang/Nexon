@@ -1,0 +1,8 @@
+{
+  "name": "skill-email-triage",
+  "version": "1.0.0",
+  "description": "邮件整理与回复：分类排序、提取待办与截止时间，并起草回复（不自动发送）。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "邮件整理与回复", "shortDescription": "分类、待办、回复草稿", "category": "productivity", "capabilities": ["skills"] }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "skill-ppt-story",
+  "version": "1.0.0",
+  "description": "演示文稿大纲：把材料整理成有主线的演示大纲、逐页要点与演讲稿。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "演示大纲", "shortDescription": "大纲、逐页要点、演讲稿", "category": "productivity", "capabilities": ["skills"] }
+}

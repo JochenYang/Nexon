@@ -1,0 +1,8 @@
+{
+  "name": "skill-xiaohongshu-ops",
+  "version": "1.0.0",
+  "description": "小红书内容运营：基于你提供的素材生成笔记草稿、标题标签、评论整理与复盘表；不自动登录、不自动发布。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "小红书内容运营", "shortDescription": "笔记草稿、评论整理、复盘", "category": "productivity", "capabilities": ["skills"] }
+}

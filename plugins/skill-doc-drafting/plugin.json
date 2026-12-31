@@ -1,0 +1,8 @@
+{
+  "name": "skill-doc-drafting",
+  "version": "1.0.0",
+  "description": "文档起草：起草方案、通知、申请等正式文档，先确认受众与目的再成文。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "文档起草", "shortDescription": "方案、通知、申请", "category": "productivity", "capabilities": ["skills"] }
+}

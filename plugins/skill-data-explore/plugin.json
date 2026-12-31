@@ -1,0 +1,8 @@
+{
+  "name": "skill-data-explore",
+  "version": "1.0.0",
+  "description": "表格分析：核对口径、发现趋势与异常，给出可复现的分析和图表建议。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "表格分析", "shortDescription": "口径、趋势、图表建议", "category": "productivity", "capabilities": ["skills"] }
+}

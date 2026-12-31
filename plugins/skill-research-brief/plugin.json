@@ -1,0 +1,8 @@
+{
+  "name": "skill-research-brief",
+  "version": "1.0.0",
+  "description": "资料调研：围绕主题收集资料、输出带出处的简报与竞品对比表。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "资料调研", "shortDescription": "调研简报、竞品对比", "category": "productivity", "capabilities": ["skills"] }
+}

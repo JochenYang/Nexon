@@ -1,0 +1,8 @@
+{
+  "name": "skill-meeting-minutes",
+  "version": "1.0.0",
+  "description": "会议纪要：提炼议题、已确认决定、行动项与待确认问题。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "会议纪要", "shortDescription": "纪要、行动项表格", "category": "productivity", "capabilities": ["skills"] }
+}

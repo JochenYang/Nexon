@@ -1,0 +1,8 @@
+{
+  "name": "skill-weekly-report",
+  "version": "1.0.0",
+  "description": "周报总结：把零散工作记录整理成结构清晰、可复用的周报或月报。",
+  "capabilities": ["skills"],
+  "skills": ["skills"],
+  "interface": { "displayName": "周报总结", "shortDescription": "周报/月报整理", "category": "productivity", "capabilities": ["skills"] }
+}
