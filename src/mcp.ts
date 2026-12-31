@@ -359,12 +359,12 @@ export function readMcpConfig(opts?: {
   const order: string[] = [];
   const byName = new Map<string, McpServerConfig>();
   // Managed connectors are derived at runtime from `connectors.json`, never written into `mcp.json`.
-  // They own their `connector:<id>` names: a user, plugin or project entry with one of those names is
-  // ignored instead of started alongside or replacing the managed config.
+  // They own their `connector:<id>` names and the sanitized `connector_` form: a user, plugin or
+  // project entry that would normalize to the same tool namespace is ignored instead of started
+  // alongside or replacing the managed config.
   const managedConfigs = readManagedConnectorConfigs(home);
   const managedNames = new Set(managedConfigs.map((config) => config.name));
-  const isManagedName = (name: string): boolean =>
-    managedNames.has(name) || name.startsWith("connector:") || name.startsWith("connector_");
+  const isManagedName = (name: string): boolean => managedNames.has(name) || isReservedConnectorName(name);
 
   /** Parse one file's entries; a non-strict file drops an entry that does not parse. */
   const entriesOf = (
@@ -806,6 +806,15 @@ function sanitizeSegment(input: string): string {
  */
 function sanitizeServerName(input: string): string {
   return sanitizeSegment(input).replace(/_{2,}/g, "_");
+}
+
+/**
+ * Whether a server name belongs to the reserved connector namespace: the literal `connector:`
+ * prefix or any name whose sanitized tool-name prefix would collide with a managed connector
+ * (for example `connector.notion` → `connector_notion`).
+ */
+export function isReservedConnectorName(name: string): boolean {
+  return name.startsWith("connector:") || sanitizeServerName(name).startsWith("connector_");
 }
 
 function allocateQualified(server: string, tool: string, used: Set<string>): string {

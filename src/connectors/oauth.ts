@@ -389,7 +389,7 @@ export interface StartConnectorOAuthOptions {
 }
 
 /** The authorization flow currently waiting for a callback, per home+instance. */
-const activeFlows = new Map<string, () => void>();
+const activeFlows = new Map<string, { token: object; abort: () => void }>();
 
 /**
  * Run one authorization round trip on a temporary loopback listener: `auth()` runs discovery and
@@ -401,7 +401,29 @@ const activeFlows = new Map<string, () => void>();
 export async function startConnectorAuthorization(
   opts: StartConnectorOAuthOptions,
 ): Promise<{ state: "waiting"; authorizationUrl: string; cancel: () => void }> {
+  const flowKey = generationKey(opts.home, opts.instanceId);
   const server = http.createServer();
+  const controller = new AbortController();
+  const closeServer = (): void => {
+    controller.abort();
+    server.closeAllConnections?.();
+    server.close();
+  };
+  // Register this flow before the first await: a concurrent connect replaces the previous flow at
+  // once, and a late discovery answer from a replaced flow must not overwrite the newer one.
+  activeFlows.get(flowKey)?.abort();
+  // A new authorization invalidates every in-flight refresh/provider from before it, so an old
+  // refresh that finishes later cannot overwrite the new account's tokens. The previous grant
+  // stays in place until the new one is saved (a failed attempt does not log the person out).
+  bumpConnectorGeneration(opts.home, opts.instanceId);
+  const myGeneration = connectorGeneration(opts.home, opts.instanceId);
+  const flowToken = {};
+  const isCurrentFlow = (): boolean => activeFlows.get(flowKey)?.token === flowToken;
+  const closeFlow = (): void => {
+    closeServer();
+    if (isCurrentFlow()) activeFlows.delete(flowKey);
+  };
+  activeFlows.set(flowKey, { token: flowToken, abort: closeFlow });
   let port = 0;
   try {
     port = await new Promise<number>((resolve, reject) => {
@@ -412,17 +434,13 @@ export async function startConnectorAuthorization(
       });
     });
   } catch (err) {
-    server.close();
+    closeFlow();
     throw err;
   }
-  // A new authorization invalidates every in-flight refresh/provider from before it, so an old
-  // refresh that finishes later cannot overwrite the new account's tokens. The previous grant
-  // stays in place until the new one is saved (a failed attempt does not log the person out).
-  const flowKey = generationKey(opts.home, opts.instanceId);
-  // A second connect replaces the first waiting listener instead of leaving both open.
-  activeFlows.get(flowKey)?.();
-  bumpConnectorGeneration(opts.home, opts.instanceId);
-  const myGeneration = connectorGeneration(opts.home, opts.instanceId);
+  if (!isCurrentFlow()) {
+    closeFlow();
+    throw new Error("授权已被新的连接或取消替换");
+  }
   const redirectUri = `http://127.0.0.1:${port}/callback`;
   const provider = new ConnectorOAuthProvider({
     home: opts.home,
@@ -433,30 +451,23 @@ export async function startConnectorAuthorization(
     scope: opts.scope,
     redirectUrl: redirectUri,
   });
-  const controller = new AbortController();
-  const closeServer = (): void => {
-    controller.abort();
-    server.closeAllConnections?.();
-    server.close();
-  };
   // Discovery + client registration + the redirect URL (the provider records it). Reconnecting
   // always goes through a fresh authorization: a stored refresh token must not skip the page.
   try {
     await auth(provider, { serverUrl: opts.endpoint, scope: opts.scope, forceReauthorization: true });
   } catch (err) {
-    closeServer();
+    closeFlow();
     throw err;
   }
   const authorizationUrl = provider.takeAuthorizationUrl();
+  if (!isCurrentFlow()) {
+    closeFlow();
+    throw new Error("授权已被新的连接或取消替换");
+  }
   if (!authorizationUrl) {
-    closeServer();
+    closeFlow();
     throw new Error("该服务没有返回授权地址");
   }
-  const closeFlow = (): void => {
-    closeServer();
-    if (activeFlows.get(flowKey) === closeFlow) activeFlows.delete(flowKey);
-  };
-  activeFlows.set(flowKey, closeFlow);
   opts.openUrl?.(authorizationUrl);
   void (async () => {
     try {
@@ -474,7 +485,7 @@ export async function startConnectorAuthorization(
         },
         opts.home,
       );
-      if (readConnectorGrant(opts.home, opts.instanceId)?.tokens !== undefined) {
+      if (isCurrentFlow() && readConnectorGrant(opts.home, opts.instanceId)?.tokens !== undefined) {
         opts.onAuthorized?.();
       }
     } catch {

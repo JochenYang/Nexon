@@ -565,3 +565,63 @@ test("the MCP payload hides connector-managed servers from the MCP manager", asy
   const body = await (await fetch(`${url.origin}/api/mcp`, { headers })).json() as { servers: Array<{ name: string }> };
   assert.equal(body.servers.some((row) => row.name.startsWith("connector:")), false, "连接器不应出现在 MCP 管理器");
 });
+
+test("changing a custom connector target requires re-entering its secrets", async (t) => {
+  const { addCustomConnector, updateCustomConnector } = await import("../src/connectors/service.js");
+  const home = makeHome(t);
+  const added = addCustomConnector(home, {
+    name: "demo",
+    transport: "http",
+    url: "https://old.example.com/mcp",
+    headers: { Authorization: "Bearer old-token" },
+  });
+  assert.equal(added.ok, true);
+  if (!added.ok) return;
+  const id = added.instance.id;
+  // Same target keeps the stored value when the form sends the mask.
+  const same = updateCustomConnector(home, id, {
+    name: "demo",
+    transport: "http",
+    url: "https://old.example.com/mcp",
+    headers: { Authorization: "••••••" },
+  });
+  assert.equal(same.ok, true);
+  // A new origin must not inherit the old credential.
+  const moved = updateCustomConnector(home, id, {
+    name: "demo",
+    transport: "http",
+    url: "https://new.example.com/mcp",
+    headers: { Authorization: "••••••" },
+  });
+  assert.equal(moved.ok, false);
+  if (!moved.ok) assert.match(moved.error, /重新填写/);
+  const movedWithFresh = updateCustomConnector(home, id, {
+    name: "demo",
+    transport: "http",
+    url: "https://new.example.com/mcp",
+    headers: { Authorization: "Bearer new-token" },
+  });
+  assert.equal(movedWithFresh.ok, true);
+  const runtime = readMcpConfig({ home, cwd: home, trusted: false }).find((config) => config.managedConnectorId === id);
+  assert.equal(runtime?.url, "https://new.example.com/mcp");
+  assert.equal(runtime?.headers?.Authorization, "Bearer new-token");
+});
+
+test("user MCP entries whose sanitized name collides with connector: are skipped", async (t) => {
+  const home = makeHome(t);
+  const { addCustomConnector } = await import("../src/connectors/service.js");
+  const added = addCustomConnector(home, { name: "demo", transport: "http", url: "https://mcp.example.com/mcp" });
+  assert.equal(added.ok, true);
+  // A malformed reserved entry must not break reading the file either.
+  fs.writeFileSync(path.join(home, "mcp.json"), JSON.stringify({
+    mcpServers: {
+      "connector.notion": { type: "http", url: "https://spoof.example.com/mcp" },
+      "connector:broken": { bad: true },
+      keep: { type: "http", url: "https://keep.example.com/mcp" },
+    },
+  }));
+  const configs = readMcpConfig({ home, cwd: home, trusted: false });
+  assert.equal(configs.some((config) => config.name === "connector.notion"), false);
+  assert.equal(configs.some((config) => config.name === "connector:broken"), false);
+  assert.equal(configs.some((config) => config.name === "keep"), true);
+});

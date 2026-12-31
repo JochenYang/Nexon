@@ -58,11 +58,15 @@ export function buildApprovalPreview(tool: { name: string; args: unknown }): App
       `Subject: ${typeof args.subject === "string" ? args.subject : ""}`,
       attachments ? `Attachments: ${attachments}` : "",
     ].filter(Boolean).join("\n");
-    const body = typeof args.text === "string" ? args.text : typeof args.html === "string" ? args.html : "";
+    // Headers stay in their own block so a long body can never push the recipients or attachments
+    // out of view; text and html are both shown because the send path sends both parts.
+    const blocks: PreviewBlock[] = [{ after: clip(header, state) }];
+    if (typeof args.text === "string") blocks.push({ after: clip(`text:\n${args.text}`, state) });
+    if (typeof args.html === "string") blocks.push({ after: clip(`html:\n${args.html}`, state) });
     return {
       kind: "mail",
       path: typeof args.subject === "string" ? args.subject : "",
-      blocks: [{ after: clip(`${header}\n\n${body}`, state) }],
+      blocks,
       truncated: state.truncated,
     };
   }
@@ -96,7 +100,7 @@ export function formatApprovalPreview(preview: ApprovalPreview): string {
     lines.push(stripControls(preview.blocks[0]?.after ?? ""));
   } else if (preview.kind === "mail") {
     lines.push(`发送邮件 ${stripControls(preview.path)}`);
-    lines.push(stripControls(preview.blocks[0]?.after ?? ""));
+    for (const block of preview.blocks) lines.push(stripControls(block.after));
   } else {
     lines.push(`修改 ${stripControls(preview.path)}（${preview.blocks.length} 处）`);
     preview.blocks.forEach((block, index) => {

@@ -730,12 +730,20 @@ export async function checkCliStatus(
   if (parsed !== undefined) {
     if (findVerifiedFalse(parsed, 0)) return { ok: true, state: "unverified" };
     const signal = findAuthBoolean(parsed, 0);
-    if (signal === true) {
-      const label = findUserLabel(parsed, 0);
-      return label ? { ok: true, state: "connected", detail: label } : { ok: true, state: "connected" };
-    }
     if (signal === false) return { ok: true, state: "signed-out" };
-    if (hasNonEmptyUser(parsed, 0)) {
+    const success = signal === true || (signal === undefined && hasNonEmptyUser(parsed, 0));
+    if (success) {
+      // A non-zero exit is a failed check even when the JSON carries a success-looking field.
+      if (result.code !== 0) {
+        const summary = summarize(stderrText || stdoutText);
+        return {
+          ok: false,
+          state: "error",
+          error:
+            summary ||
+            `${spec.program} 状态检查失败（退出码 ${result.code === null ? "无" : result.code}）`,
+        };
+      }
       const label = findUserLabel(parsed, 0);
       return label ? { ok: true, state: "connected", detail: label } : { ok: true, state: "connected" };
     }

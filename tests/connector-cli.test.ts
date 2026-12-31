@@ -516,3 +516,23 @@ test("npm installs run through npm's CLI script under node on Windows instead of
     assert.deepEqual(invocation.args, args);
   }
 });
+
+test("checkCliStatus treats a non-zero exit with JSON success fields as an error", async () => {
+  const result = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({
+      code: 1,
+      stdout: JSON.stringify({ authenticated: true, user: { name: "Alice" } }),
+      stderr: "token expired",
+    }),
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.state, "error");
+  // An explicit signed-out JSON answer still reads as signed out on a non-zero exit.
+  const signedOut = await checkCliStatus(
+    LARK_CLI_SPEC,
+    recordingExec({ code: 1, stdout: JSON.stringify({ authenticated: false }), stderr: "" }),
+  );
+  assert.equal(signedOut.ok, true);
+  assert.equal(signedOut.state, "signed-out");
+});

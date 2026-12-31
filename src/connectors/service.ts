@@ -82,6 +82,35 @@ function catalogNames(entry: ConnectorCatalogEntry): Record<string, string> {
 
 export function listConnectorRows(home: string, registry?: McpRegistry | null): ConnectorRow[] {
   const instances = listConnectorInstances(home);
+  // An older file stored custom header/env values inline: move them to the credential store once,
+  // leaving only key names behind.
+  for (const instance of instances) {
+    if (!instance.custom) continue;
+    const headers = instance.custom.headers;
+    const env = instance.custom.env;
+    const hasInline = (map: Record<string, string> | undefined): boolean =>
+      map !== undefined && Object.values(map).some((value) => value !== "");
+    if (!hasInline(headers) && !hasInline(env)) continue;
+    const existing = readCustomSecret(home, instance.id);
+    const values = (map: Record<string, string> | undefined, stored: Record<string, string> | undefined): Record<string, string> | undefined => {
+      if (!map) return stored;
+      const out: Record<string, string> = { ...(stored ?? {}) };
+      for (const [key, value] of Object.entries(map)) {
+        if (value !== "") out[key] = value;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+    const merged = { headers: values(headers, existing.headers), env: values(env, existing.env) };
+    const publicSpec = { ...instance.custom };
+    if (headers) publicSpec.headers = Object.fromEntries(Object.keys(headers).map((key) => [key, ""]));
+    if (env) publicSpec.env = Object.fromEntries(Object.keys(env).map((key) => [key, ""]));
+    instance.custom = publicSpec;
+    writeCustomSecret(home, instance.id, {
+      ...(merged.headers ? { headers: merged.headers } : {}),
+      ...(merged.env ? { env: merged.env } : {}),
+    });
+    upsertConnectorInstance(home, instance);
+  }
   const byConnector = new Map<string, ConnectorInstance>();
   for (const instance of instances) {
     if (!byConnector.has(instance.connectorId)) byConnector.set(instance.connectorId, instance);
@@ -341,12 +370,33 @@ export function addCustomConnector(home: string, input: unknown): { ok: true; in
   return { ok: true, instance };
 }
 
+function sameCustomTarget(left: CustomConnectorSpec, right: CustomConnectorSpec): boolean {
+  if (left.transport !== right.transport) return false;
+  if (left.transport === "http") return left.url === right.url;
+  return left.command === right.command
+    && JSON.stringify(left.args ?? []) === JSON.stringify(right.args ?? [])
+    && (left.cwd ?? "") === (right.cwd ?? "");
+}
+
+/** True when any submitted secret value is blank or the mask placeholder. */
+function hasUnfilledSecret(spec: CustomConnectorSpec): boolean {
+  const unfilled = (map: Record<string, string> | undefined): boolean =>
+    map !== undefined && Object.values(map).some((value) => value === "" || value === CUSTOM_SECRET_MASK);
+  return unfilled(spec.headers) || unfilled(spec.env);
+}
+
 export function updateCustomConnector(home: string, id: string, input: unknown): { ok: true; instance: ConnectorInstance } | { ok: false; error: string } {
   const existing = getConnectorInstance(id, home);
   if (!existing || !existing.custom) return { ok: false, error: "没有这个自定义连接器。" };
   const validated = validateCustomConnector(input);
   if (!validated.ok) return validated;
-  const { publicSpec, secret } = splitCustomSecrets(validated.spec, readCustomSecret(home, id));
+  // Stored values belong to the old target: a URL, command or working folder change must be
+  // followed by re-entering the headers/env instead of silently carrying them to the new target.
+  const sameTarget = sameCustomTarget(existing.custom, validated.spec);
+  if (!sameTarget && hasUnfilledSecret(validated.spec)) {
+    return { ok: false, error: "连接目标已变化，请重新填写请求头或环境变量的值。" };
+  }
+  const { publicSpec, secret } = splitCustomSecrets(validated.spec, sameTarget ? readCustomSecret(home, id) : {});
   existing.custom = publicSpec;
   writeCustomSecret(home, id, secret);
   upsertConnectorInstance(home, existing);
@@ -478,13 +528,18 @@ export async function disconnectConnector(home: string, connectorId: string, exe
       const result = await logoutCli(spec, { ...(exec ? { exec } : {}), home });
       if (!result.ok) return { ok: false, error: result.error ?? "退出登录失败" };
       cliStateCache.set(`${home}\u0000${entry.id}`, { state: "needs-auth", at: Date.now() });
-    } else if (instance) {
-      // The vendor CLI has no logout command: disconnect only switches the connector off in Nexon
-      // (its CLI skill and commands stop being available), while the vendor account stays signed in.
-      instance.enabled = false;
-      upsertConnectorInstance(home, instance);
     } else {
-      return { ok: false, error: "没有这个连接器实例。" };
+      // No logout command: disconnect only switches the connector off in Nexon (its CLI skill and
+      // commands stop being available), while the vendor account stays signed in. A vendor login
+      // that predates Nexon's own instance still gets a disabled row instead of a 404.
+      const target: ConnectorInstance = instance ?? {
+        id: entry.id,
+        connectorId: entry.id,
+        enabled: false,
+        createdAt: Date.now(),
+      };
+      target.enabled = false;
+      upsertConnectorInstance(home, target);
     }
   } else if (entry?.carrier === "mail") {
     if (!instance) return { ok: false, error: "没有这个连接器实例。" };

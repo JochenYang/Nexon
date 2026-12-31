@@ -117,6 +117,8 @@ interface PendingApproval {
   resolve: (answer: ApprovalAnswer) => void;
   /** The built-in tool being asked about, when it is one; file tools are never allowed by shape. */
   toolName?: string;
+  /** An ask that must be answered for this call alone (a mail send): no session shape either. */
+  manual?: boolean;
 }
 
 /** Width of one code point in terminal cells; rough on purpose (CJK/full-width only). */
@@ -477,15 +479,19 @@ class Tui {
       ? tool.args as Record<string, unknown>
       : {};
     // The person's own rules apply here exactly as they do in the window: a deny refuses, an
-    // allow answers a question, and a list that cannot be read refuses rather than vanishing.
-    let ruled: { action: "allow" | "ask" | "deny"; message?: string; reason?: string } = storedRuleVerdict(
+    // allow answers a question — unless the policy marked the ask manual (mail send) — and a list
+    // that cannot be read refuses rather than vanishing.
+    const storedRule = storedRuleVerdict(
       this.home,
       this.mode,
       tool?.name ?? "bash",
       command,
       toolArgs,
       verdict,
-    ) ?? verdict;
+    );
+    const ruleAnswers = storedRule !== undefined && !(storedRule.action === "allow" && verdict.manual === true);
+    let ruled: { action: "allow" | "ask" | "deny"; message?: string; reason?: string } =
+      ruleAnswers ? storedRule! : verdict;
     const savedPolicy = storedToolPolicies(this.home);
     if (savedPolicy.error) {
       this.info(`未运行（工具策略无法读取：${savedPolicy.error}）: ${command}`);
@@ -497,7 +503,7 @@ class Tui {
       if (toolPolicy === "always_ask") ruled = { action: "ask", reason: "confirm" };
       else return "allow";
     }
-    if (ruled.action === "ask" && toolPolicy === "always_allow" && this.mode !== "plan") return "allow";
+    if (ruled.action === "ask" && toolPolicy === "always_allow" && this.mode !== "plan" && verdict.manual !== true) return "allow";
     if (ruled.action === "deny") {
       // A credential read is refused by policy in every mode; the mode's own name would mislead.
       this.info(ruled.message
@@ -515,8 +521,14 @@ class Tui {
     // file it can match, a shape for `write`/`edit` has no path left in it, and a deletion
     // approved once is not a standing permission to delete anything like it.
     if (verdict.reason !== "network" && verdict.reason !== "broad" && verdict.reason !== "dangerous"
+      && verdict.manual !== true
       && !isFileTool(tool?.name ?? "") && this.allowedShapes.has(commandShape(command))) return "allow";
-    const decision = await this.askApproval(command, tool ? buildApprovalPreview(tool) : undefined, tool?.name);
+    const decision = await this.askApproval(
+      command,
+      tool ? buildApprovalPreview(tool) : undefined,
+      tool?.name,
+      verdict.manual === true,
+    );
     if (decision !== "allow") return "deny";
     // Re-check policy after approval: a rule added or a policy file broken while the prompt was
     // open refuses the call instead of running on a stale answer.
@@ -530,9 +542,9 @@ class Tui {
     return "allow";
   }
 
-  private askApproval(command: string, preview?: ApprovalPreview, toolName?: string): Promise<ApprovalAnswer> {
+  private askApproval(command: string, preview?: ApprovalPreview, toolName?: string, manual?: boolean): Promise<ApprovalAnswer> {
     return new Promise((resolve) => {
-      this.pendingApproval = { command, preview, resolve, toolName };
+      this.pendingApproval = { command, preview, resolve, toolName, ...(manual ? { manual: true } : {}) };
       if (preview) this.info(formatApprovalPreview(preview));
       this.renderNow();
     });
@@ -548,7 +560,9 @@ class Tui {
       pending.resolve("deny");
       return;
     }
-    if (answer === "a" && !isFileTool(pending.toolName ?? "")) {
+    if (answer === "a" && pending.manual) {
+      this.info(`已允许本次（该操作每次都要确认，不放行同类）: ${pending.command}`);
+    } else if (answer === "a" && !isFileTool(pending.toolName ?? "")) {
       this.allowedShapes.add(commandShape(pending.command));
       this.info(`本会话放行同类命令: ${pending.command}`);
     } else if (answer === "a") {

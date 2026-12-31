@@ -49,7 +49,7 @@ import { maybeAutoCleanTrash } from "./gc.js";
 import { insideRoot } from "./boundary.js";
 import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
-import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
+import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, isReservedConnectorName, type McpTool } from "./mcp.js";
 import { listConnectorRows, setConnectorEnabled, disconnectConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState, addCustomConnector, updateCustomConnector, removeCustomConnector } from "./connectors/service.js";
 import { connectorEntry as connectorEntryOf } from "./connectors/catalog.js";
 import { networkAllowlist } from "./policy.js";
@@ -2733,6 +2733,8 @@ function bootScript(hub: WebHub): string {
 
 /** Pending connector authorization flows, so disconnect or a second connect can cancel them. */
 const pendingConnectorFlows = new Map<string, () => void>();
+/** Latest connect request per connector; a slower earlier answer must not replace it. */
+const connectorConnectSeq = new Map<string, number>();
 
 function connectorFlowKey(home: string, connectorId: string): string {
   return `${home}\u0000${connectorId}`;
@@ -5035,12 +5037,20 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       }
       try {
         const flowKey = connectorFlowKey(hub.store.home, connectorId);
+        const seq = (connectorConnectSeq.get(flowKey) ?? 0) + 1;
+        connectorConnectSeq.set(flowKey, seq);
         pendingConnectorFlows.get(flowKey)?.();
         const flow = await connectConnector(hub.store.home, connectorId, undefined, () => {
+          if (connectorConnectSeq.get(flowKey) !== seq) return;
           // The callback saved tokens: start the managed MCP server so its tools appear at once.
           pendingConnectorFlows.delete(flowKey);
           hub.startMcpInBackground();
         });
+        // A newer connect or a disconnect while discovery was running owns this connector now.
+        if (connectorConnectSeq.get(flowKey) !== seq) {
+          flow.cancel();
+          return json(res, 409, { error: "授权已被新的连接或取消替换" });
+        }
         pendingConnectorFlows.set(flowKey, flow.cancel);
         return json(res, 200, { state: flow.state, authorizationUrl: flow.authorizationUrl });
       } catch (err) {
@@ -5049,6 +5059,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (data.action === "cancel") {
       const flowKey = connectorFlowKey(hub.store.home, connectorId);
+      connectorConnectSeq.set(flowKey, (connectorConnectSeq.get(flowKey) ?? 0) + 1);
       const cancel = pendingConnectorFlows.get(flowKey);
       if (cancel) {
         pendingConnectorFlows.delete(flowKey);
@@ -5071,6 +5082,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (data.action === "disconnect") {
       const flowKey = connectorFlowKey(hub.store.home, connectorId);
+      connectorConnectSeq.set(flowKey, (connectorConnectSeq.get(flowKey) ?? 0) + 1);
       const cancel = pendingConnectorFlows.get(flowKey);
       if (cancel) {
         pendingConnectorFlows.delete(flowKey);
@@ -6299,9 +6311,9 @@ function writeFailure(err: unknown): Error {
   return typeof status === "number" ? (err as Error) : httpError(400, errorText(err));
 }
 
-/** Managed connectors own `connector:<id>` names; user MCP routes must never write them. */
+/** Managed connectors own `connector:<id>` names and their `connector_` sanitized form. */
 function isManagedConnectorName(name: string): boolean {
-  return name.startsWith("connector:");
+  return isReservedConnectorName(name);
 }
 
 async function addMcpServer(hub: WebHub, data: Record<string, unknown>): Promise<{ name: string }> {

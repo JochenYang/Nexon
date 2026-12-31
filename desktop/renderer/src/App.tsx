@@ -461,6 +461,8 @@ export default function App() {
   const [locale, setLocale] = useState<Locale>(() => resolveLocale(initialBoot().language));
   const [splashed, setSplashed] = useState(() => sessionStorage.getItem("nexon.splashed") === "1");
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  /** A failed settings read must not read as "first run" and pop the onboarding. */
+  const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
   /** Incremented when the settings window asks to show the onboarding again. */
   const [onboardingReplay, setOnboardingReplay] = useState(0);
 
@@ -471,6 +473,7 @@ export default function App() {
       setSettingsLoaded(true);
     }).catch(() => {
       setLocale(resolveLocale());
+      setSettingsLoadFailed(true);
       setSettingsLoaded(true);
     });
   }, []);
@@ -527,6 +530,7 @@ export default function App() {
             changeSetting={changeSetting}
             setSettings={(value) => setSettings(value)}
             settingsLoaded={settingsLoaded}
+            settingsLoadFailed={settingsLoadFailed}
             onboardingReplay={onboardingReplay}
             onReplayOnboarding={() => setOnboardingReplay((value) => value + 1)}
           />
@@ -545,7 +549,7 @@ function withTokenTrailingSpace(text: string): string {
   return /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+$/.test(trimmed) ? `${trimmed} ` : text;
 }
 
-function Workbench({ settings, changeSetting, setSettings, settingsLoaded, onboardingReplay, onReplayOnboarding }: {
+function Workbench({ settings, changeSetting, setSettings, settingsLoaded, settingsLoadFailed, onboardingReplay, onReplayOnboarding }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
@@ -553,6 +557,8 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, onboa
   setSettings: (value: Record<string, unknown>) => void;
   /** Whether the settings snapshot from the service has arrived. */
   settingsLoaded?: boolean;
+  /** True when the settings read failed; the onboarding must not pop over an empty snapshot. */
+  settingsLoadFailed?: boolean;
   /** Incremented each time the settings window asks to show the onboarding again. */
   onboardingReplay?: number;
   /** Lets the settings window reopen the full-screen onboarding. */
@@ -863,7 +869,7 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, onboa
   useEffect(() => {
     if ((onboardingReplay ?? 0) > 0) setOnboardingReplayOpen(true);
   }, [onboardingReplay]);
-  const onboardingOpen = settingsLoaded === true
+  const onboardingOpen = settingsLoaded === true && !settingsLoadFailed
     && (onboardingReplayOpen || settings.work_mode_chosen !== true);
   const closeOnboarding = () => {
     setOnboardingReplayOpen(false);

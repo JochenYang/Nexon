@@ -28,3 +28,28 @@ test("an approval preview clips each block and stops at 20 edits", () => {
 
   assert.equal(buildApprovalPreview({ name: "read", args: { path: "a.txt" } }), undefined);
 });
+
+test("a mail send preview keeps recipients and attachments in their own block and shows both bodies", () => {
+  const preview = buildApprovalPreview({
+    name: "mail",
+    args: {
+      action: "send",
+      to: ["alice@example.com"],
+      cc: ["carol@example.com"],
+      bcc: ["hidden@example.com"],
+      subject: "Quarterly report",
+      text: "plain body",
+      html: "<p>html body</p>",
+      attachments: [{ filename: "report.pdf", path: "out/report.pdf" }],
+    },
+  });
+  assert.ok(preview);
+  assert.equal(preview.kind, "mail");
+  assert.equal(preview.blocks.length, 3);
+  const header = preview.blocks[0].after;
+  assert.match(header, /Bcc: hidden@example\.com/);
+  assert.match(header, /Attachments: report\.pdf \(out\/report\.pdf\)/);
+  assert.match(preview.blocks[1].after, /plain body/);
+  assert.match(preview.blocks[2].after, /<p>html body<\/p>/);
+  assert.equal(buildApprovalPreview({ name: "mail", args: { action: "search", query: "x" } }), undefined);
+});

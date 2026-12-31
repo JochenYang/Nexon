@@ -67,7 +67,7 @@ function parseKeyValueLines(text: string): Record<string, string> | undefined {
     if (at <= 0) continue;
     const key = line.slice(0, at).trim();
     const value = line.slice(at + 1).trim();
-    if (key && value) out[key] = value;
+    if (key) out[key] = value;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -211,6 +211,16 @@ export function ConnectorsPage() {
       setError(t("connectorsLoadFailed"));
     }
   };
+
+  // A saved custom connector starts in the background: poll while any row is still starting so
+  // the badge settles to connected or error without the person reopening the page.
+  const hasStarting = rows?.some((row) => row.state === "starting") === true;
+  useEffect(() => {
+    if (!hasStarting) return;
+    const timer = window.setTimeout(() => { void load(); }, 1500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasStarting, rows]);
 
   useEffect(() => {
     let alive = true;
