@@ -489,3 +489,15 @@ test("streamCliAuth returns the URL while the login process keeps running and tr
   assert.ok(stopActiveCliAuth() >= 1, "应能主动回收登录进程");
   assert.deepEqual(activeCliAuthPids(), []);
 });
+
+test("wecom, dingtalk and tencent-meeting CLI status parsers recognize their login shapes", async () => {
+  const { WECOM_CLI_SPEC, DINGTALK_CLI_SPEC, TMEET_CLI_SPEC } = await import("../src/connectors/cli.js");
+  const wecom = await checkCliStatus(WECOM_CLI_SPEC, recordingExec({ code: 0, stdout: "authorized\n", stderr: "" }));
+  assert.equal(wecom.state, "connected");
+  const dingtalk = await checkCliStatus(DINGTALK_CLI_SPEC, recordingExec({ code: 0, stdout: '{"authenticated":true}\n', stderr: "" }));
+  assert.equal(dingtalk.state, "connected");
+  const tmeet = await checkCliStatus(TMEET_CLI_SPEC, recordingExec({ code: 0, stdout: "Logged in as user@example.com\n", stderr: "" }));
+  assert.equal(tmeet.state, "connected");
+  const out = await checkCliStatus(WECOM_CLI_SPEC, recordingExec({ code: 0, stdout: "not authorized\n", stderr: "" }));
+  assert.equal(out.state, "signed-out");
+});

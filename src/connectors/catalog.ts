@@ -6,7 +6,7 @@
  * mail adapter) and never carries scripts or arbitrary commands. User instances (accounts,
  * credentials, enable state) live in `connectors.json`; this file only says what can be connected.
  */
-export type ConnectorCarrier = "mcp-oauth" | "cli" | "mail";
+export type ConnectorCarrier = "mcp-oauth" | "cli" | "mail" | "custom";
 
 export interface ConnectorCatalogEntry {
   /** Stable id; also the credential namespace and the runtime MCP server name. */
@@ -66,6 +66,30 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
     serviceName: "腾讯文档",
   },
   {
+    id: "atlassian",
+    name: { "zh-CN": "Atlassian（Jira / Confluence）", en: "Atlassian (Jira / Confluence)" },
+    description: {
+      "zh-CN": "搜索和创建 Jira 工单、读写 Confluence 页面",
+      en: "Search and create Jira issues, read and write Confluence pages",
+    },
+    category: "collaboration",
+    carrier: "mcp-oauth",
+    url: "https://mcp.atlassian.com/v2/mcp",
+    serviceName: "Atlassian",
+  },
+  {
+    id: "airtable",
+    name: { "zh-CN": "Airtable", en: "Airtable" },
+    description: {
+      "zh-CN": "查询、创建和更新 Airtable 多维表格记录",
+      en: "Query, create and update Airtable records",
+    },
+    category: "collaboration",
+    carrier: "mcp-oauth",
+    url: "https://mcp.airtable.com/mcp",
+    serviceName: "Airtable",
+  },
+  {
     id: "feishu",
     name: { "zh-CN": "飞书", en: "Feishu" },
     description: {
@@ -75,6 +99,39 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
     category: "collaboration",
     carrier: "cli",
     serviceName: "飞书",
+  },
+  {
+    id: "wecom",
+    name: { "zh-CN": "企业微信", en: "WeCom" },
+    description: {
+      "zh-CN": "管日程、约会议、查文档与待办",
+      en: "Manage schedules, meetings, docs and to-dos",
+    },
+    category: "collaboration",
+    carrier: "cli",
+    serviceName: "企业微信",
+  },
+  {
+    id: "dingtalk",
+    name: { "zh-CN": "钉钉", en: "DingTalk" },
+    description: {
+      "zh-CN": "管日程、查文档、跟待办",
+      en: "Manage schedules, docs and to-dos",
+    },
+    category: "collaboration",
+    carrier: "cli",
+    serviceName: "钉钉",
+  },
+  {
+    id: "tencent-meeting",
+    name: { "zh-CN": "腾讯会议", en: "Tencent Meeting" },
+    description: {
+      "zh-CN": "帮你查会议日程和纪要",
+      en: "Look up meeting schedules and notes",
+    },
+    category: "collaboration",
+    carrier: "cli",
+    serviceName: "腾讯会议",
   },
   {
     id: "qq-mail",

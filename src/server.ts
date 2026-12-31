@@ -50,7 +50,7 @@ import { insideRoot } from "./boundary.js";
 import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
-import { listConnectorRows, setConnectorEnabled, disconnectConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState } from "./connectors/service.js";
+import { listConnectorRows, setConnectorEnabled, disconnectConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState, addCustomConnector, updateCustomConnector, removeCustomConnector } from "./connectors/service.js";
 import { connectorEntry as connectorEntryOf } from "./connectors/catalog.js";
 import { networkAllowlist } from "./policy.js";
 import { SUBAGENT_ID, readRuns, summaryOf, type SubagentSummary } from "./subagent-runs.js";
@@ -3307,7 +3307,11 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts.join("/") === "api/mcp") return json(res, 200, mcpPayloadWithoutSession(hub));
   if (parts.join("/") === "api/connectors") {
     // Refresh the CLI status for enabled CLI connectors in the background so the next read is current.
-    void refreshCliState(hub.store.home, "feishu").catch(() => undefined);
+    for (const id of ["feishu", "wecom", "dingtalk", "tencent-meeting"]) {
+      const enabled = listConnectorRows(hub.store.home, hub.mcp?.registry ?? null)
+        .some((row) => row.connectorId === id && row.enabled && row.carrier === "cli");
+      if (enabled) void refreshCliState(hub.store.home, id).catch(() => undefined);
+    }
     return json(res, 200, { connectors: listConnectorRows(hub.store.home, hub.mcp?.registry ?? null) });
   }
   // What other agents' config folders on this machine hold, for the data page's import card.
@@ -4980,6 +4984,29 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return json(res, 200, await addMcpServer(hub, data));
   }
   if (parts.join("/") === "api/connectors") {
+    // Custom connectors live on the connectors page, not in mcp.json or the MCP manager.
+    if (data.action === "add-custom") {
+      const result = addCustomConnector(hub.store.home, data.custom);
+      if (!result.ok) return json(res, 400, { error: result.error });
+      hub.startMcpInBackground();
+      return json(res, 200, { connector: listConnectorRows(hub.store.home, hub.mcp?.registry ?? null).find((row) => row.id === result.instance.id) });
+    }
+    if (data.action === "update-custom") {
+      const id = typeof data.connectorId === "string" ? data.connectorId : "";
+      if (!id) return json(res, 400, { error: "connectorId is required." });
+      const result = updateCustomConnector(hub.store.home, id, data.custom);
+      if (!result.ok) return json(res, 400, { error: result.error });
+      hub.startMcpInBackground();
+      return json(res, 200, { connector: listConnectorRows(hub.store.home, hub.mcp?.registry ?? null).find((row) => row.id === id) });
+    }
+    if (data.action === "delete-custom") {
+      const id = typeof data.connectorId === "string" ? data.connectorId : "";
+      if (!id) return json(res, 400, { error: "connectorId is required." });
+      const removed = removeCustomConnector(hub.store.home, id);
+      if (!removed) return json(res, 404, { error: "No such custom connector." });
+      hub.startMcpInBackground();
+      return json(res, 200, { ok: true });
+    }
     const connectorId = typeof data.connectorId === "string" ? data.connectorId : "";
     if (!connectorId) return json(res, 400, { error: "connectorId is required." });
     const carrier = connectorEntryOf(connectorId)?.carrier;
@@ -6040,7 +6067,9 @@ function mcpPayload(hub: WebHub, c: SessionController): Record<string, unknown> 
   // would start says it is starting.
   let configured: ReturnType<typeof readMcpConfig>;
   try {
-    configured = readMcpConfig(pluginOptions(hub));
+    // Connector-managed servers (catalog connectors and custom connectors) belong to the
+    // connectors page; the MCP manager shows only user, plugin and project entries.
+    configured = readMcpConfig(pluginOptions(hub)).filter((config) => config.managedConnectorId === undefined);
   } catch (err) {
     return { servers: [], tools: [], builtin: [], error: errorText(err) };
   }
@@ -6077,7 +6106,7 @@ function mcpPayloadWithoutSession(hub: WebHub): Record<string, unknown> {
   const builtin = builtinToolSummaries().map((tool) => ({ ...tool, disabled: off.has(tool.name), policy: toolPolicyApplicable(tool.name) }));
   let servers: ReturnType<typeof readMcpConfig>;
   try {
-    servers = readMcpConfig(pluginOptions(hub));
+    servers = readMcpConfig(pluginOptions(hub)).filter((config) => config.managedConnectorId === undefined);
   } catch (err) {
     // A configuration that cannot be read is not "none configured": the lists are empty and the
     // reason says why, as they are when a conversation's read fails.

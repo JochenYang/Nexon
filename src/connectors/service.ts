@@ -20,12 +20,19 @@ import {
   removeConnectorInstance,
   upsertConnectorInstance,
   type ConnectorInstance,
+  type CustomConnectorSpec,
 } from "./store.js";
 import type { McpRegistry } from "../mcp.js";
 import { connectorServerName } from "./runtime.js";
 import {
   LARK_AUTH_HOSTS,
   LARK_CLI_SPEC,
+  WECOM_CLI_SPEC,
+  WECOM_AUTH_HOSTS,
+  DINGTALK_CLI_SPEC,
+  DINGTALK_AUTH_HOSTS,
+  TMEET_CLI_SPEC,
+  TMEET_AUTH_HOSTS,
   checkCliStatus,
   cliInstallCommand,
   ensureCliInstalled,
@@ -61,6 +68,8 @@ export interface ConnectorRow {
   serverName?: string;
   error?: string;
   tools?: number;
+  /** Definition of a custom connector (editable on the connectors page). */
+  custom?: CustomConnectorSpec;
 }
 
 function catalogNames(entry: ConnectorCatalogEntry): Record<string, string> {
@@ -121,7 +130,133 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
     }
     rows.push(row);
   }
+  // Custom connectors defined on this page: each is its own row, never part of the catalog.
+  for (const instance of instances) {
+    if (!instance.custom) continue;
+    const serverName = connectorServerName(instance.id);
+    const status = registry?.status().find((item) => item.name === serverName);
+    const row: ConnectorRow = {
+      id: instance.id,
+      connectorId: instance.id,
+      name: { "zh-CN": instance.custom.name, en: instance.custom.name },
+      description: {
+        "zh-CN": instance.custom.description ?? (instance.custom.transport === "http" ? instance.custom.url ?? "" : instance.custom.command ?? ""),
+        en: instance.custom.description ?? (instance.custom.transport === "http" ? instance.custom.url ?? "" : instance.custom.command ?? ""),
+      },
+      category: "developer",
+      carrier: "custom",
+      state: "connected",
+      enabled: instance.enabled,
+      serverName,
+      custom: instance.custom,
+    };
+    if (!instance.enabled) {
+      row.state = "disabled";
+    } else if (status?.state === "ready") {
+      row.state = "connected";
+      row.tools = status.tools;
+    } else if (status?.state === "failed") {
+      row.state = "error";
+      row.error = status.error;
+    }
+    rows.push(row);
+  }
   return rows;
+}
+
+function cleanStringMap(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const name = key.trim();
+    if (!name || typeof value !== "string") continue;
+    out[name] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Validate a custom connector form the same way the store parses it. */
+export function validateCustomConnector(input: unknown): { ok: true; spec: CustomConnectorSpec } | { ok: false; error: string } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "自定义连接器配置必须是对象。" };
+  const raw = input as Record<string, unknown>;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name || name.length > 60) return { ok: false, error: "名称不能为空，且不超过 60 个字符。" };
+  const transport = raw.transport === "stdio" ? "stdio" : raw.transport === "http" ? "http" : null;
+  if (!transport) return { ok: false, error: "类型必须是远程 URL（http）或本地命令（stdio）。" };
+  const spec: CustomConnectorSpec = { name, transport };
+  if (typeof raw.description === "string" && raw.description.trim() !== "") {
+    const desc = raw.description.trim();
+    if (desc.length > 200) return { ok: false, error: "说明不超过 200 个字符。" };
+    spec.description = desc;
+  }
+  if (transport === "http") {
+    const url = typeof raw.url === "string" ? raw.url.trim() : "";
+    if (!url) return { ok: false, error: "远程连接器需要填写 URL。" };
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { ok: false, error: "URL 不是合法地址。" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false, error: "URL 必须以 http:// 或 https:// 开头。" };
+    spec.url = url;
+    const headers = cleanStringMap(raw.headers);
+    if (headers) spec.headers = headers;
+  } else {
+    const command = typeof raw.command === "string" ? raw.command.trim() : "";
+    if (!command) return { ok: false, error: "本地连接器需要填写命令。" };
+    if (command.length > 500) return { ok: false, error: "命令过长。" };
+    spec.command = command;
+    if (Array.isArray(raw.args)) {
+      const args = raw.args.filter((value): value is string => typeof value === "string");
+      if (args.some((arg) => arg.length > 1000) || args.length > 100) return { ok: false, error: "参数过多或过长。" };
+      if (args.length > 0) spec.args = args;
+    }
+    const env = cleanStringMap(raw.env);
+    if (env) spec.env = env;
+    if (typeof raw.cwd === "string" && raw.cwd.trim() !== "") spec.cwd = raw.cwd.trim();
+  }
+  return { ok: true, spec };
+}
+
+function newCustomConnectorId(home: string): string {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const id = `custom-${Math.random().toString(16).slice(2, 10)}`;
+    if (!listConnectorInstances(home).some((item) => item.id === id)) return id;
+  }
+  return `custom-${Date.now().toString(16)}`;
+}
+
+export function addCustomConnector(home: string, input: unknown): { ok: true; instance: ConnectorInstance } | { ok: false; error: string } {
+  const validated = validateCustomConnector(input);
+  if (!validated.ok) return validated;
+  const instance: ConnectorInstance = {
+    id: newCustomConnectorId(home),
+    connectorId: "",
+    enabled: true,
+    custom: validated.spec,
+    createdAt: Date.now(),
+  };
+  instance.connectorId = instance.id;
+  upsertConnectorInstance(home, instance);
+  return { ok: true, instance };
+}
+
+export function updateCustomConnector(home: string, id: string, input: unknown): { ok: true; instance: ConnectorInstance } | { ok: false; error: string } {
+  const existing = getConnectorInstance(id, home);
+  if (!existing || !existing.custom) return { ok: false, error: "没有这个自定义连接器。" };
+  const validated = validateCustomConnector(input);
+  if (!validated.ok) return validated;
+  existing.custom = validated.spec;
+  upsertConnectorInstance(home, existing);
+  return { ok: true, instance: existing };
+}
+
+export function removeCustomConnector(home: string, id: string): boolean {
+  const existing = getConnectorInstance(id, home);
+  if (!existing || !existing.custom) return false;
+  revokeConnectorGrant(home, id);
+  return removeConnectorInstance(id, home);
 }
 
 /** Last CLI status check result, cached per home+connector so listing stays synchronous. */
@@ -186,7 +321,19 @@ export async function refreshCliState(
 }
 
 function cliSpecOf(connectorId: string) {
-  return connectorId === "feishu" ? LARK_CLI_SPEC : undefined;
+  if (connectorId === "feishu") return LARK_CLI_SPEC;
+  if (connectorId === "wecom") return WECOM_CLI_SPEC;
+  if (connectorId === "dingtalk") return DINGTALK_CLI_SPEC;
+  if (connectorId === "tencent-meeting") return TMEET_CLI_SPEC;
+  return undefined;
+}
+
+function cliHostsOf(connectorId: string): string[] {
+  if (connectorId === "feishu") return LARK_AUTH_HOSTS;
+  if (connectorId === "wecom") return WECOM_AUTH_HOSTS;
+  if (connectorId === "dingtalk") return DINGTALK_AUTH_HOSTS;
+  if (connectorId === "tencent-meeting") return TMEET_AUTH_HOSTS;
+  return [];
 }
 
 export function setConnectorEnabled(
@@ -317,7 +464,7 @@ export async function connectCliConnector(
     executable = ensured.executable ?? executable;
   }
   const auth = await startCliAuth(spec, {
-    allowedHosts: LARK_AUTH_HOSTS,
+    allowedHosts: cliHostsOf(connectorId),
     ...(exec ? { exec } : {}),
     ...(effectiveHome ? { home: effectiveHome } : {}),
     ...(executable ? { executable } : {}),

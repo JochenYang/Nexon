@@ -1261,13 +1261,23 @@ function stdioNegotiation(config: McpServerConfig): VersionNegotiationMode {
   return config.versionNegotiation === "auto" ? "auto" : "legacy";
 }
 
-/** Whether a managed connector instance is still enabled with a grant that carries tokens. */
+/**
+ * Whether a managed connector instance is still usable: a custom connector is usable while enabled;
+ * a catalog connector needs a stored grant carrying tokens.
+ */
 function managedConnectorStillAuthorized(instanceId: string): boolean {
   const home = resolveNexonHome();
   const instance = listConnectorInstances(home).find((item) => item.id === instanceId);
   if (!instance || !instance.enabled) return false;
+  if (instance.custom) return true;
   const grant = readConnectorGrant(home, instanceId);
   return grant?.tokens !== undefined;
+}
+
+/** Whether a managed connector instance is a custom (non-OAuth) connector. */
+function managedConnectorIsCustom(instanceId: string): boolean {
+  const home = resolveNexonHome();
+  return listConnectorInstances(home).find((item) => item.id === instanceId)?.custom !== undefined;
 }
 
 /** OAuth provider for a managed connector: reads the stored grant bound to this endpoint. */
@@ -1524,10 +1534,10 @@ export class McpRegistry {
       config.headers && Object.keys(config.headers).length > 0
         ? { headers: config.headers }
         : undefined;
-    // Managed connectors authenticate through the grant stored by the connector page; ordinary
-    // servers keep their static headers and never see an OAuth provider.
+    // Catalog connectors with OAuth authenticate through the grant stored by the connector page;
+    // ordinary servers and custom connectors keep their static headers and never see a provider.
     const authProvider =
-      config.managedConnectorId !== undefined
+      config.managedConnectorId !== undefined && !managedConnectorIsCustom(config.managedConnectorId)
         ? managedConnectorAuthProvider(config, url)
         : undefined;
 

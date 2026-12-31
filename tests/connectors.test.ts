@@ -454,3 +454,74 @@ test("a new authorization invalidates a provider created before it", (t) => {
   oldProvider.saveTokens({ access_token: "stale-refresh", token_type: "Bearer" });
   assert.equal(readConnectorGrant(home, "notion")?.tokens?.access_token, "old", "新授权开始后旧 provider 的写入应被忽略");
 });
+
+test("the catalog includes the seven collaboration connectors plus the mail presets", async () => {
+  const { CONNECTOR_CATALOG } = await import("../src/connectors/catalog.js");
+  const ids = new Set(CONNECTOR_CATALOG.map((entry) => entry.id));
+  for (const id of ["feishu", "wecom", "dingtalk", "tencent-meeting", "notion", "tencent-docs", "linear", "qq-mail", "foxmail", "mail-163"]) {
+    assert.ok(ids.has(id), `missing connector ${id}`);
+  }
+});
+
+test("custom connectors are added, edited and deleted on the connectors page only", async (t) => {
+  const { addCustomConnector, updateCustomConnector, removeCustomConnector, listConnectorRows } = await import("../src/connectors/service.js");
+  const home = makeHome(t);
+  const bad = addCustomConnector(home, { name: "x", transport: "http", url: "ftp://example.com" });
+  assert.equal(bad.ok, false);
+  const missingName = addCustomConnector(home, { name: "", transport: "stdio", command: "node" });
+  assert.equal(missingName.ok, false);
+  const added = addCustomConnector(home, {
+    name: "内部文档",
+    description: "公司 MCP",
+    transport: "http",
+    url: "https://mcp.example.com/mcp",
+    headers: { Authorization: "Bearer token-value" },
+  });
+  assert.equal(added.ok, true);
+  if (!added.ok) return;
+  const id = added.instance.id;
+  assert.ok(id.startsWith("custom-"));
+  // Runtime config: a managed connector, enabled, with the stored url and headers, no OAuth.
+  const configs = readMcpConfig({ home, cwd: home, trusted: false });
+  const managed = configs.find((config) => config.managedConnectorId === id);
+  assert.ok(managed);
+  assert.equal(managed.type, "http");
+  assert.equal(managed.url, "https://mcp.example.com/mcp");
+  assert.equal(managed.headers?.Authorization, "Bearer token-value");
+  assert.equal(managed.enabled, true);
+  // Listed on the connectors page.
+  const row = listConnectorRows(home).find((item) => item.connectorId === id);
+  assert.ok(row);
+  assert.equal(row.carrier, "custom");
+  assert.equal(row.name["zh-CN"], "内部文档");
+  // Edit.
+  const edited = updateCustomConnector(home, id, { name: "内部文档 v2", transport: "stdio", command: "npx", args: ["-y", "demo-mcp"] });
+  assert.equal(edited.ok, true);
+  const after = readMcpConfig({ home, cwd: home, trusted: false }).find((config) => config.managedConnectorId === id);
+  assert.equal(after?.type, "stdio");
+  assert.equal(after?.command, "npx");
+  // Delete.
+  assert.equal(removeCustomConnector(home, id), true);
+  assert.equal(readMcpConfig({ home, cwd: home, trusted: false }).some((config) => config.managedConnectorId === id), false);
+});
+
+test("the MCP payload hides connector-managed servers from the MCP manager", async (t) => {
+  const { startServer } = await import("../src/server.js");
+  const { SessionStore } = await import("../src/session.js");
+  const { addCustomConnector } = await import("../src/connectors/service.js");
+  const root = makeHome(t);
+  const home = path.join(root, "home");
+  const cwd = path.join(root, "project");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  addCustomConnector(home, { name: "demo", transport: "http", url: "https://mcp.example.com/mcp" });
+  const running = await startServer({ store: new SessionStore(home), cwd });
+  t.after(() => {
+    running.hub.close();
+    running.http.close();
+  });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token") ?? ""}` };
+  const body = await (await fetch(`${url.origin}/api/mcp`, { headers })).json() as { servers: Array<{ name: string }> };
+  assert.equal(body.servers.some((row) => row.name.startsWith("connector:")), false, "连接器不应出现在 MCP 管理器");
+});

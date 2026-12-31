@@ -76,6 +76,49 @@ export const LARK_AUTH_HOSTS: string[] = [
   "login.feishu.cn",
 ];
 
+export const WECOM_CLI_SPEC: CliConnectorSpec = {
+  program: "wecom-cli",
+  packageName: "@wecom/cli",
+  authArgs: ["auth", "init", "--noninteractive", "--no-browser"],
+  statusArgs: ["auth", "show"],
+  versionArgs: ["--version"],
+};
+
+export const WECOM_AUTH_HOSTS: string[] = [
+  "work.weixin.qq.com",
+  "open.work.weixin.qq.com",
+  "login.work.weixin.qq.com",
+];
+
+export const DINGTALK_CLI_SPEC: CliConnectorSpec = {
+  program: "dws",
+  packageName: "dingtalk-workspace-cli",
+  authArgs: ["auth", "login", "-y", "--no-browser"],
+  statusArgs: ["auth", "status"],
+  logoutArgs: ["auth", "logout"],
+  versionArgs: ["--version"],
+};
+
+export const DINGTALK_AUTH_HOSTS: string[] = [
+  "login.dingtalk.com",
+  "open.dingtalk.com",
+  "m.dingtalk.com",
+];
+
+export const TMEET_CLI_SPEC: CliConnectorSpec = {
+  program: "tmeet",
+  packageName: "@tencentcloud/tmeet",
+  authArgs: ["auth", "login", "--no-browser"],
+  statusArgs: ["auth", "status"],
+  logoutArgs: ["auth", "logout"],
+  versionArgs: ["--version"],
+};
+
+export const TMEET_AUTH_HOSTS: string[] = [
+  "meeting.tencent.com",
+  "cloud.tencent.com",
+];
+
 const DEFAULT_CLI_TIMEOUT_MS = 30_000;
 const SUMMARY_MAX_LENGTH = 200;
 
@@ -703,13 +746,13 @@ export async function checkCliStatus(
       : { ok: true, state: "unconfigured" };
   }
   if (
-    /not\s+(?:logged\s+in|authenticated)|unauthenticated|authenticated"?\s*[:=]\s*false|loggedIn"?\s*[:=]\s*false|signed\s+out|logged\s+out|token\s+(?:expired|invalid)|未登录|未授权|尚未登录|登录已过期|登录失效/i.test(
+    /not\s+(?:logged\s+in|authenticated|authorized)|unauthori[sz]ed|unauthenticated|authenticated"?\s*[:=]\s*false|loggedIn"?\s*[:=]\s*false|signed\s+out|logged\s+out|token\s+(?:expired|invalid)|未登录|未授权|尚未登录|登录已过期|登录失效/i.test(
       text,
     )
   ) {
     return { ok: true, state: "signed-out" };
   }
-  if (/\bauthenticated\b|\blogged\s+in\b|已登录|登录成功|已授权/i.test(text)) {
+  if (/\bauthori[sz]ed\b|\bauthenticated\b|\blogged\s+in\b|已登录|登录成功|已授权/i.test(text)) {
     return { ok: true, state: "connected" };
   }
   if (/unverified|not\s+verified|未验证/i.test(text)) {

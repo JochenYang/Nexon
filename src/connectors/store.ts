@@ -13,6 +13,19 @@ import path from "node:path";
 import { resolveNexonHome } from "../profile.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "../providers/store.js";
 
+/** A user-defined connector: a remote URL or a local command, managed on the connectors page. */
+export interface CustomConnectorSpec {
+  name: string;
+  description?: string;
+  transport: "http" | "stdio";
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+}
+
 export interface ConnectorInstance {
   /** Instance id; stable across restarts, also the runtime MCP server name. */
   id: string;
@@ -25,6 +38,8 @@ export interface ConnectorInstance {
   config?: Record<string, string>;
   /** Credential store key, never the secret itself. */
   credentialRef?: string;
+  /** Set for a custom connector defined on the connectors page. */
+  custom?: CustomConnectorSpec;
   createdAt: number;
 }
 
@@ -73,9 +88,51 @@ export function readConnectorsFile(home: string = resolveNexonHome()): Connector
     if (typeof item.credentialRef === "string" && item.credentialRef !== "") {
       instance.credentialRef = item.credentialRef;
     }
+    if (isRecord(item.custom)) {
+      const custom = parseCustomSpec(item.custom);
+      if (custom) instance.custom = custom;
+    }
     instances.push(instance);
   }
   return { version: 1, instances };
+}
+
+function stringMap(value: unknown): Record<string, string> | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string") out[key] = entry;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function parseCustomSpec(raw: Record<string, unknown>): CustomConnectorSpec | null {
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) return null;
+  const transport = raw.transport === "stdio" ? "stdio" : raw.transport === "http" ? "http" : null;
+  if (!transport) return null;
+  const spec: CustomConnectorSpec = { name, transport };
+  if (typeof raw.description === "string" && raw.description.trim() !== "") {
+    spec.description = raw.description.trim();
+  }
+  if (transport === "http") {
+    if (typeof raw.url !== "string" || raw.url.trim() === "") return null;
+    spec.url = raw.url.trim();
+    const headers = stringMap(raw.headers);
+    if (headers) spec.headers = headers;
+  } else {
+    const command = typeof raw.command === "string" ? raw.command.trim() : "";
+    if (!command) return null;
+    spec.command = command;
+    if (Array.isArray(raw.args)) {
+      const args = raw.args.filter((value): value is string => typeof value === "string");
+      if (args.length > 0) spec.args = args;
+    }
+    const env = stringMap(raw.env);
+    if (env) spec.env = env;
+    if (typeof raw.cwd === "string" && raw.cwd.trim() !== "") spec.cwd = raw.cwd.trim();
+  }
+  return spec;
 }
 
 export function writeConnectorsFile(home: string, file: ConnectorsFile): void {
