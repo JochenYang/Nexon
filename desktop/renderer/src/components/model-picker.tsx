@@ -12,10 +12,12 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useReducedMotion } from "motion/react";
 import { Check, ChevronDown, ChevronsUpDown, Search } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
+import { MenuItemHighlight } from "@/components/motion/menu/menu-item-highlight";
 import { cn } from "@/lib/utils";
 import type { ProviderProtocol, ProviderRow } from "../api";
 import { ProviderLogo } from "../settings/provider-logo";
@@ -146,6 +148,9 @@ function ProviderHead({ row, switchable, open, label, onToggle }: {
 export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, reasoningOff, onPick, onEffort, onClose, onConfigure, labels }: ModelPickerProps) {
   /** The profile whose models are listed; the saved one, else the default, until another is chosen. */
   const [viewing, setViewing] = useState<string | null>(null);
+  const reduce = useReducedMotion() === true;
+  /** Which row the pointer rests on: one shared highlight glides between rows like beUI menus. */
+  const [hoverKey, setHoverKey] = useState<string | null>(null);
   /** Whether the list of providers is unfolded under the header. */
   const [switching, setSwitching] = useState(false);
   const [needle, setNeedle] = useState("");
@@ -250,16 +255,20 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
               />
             </div>
             {switching ? (
-              <ul className="mt-1 max-h-40 overflow-y-auto rounded-lg border border-border p-1" data-testid="model-picker-providers">
+              <ul className="mt-1 max-h-40 overflow-y-auto rounded-lg border border-border p-1" data-testid="model-picker-providers" onMouseLeave={() => setHoverKey(null)}>
                 {providers.map((row) => (
                   <li key={row.id}>
                     <Button
                       variant="ghost"
                       data-testid={`model-picker-provider-${row.id}`}
                       aria-current={row.id === shown.id ? "true" : undefined}
+                      onMouseEnter={() => setHoverKey(`provider:${row.id}`)}
                       onClick={() => { setViewing(row.id); setSwitching(false); }}
-                      className="h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground"
+                      className="relative isolate h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground hover:bg-transparent"
                     >
+                      {hoverKey === `provider:${row.id}` ? (
+                        <MenuItemHighlight layoutId="model-picker-providers" reduce={reduce} />
+                      ) : null}
                       <ProviderLogo logoKey={row.logoKey} name={row.name} providerId={row.id} />
                       <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
                       {row.id === shown.id ? <Check className="size-icon-xs shrink-0" aria-hidden="true" /> : null}
@@ -283,7 +292,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
             {models.length === 0 ? (
               <p className="px-2 py-3 text-caption text-tertiary">{(shown.models ?? []).length === 0 ? labels.noModels : labels.noMatches}</p>
             ) : (
-              <ul className="max-h-52 overflow-y-auto py-1" data-testid="model-picker-list">
+              <ul className="max-h-52 overflow-y-auto py-1" data-testid="model-picker-list" onMouseLeave={() => setHoverKey(null)}>
                 {models.map((model) => {
                   const current = session !== null && session.providerId === shown.id && model.id === session.model;
                   const chosen = model.id === saved.model && shown.id === saved.providerId;
@@ -295,9 +304,13 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
                         variant="ghost"
                         data-testid={`model-picker-model-${model.id}`}
                         aria-current={current ? "true" : undefined}
+                        onMouseEnter={() => setHoverKey(`model:${model.id}`)}
                         onClick={() => onPick(shown.id, model.id)}
-                        className="h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground"
+                        className="relative isolate h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground hover:bg-transparent"
                       >
+                        {hoverKey === `model:${model.id}` ? (
+                          <MenuItemHighlight layoutId="model-picker-models" reduce={reduce} />
+                        ) : null}
                         <span aria-hidden="true" className="grid w-4 shrink-0 place-items-center">
                           {current ? <Check className="size-icon-xs" /> : chosen ? <span className="size-1.5 rounded-full bg-pen-blue" /> : null}
                         </span>

@@ -13,8 +13,11 @@ import {
   Circle,
   Code2,
   FileText,
+  Mail,
   FolderOpen,
   FolderPlus,
+  Presentation,
+  Table2,
   CircleAlert,
   ClipboardList,
   Copy,
@@ -4476,6 +4479,28 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
                 >
                   {draftCwd ?? t("composerDirTemp")}
                 </span>
+              </div>
+            ) : null}
+            {!sessionId && settings.work_mode === "office" ? (
+              <div className="mx-auto mt-3 flex w-full max-w-[var(--conversation-width)] flex-wrap items-center justify-center gap-2" data-testid="office-templates">
+                {([
+                  { key: "workTemplateWeekly", icon: FileText },
+                  { key: "workTemplatePpt", icon: Presentation },
+                  { key: "workTemplateMail", icon: Mail },
+                  { key: "workTemplateSheet", icon: Table2 },
+                ] as const).map(({ key, icon: Icon }) => (
+                  <Button
+                    key={key}
+                    variant="outline"
+                    size="sm"
+                    data-testid={`office-template-${key}`}
+                    onClick={() => composerRef.current?.setDraft(t(key as never))}
+                    className="gap-1.5 text-caption font-normal text-muted-foreground hover:text-foreground"
+                  >
+                    <Icon className="size-icon-xs shrink-0" aria-hidden="true" />
+                    {t(key as never)}
+                  </Button>
+                ))}
               </div>
             ) : null}
             {sessionId ? (
