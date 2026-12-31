@@ -703,18 +703,26 @@ test("server: a folder without Git reads each turn's changes against its own sna
     await fetch(`${url.origin}/api/sessions/${made.id}/config`, {
       method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }),
     });
-    const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "turn_end");
+    const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "changes");
     await new Promise((resolve) => setTimeout(resolve, 150));
     await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "hi" }) });
     await events;
 
-    // What the conversation changed: one file edited, one added, and the one the turn wrote.
+    // The turn's own snapshot range (before -> after) contains only what the turn wrote, even
+    // after files outside the turn are edited.
+    const turnChanges = await (await fetch(`${url.origin}/api/sessions/${made.id}/changes`, { headers })).json() as {
+      label: string; files: { path: string }[];
+    };
+    assert.equal(turnChanges.label, "snapshot", "the page is told where the comparison comes from");
+    assert.deepEqual(turnChanges.files.map((file) => file.path), ["c.txt"]);
+
+    // Session scope compares the conversation's baseline against the live folder: external edits
+    // and new files appear alongside the turn's write, and path boundaries still apply.
     fs.writeFileSync(path.join(cwd, "a.txt"), "one\ntwo\n");
     fs.writeFileSync(path.join(cwd, "b.txt"), "new\n");
-    const changes = await (await fetch(`${url.origin}/api/sessions/${made.id}/changes`, { headers })).json() as {
-      label: string; files: { path: string; added: number; deleted: number }[];
+    const changes = await (await fetch(`${url.origin}/api/sessions/${made.id}/changes?scope=session`, { headers })).json() as {
+      files: { path: string; added: number; deleted: number }[];
     };
-    assert.equal(changes.label, "snapshot", "the page is told where the comparison comes from");
     assert.deepEqual(
       [...changes.files].sort((a, b) => a.path.localeCompare(b.path)),
       [
@@ -725,7 +733,7 @@ test("server: a folder without Git reads each turn's changes against its own sna
     );
 
     const diff = async (file: string) =>
-      ((await (await fetch(`${url.origin}/api/sessions/${made.id}/changes/diff?path=${encodeURIComponent(file)}`, { headers })).json()) as { patch: string }).patch;
+      ((await (await fetch(`${url.origin}/api/sessions/${made.id}/changes/diff?scope=session&path=${encodeURIComponent(file)}`, { headers })).json()) as { patch: string }).patch;
     assert.match(await diff("a.txt"), /\+two/);
     assert.match(await diff("b.txt"), /\+new/, "a file the snapshot never had still has a diff");
     assert.equal(await diff("../a.txt"), "", "a path that climbs out of the folder reads nothing");

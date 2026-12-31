@@ -847,6 +847,14 @@ export class CoordinatorTaskService {
       }
       if (type === "approval_request" || type === "ask_request" || type === "approval_result"
         || type === "ask_result" || type === "state" || type === "idle" || type === "queue_changed") {
+        if (type === "idle" && this.settling.has(task.id)) {
+          const latest = this.pendingTurnStatus.get(task.id);
+          if (latest !== undefined) {
+            this.settling.delete(task.id);
+            this.pendingTurnStatus.delete(task.id);
+            try { this.settleTurn(task.id, latest); } catch { /* the poll timer can recover */ }
+          }
+        }
         this.syncWaiting(task.id, controller);
       }
     });
@@ -879,8 +887,8 @@ export class CoordinatorTaskService {
     if (next === "waiting_approval" || next === "waiting_answer") this.pumpQueue();
   }
 
-  /** After turn_end: wait a tick so the controller can start a queued turn or finish cleanup. */
-  private settleSoon(taskId: string, turnStatus: string): void {
+  /** After turn_end: wait for controller cleanup (async turn snapshots run after turn_end). */
+  private settleSoon(taskId: string, turnStatus: string, attempts = 0): void {
     if (this.closed) return;
     // A later turn_end inside the same window replaces the earlier status instead of being lost.
     this.pendingTurnStatus.set(taskId, turnStatus);
@@ -889,8 +897,18 @@ export class CoordinatorTaskService {
     const timer = setTimeout(() => {
       this.settling.delete(taskId);
       const latest = this.pendingTurnStatus.get(taskId) ?? turnStatus;
-      this.pendingTurnStatus.delete(taskId);
       if (this.closed) return;
+      const task = this.get(taskId);
+      // turn_end is emitted while the controller is still busy creating the turn-end snapshot
+      // and running TurnEnd hooks. Returning here without rescheduling used to lose settlement
+      // forever, leaving a finished task stuck in running and holding its slot.
+      const controller = task?.session_id ? this.deps.controller(task.session_id) : undefined;
+      const stillBusy = Boolean(controller && (controller.busy || (Array.isArray(controller.state().queued_messages) && (controller.state().queued_messages as unknown[]).length > 0)));
+      if (stillBusy && attempts < 600) {
+        this.settleSoon(taskId, latest, attempts + 1);
+        return;
+      }
+      this.pendingTurnStatus.delete(taskId);
       try { this.settleTurn(taskId, latest); } catch { /* the next event or poll can recover */ }
     }, 25);
     timer.unref?.();

@@ -43,13 +43,24 @@ import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
+
+/**
+ * One hovered tree row per sidebar, held at the sidebar root so moving between project and
+ * session rows replaces the highlight in a single render and motion can glide it there.
+ */
+const SidebarRowHoverContext = createContext<{ key: string | null; setKey: (key: string | null) => void }>({
+  key: null,
+  setKey: () => undefined,
+});
 import { MarqueeLabel } from "@/components/agents/ai-sidebar/marquee-label";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CitationList } from "@/components/agents/citations";
@@ -77,7 +88,6 @@ import {
   AnimatedSidebarGroupContent,
   AnimatedSidebarGroupLabel,
   AnimatedSidebarHeader,
-  AnimatedSidebarMenu,
   AnimatedSidebarMenuButton,
   AnimatedSidebarMenuItem,
 } from "@/components/motion/animated-sidebar";
@@ -814,7 +824,8 @@ export function Sidebar({
 
   const [layout, setLayout] = useState<SidebarLayout>(() => fromSavedLayout(savedLayout));
   const [draft, setDraft] = useState<SidebarLayout | null>(null);
-  const [navHover, setNavHover] = useState<string | null>(null);
+  const [rowHover, setRowHover] = useState<string | null>(null);
+  const rowHoverValue = useMemo(() => ({ key: rowHover, setKey: setRowHover }), [rowHover]);
   const [layoutSaving, setLayoutSaving] = useState(false);
   const [layoutError, setLayoutError] = useState<string | null>(null);
   const savedLayoutRef = useRef(savedLayout);
@@ -876,11 +887,13 @@ export function Sidebar({
   const moreNavIds = availableNav.filter((id) => isNavHidden(activeLayout, id));
 
   return (
+    <SidebarRowHoverContext.Provider value={rowHoverValue}>
     <AnimatedSidebar
       data-testid="sidebar"
       collapsible="offcanvas"
       className="bg-sidebar shadow-none"
       panelClassName="relative h-full border-sidebar-border bg-sidebar"
+      onMouseLeave={() => setRowHover(null)}
     >
       <ResizeHandle
         side="right"
@@ -1009,38 +1022,49 @@ export function Sidebar({
             </div>
           </div>
         ) : (
-          <AnimatedSidebarMenu>
+          <div className="flex w-full min-w-0 flex-col gap-0.5" data-slot="sidebar-menu">
             {shownNav.map((id) => {
               const item = navItems[id]!;
               return (
-                <AnimatedSidebarMenuItem key={id} data-testid={`nav-${id}`}>
-                  <div
-                    className="relative"
-                    onMouseEnter={() => setNavHover(id)}
-                    onMouseLeave={() => setNavHover((current) => (current === id ? null : current))}
-                  >
-                    {navHover === id && !item.active ? (
-                      <motion.span
-                        layoutId="sidebar-nav-hover"
-                        transition={{ type: "spring", stiffness: 420, damping: 34 }}
-                        className="pointer-events-none absolute inset-0 rounded-full bg-foreground/[0.07]"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                    <AnimatedSidebarMenuButton icon={item.icon} isActive={item.active} onSelect={item.onSelect} className="relative hover:bg-transparent">
-                      {item.label}
-                    </AnimatedSidebarMenuButton>
-                  </div>
-                </AnimatedSidebarMenuItem>
+                <div
+                  key={id}
+                  data-testid={`nav-${id}`}
+                  className="relative isolate"
+                  onMouseEnter={() => setRowHover(`nav:${id}`)}
+                >
+                  {rowHover === `nav:${id}` && !item.active ? (
+                    <motion.span
+                      layoutId="sidebar-hover-pill"
+                      transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                      className="pointer-events-none absolute inset-0 rounded-full bg-foreground/[0.07]"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <AnimatedSidebarMenuButton icon={item.icon} isActive={item.active} onSelect={item.onSelect} className="relative hover:bg-transparent">
+                    {item.label}
+                  </AnimatedSidebarMenuButton>
+                </div>
               );
             })}
-            <AnimatedSidebarMenuItem data-testid="nav-more">
+            <div
+              className="relative isolate"
+              onMouseEnter={() => setRowHover("nav:more")}
+            >
+              {rowHover === "nav:more" ? (
+                <motion.span
+                  layoutId="sidebar-hover-pill"
+                  transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                  className="pointer-events-none absolute inset-0 rounded-full bg-foreground/[0.07]"
+                  aria-hidden="true"
+                />
+              ) : null}
+              <AnimatedSidebarMenuItem data-testid="nav-more" className="relative">
               <DropdownMenu>
                 <DropdownMenuTrigger>
                   <Button
                     variant="ghost"
                     data-testid="sidebar-more"
-                    className="h-9 w-full min-w-0 justify-start gap-2.5 overflow-hidden rounded-full px-3 text-left text-sm font-medium text-muted-foreground hover:bg-hover hover:text-foreground"
+                    className="relative h-9 w-full min-w-0 justify-start gap-2.5 overflow-hidden rounded-full px-3 text-left text-sm font-medium text-muted-foreground hover:bg-transparent hover:text-foreground"
                   >
                     <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center">
                       <MoreHorizontal className="size-icon-s" />
@@ -1071,8 +1095,9 @@ export function Sidebar({
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
-            </AnimatedSidebarMenuItem>
-          </AnimatedSidebarMenu>
+              </AnimatedSidebarMenuItem>
+            </div>
+          </div>
         )}
         <Input
           id="session-search"
@@ -1353,15 +1378,28 @@ export function Sidebar({
       </AnimatedSidebarContent>
 
       <AnimatedSidebarFooter className="px-3 py-2">
-        <AnimatedSidebarMenu>
-          <AnimatedSidebarMenuItem data-testid="sidebar-settings">
-            <AnimatedSidebarMenuButton icon={<Settings className="size-icon-s" />} onSelect={onSettings}>
+        <div className="flex w-full min-w-0 flex-col gap-0.5">
+          <div
+            data-testid="sidebar-settings"
+            className="relative isolate"
+            onMouseEnter={() => setRowHover("nav:settings")}
+          >
+            {rowHover === "nav:settings" ? (
+              <motion.span
+                layoutId="sidebar-hover-pill"
+                transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                className="pointer-events-none absolute inset-0 rounded-full bg-foreground/[0.07]"
+                aria-hidden="true"
+              />
+            ) : null}
+            <AnimatedSidebarMenuButton icon={<Settings className="size-icon-s" />} onSelect={onSettings} className="relative hover:bg-transparent">
               {t("settingsTitle")}
             </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
-        </AnimatedSidebarMenu>
+          </div>
+        </div>
       </AnimatedSidebarFooter>
     </AnimatedSidebar>
+    </SidebarRowHoverContext.Provider>
   );
 }
 
@@ -1406,6 +1444,9 @@ function WorkspaceHeaderRow({
 }) {
   const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
+  const reduce = useReducedMotion() === true;
+  const rowHover = useContext(SidebarRowHoverContext);
+  const rowHoverKey = `project:${id}`;
 
   const label = (
     <MarqueeLabel active={hovered || menuOpen}>{name}</MarqueeLabel>
@@ -1430,16 +1471,24 @@ function WorkspaceHeaderRow({
         event.preventDefault();
         onMenuOpenChange(true);
       }}
-      onMouseEnter={() => setHovered(true)}
+      onMouseEnter={() => { setHovered(true); rowHover.setKey(rowHoverKey); }}
       onMouseLeave={() => setHovered(false)}
       className={cn(
         "group/resource relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-xl px-2 text-body outline-none transition-colors",
         canToggle ? "cursor-pointer" : "cursor-default",
-        "text-foreground/90 hover:bg-hover hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
+        "text-foreground/90 hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
         "data-[menu-open=true]:bg-surface-active data-[menu-open=true]:text-foreground",
         missing && "opacity-70",
       )}
     >
+      {rowHover.key === rowHoverKey && !menuOpen ? (
+        <motion.span
+          layoutId="sidebar-hover-pill"
+          transition={reduce ? { duration: 0 } : { type: "spring", stiffness: 420, damping: 34 }}
+          className="pointer-events-none absolute inset-0 rounded-xl bg-foreground/[0.07]"
+          aria-hidden="true"
+        />
+      ) : null}
       {/* Disclosure chevron + folder icon stay non-button spans so the actions trigger remains the
           first button in DOM order for row automation and keyboard order. */}
       <span aria-hidden="true" className="flex shrink-0 items-center gap-1 text-muted-foreground">
@@ -1581,6 +1630,9 @@ function SessionTreeRow({
 }) {
   const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
+  const rowReduce = useReducedMotion() === true;
+  const rowHover = useContext(SidebarRowHoverContext);
+  const rowHoverKey = `session:${row.id}`;
   const [draft, setDraft] = useState(displayTitle);
   const inputRef = useRef<HTMLInputElement>(null);
   const skipBlurRef = useRef(false);
@@ -1637,16 +1689,24 @@ function SessionTreeRow({
         event.preventDefault();
         onMenuOpenChange(true);
       }}
-      onMouseEnter={() => setHovered(true)}
+      onMouseEnter={() => { setHovered(true); rowHover.setKey(rowHoverKey); }}
       onMouseLeave={() => setHovered(false)}
       className={cn(
         "group/resource relative flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-xl px-2 text-body outline-none transition-colors",
         row.team?.role === "worker" && "ml-4 w-[calc(100%-1rem)] text-caption",
-        "text-muted-foreground hover:bg-hover hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
+        "text-muted-foreground hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
         "data-[menu-open=true]:bg-surface-active data-[menu-open=true]:text-foreground",
         active && "bg-surface-active font-medium text-foreground",
       )}
     >
+      {rowHover.key === rowHoverKey && !active && !menuOpen ? (
+        <motion.span
+          layoutId="sidebar-hover-pill"
+          transition={rowReduce ? { duration: 0 } : { type: "spring", stiffness: 420, damping: 34 }}
+          className="pointer-events-none absolute inset-0 rounded-xl bg-foreground/[0.07]"
+          aria-hidden="true"
+        />
+      ) : null}
       <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center">
         {statusIcon}
       </span>

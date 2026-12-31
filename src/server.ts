@@ -2429,10 +2429,11 @@ export class WebHub {
     const parent = path.join(this.store.home, "workspaces", "worktrees");
     fs.mkdirSync(parent, { recursive: true });
     const baseEnv = this.isolatedGitEnv(folder);
-    const basePrefix = this.gitSafetyPrefix(git, folder, baseEnv);
+    // Check the repository root before reading local filter/merge config: `git config --local`
+    // exits 128 outside a repository, which used to mask "not a git repository".
     let root = "";
     try {
-      root = execFileSync(git, [...basePrefix, "-C", folder, "rev-parse", "--show-toplevel"], {
+      root = execFileSync(git, ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-C", folder, "rev-parse", "--show-toplevel"], {
         encoding: "utf8", env: baseEnv, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
       }).trim();
     } catch {
@@ -2494,15 +2495,15 @@ export class WebHub {
     const git = resolveTrustedBinary("git", rootPath);
     if (!git) throw httpError(400, "Git was not found, so a worktree cannot be created.");
     const env = this.isolatedGitEnv(rootPath);
-    const prefix = this.gitSafetyPrefix(git, rootPath, env);
     let top = "";
     try {
-      top = execFileSync(git, [...prefix, "-C", rootPath, "rev-parse", "--show-toplevel"], {
+      top = execFileSync(git, ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-C", rootPath, "rev-parse", "--show-toplevel"], {
         encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
       }).trim();
     } catch {
       throw httpError(400, "The folder is not inside a git repository; a worktree needs one.");
     }
+    const prefix = this.gitSafetyPrefix(git, rootPath, env);
     if (!top || !sameFolder(top, rootPath)) {
       throw httpError(400, "The project folder must be the root of a git repository.");
     }

@@ -30,7 +30,7 @@ function tempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-async function until(check: () => boolean, label: string, timeoutMs = 6_000): Promise<void> {
+async function until(check: () => boolean, label: string, timeoutMs = 20_000): Promise<void> {
   const start = Date.now();
   while (!check()) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${label}`);

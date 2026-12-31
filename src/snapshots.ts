@@ -374,52 +374,55 @@ export class SnapshotStore {
     await this.ensureInit();
     await this.assertFileCount();
 
-    // Always start from an empty index so deleted files cannot linger as stale
-    // entries from a previous snapshot.
-    fs.rmSync(this.indexPath, { force: true });
-    // The shadow repo's info/exclude (written by ensureInit) keeps `.git` and the
-    // session directory out. Do not pass them as explicit pathspecs: git add then
-    // treats the named ignored path as an error instead of silently skipping it.
-    await this.gitAsync(["add", "-A", "--", "."]);
+    // Build into a private temp index and publish it atomically. Deleting the shared index up
+    // front left an empty window where concurrent live `git diff <ref>` ran against an empty
+    // index and reported every tracked file as deleted.
+    const tmpIndex = `${this.indexPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await this.gitAsync(["add", "-A", "--", "."], tmpIndex);
 
-    const tree = (await this.gitAsync(["write-tree"])).trim();
-    if (!/^[0-9a-f]{40,64}$/.test(tree)) {
-      throw new Error(`git write-tree returned an unexpected tree id: ${JSON.stringify(tree)}`);
+      const tree = (await this.gitAsync(["write-tree"], tmpIndex)).trim();
+      if (!/^[0-9a-f]{40,64}$/.test(tree)) {
+        throw new Error(`git write-tree returned an unexpected tree id: ${JSON.stringify(tree)}`);
+      }
+      const files = parseNul(await this.gitAsync(["ls-files", "-z"], tmpIndex)).length;
+      fs.renameSync(tmpIndex, this.indexPath);
+
+      // Keep `at` strictly increasing within this store instance so list() order
+      // matches creation order even when two snapshots share a millisecond.
+      const at = Math.max(Date.now(), this.lastAt + 1);
+      this.lastAt = at;
+      const id = `${at.toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+      validateRefName(id, "snapshot id");
+
+      const meta: SnapshotMeta = { at, label, files };
+      if (messageId !== undefined) meta.messageId = messageId;
+      if (phase !== undefined) meta.phase = phase;
+      const commit = (await this.gitAsync([
+        "commit-tree",
+        tree,
+        "-m",
+        `${label}\n\n${META_PREFIX}${JSON.stringify(meta)}\n`,
+      ], tmpIndex)).trim();
+      if (!/^[0-9a-f]{40,64}$/.test(commit)) {
+        throw new Error(`git commit-tree returned an unexpected commit id: ${JSON.stringify(commit)}`);
+      }
+
+      const ref = REF_PREFIX + id;
+      await this.gitAsync(["update-ref", ref, commit], tmpIndex);
+
+      return {
+        id,
+        ref,
+        at,
+        label,
+        files,
+        ...(messageId !== undefined ? { messageId } : {}),
+        ...(phase !== undefined ? { phase } : {}),
+      };
+    } finally {
+      fs.rmSync(tmpIndex, { force: true });
     }
-    const files = parseNul(await this.gitAsync(["ls-files", "-z"])).length;
-
-    // Keep `at` strictly increasing within this store instance so list() order
-    // matches creation order even when two snapshots share a millisecond.
-    const at = Math.max(Date.now(), this.lastAt + 1);
-    this.lastAt = at;
-    const id = `${at.toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
-    validateRefName(id, "snapshot id");
-
-    const meta: SnapshotMeta = { at, label, files };
-    if (messageId !== undefined) meta.messageId = messageId;
-    if (phase !== undefined) meta.phase = phase;
-    const commit = (await this.gitAsync([
-      "commit-tree",
-      tree,
-      "-m",
-      `${label}\n\n${META_PREFIX}${JSON.stringify(meta)}\n`,
-    ])).trim();
-    if (!/^[0-9a-f]{40,64}$/.test(commit)) {
-      throw new Error(`git commit-tree returned an unexpected commit id: ${JSON.stringify(commit)}`);
-    }
-
-    const ref = REF_PREFIX + id;
-    await this.gitAsync(["update-ref", ref, commit]);
-
-    return {
-      id,
-      ref,
-      at,
-      label,
-      files,
-      ...(messageId !== undefined ? { messageId } : {}),
-      ...(phase !== undefined ? { phase } : {}),
-    };
   }
 
   /** All snapshot refs, ascending by creation time. */

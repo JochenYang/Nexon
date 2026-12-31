@@ -259,7 +259,10 @@ test("context snapshots stay durable and are appended only when their section ch
       configOverride: { workdir: work, stallThreshold: 0 },
     });
     assert.equal((await agent.run()).status, "done");
-    assert.equal(calls.length, 3);
+    // Three conversation turns plus one step-finish reminder turn because the todo block still
+    // holds an in-progress item at the final reply.
+    assert.equal(calls.length, 4);
+    assert.ok(calls[3]!.some((message) => String(message.content).includes("unfinished step")));
     for (const sent of calls) {
       const memories = sent.filter((message) => message.contextSnapshot === "memory");
       assert.equal(memories.length, 1, "the memory snapshot is appended once and never re-sent as a duplicate");

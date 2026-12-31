@@ -23,6 +23,8 @@ export const LOCALE_NAMES: Record<Locale, string> = {
 export type Dictionary = LocaleMessages & { app: Messages };
 
 const en: Dictionary = {
+  drawer: { close: "Close" },
+  PasswordReveal: { password: "Password", show: "Show password", hide: "Hide password" },
   app: {
     newConversation: "New conversation",
     newTask: "New task",
@@ -1205,6 +1207,8 @@ const en: Dictionary = {
 export const DICTIONARIES: Record<Locale, Dictionary> = {
   en,
   "zh-CN": {
+    drawer: { close: "关闭" },
+    PasswordReveal: { password: "密码", show: "显示密码", hide: "隐藏密码" },
     app: {
       newConversation: "新建会话",
       newTask: "新建任务",
@@ -2378,6 +2382,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     },
   },
   ja: {
+    drawer: { close: "閉じる" },
+    PasswordReveal: { password: "パスワード", show: "パスワードを表示", hide: "パスワードを非表示" },
     app: {
       newConversation: "新しい会話",
       newTask: "新しいタスク",
@@ -3551,6 +3557,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     },
   },
   ko: {
+    drawer: { close: "닫기" },
+    PasswordReveal: { password: "비밀번호", show: "비밀번호 표시", hide: "비밀번호 숨기기" },
     app: {
       newConversation: "새 대화",
       newTask: "새 작업",
@@ -4724,6 +4732,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     },
   },
   fr: {
+    drawer: { close: "Fermer" },
+    PasswordReveal: { password: "Mot de passe", show: "Afficher le mot de passe", hide: "Masquer le mot de passe" },
     app: {
       newConversation: "Nouvelle conversation",
       newTask: "Nouvelle tâche",
@@ -5897,6 +5907,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     },
   },
   es: {
+    drawer: { close: "Cerrar" },
+    PasswordReveal: { password: "Contraseña", show: "Mostrar contraseña", hide: "Ocultar contraseña" },
     app: {
       newConversation: "Nueva conversación",
       newTask: "Nueva tarea",
