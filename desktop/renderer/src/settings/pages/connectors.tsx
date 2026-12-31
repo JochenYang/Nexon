@@ -1,16 +1,19 @@
 "use client";
 
 /**
- * Connectors: the host-managed catalog of external apps. Each row shows the connector's state
- * (connected, needs authorization, off) and offers connect / disconnect / enable. Custom MCP
- * servers stay on the MCP servers page; this page only manages the built-in catalog.
+ * Connectors: the host-managed catalog of external apps, grouped into collaboration & docs and
+ * mail. Each card shows its brand mark, state badge and the actions that fit that state; a mail
+ * card keeps its address + authorization code form inline and only reports Connected after the
+ * service verified the login. Custom MCP servers stay on the MCP servers page (linked from here).
  */
 
 import { useEffect, useState } from "react";
+import { AlertCircle, Check } from "lucide-react";
 import { api, type ConnectorRow } from "../../api";
 import { Button } from "@/components/motion/button";
 import { Card, Empty, Input } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
+import { ConnectorIcon } from "./connector-icons";
 
 function openExternalUrl(url: string): void {
   const bridge = (window as { nexonDesktop?: { openExternal?: (url: string) => Promise<unknown> } }).nexonDesktop;
@@ -29,13 +32,44 @@ function descriptionOf(row: ConnectorRow, locale: string): string {
   return row.description[locale] ?? row.description["zh-CN"] ?? "";
 }
 
-export function ConnectorsPage() {
+function Badge({ row, t, authorizing }: { row: ConnectorRow; t: (key: string, values?: Record<string, string | number>) => string; authorizing: boolean }) {
+  const state = authorizing ? "authorizing" : row.state;
+  if (state === "connected") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-pen-green/10 px-2 py-0.5 text-[11px] font-medium text-pen-green">
+        <Check className="size-3" aria-hidden="true" />
+        {t("connectorConnected")}
+      </span>
+    );
+  }
+  if (state === "authorizing") {
+    return <span className="rounded-full bg-pen-orange/10 px-2 py-0.5 text-[11px] font-medium text-pen-orange">{t("connectorAuthInProgress")}</span>;
+  }
+  if (state === "disabled") {
+    return <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">{t("connectorDisabled")}</span>;
+  }
+  if (state === "needs-reauth") {
+    return <span className="rounded-full bg-pen-orange/10 px-2 py-0.5 text-[11px] font-medium text-pen-orange">{t("connectorNeedsReauth")}</span>;
+  }
+  if (state === "dependency-missing") {
+    return <span className="rounded-full bg-pen-orange/10 px-2 py-0.5 text-[11px] font-medium text-pen-orange">{t("connectorDependencyMissing")}</span>;
+  }
+  if (state === "error") {
+    return <span className="rounded-full bg-pen-pink/10 px-2 py-0.5 text-[11px] font-medium text-pen-pink">{t("connectorError")}</span>;
+  }
+  return <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">{t("connectorNeedsAuth")}</span>;
+}
+
+export function ConnectorsPage({ onOpenMcp }: { onOpenMcp?: () => void }) {
   const { t } = useSettingsStrings();
   const [rows, setRows] = useState<ConnectorRow[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string>("");
+  const [authorizing, setAuthorizing] = useState<Record<string, boolean>>({});
   const [mailAddress, setMailAddress] = useState<Record<string, string>>({});
   const [mailSecret, setMailSecret] = useState<Record<string, string>>({});
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  const [lastFailed, setLastFailed] = useState<Record<string, boolean>>({});
   const locale = typeof document !== "undefined" && document.documentElement.lang ? document.documentElement.lang : "zh-CN";
 
   const load = async (): Promise<void> => {
@@ -58,15 +92,16 @@ export function ConnectorsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
-
-  const connect = async (row: ConnectorRow): Promise<void> => {
+  const clearRowError = (connectorId: string): void => {
     setRowErrors((prev) => {
       const next = { ...prev };
-      delete next[row.connectorId];
+      delete next[connectorId];
       return next;
     });
-    // Check inputs before calling the service so an empty form never starts a flow.
+  };
+
+  const connect = async (row: ConnectorRow): Promise<void> => {
+    clearRowError(row.connectorId);
     if (row.carrier === "mail") {
       const address = (mailAddress[row.connectorId] ?? "").trim();
       const secret = (mailSecret[row.connectorId] ?? "").trim();
@@ -81,13 +116,15 @@ export function ConnectorsPage() {
         ? { address: mailAddress[row.connectorId] ?? "", secret: mailSecret[row.connectorId] ?? "" }
         : undefined;
       const flow = await api.connectConnector(row.connectorId, mail);
-      if (flow.authorizationUrl) openExternalUrl(flow.authorizationUrl);
       if (row.carrier === "mail") {
+        setLastFailed((prev) => ({ ...prev, [row.connectorId]: false }));
         await load();
         return;
       }
+      if (flow.authorizationUrl) openExternalUrl(flow.authorizationUrl);
+      setAuthorizing((prev) => ({ ...prev, [row.connectorId]: true }));
       // The browser callback completes asynchronously: poll until the row reports connected or
-      // error, for up to three minutes, instead of a single 2.5s read that usually misses it.
+      // error, for up to three minutes, instead of a single fixed wait that usually misses it.
       const deadline = Date.now() + 3 * 60 * 1000;
       const poll = async (): Promise<void> => {
         while (Date.now() < deadline) {
@@ -96,17 +133,21 @@ export function ConnectorsPage() {
             const result = await api.connectors();
             setRows(result.connectors);
             const current = result.connectors.find((item) => item.connectorId === row.connectorId);
-            if (current && (current.state === "connected" || current.state === "error")) return;
+            if (current && (current.state === "connected" || current.state === "error")) {
+              setAuthorizing((prev) => ({ ...prev, [row.connectorId]: false }));
+              return;
+            }
           } catch {
             // keep polling: a transient failure is not the end of the flow
           }
         }
+        setAuthorizing((prev) => ({ ...prev, [row.connectorId]: false }));
       };
       void poll();
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       setRowErrors((prev) => ({ ...prev, [row.connectorId]: reason }));
-      setError(t("connectorConnectFailed", { reason }));
+      if (row.carrier === "mail") setLastFailed((prev) => ({ ...prev, [row.connectorId]: true }));
     } finally {
       setBusy("");
     }
@@ -114,11 +155,12 @@ export function ConnectorsPage() {
 
   const disconnect = async (row: ConnectorRow): Promise<void> => {
     setBusy(row.connectorId);
+    clearRowError(row.connectorId);
     try {
       await api.disconnectConnector(row.connectorId);
       await load();
-    } catch {
-      setError(t("connectorsLoadFailed"));
+    } catch (err) {
+      setRowErrors((prev) => ({ ...prev, [row.connectorId]: err instanceof Error ? err.message : String(err) }));
     } finally {
       setBusy("");
     }
@@ -136,75 +178,135 @@ export function ConnectorsPage() {
     }
   };
 
-  return (
-    <div className="flex flex-col gap-3">
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
-      {rows === null ? null : rows.length === 0 ? <Empty>{t("connectorsEmpty")}</Empty> : (
-        <Card>
-          {rows.map((row) => (
-            <div key={row.connectorId} className="flex items-center justify-between gap-3 py-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="truncate text-sm font-medium">{labelOf(row, locale)}</span>
-                  <span className="text-xs text-muted-foreground">
-                    {row.state === "connected"
-                      ? t("connectorConnected") + (row.tools ? ` · ${t("connectorToolsCount", { count: row.tools })}` : "")
-                      : row.state === "disabled"
-                        ? t("connectorDisabled")
-                        : row.state === "needs-reauth"
-                          ? t("connectorNeedsReauth")
-                          : row.state === "dependency-missing"
-                            ? t("connectorDependencyMissing")
-                            : row.state === "error"
-                              ? t("connectorError")
-                              : t("connectorNeedsAuth")}
-                  </span>
-                  {row.error ? <span className="text-xs text-destructive">{row.error}</span> : null}
-                  {rowErrors[row.connectorId] ? (
-                    <p className="mt-1 text-xs text-destructive">{rowErrors[row.connectorId]}</p>
-                  ) : null}
-                </div>
-                <p className="truncate text-xs text-muted-foreground">{descriptionOf(row, locale)}</p>
-                {row.carrier === "mail" && row.state !== "connected" ? (
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <Input
-                      value={mailAddress[row.connectorId] ?? ""}
-                      onChange={(value) => setMailAddress((prev) => ({ ...prev, [row.connectorId]: value }))}
-                      placeholder={t("connectorMailAddress")}
-                    />
-                    <Input
-                      type="password"
-                      value={mailSecret[row.connectorId] ?? ""}
-                      onChange={(value) => setMailSecret((prev) => ({ ...prev, [row.connectorId]: value }))}
-                      placeholder={t("connectorMailSecret")}
-                    />
-                  </div>
-                ) : null}
+  const noteFor = (row: ConnectorRow): string => {
+    if (authorizing[row.connectorId]) return t("connectorAuthInBrowser");
+    if (row.carrier === "cli") return row.state === "connected" ? labelOf(row, locale) : t("connectorFeishuNote");
+    if (row.carrier === "mail") {
+      if (row.state === "connected") return row.label ?? "";
+      if (lastFailed[row.connectorId]) return t("connectorLastVerifyFailed");
+      return busy === row.connectorId ? t("connectorMailTesting") : t("connectorMailVerify");
+    }
+    if (row.state === "connected") {
+      return row.tools ? t("connectorToolsOnDemand", { count: row.tools }) : t("connectorConnected");
+    }
+    return t("connectorOAuthLabel");
+  };
+
+  const renderCard = (row: ConnectorRow) => {
+    const isConnected = row.state === "connected";
+    const isAuthorizing = authorizing[row.connectorId] === true;
+    const rowError = rowErrors[row.connectorId] ?? row.error ?? "";
+    return (
+      <Card key={row.connectorId} className="flex flex-col">
+        <div className="flex flex-1 flex-col gap-3 p-4">
+          <div className="flex items-start gap-3">
+            <ConnectorIcon id={row.connectorId} label={labelOf(row, locale)} />
+            <div className="min-w-0 flex-1">
+              <div className="mb-1 flex flex-wrap items-center gap-2">
+                <span className="truncate text-[15px] font-semibold text-foreground">{labelOf(row, locale)}</span>
+                <Badge row={row} t={t} authorizing={isAuthorizing} />
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                {row.state === "connected" ? (
-                  <Button size="sm" variant="outline" disabled={busy === row.connectorId} onClick={() => void disconnect(row)}>
-                    {t("connectorDisconnect")}
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    disabled={busy === row.connectorId || !row.enabled}
-                    onClick={() => void connect(row)}
-                  >
-                    {busy === row.connectorId ? t("actionLoading") : t("connectorConnect")}
-                  </Button>
-                )}
-                <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
-                  {row.enabled ? t("connectorDisable") : t("connectorEnable")}
-                </Button>
-              </div>
+              <p className="text-[12.5px] leading-snug text-muted-foreground">{descriptionOf(row, locale)}</p>
             </div>
-          ))}
-        </Card>
+          </div>
+          {row.carrier === "mail" && !isConnected ? (
+            <div className="flex flex-col gap-2 rounded-[10px] bg-secondary p-3">
+              <div className="flex gap-2">
+                <Input
+                  value={mailAddress[row.connectorId] ?? ""}
+                  onChange={(value) => setMailAddress((prev) => ({ ...prev, [row.connectorId]: value }))}
+                  placeholder={t("connectorMailAddress")}
+                />
+                <Input
+                  type="password"
+                  value={mailSecret[row.connectorId] ?? ""}
+                  onChange={(value) => setMailSecret((prev) => ({ ...prev, [row.connectorId]: value }))}
+                  placeholder={t("connectorMailSecret")}
+                />
+              </div>
+              {rowError ? (
+                <p className="flex items-start gap-1.5 text-[12px] text-pen-pink">
+                  <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                  <span>{rowError}</span>
+                </p>
+              ) : null}
+              <p className="text-[11.5px] text-tertiary">{t("connectorMailHint")}</p>
+            </div>
+          ) : null}
+          {rowError && row.carrier !== "mail" ? (
+            <p className="flex items-start gap-1.5 text-[12px] text-pen-pink">
+              <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{rowError}</span>
+            </p>
+          ) : null}
+        </div>
+        <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3">
+          <span className="truncate text-[11.5px] text-tertiary">{noteFor(row)}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {isConnected ? (
+              <Button size="sm" variant="outline" disabled={busy === row.connectorId} onClick={() => void disconnect(row)}>
+                {t("connectorDisconnect")}
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={busy === row.connectorId || !row.enabled}
+                onClick={() => void connect(row)}
+              >
+                {busy === row.connectorId
+                  ? t("actionLoading")
+                  : row.carrier === "mail" && lastFailed[row.connectorId]
+                    ? t("connectorRetryConnect")
+                    : t("connectorConnect")}
+              </Button>
+            )}
+            <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
+              {row.enabled ? t("connectorDisable") : t("connectorEnable")}
+            </Button>
+          </div>
+        </div>
+      </Card>
+    );
+  };
+
+  const collaboration = (rows ?? []).filter((row) => row.carrier !== "mail");
+  const mail = (rows ?? []).filter((row) => row.carrier === "mail");
+
+  return (
+    <div className="flex flex-col gap-2">
+      {error ? <p className="text-sm text-pen-pink">{error}</p> : null}
+      {rows === null ? null : rows.length === 0 ? (
+        <Empty>{t("connectorsEmpty")}</Empty>
+      ) : (
+        <>
+          <div className="mb-3 flex items-center gap-2">
+            <h3 className="text-[13px] font-semibold text-foreground">{t("connectorSectionCollab")}</h3>
+            <span className="text-[13px] text-tertiary">{collaboration.length}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="ml-auto"
+              data-testid="connector-add-custom"
+              disabled={!onOpenMcp}
+              onClick={() => onOpenMcp?.()}
+            >
+              {t("connectorAddCustom")}
+            </Button>
+          </div>
+          <div className="mb-6 grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+            {collaboration.map(renderCard)}
+          </div>
+          <div className="mb-3 flex items-center gap-2">
+            <h3 className="text-[13px] font-semibold text-foreground">{t("connectorSectionMail")}</h3>
+            <span className="text-[13px] text-tertiary">{mail.length}</span>
+          </div>
+          <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+            {mail.map(renderCard)}
+          </div>
+          <p className="mt-2 text-[11.5px] text-tertiary">{t("connectorCustom")}</p>
+        </>
       )}
-      <p className="text-xs text-muted-foreground">{t("connectorCustom")}</p>
     </div>
   );
 }

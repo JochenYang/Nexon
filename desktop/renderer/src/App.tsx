@@ -11,6 +11,8 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  Code2,
+  FileText,
   FolderOpen,
   FolderPlus,
   CircleAlert,
@@ -458,12 +460,19 @@ export default function App() {
   });
   const [locale, setLocale] = useState<Locale>(() => resolveLocale(initialBoot().language));
   const [splashed, setSplashed] = useState(() => sessionStorage.getItem("nexon.splashed") === "1");
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  /** Incremented when the settings window asks to show the onboarding again. */
+  const [onboardingReplay, setOnboardingReplay] = useState(0);
 
   useEffect(() => {
     api.settings().then((data) => {
       setSettings({ ...data, ...data.values });
       setLocale(resolveLocale(data.values.language as string | undefined));
-    }).catch(() => setLocale(resolveLocale()));
+      setSettingsLoaded(true);
+    }).catch(() => {
+      setLocale(resolveLocale());
+      setSettingsLoaded(true);
+    });
   }, []);
 
   useEffect(() => {
@@ -513,7 +522,14 @@ export default function App() {
             sessionStorage.setItem("nexon.splashed", "1");
             setSplashed(true);
           }} />}
-          <Workbench settings={settings} changeSetting={changeSetting} setSettings={(value) => setSettings(value)} />
+          <Workbench
+            settings={settings}
+            changeSetting={changeSetting}
+            setSettings={(value) => setSettings(value)}
+            settingsLoaded={settingsLoaded}
+            onboardingReplay={onboardingReplay}
+            onReplayOnboarding={() => setOnboardingReplay((value) => value + 1)}
+          />
         </>
       )}
       </I18nProvider>
@@ -529,12 +545,18 @@ function withTokenTrailingSpace(text: string): string {
   return /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+$/.test(trimmed) ? `${trimmed} ` : text;
 }
 
-function Workbench({ settings, changeSetting, setSettings }: {
+function Workbench({ settings, changeSetting, setSettings, settingsLoaded, onboardingReplay, onReplayOnboarding }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
   /** Replaces the settings snapshot after a service answer that returns it whole. */
   setSettings: (value: Record<string, unknown>) => void;
+  /** Whether the settings snapshot from the service has arrived. */
+  settingsLoaded?: boolean;
+  /** Incremented each time the settings window asks to show the onboarding again. */
+  onboardingReplay?: number;
+  /** Lets the settings window reopen the full-screen onboarding. */
+  onReplayOnboarding?: () => void;
 }) {
   const { t, locale } = useI18n();
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -834,6 +856,22 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models" | "code-index" | "connectors"; tab?: string; nonce: number } | null>(null);
+  // First-run onboarding: full screen under the title bar once the splash has finished and the
+  // settings snapshot has arrived; a stored choice counts as already onboarded.
+  const [onboardingDismissed, setOnboardingDismissed] = useState(
+    () => localStorage.getItem("nexon.workModeOnboarding") === "1",
+  );
+  const [onboardingReplayOpen, setOnboardingReplayOpen] = useState(false);
+  useEffect(() => {
+    if ((onboardingReplay ?? 0) > 0) setOnboardingReplayOpen(true);
+  }, [onboardingReplay]);
+  const onboardingOpen = settingsLoaded === true
+    && (onboardingReplayOpen || (!onboardingDismissed && settings.work_mode_chosen !== true));
+  const closeOnboarding = () => {
+    localStorage.setItem("nexon.workModeOnboarding", "1");
+    setOnboardingDismissed(true);
+    setOnboardingReplayOpen(false);
+  };
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
   const [view, setView] = useState<"chat" | "schedules" | "automations" | "plugins">("chat");
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -3839,11 +3877,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 <p data-testid="empty-greeting" className="mx-auto max-w-2xl text-balance text-center text-[length:clamp(22px,2.6vw,30px)] font-medium leading-[1.2] text-foreground">
                   {t(greeting.key as never)}
                 </p>
-                <WorkModeOnboarding
-                  settings={settings}
-                  changeSetting={changeSetting}
-                  visible={providersLoaded && !sessionId && (overview?.sessions ?? []).length === 0}
-                />
                 {providersLoaded && providerRows.length === 0 ? (
                   <div data-testid="empty-no-provider" className="flex max-w-lg flex-col items-center gap-2">
                     <p className="text-caption text-muted-foreground">{t("pickerNoProviders")}</p>
@@ -4568,6 +4601,10 @@ function Workbench({ settings, changeSetting, setSettings }: {
             initialPageNonce={settingsTarget?.nonce}
             initialTab={settingsTarget?.tab}
             onClose={closeSettings}
+            onReplayOnboarding={() => {
+              closeSettings();
+              onReplayOnboarding?.();
+            }}
             onOpenSession={(id) => {
               closeSettings();
               void openSession(id);
@@ -4575,6 +4612,13 @@ function Workbench({ settings, changeSetting, setSettings }: {
           />
         </Suspense>
       )}
+      {onboardingOpen ? (
+        <WorkModeOnboarding
+          settings={settings}
+          changeSetting={changeSetting}
+          onDone={closeOnboarding}
+        />
+      ) : null}
       </div>
       <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} version={overview?.version} />
       <CloseConfirmModal
@@ -6623,63 +6667,151 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
 
 
 /**
- * First-run work mode picker: one screen with two cards and a "later" link. The choice is saved as
- * `work_mode`; skipping keeps `code` and still records that the screen was shown. Shown once per
- * browser profile, and never for a conversation that is already open.
+ * First-run work mode picker: a full-screen page under the title bar, shown after the splash once
+ * the settings snapshot arrives (or reopened from Settings → Work mode). Left side carries the
+ * brand, the question and the two steps; the right side has the two mode cards with three example
+ * tasks each and the apps they pair with. Enter commits the selection; "set up later" keeps code.
  */
-const WORK_MODE_ONBOARDED_KEY = "nexon.workModeOnboarding";
-
-function WorkModeOnboarding({ settings, changeSetting, visible }: {
+function WorkModeOnboarding({ settings, changeSetting, onDone }: {
   settings: Record<string, unknown>;
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
-  visible: boolean;
+  onDone: () => void;
 }) {
   const { t } = useI18n();
-  const [dismissed, setDismissed] = useState(() => localStorage.getItem(WORK_MODE_ONBOARDED_KEY) === "1");
-  // A stored choice from an older install counts as already chosen; only a fresh install shows.
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (!visible || dismissed) return;
-    if (settings.work_mode_chosen === true) {
-      localStorage.setItem(WORK_MODE_ONBOARDED_KEY, "1");
-      setDismissed(true);
-      return;
-    }
-    setOpen(true);
-  }, [visible, dismissed, settings.work_mode_chosen]);
-  if (!open || dismissed) return null;
-  const choose = (mode: "office" | "code") => {
-    localStorage.setItem(WORK_MODE_ONBOARDED_KEY, "1");
-    setOpen(false);
-    setDismissed(true);
-    void changeSetting("work_mode", mode);
+  const [selected, setSelected] = useState<"office" | "code">(
+    settings.work_mode_chosen === true && settings.work_mode === "code" ? "code" : "office",
+  );
+  const enter = () => {
+    void changeSetting("work_mode", selected);
+    onDone();
   };
   const later = () => {
-    localStorage.setItem(WORK_MODE_ONBOARDED_KEY, "1");
-    setOpen(false);
-    setDismissed(true);
     void changeSetting("work_mode", "code");
+    onDone();
   };
+  const modes = [
+    {
+      id: "office" as const,
+      title: t("workModeOnboardingOffice"),
+      english: "OFFICE",
+      hint: t("workModeOnboardingOfficeHint"),
+      examples: [
+        t("workModeOnboardingOfficeExample1"),
+        t("workModeOnboardingOfficeExample2"),
+        t("workModeOnboardingOfficeExample3"),
+      ],
+      tags: t("workModeOnboardingOfficeTags"),
+      icon: <FileText className="size-6" aria-hidden="true" />,
+      iconClass: "bg-highlighter/60 text-ink",
+    },
+    {
+      id: "code" as const,
+      title: t("workModeOnboardingCode"),
+      english: "CODE",
+      hint: t("workModeOnboardingCodeHint"),
+      examples: [
+        t("workModeOnboardingCodeExample1"),
+        t("workModeOnboardingCodeExample2"),
+        t("workModeOnboardingCodeExample3"),
+      ],
+      tags: t("workModeOnboardingCodeTags"),
+      icon: <Code2 className="size-6" aria-hidden="true" />,
+      iconClass: "bg-secondary text-foreground",
+    },
+  ];
+  const tagTones = ["bg-pen-green", "bg-pen-blue", "bg-pen-orange", "bg-pen-purple"];
   return (
-    <div data-testid="work-mode-onboarding" className="flex w-full max-w-2xl flex-col items-center gap-4 rounded-xl border border-border bg-background p-5 text-left shadow-sm">
-      <p className="text-base font-medium text-foreground">{t("workModeOnboardingTitle" as never)}</p>
-      <div className="grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
-        <Button variant="outline" size="lg" data-testid="work-mode-office" onClick={() => choose("office")}
-          className="flex h-auto flex-col items-start gap-1 p-4 text-left">
-          <span className="text-sm font-medium">{t("workModeOnboardingOffice" as never)}</span>
-          <span className="text-xs text-muted-foreground">{t("workModeOnboardingOfficeHint" as never)}</span>
-          <span className="mt-2 text-xs text-tertiary">「{t("workModeOnboardingOfficeExample" as never)}」</span>
-        </Button>
-        <Button variant="outline" size="lg" data-testid="work-mode-code" onClick={() => choose("code")}
-          className="flex h-auto flex-col items-start gap-1 p-4 text-left">
-          <span className="text-sm font-medium">{t("workModeOnboardingCode" as never)}</span>
-          <span className="text-xs text-muted-foreground">{t("workModeOnboardingCodeHint" as never)}</span>
-          <span className="mt-2 text-xs text-tertiary">「{t("workModeOnboardingCodeExample" as never)}」</span>
-        </Button>
+    <div
+      data-testid="work-mode-onboarding"
+      className="absolute inset-0 z-[60] flex flex-col overflow-hidden bg-background text-foreground"
+    >
+      <div className="flex min-h-0 flex-1 items-center justify-center px-8 py-8 lg:px-16">
+        <div className="grid w-full max-w-[1120px] grid-cols-1 items-center gap-10 lg:grid-cols-[0.85fr_1.15fr] lg:gap-14">
+          <div className="min-w-0">
+            <div className="mb-7 flex items-center gap-2.5 text-[15px] font-bold tracking-[2px] text-ink">
+              <BrandMark className="size-7" />
+              NEXON
+            </div>
+            <h2 className="mb-4 text-[34px] font-semibold leading-[1.2] tracking-[-0.5px] lg:text-[38px]">
+              {t("workModeOnboardingTitle")}
+            </h2>
+            <p className="mb-8 max-w-[420px] text-[15px] leading-[1.75] text-muted-foreground">
+              {t("workModeOnboardingSub")}
+            </p>
+            <div className="flex flex-col gap-3 text-[13px] text-muted-foreground">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex size-6 items-center justify-center rounded-full bg-primary text-[12px] font-semibold text-primary-foreground">1</span>
+                <span>{t("workModeOnboardingStep1")}</span>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex size-6 items-center justify-center rounded-full border border-border text-[12px] font-semibold">2</span>
+                <span>{t("workModeOnboardingStep2")}</span>
+              </div>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+            {modes.map((mode) => {
+              const active = selected === mode.id;
+              return (
+                <Button
+                  key={mode.id}
+                  variant="outline"
+                  size="lg"
+                  data-testid={mode.id === "office" ? "work-mode-office" : "work-mode-code"}
+                  data-selected={active ? "true" : undefined}
+                  onClick={() => setSelected(mode.id)}
+                  className={cn(
+                    "flex h-auto min-h-[400px] flex-col items-start justify-start gap-0 rounded-2xl border-[1.5px] p-6 text-left",
+                    active ? "border-foreground bg-card" : "border-border bg-card/60 hover:border-border-strong",
+                  )}
+                >
+                  <span className={cn("mb-4 inline-flex size-11 items-center justify-center rounded-xl", mode.iconClass)}>
+                    {mode.icon}
+                  </span>
+                  <span className="text-[21px] font-semibold leading-tight text-foreground">{mode.title}</span>
+                  <span className="mb-3 mt-1 text-[11px] font-medium tracking-[0.3px] text-tertiary">{mode.english}</span>
+                  <span className="mb-4 text-[13.5px] font-normal leading-[1.65] text-muted-foreground">{mode.hint}</span>
+                  <span className="mb-2 text-[12px] text-tertiary">{t("workModeOnboardingExampleLabel")}</span>
+                  <span className="flex w-full flex-col gap-1.5">
+                    {mode.examples.map((example) => (
+                      <span key={example} className="rounded-lg bg-secondary px-2.5 py-2 text-[12.5px] font-normal leading-snug text-muted-foreground">
+                        {example}
+                      </span>
+                    ))}
+                  </span>
+                  <span className="mt-auto flex w-full flex-wrap gap-1.5 pt-5">
+                    {mode.tags.split(" · ").map((tag, index) => (
+                      <span key={tag} className="inline-flex items-center gap-1.5 rounded-md bg-secondary px-2 py-1 text-[11.5px] font-normal text-muted-foreground">
+                        <span className={cn("inline-block size-2 rounded-sm", tagTones[index % tagTones.length])} />
+                        {tag}
+                      </span>
+                    ))}
+                  </span>
+                </Button>
+              );
+            })}
+          </div>
+        </div>
       </div>
-      <Button variant="ghost" size="sm" data-testid="work-mode-later" onClick={later} className="text-xs text-muted-foreground">
-        {t("workModeOnboardingLater" as never)}
-      </Button>
+      <div className="flex items-center justify-between gap-4 border-t border-border px-8 py-5 lg:px-16">
+        <div className="text-[13px] text-muted-foreground">
+          {t("workModeOnboardingSelected", { mode: selected === "office" ? t("workModeOnboardingOffice") : t("workModeOnboardingCode") })}
+        </div>
+        <div className="flex items-center gap-3">
+          <Button variant="ghost" size="md" data-testid="work-mode-later" onClick={later}>
+            {t("workModeOnboardingLater")}
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            data-testid="work-mode-enter"
+            onClick={enter}
+            className="bg-highlighter font-semibold text-ink hover:bg-highlighter/90"
+          >
+            {t("workModeOnboardingEnter")}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }

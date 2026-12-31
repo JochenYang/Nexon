@@ -82,11 +82,16 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
 
 export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ...page("work-mode", "work-mode.tsx", [
-    ["workModeLabel", ["work mode", "office", "code", "工作模式", "办公", "编程"]],
-    ["pageWorkModeLede", ["work mode", "office", "code", "工作模式", "办公", "编程"]],
+    ["workModeCurrent", ["work mode", "office", "code", "工作模式", "办公", "编程"]],
+    ["workModeSwitchTo", ["work mode", "office", "code", "switch", "工作模式", "切换", "办公", "编程"]],
+    ["workModeGuideTitle", ["guide", "onboarding", "first run", "引导", "首次", "重新查看"]],
+    ["workModeGuideOpen", ["guide", "onboarding", "引导", "查看"]],
   ]),
   ...page("connectors", "connectors.tsx", [
     ["connectorsEmpty", ["connectors", "connect", "连接器", "连接"]],
+    ["connectorSectionCollab", ["connectors", "collaboration", "连接器", "协作"]],
+    ["connectorSectionMail", ["connectors", "mail", "连接器", "邮箱"]],
+    ["connectorAddCustom", ["connectors", "custom", "mcp", "连接器", "自定义"]],
     ["connectorCustom", ["connectors", "mcp", "连接器", "自定义"]],
   ]),
   ...page("general", "general.tsx", [
