@@ -131,8 +131,10 @@ function validateAttachment(raw: unknown, index: number): MailResult<SendAttachm
   const out: SendAttachment = { filename };
   if (hasPath) {
     if (typeof row.path !== "string") return fail(`Attachment #${index + 1} path must be a string.`);
-    const filePath = row.path.trim();
-    if (filePath === "" || filePath.length > MAX_ATTACHMENT_PATH_CHARS || CONTROL_CHARS.test(filePath)) {
+    // Keep the exact spelling: trimming here made SMTP read a different file than the approval
+    // fingerprint checked when a file name ends or begins with whitespace.
+    const filePath = row.path;
+    if (filePath.trim() === "" || filePath.length > MAX_ATTACHMENT_PATH_CHARS || CONTROL_CHARS.test(filePath)) {
       return fail(`Attachment #${index + 1} path is invalid.`);
     }
     out.path = filePath;

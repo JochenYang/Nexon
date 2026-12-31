@@ -814,6 +814,7 @@ export function Sidebar({
 
   const [layout, setLayout] = useState<SidebarLayout>(() => fromSavedLayout(savedLayout));
   const [draft, setDraft] = useState<SidebarLayout | null>(null);
+  const [navHover, setNavHover] = useState<string | null>(null);
   const [layoutSaving, setLayoutSaving] = useState(false);
   const [layoutError, setLayoutError] = useState<string | null>(null);
   const savedLayoutRef = useRef(savedLayout);
@@ -1013,9 +1014,23 @@ export function Sidebar({
               const item = navItems[id]!;
               return (
                 <AnimatedSidebarMenuItem key={id} data-testid={`nav-${id}`}>
-                  <AnimatedSidebarMenuButton icon={item.icon} isActive={item.active} onSelect={item.onSelect}>
-                    {item.label}
-                  </AnimatedSidebarMenuButton>
+                  <div
+                    className="relative"
+                    onMouseEnter={() => setNavHover(id)}
+                    onMouseLeave={() => setNavHover((current) => (current === id ? null : current))}
+                  >
+                    {navHover === id && !item.active ? (
+                      <motion.span
+                        layoutId="sidebar-nav-hover"
+                        transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                        className="pointer-events-none absolute inset-0 rounded-full bg-foreground/[0.07]"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                    <AnimatedSidebarMenuButton icon={item.icon} isActive={item.active} onSelect={item.onSelect} className="relative hover:bg-transparent">
+                      {item.label}
+                    </AnimatedSidebarMenuButton>
+                  </div>
                 </AnimatedSidebarMenuItem>
               );
             })}

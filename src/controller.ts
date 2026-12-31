@@ -28,6 +28,7 @@ import { listConnectorInstances } from "./connectors/store.js";
 import { readConnectorGrant } from "./connectors/oauth.js";
 import { connectorServerName } from "./connectors/runtime.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
+import { mailSendFingerprint } from "./tools/mail.js";
 import { approvalGrantKey, describeApproval, type ApprovalDescription } from "./approval-description.js";
 import {
   findApprovalGrant, newApprovalGrant, revokeApprovalGrant, storedApprovalGrants, upsertApprovalGrant,
@@ -5917,6 +5918,19 @@ export class SessionController {
         ? { deny: "it reads a credential file, which no permission mode allows; check metadata with stat/ls/test or ask the person instead" }
         : "deny";
     }
+    // Bind the mail approval to the exact sender account, final addresses/bodies and attachment
+    // state that the card showed; rechecked once the person answers. A send whose state cannot be
+    // fully fingerprinted is refused before any card or approval entry exists.
+    const mailOptions = { home: this.store.home, workdir: this.cwd, extraDirs: this.agent.getExtraDirs() };
+    const mailFingerprint = tool?.name === "mail"
+      && tool.args && typeof tool.args === "object" && !Array.isArray(tool.args)
+      && (tool.args as Record<string, unknown>).action === "send"
+      ? mailSendFingerprint(tool.args, mailOptions)
+      : undefined;
+    if (mailFingerprint && !mailFingerprint.ok) {
+      return { deny: `mail send refused: ${mailFingerprint.error}` };
+    }
+    const mailApprovalHash = mailFingerprint?.hash;
     const id = crypto.randomUUID();
     const answer = new Promise<ApprovalOutcome>((resolve) => {
       this.approvals.set(id, { command, resolve });
@@ -5954,6 +5968,15 @@ export class SessionController {
     this.agent.setComputerPaused(true, "approval");
     const outcome = await answer.finally(() => this.agent.setComputerPaused(false));
     const allowed = approvalOutcomeAllows(outcome);
+    if (allowed && mailApprovalHash !== undefined) {
+      const mailNow = tool?.name === "mail"
+        ? mailSendFingerprint(tool.args, mailOptions)
+        : undefined;
+      if (!mailNow?.ok || mailNow.hash !== mailApprovalHash) {
+        this.emit({ type: "approval_result", id, allow: false });
+        return { deny: "the sender account, recipients, body or attachments changed while the approval card was open" };
+      }
+    }
     let confirmedNowMode: PermissionMode = mode;
     if (allowed) {
       // Re-run the policy after the approval: a rule, mode or tool-policy change while the card

@@ -7,6 +7,8 @@
  * accident, and the send result reports exactly what was accepted or rejected.
  */
 
+import crypto from "node:crypto";
+import fs from "node:fs";
 import {
   getMailPreset,
   listMailboxes,
@@ -238,4 +240,108 @@ export async function runMailTool(rawArgs: unknown, options: MailToolOptions): P
       ? `[mail] 已发送到 ${sentTo}${result.messageId ? `（messageId: ${result.messageId}）` : ""}。`
       : `[mail] 部分发送：已接受 ${sentTo || "（无）"}${result.messageId ? `（messageId: ${result.messageId}）` : ""}${rejectedNote}。`,
   };
+}
+
+/**
+ * Fingerprint of everything a mail send will actually use: the resolved sender account, the final
+ * recipients/subject/bodies and each attachment's resolved path and file state. The approval gate
+ * computes it before showing the card and again after approval, so changing the account, an
+ * attachment or an inline body while the card is open refuses the send instead of sending
+ * something the person did not see.
+ */
+export type MailSendFingerprint = { ok: true; hash: string } | { ok: false; error: string };
+
+/** SHA-256 of one existing regular attachment, read in chunks so a large file does not stay in RAM. */
+function hashFile(file: string): string {
+  const hash = crypto.createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read <= 0) break;
+      hash.update(buffer.subarray(0, read));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+/** The sender address the send would really use, for approval previews and tests. */
+export function mailSenderLabel(rawArgs: unknown, options: MailToolOptions): string {
+  const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+    ? rawArgs as Record<string, unknown>
+    : {};
+  const account = resolveAccount(options, typeof args.account === "string" ? args.account : undefined);
+  return account.ok ? account.account.config.address : "";
+}
+
+export function mailSendFingerprint(rawArgs: unknown, options: MailToolOptions): MailSendFingerprint {
+  const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+    ? rawArgs as Record<string, unknown>
+    : {};
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  const account = resolveAccount(options, typeof args.account === "string" ? args.account : undefined);
+  if (!account.ok) return { ok: false, error: account.error };
+  const attachments: Array<Record<string, unknown>> = [];
+  if (Array.isArray(args.attachments)) {
+    for (const raw of args.attachments) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const item = raw as Record<string, unknown>;
+      const filename = typeof item.filename === "string" ? item.filename : "";
+      if (!filename) return { ok: false, error: "附件缺少 filename，无法核对发送内容。" };
+      const row: Record<string, unknown> = {
+        filename,
+        contentType: typeof item.contentType === "string" ? item.contentType : "",
+      };
+      if (typeof item.content === "string") {
+        row.contentSha = crypto.createHash("sha256").update(item.content).digest("hex");
+      }
+      if (typeof item.path === "string" && item.path !== "") {
+        if (!options.workdir) return { ok: false, error: `附件 ${filename} 没有工作目录，无法核对文件内容。` };
+        let resolved;
+        try {
+          resolved = resolvePath(options.workdir, item.path, options.extraDirs ?? []);
+        } catch (err) {
+          return { ok: false, error: `附件 ${filename} 路径不合法：${errorText(err)}` };
+        }
+        if (isCredentialTarget(resolved.absolute)) {
+          return { ok: false, error: `附件 ${filename} 指向凭据文件，已拒绝。` };
+        }
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(resolved.absolute);
+        } catch (err) {
+          return { ok: false, error: `附件 ${filename} 无法读取：${errorText(err)}` };
+        }
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          return { ok: false, error: `附件 ${filename} 不是普通文件。` };
+        }
+        let contentSha: string;
+        try {
+          contentSha = hashFile(resolved.absolute);
+        } catch (err) {
+          return { ok: false, error: `附件 ${filename} 无法读取：${errorText(err)}` };
+        }
+        row.path = resolved.absolute;
+        row.size = stat.size;
+        row.mtimeMs = stat.mtimeMs;
+        row.contentSha = contentSha;
+      }
+      attachments.push(row);
+    }
+  }
+  const material = {
+    account: { instanceId: account.account.instanceId, address: account.account.config.address },
+    to: strings(args.to),
+    cc: strings(args.cc),
+    bcc: strings(args.bcc),
+    subject: typeof args.subject === "string" ? args.subject : "",
+    text: typeof args.text === "string" ? args.text : null,
+    html: typeof args.html === "string" ? args.html : null,
+    attachments,
+  };
+  return { ok: true, hash: crypto.createHash("sha256").update(JSON.stringify(material)).digest("hex") };
 }

@@ -1664,6 +1664,11 @@ export class Agent {
     this.syncSystemPrompt();
   }
 
+  /** The extra writable directory list the tools and prompt currently use. */
+  getExtraDirs(): string[] {
+    return [...this.extraDirs];
+  }
+
   /** The extra writable directory list as the system prompt states it. */
   private extraDirsNote(): string {
     if (this.extraDirs.length === 0) return "";

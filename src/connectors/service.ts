@@ -19,6 +19,7 @@ import {
   connectorCredentialRef,
   getConnectorInstance,
   listConnectorInstances,
+  readConnectorsFile,
   removeConnectorInstance,
   upsertConnectorInstance,
   type ConnectorInstance,
@@ -393,6 +394,18 @@ export function addCustomConnector(home: string, input: unknown): { ok: true; in
   return { ok: true, instance };
 }
 
+/** Stable JSON ordering for comparing two specs read from disk and memory. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
 function sameCustomTarget(left: CustomConnectorSpec, right: CustomConnectorSpec): boolean {
   if (left.transport !== right.transport) return false;
   if (left.transport === "http") return left.url === right.url;
@@ -420,6 +433,7 @@ export function updateCustomConnector(home: string, id: string, input: unknown):
     return { ok: false, error: "连接目标已变化，请重新填写请求头或环境变量的值。" };
   }
   const previousSecret = readCustomSecret(home, id);
+  const previousPublicSpec = existing.custom;
   const { publicSpec, secret } = splitCustomSecrets(validated.spec, sameTarget ? previousSecret : {});
   existing.custom = publicSpec;
   writeCustomSecret(home, id, secret);
@@ -427,13 +441,39 @@ export function updateCustomConnector(home: string, id: string, input: unknown):
     upsertConnectorInstance(home, existing);
   } catch (err) {
     // The write may have replaced the file and then failed while tightening permissions. Leave
-    // the new secret only when the new target really reached disk; otherwise restore the old one.
-    const persisted = getConnectorInstance(id, home);
-    if (persisted?.custom && sameCustomTarget(persisted.custom, publicSpec)) {
+    // the new secret only when the complete new public spec really reached disk; restore the old
+    // one only when the old spec is confirmed on disk; otherwise clear the credential so no
+    // target can keep using a secret that may belong to another target.
+    const original = err instanceof Error ? err.message : String(err);
+    let persisted: ConnectorInstance | undefined;
+    let readbackFailed = false;
+    try {
+      persisted = readConnectorsFile(home, true).instances.find((item) => item.id === id);
+    } catch {
+      readbackFailed = true;
+    }
+    if (!readbackFailed && persisted?.custom && canonicalJson(persisted.custom) === canonicalJson(publicSpec)) {
       return { ok: true, instance: persisted };
     }
-    writeCustomSecret(home, id, previousSecret);
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    if (!readbackFailed && persisted?.custom && canonicalJson(persisted.custom) === canonicalJson(previousPublicSpec)) {
+      try {
+        writeCustomSecret(home, id, previousSecret);
+      } catch (restoreErr) {
+        const restore = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+        return { ok: false, error: `${original}；恢复旧凭据失败：${restore}` };
+      }
+      return { ok: false, error: original };
+    }
+    const reason = readbackFailed
+      ? "无法确认连接器配置是否已写入"
+      : "连接器配置当前状态不明";
+    try {
+      deleteStoredSecret(home, connectorCredentialRef(id));
+    } catch (clearErr) {
+      const clear = clearErr instanceof Error ? clearErr.message : String(clearErr);
+      return { ok: false, error: `${original}；${reason}，且清除凭据失败：${clear}，请手动检查连接器配置与凭据` };
+    }
+    return { ok: false, error: `${original}；${reason}，已清除该连接器的凭据，请检查后重新填写` };
   }
   return { ok: true, instance: existing };
 }

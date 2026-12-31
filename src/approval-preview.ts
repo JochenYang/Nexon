@@ -6,7 +6,7 @@
  */
 
 import { stripControls } from "./text.js";
-import { listConnectorInstances } from "./connectors/store.js";
+import { mailSenderLabel } from "./tools/mail.js";
 
 export const MAX_PREVIEW_CHARS = 2000;
 export const MAX_PREVIEW_BLOCKS = 20;
@@ -43,15 +43,7 @@ export function buildApprovalPreview(tool: { name: string; args: unknown }, opts
   if (tool.name === "mail") {
     if (args.action !== "send") return undefined;
     // Show the sender account the send will use so the person sees the complete message identity.
-    let sender = "";
-    if (opts?.home) {
-      const requested = typeof args.account === "string" ? args.account : "";
-      const instances = listConnectorInstances(opts.home).filter((item) => item.enabled !== false);
-      const mail = requested
-        ? instances.find((item) => item.id === requested || item.connectorId === requested)
-        : instances.find((item) => /mail|foxmail/.test(item.connectorId));
-      sender = mail?.config?.address ?? mail?.label ?? "";
-    }
+    const sender = opts?.home ? mailSenderLabel(args, { home: opts.home }) : "";
     const list = (value: unknown): string =>
       Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").join(", ") : "";
     const attachments = Array.isArray(args.attachments)

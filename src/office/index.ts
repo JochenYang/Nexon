@@ -422,30 +422,45 @@ export async function runOfficeTool(rawArgs: unknown, options: OfficeToolOptions
   // create
   if (!givenFormat) return { ok: false, text: "[office] create 需要 format（pdf | docx | pptx | xlsx）。" };
   let outputPath = resolved.absolute;
-  if (outputPath === workdir || resolved.relative === "." || resolved.relative === "") {
+  if (path.resolve(outputPath) === path.resolve(workdir) || resolved.relative === "." || resolved.relative === "") {
     return { ok: false, text: "[office] 输出路径不能是工作目录本身，请填写文件名。" };
   }
   const ext = path.extname(outputPath);
   if (ext === "") {
     outputPath = `${outputPath}.${givenFormat}`;
-    // The parent folder was checked by resolvePath; the final name is new, so only refuse an
-    // existing link/non-file at that exact path (writing through it could escape the folder).
-    try {
-      const target = fs.lstatSync(outputPath);
-      if (target.isSymbolicLink()) {
-        return { ok: false, text: `[office] 输出路径是符号链接，拒绝写入：${outputPath}` };
-      }
-      if (!target.isFile()) {
-        return { ok: false, text: `[office] 输出路径不是普通文件：${outputPath}` };
-      }
-    } catch {
-      // 目标不存在是常态。
-    }
   } else if (ext.toLowerCase() !== `.${givenFormat}`) {
     return {
       ok: false,
       text: `[office] 输出路径扩展名 ${ext} 与 format "${givenFormat}" 不一致（应为 .${givenFormat}）。`,
     };
+  }
+  // Re-check the boundary on the final name, not only the parent: appending an extension to an
+  // added directory root would otherwise place the file next to that root, outside it.
+  const finalInput = path.isAbsolute(resolved.relative)
+    ? outputPath
+    : ext === "" ? `${resolved.relative}.${givenFormat}` : resolved.relative;
+  let finalResolved;
+  try {
+    finalResolved = resolvePath(workdir, finalInput, options.extraDirs ?? []);
+  } catch (err) {
+    return { ok: false, text: `[office] 输出路径无效：${errorText(err)}` };
+  }
+  if (path.resolve(finalResolved.absolute) === path.resolve(workdir) || finalResolved.relative === "." || finalResolved.relative === "") {
+    return { ok: false, text: "[office] 输出路径不能是工作目录本身，请填写文件名。" };
+  }
+  outputPath = finalResolved.absolute;
+  try {
+    const target = fs.lstatSync(outputPath);
+    if (target.isSymbolicLink()) {
+      return { ok: false, text: `[office] 输出路径是符号链接，拒绝写入：${outputPath}` };
+    }
+    if (!target.isFile()) {
+      return { ok: false, text: `[office] 输出路径不是普通文件：${outputPath}` };
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, text: `[office] 无法检查输出路径：${errorText(err)}` };
+    }
   }
   let parsed: DocxSpec | PdfSpec | PptxSpec | XlsxSpec;
   try {

@@ -24,6 +24,7 @@ import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { storedRuleVerdict } from "./permission-rules.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { buildApprovalPreview, formatApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
+import { mailSendFingerprint } from "./tools/mail.js";
 import { commandShape } from "./progress.js";
 import { isFileTool } from "./tools/index.js";
 import { closeCodeIndexManagers } from "./code-index/manager.js";
@@ -523,6 +524,16 @@ class Tui {
     if (verdict.reason !== "network" && verdict.reason !== "broad" && verdict.reason !== "dangerous"
       && verdict.manual !== true
       && !isFileTool(tool?.name ?? "") && this.allowedShapes.has(commandShape(command))) return "allow";
+    const mailOptions = { home: this.home, workdir: this.cwd, extraDirs: this.agent.getExtraDirs() };
+    const mailFingerprint = tool?.name === "mail" && toolArgs.action === "send"
+      ? mailSendFingerprint(tool.args, mailOptions)
+      : undefined;
+    if (mailFingerprint && !mailFingerprint.ok) {
+      this.info(`邮件发送被拒绝（无法核对发件账号、收件人或附件：${mailFingerprint.error}）`);
+      this.renderNow();
+      return "deny";
+    }
+    const mailApprovalHash = mailFingerprint?.hash;
     const decision = await this.askApproval(
       command,
       tool ? buildApprovalPreview(tool, { home: this.home }) : undefined,
@@ -530,6 +541,16 @@ class Tui {
       verdict.manual === true,
     );
     if (decision !== "allow") return "deny";
+    if (mailApprovalHash !== undefined) {
+      const now = tool?.name === "mail"
+        ? mailSendFingerprint(tool.args, mailOptions)
+        : undefined;
+      if (!now?.ok || now.hash !== mailApprovalHash) {
+        this.info("审批后复核拒绝（发件账号、收件人、正文或附件在审批期间发生变化）");
+        this.renderNow();
+        return "deny";
+      }
+    }
     // Re-check policy after approval: a rule added or a policy file broken while the prompt was
     // open refuses the call instead of running on a stale answer.
     const afterRule = storedRuleVerdict(this.home, this.mode, tool?.name ?? "bash", command, toolArgs, verdict) ?? verdict;
