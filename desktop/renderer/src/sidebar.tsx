@@ -35,6 +35,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
+import { MenuItemHighlight } from "@/components/motion/menu/menu-item-highlight";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
@@ -1138,6 +1139,7 @@ function WorkspaceHeaderRow({
 }) {
   const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
+  const reduce = useReducedMotion() === true;
 
   const label = (
     <MarqueeLabel active={hovered || menuOpen}>{name}</MarqueeLabel>
@@ -1167,11 +1169,12 @@ function WorkspaceHeaderRow({
       className={cn(
         "group/resource relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-xl px-2 text-body outline-none transition-colors",
         canToggle ? "cursor-pointer" : "cursor-default",
-        "text-foreground/90 hover:bg-hover hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
+        "text-foreground/90 hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
         "data-[menu-open=true]:bg-surface-active data-[menu-open=true]:text-foreground",
         missing && "opacity-70",
       )}
     >
+      {hovered && !menuOpen ? <MenuItemHighlight layoutId="sidebar-row-hover" reduce={reduce} /> : null}
       {/* Disclosure chevron + folder icon stay non-button spans so the actions trigger remains the
           first button in DOM order for row automation and keyboard order. */}
       <span aria-hidden="true" className="flex shrink-0 items-center gap-1 text-muted-foreground">
@@ -1313,6 +1316,7 @@ function SessionTreeRow({
 }) {
   const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
+  const rowReduce = useReducedMotion() === true;
   const [draft, setDraft] = useState(displayTitle);
   const inputRef = useRef<HTMLInputElement>(null);
   const skipBlurRef = useRef(false);
@@ -1374,11 +1378,12 @@ function SessionTreeRow({
       className={cn(
         "group/resource relative flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-xl px-2 text-body outline-none transition-colors",
         row.team?.role === "worker" && "ml-4 w-[calc(100%-1rem)] text-caption",
-        "text-muted-foreground hover:bg-hover hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
+        "text-muted-foreground hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
         "data-[menu-open=true]:bg-surface-active data-[menu-open=true]:text-foreground",
         active && "bg-surface-active font-medium text-foreground",
       )}
     >
+      {hovered && !active && !menuOpen ? <MenuItemHighlight layoutId="sidebar-row-hover" reduce={rowReduce} /> : null}
       <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center">
         {statusIcon}
       </span>

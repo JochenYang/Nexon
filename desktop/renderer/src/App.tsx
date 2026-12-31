@@ -4494,7 +4494,10 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
                     variant="outline"
                     size="sm"
                     data-testid={`office-template-${key}`}
-                    onClick={() => composerRef.current?.setDraft(t(key as never))}
+                    onClick={() => {
+                      const prompt = t(key as never);
+                      composerRef.current?.setDraft(prompt, prompt.length);
+                    }}
                     className="gap-1.5 text-caption font-normal text-muted-foreground hover:text-foreground"
                   >
                     <Icon className="size-icon-xs shrink-0" aria-hidden="true" />

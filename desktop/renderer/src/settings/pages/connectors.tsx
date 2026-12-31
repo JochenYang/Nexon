@@ -14,6 +14,7 @@ import { api, type ConnectorRow, type CustomConnectorInput } from "../../api";
 import { Button } from "@/components/motion/button";
 import { Card, ConfirmButton, Empty, Input } from "../shared";
 import { Textarea } from "@/components/motion/textarea";
+import { PasswordReveal } from "@/components/motion/password-reveal";
 import { useSettingsStrings } from "../use-settings-strings";
 import { ConnectorIcon } from "./connector-icons";
 
@@ -440,11 +441,13 @@ export function ConnectorsPage() {
                   onChange={(value) => setMailAddress((prev) => ({ ...prev, [row.connectorId]: value }))}
                   placeholder={t("connectorMailAddress")}
                 />
-                <Input
-                  type="password"
+                <PasswordReveal
                   value={mailSecret[row.connectorId] ?? ""}
-                  onChange={(value) => setMailSecret((prev) => ({ ...prev, [row.connectorId]: value }))}
+                  onValueChange={(value) => setMailSecret((prev) => ({ ...prev, [row.connectorId]: value }))}
                   placeholder={t("connectorMailSecret")}
+                  aria-label={t("connectorMailSecret")}
+                  className="min-w-0 flex-1"
+                  inputClassName="h-8 text-body"
                 />
               </div>
               {rowError ? (
