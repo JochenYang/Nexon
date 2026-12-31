@@ -270,10 +270,38 @@ export async function startCliAuth(
 /** How long a login process may keep waiting after its URL was handed to the browser. */
 const STREAM_KEEPALIVE_MS = 5 * 60 * 1000;
 
+/** Login processes still waiting for their browser callback, keyed by program name. */
+const activeCliAuth = new Map<string, ReturnType<typeof spawn>>();
+
+/** Pids of login processes kept alive after their authorization URL was returned. */
+export function activeCliAuthPids(): number[] {
+  return [...activeCliAuth.values()]
+    .map((child) => child.pid)
+    .filter((pid): pid is number => typeof pid === "number");
+}
+
+/** Kill the kept-alive login process (one program, or all when omitted); returns how many were killed. */
+export function stopActiveCliAuth(program?: string): number {
+  let killed = 0;
+  for (const [key, child] of activeCliAuth) {
+    if (program !== undefined && key !== program) continue;
+    try {
+      child.kill();
+      killed += 1;
+    } catch {
+      // already exited
+    }
+    activeCliAuth.delete(key);
+  }
+  return killed;
+}
+
 /**
  * Spawn the login command and watch its output: the first whitelisted authorization URL resolves
  * the promise while the child keeps running for the browser callbacks; a child that exits before
- * printing a URL resolves with the exit-code error.
+ * printing a URL resolves with the exit-code error. The kept-alive child and its timer are
+ * unref'd so they never hold the host process open, and each new login replaces the previous one
+ * for the same program.
  */
 function streamCliAuth(
   spec: CliConnectorSpec,
@@ -282,17 +310,27 @@ function streamCliAuth(
 ): Promise<StartCliAuthResult> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
   return new Promise<StartCliAuthResult>((resolve) => {
+    // A second click starts a fresh login: the old waiting process is replaced.
+    stopActiveCliAuth(spec.program);
     let stdout = "";
     let stderr = "";
     let settled = false;
     let keepTimer: ReturnType<typeof setTimeout> | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    const killChild = (): void => {
+      if (!child) return;
+      try {
+        child.kill();
+      } catch {
+        // already exited
+      }
+    };
     const finish = (result: StartCliAuthResult): void => {
       if (settled) return;
       settled = true;
       if (keepTimer) clearTimeout(keepTimer);
       resolve(result);
     };
-    let child: ReturnType<typeof spawn> | undefined;
     try {
       child = spawn(spec.program, spec.authArgs, {
         shell: false,
@@ -306,29 +344,34 @@ function streamCliAuth(
     }
     const running = child;
     const onChunk = (chunk: Buffer | string, stream: "stdout" | "stderr"): void => {
+      if (settled) return;
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       if (stream === "stdout") stdout += text;
       else stderr += text;
-      if (settled) return;
       const url = extractAuthUrl(`${stdout}\n${stderr}`, allowedHosts);
       if (url) {
-        finish({ ok: true, authorizationUrl: url });
-        // The child stays alive for the browser sign-in; bound its lifetime anyway.
+        // Keep the child alive for the browser callback, but detach it from this process's event
+        // loop and bound its lifetime.
+        activeCliAuth.set(spec.program, running);
+        running.unref?.();
+        (running.stdout as unknown as { unref?: () => void } | null)?.unref?.();
+        (running.stderr as unknown as { unref?: () => void } | null)?.unref?.();
         keepTimer = setTimeout(() => {
-          try {
-            running.kill();
-          } catch {
-            // already exited
-          }
+          if (activeCliAuth.get(spec.program) === running) activeCliAuth.delete(spec.program);
+          killChild();
         }, STREAM_KEEPALIVE_MS);
+        keepTimer.unref?.();
+        finish({ ok: true, authorizationUrl: url });
       }
     };
     running.stdout?.on("data", (chunk: Buffer | string) => onChunk(chunk, "stdout"));
     running.stderr?.on("data", (chunk: Buffer | string) => onChunk(chunk, "stderr"));
     running.on("error", (err: Error) => {
+      killChild();
       finish({ ok: false, error: `${spec.program} 启动失败：${summarize(errorMessage(err))}` });
     });
     running.on("close", (code: number | null) => {
+      if (activeCliAuth.get(spec.program) === running) activeCliAuth.delete(spec.program);
       if (settled) return;
       const rawSummary = stderr.trim() || stdout.trim();
       const summary = summarize(rawSummary);
@@ -349,13 +392,10 @@ function streamCliAuth(
     });
     keepTimer = setTimeout(() => {
       if (settled) return;
-      try {
-        running.kill();
-      } catch {
-        // already exited
-      }
+      killChild();
       finish({ ok: false, error: `${spec.program} 授权超时（${timeoutMs}ms 内未输出授权链接）` });
     }, timeoutMs);
+    keepTimer.unref?.();
   });
 }
 

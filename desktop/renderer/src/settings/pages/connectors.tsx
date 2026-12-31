@@ -8,7 +8,8 @@
 
 import { useEffect, useState } from "react";
 import { api, type ConnectorRow } from "../../api";
-import { ActionButton, Card, Empty, Input } from "../shared";
+import { Button } from "@/components/motion/button";
+import { Card, Empty, Input } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 function openExternalUrl(url: string): void {
@@ -57,7 +58,23 @@ export function ConnectorsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+
   const connect = async (row: ConnectorRow): Promise<void> => {
+    setRowErrors((prev) => {
+      const next = { ...prev };
+      delete next[row.connectorId];
+      return next;
+    });
+    // Check inputs before calling the service so an empty form never starts a flow.
+    if (row.carrier === "mail") {
+      const address = (mailAddress[row.connectorId] ?? "").trim();
+      const secret = (mailSecret[row.connectorId] ?? "").trim();
+      if (!address || !secret) {
+        setRowErrors((prev) => ({ ...prev, [row.connectorId]: t("connectorMailFieldsRequired") }));
+        return;
+      }
+    }
     setBusy(row.connectorId);
     try {
       const mail = row.carrier === "mail"
@@ -87,7 +104,9 @@ export function ConnectorsPage() {
       };
       void poll();
     } catch (err) {
-      setError(t("connectorConnectFailed", { reason: err instanceof Error ? err.message : String(err) }));
+      const reason = err instanceof Error ? err.message : String(err);
+      setRowErrors((prev) => ({ ...prev, [row.connectorId]: reason }));
+      setError(t("connectorConnectFailed", { reason }));
     } finally {
       setBusy("");
     }
@@ -141,6 +160,9 @@ export function ConnectorsPage() {
                               : t("connectorNeedsAuth")}
                   </span>
                   {row.error ? <span className="text-xs text-destructive">{row.error}</span> : null}
+                  {rowErrors[row.connectorId] ? (
+                    <p className="mt-1 text-xs text-destructive">{rowErrors[row.connectorId]}</p>
+                  ) : null}
                 </div>
                 <p className="truncate text-xs text-muted-foreground">{descriptionOf(row, locale)}</p>
                 {row.carrier === "mail" && row.state !== "connected" ? (
@@ -161,17 +183,22 @@ export function ConnectorsPage() {
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {row.state === "connected" ? (
-                  <ActionButton disabled={busy === row.connectorId} onAction={() => disconnect(row)}>
+                  <Button size="sm" variant="outline" disabled={busy === row.connectorId} onClick={() => void disconnect(row)}>
                     {t("connectorDisconnect")}
-                  </ActionButton>
+                  </Button>
                 ) : (
-                  <ActionButton disabled={busy === row.connectorId || !row.enabled} onAction={() => connect(row)}>
-                    {t("connectorConnect")}
-                  </ActionButton>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={busy === row.connectorId || !row.enabled}
+                    onClick={() => void connect(row)}
+                  >
+                    {busy === row.connectorId ? t("actionLoading") : t("connectorConnect")}
+                  </Button>
                 )}
-                <ActionButton disabled={busy === row.connectorId} onAction={() => toggle(row)}>
+                <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
                   {row.enabled ? t("connectorDisable") : t("connectorEnable")}
-                </ActionButton>
+                </Button>
               </div>
             </div>
           ))}

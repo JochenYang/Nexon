@@ -11,6 +11,8 @@ import {
   startCliAuth,
   checkCliStatus,
   logoutCli,
+  activeCliAuthPids,
+  stopActiveCliAuth,
   type CliConnectorSpec,
   type CliExec,
   type CliExecResult,
@@ -320,4 +322,25 @@ test("defaultCliExec kills a process that exceeds timeoutMs", async () => {
   assert.equal(result.code, null);
   assert.match(result.stderr, /超时|timed out/i);
   assert.ok(Date.now() - startedAt < 5000);
+});
+
+test("streamCliAuth returns the URL while the login process keeps running and tracks it for cleanup", async () => {
+  const script = [
+    "process.stdout.write('Login: https://open.feishu.cn/auth?state=abc\\n');",
+    "setInterval(() => {}, 1000);",
+  ].join(" ");
+  const spec: CliConnectorSpec = {
+    program: process.execPath,
+    packageName: "fake-cli",
+    authArgs: ["-e", script],
+  };
+  const startedAt = Date.now();
+  const result = await startCliAuth(spec);
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.authorizationUrl, "https://open.feishu.cn/auth?state=abc");
+  assert.ok(Date.now() - startedAt < 5000, "流式命中授权链接后应立即返回，不等子进程退出");
+  const pids = activeCliAuthPids();
+  assert.ok(pids.length >= 1, "等待浏览器回调的登录进程应被登记");
+  assert.ok(stopActiveCliAuth() >= 1, "应能主动回收登录进程");
+  assert.deepEqual(activeCliAuthPids(), []);
 });

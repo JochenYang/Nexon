@@ -48,7 +48,8 @@
 | W4 | P0 | 连接器 UI：侧栏「连接器 +」入口、独立设置页目录与连接卡片（分类、图标本地 SVG、连接状态机：未连接/已连接/需重连/需登录/依赖缺失/错误）、自定义 MCP 添加入口沿用现有 MCP 页不重复 | [~] |
 | W5 | P0 | 首批远程连接器：Notion、Linear、腾讯文档（含 on-demand 工具目录与 `tool_search` 联动、大型工具目录不撑爆上下文）；真实窗口端到端验收 | [ ] |
 | W6 | P0 | 工作模式：`work_mode` 设置（schema/session/server allowed/设置页/entries/strings）、侧栏轻量切换、空状态与提示词后缀（统一后缀组装入口，切换下一轮生效，运行中保持原行为）、不覆盖 `code_only` | [~] |
-| W7 | P0 | 首次启动引导：一屏两张卡片（办公/编程 + 各 3 个示例任务），可「稍后设置」跳过并按 code 运行并记住已展示；老用户升级保持 code 且一次非阻塞提示；CLI/无头不弹；无供应商时衔接现有「添加供应商」 | [~] |
+| W7 | P0 | 首次启动引导：一屏两张卡片（办公/编程 + 各 3 个示例任务），可「稍后设置」跳过并按 code 运行并记住已展示；老用户升级保持 code 且一次非阻塞提示；CLI/无头不弹；无供应商时衔接现有「添加供应商」。**用户 2026-12-30 实机反馈（待重做）**：引导应是启动动画之后直接铺满整屏的引导设置页（不是空状态里嵌一张卡片）；选完后在设置里可再次查看引导/变更模式；当前引导与连接器页 UI 设计还比较粗糙，需要按 design.md/beUI 重做视觉 | [~] |
+| W4b | P1 | 连接器页 UI 重做：按 design.md/beUI 做卡片式目录（分类、品牌图标、说明、状态徽标与操作按钮层级），邮箱输入与按钮排布不再拥挤 | [ ] |
 | W8 | P0 | 办公文档底座：共享文档处理模块（大小/页数/解压限制的格式适配器，公共 `read` 识别 pdf/docx/xlsx/pptx）+ 4 个独立技能（PPTX/PDF/DOCX/XLSX）+ 纯 JS 依赖随应用分发；PDF 生成/文本提取、PPTX 生成、DOCX 生成/提取、XLSX 读写；中文与可编辑性验收 | [~] |
 | W9 | P0 | 飞书连接器：`lark-cli` 按需安装到 Nexon 管理目录（不默认全局安装）、授权链接白名单提取、status 检查、退出登录、技能吸收（dry-run/写操作确认/退出码+JSON 校验），技能改名避免 `cli`/`setup` 撞名 | [~] |
 | W10 | P0 | 邮箱适配器：IMAP/SMTP 预设（QQ/Foxmail/163 含 IMAP ID）、搜索/列出/阅读/下载附件/生成待发送内容；发送需可信确认并绑定最终内容，结果未知不自动重发；外部内容防注入；凭据存 `credentials.json` | [~] |
@@ -129,6 +130,17 @@
 | Word/Excel 完整编辑、设计模板、Obsidian/Typst/Zotero/Jupyter/GitLab/阿里云/CloudBase/模拟器/安全防护 | 二期 | 阶段 5 后按需 |
 | 第三方插件贡献连接器 | 三种载体验证后再开放 | 二期 |
 | 无接口生活服务的网页快捷入口 | 复用现有快捷指令体系，不混进连接器 | 后续 |
+
+## 2026-12-30 收工记录（下次接续起点）
+
+- 分支: feat/connectors-and-work-mode（已提交 6 个 commit，最新 e9fd509）。
+- 未提交工作区改动（已落代码未 commit）：
+  1. connectors.tsx 用普通 Button 替换 ActionButton（去掉假「已完成」提示），邮箱空表单内联报错；strings 新增 connectorMailFieldsRequired（6 语言）。
+  2. oauth.ts：connectorAuthProvider 进锁后比对 token 是否已被前一刷新者更新（单飞去重）；startConnectorAuthorization 开始 bumpConnectorGeneration（旧刷新不能覆盖新账号），换 code 纳入 withConnectorRefreshLock，cancel 只 bump 代次不删已有 token。
+  3. cli.ts：streamCliAuth 的 keepTimer 与 child/stdio unref，子进程登记到 activeCliAuth 并新增 stopActiveCliAuth 回收，超时也 unref。
+- 已验证：tsc --noEmit 与 build:renderer 通过；未重跑定向测试与 build:core。
+- 用户已拍板原型图（原型/连接器与引导.html，零意见通过）：① 首启引导在启动动画后全屏铺满（左右布局，左品牌+说明+2 步进度，右办公/编程两张卡各 3 示例+连接器标签，底部状态+稍后设置+荧光笔主按钮）；② 设置里「工作模式」页有当前模式卡+切换+「查看首次引导」按钮；③ 连接器页按协作/邮箱分组双列卡片+品牌图标+状态徽标+邮箱表单与内联错误+「+ 添加自定义连接器」。
+- 用户决定收尾休息，UI 落地与真环境验收暂停。
 
 ## Rollback
 

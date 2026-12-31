@@ -94,9 +94,20 @@ export function connectorAuthProvider(home: string, provider: ConnectorOAuthProv
   return {
     token: async () => provider.tokens()?.access_token,
     onUnauthorized: async (ctx) => {
+      // Single-flight: remember the token pair this 401 was answered for; a request that queued
+      // behind another refresh finds the pair already changed and reuses the new token instead of
+      // refreshing again (a rotating refresh token would otherwise be spent N times).
+      const before = provider.tokens();
       await withConnectorRefreshLock(
         provider.connectorInstanceId,
         async () => {
+          const current = provider.tokens();
+          if (
+            current !== undefined
+            && (current.access_token !== before?.access_token || current.refresh_token !== before?.refresh_token)
+          ) {
+            return;
+          }
           const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(ctx.response);
           const result = await auth(provider, {
             serverUrl: ctx.serverUrl,
@@ -127,9 +138,14 @@ export function connectorGeneration(home: string, instanceId: string): number {
   return instanceGenerations.get(generationKey(home, instanceId)) ?? 0;
 }
 
+/** Invalidates every provider created before this call without deleting existing tokens. */
+export function bumpConnectorGeneration(home: string, instanceId: string): void {
+  instanceGenerations.set(generationKey(home, instanceId), connectorGeneration(home, instanceId) + 1);
+}
+
 /** Invalidates every provider created before this call and deletes the stored grant. */
 export function revokeConnectorGrant(home: string, instanceId: string): boolean {
-  instanceGenerations.set(generationKey(home, instanceId), connectorGeneration(home, instanceId) + 1);
+  bumpConnectorGeneration(home, instanceId);
   return deleteConnectorGrant(home, instanceId);
 }
 
@@ -396,6 +412,10 @@ export async function startConnectorAuthorization(
     server.close();
     throw err;
   }
+  // A new authorization invalidates every in-flight refresh/provider from before it, so an old
+  // refresh that finishes later cannot overwrite the new account's tokens. The previous grant
+  // stays in place until the new one is saved (a failed attempt does not log the person out).
+  bumpConnectorGeneration(opts.home, opts.instanceId);
   const redirectUri = `http://127.0.0.1:${port}/callback`;
   const provider = new ConnectorOAuthProvider({
     home: opts.home,
@@ -428,13 +448,19 @@ export async function startConnectorAuthorization(
   void (async () => {
     try {
       const callback = await waitForCallback(server, provider.state(), controller.signal);
-      // The exchange writes tokens only while the instance generation is unchanged; a disconnect
-      // or cancel bumps it and the provider's save calls become no-ops.
-      await auth(provider, {
-        serverUrl: opts.endpoint,
-        authorizationCode: callback.code,
-        ...(callback.iss ? { iss: callback.iss } : {}),
-      });
+      // The exchange writes tokens under the same per-instance lock as refreshes, and only while
+      // the instance generation is unchanged (a later connect or disconnect makes it a no-op).
+      await withConnectorRefreshLock(
+        opts.instanceId,
+        async () => {
+          await auth(provider, {
+            serverUrl: opts.endpoint,
+            authorizationCode: callback.code,
+            ...(callback.iss ? { iss: callback.iss } : {}),
+          });
+        },
+        opts.home,
+      );
       if (readConnectorGrant(opts.home, opts.instanceId)?.tokens !== undefined) {
         opts.onAuthorized?.();
       }
@@ -449,7 +475,8 @@ export async function startConnectorAuthorization(
     authorizationUrl,
     cancel: () => {
       closeServer();
-      revokeConnectorGrant(opts.home, opts.instanceId);
+      // Cancel only stops this flow from writing; it must not delete an already-valid grant.
+      bumpConnectorGeneration(opts.home, opts.instanceId);
     },
   };
 }

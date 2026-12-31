@@ -17,6 +17,8 @@ import {
   writeConnectorGrant,
   withConnectorRefreshLock,
   ConnectorOAuthProvider,
+  connectorAuthProvider,
+  bumpConnectorGeneration,
 } from "../src/connectors/oauth.js";
 import { listConnectorRows, setConnectorEnabled, disconnectConnector } from "../src/connectors/service.js";
 
@@ -354,4 +356,101 @@ test("work_mode setting round-trips through /api/settings and marks the mode as 
     body: JSON.stringify({ key: "work_mode", value: "design" }),
   });
   assert.equal(refused.status, 400);
+});
+
+test("concurrent 401s trigger a single token refresh", async (t) => {
+  const http = await import("node:http");
+  const home = makeHome(t);
+  let tokenHits = 0;
+  let issuer = "";
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (u.pathname === "/.well-known/oauth-protected-resource" || u.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ resource: `${issuer}/mcp`, authorization_servers: [issuer] }));
+      return;
+    }
+    if (u.pathname === "/.well-known/oauth-authorization-server") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({
+        issuer,
+        authorization_endpoint: `${issuer}/authorize`,
+        token_endpoint: `${issuer}/token`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+      }));
+      return;
+    }
+    if (u.pathname === "/token") {
+      tokenHits += 1;
+      for await (const _chunk of req) { /* drain */ }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({
+        access_token: `new-access-${tokenHits}`,
+        refresh_token: `new-refresh-${tokenHits}`,
+        token_type: "Bearer",
+        expires_in: 3600,
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("no port");
+  issuer = `http://127.0.0.1:${address.port}`;
+  writeConnectorGrant(home, {
+    instanceId: "notion",
+    connectorId: "notion",
+    endpoint: `${issuer}/mcp`,
+    clientInformation: { client_id: "c1", issuer },
+    tokens: { access_token: "old-access", refresh_token: "old-refresh", token_type: "Bearer", issuer },
+  });
+  const provider = new ConnectorOAuthProvider({
+    home,
+    instanceId: "notion",
+    connectorId: "notion",
+    endpoint: `${issuer}/mcp`,
+    redirectUrl: "http://127.0.0.1:0/callback",
+  });
+  const authProvider = connectorAuthProvider(home, provider);
+  const ctx = {
+    response: new Response(null, {
+      status: 401,
+      headers: { "WWW-Authenticate": `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"` },
+    }),
+    serverUrl: new URL(`${issuer}/mcp`),
+    fetchFn: fetch,
+  };
+  await Promise.all([
+    authProvider.onUnauthorized?.(ctx),
+    authProvider.onUnauthorized?.(ctx),
+    authProvider.onUnauthorized?.(ctx),
+  ]);
+  assert.equal(tokenHits, 1, "三个并发 401 只应触发一次 refresh");
+  assert.equal(readConnectorGrant(home, "notion")?.tokens?.access_token, "new-access-1");
+});
+
+test("a new authorization invalidates a provider created before it", (t) => {
+  const home = makeHome(t);
+  writeConnectorGrant(home, {
+    instanceId: "notion",
+    connectorId: "notion",
+    endpoint: "https://mcp.notion.com/mcp",
+    tokens: { access_token: "old", token_type: "Bearer" },
+  });
+  const oldProvider = new ConnectorOAuthProvider({
+    home,
+    instanceId: "notion",
+    connectorId: "notion",
+    endpoint: "https://mcp.notion.com/mcp",
+    redirectUrl: "http://127.0.0.1:0/callback",
+  });
+  bumpConnectorGeneration(home, "notion");
+  oldProvider.saveTokens({ access_token: "stale-refresh", token_type: "Bearer" });
+  assert.equal(readConnectorGrant(home, "notion")?.tokens?.access_token, "old", "新授权开始后旧 provider 的写入应被忽略");
 });
