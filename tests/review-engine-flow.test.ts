@@ -365,11 +365,11 @@ test("an advisor deadline releases delivery before the longer request deadline",
   const events: string[] = [];
   const agent = new Agent({ sessionDir: path.join(root, "session"), task: "finish", home,
     provider: new ScriptProvider([reply("finished")]), configOverride: { workdir: makeWork(root) },
-    onEvent: (kind, data) => { if (kind === "review_suggestion") events.push(String((data as {failure: string}).failure)); } });
+    onEvent: (kind, data) => { if (kind === "review_check") events.push(String((data as { outcome: string }).outcome)); } });
   try {
     const start = Date.now();
     assert.equal((await agent.run()).reply, "finished");
-    assert.deepEqual(events, ["timeout"]);
+    assert.deepEqual(events, ["timeout"], "the deadline is recorded as a diagnostic; nothing is shown as a suggestion");
     assert.ok(Date.now() - start >= 4900 && Date.now() - start < 12000);
   } finally {
     await stub.close();

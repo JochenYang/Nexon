@@ -7,6 +7,46 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-31
+
+### 中文
+
+#### Fixed
+- 侧边栏导航调整：移除独立的「打开文件夹」入口（新建任务的输入框已可选择文件夹），并将「新建任务」与「Nex精灵」排在导航前两位。
+
+### English
+
+#### Fixed
+- Sidebar navigation: removed the standalone "Open folder" destination (the new-task composer already lets you pick a folder), and moved "New task" and "Nex Sprite" to the first two positions.
+
+## [3.0.0] - 2026-12-31
+
+### 中文
+
+#### Added
+- 会话交接 `/handoff`（「在新会话继续」）：整理当前会话进度，在同一工作区新建会话并自动开始首轮；交接摘要作为新会话的背景上下文，旧会话保持不变；入口位于输入框斜杠面板，支持追加给新会话的补充要求。
+
+#### Fixed
+- 顾问主动模式：修复顾问提示词与严格复核的 `INSUFFICIENT_EVIDENCE` 指令互相冲突导致的频繁「顾问未能得出可靠结论」/超时失败提示；检查失败、超时、无法连接或无法判定只记录到诊断（`review_check`），不再向对话插入失败提示；解析器容忍大小写、Markdown 包裹、全角标点与合理多余文字，无建议的 `HIT`、矛盾判定与截断回复不再注入建议。
+- 顾问模式与复核不再作用于独立任务（无项目会话）、Nex精灵（助手会话）、任务会话（由 Nex精灵 派发的协调任务）、定时任务运行、Agent Teams Worker、一次性 CLI 运行、侧边分支与子代理（含子代理调用触发的自动审批复核）：不提供 `review` 工具、不运行顾问与自动复核、不触发计划复核与自动审批复核；项目会话与项目内 Team Lead 保持原有复核能力。
+- 记忆提取会带上已有条目的当前正文摘要（带字数上限），并要求更新条目时保留仍然成立的旧细节，避免同名更新时遗漏旧记忆。
+- 记忆设置页：保存的记忆可点击展开预览完整正文并编辑摘要、类别与正文；编辑会保留来源、确认与锚点等元数据，并直接更新条目（开启工作状态账本时编辑也会先经过写前复核并记录）。
+- 浏览器工具：默认目标说明改为按设置（自动 = 已连接扩展优先，仅在没有扩展连接时降级内置浏览器），并要求模型在用户未明确指定时省略 `target`，避免误选内置浏览器。
+
+### English
+
+#### Added
+- Conversation handoff `/handoff` ("Continue in new session"): summarizes the current conversation, creates a new conversation in the same workspace and starts its first turn; the brief is carried as background context in the new conversation while the old one stays untouched; the entry lives in the composer's slash panel and accepts an optional instruction for the new conversation.
+
+#### Fixed
+- Proactive advisor: fixed the conflict between the advisor prompt and the strict-review `INSUFFICIENT_EVIDENCE` instruction that caused frequent inconclusive/timeout failure notices; failed, timed-out, unreachable or inconclusive checks are now recorded only in diagnostics (`review_check`) and never shown as a failed review; the parser tolerates case, Markdown wrapping, full-width punctuation and extra prose, and never injects advice-less hits, contradictory verdicts or truncated replies.
+- Advisor mode and review no longer apply to standalone no-project tasks, Nex Sprite (the assistant session), coordinator task conversations, scheduled runs, Agent Teams Workers, one-off CLI runs, side branches or sub-agents (including their inherited automatic approval review): no `review` tool, no advisor or automatic checks, no plan-change review and no automatic approval review; project conversations and a project Team Lead keep review.
+- Memory extraction now includes a bounded preview of each existing entry's current text and asks an update to keep still-true details, so updating an entry by name does not silently drop earlier memory.
+- Memory settings page: saved entries can be clicked to preview their full body and edited in place (summary, kind and body); editing keeps provenance metadata (source, confirmation, anchor) and updates the entry directly (while the working-state ledger is on, the edit also passes its pre-write review and is logged).
+- Browser tool: the default-target description now follows Settings (auto = connected extension first, falling back to the built-in browser only when no extension is connected) and asks the model to omit `target` unless the person asked for a specific browser.
+
+## [2.9.0] - 2026-12-30
+
 ### 中文
 
 #### Added
@@ -14,8 +54,25 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - 文件「打开」菜单统一升级：文件预览头部提供 `[默认应用图标] 打开 ▾` 分体按钮与下拉，文件行菜单、会话变更文件与 Review 外部打开入口共用同一菜单；Windows 与 macOS 均展示系统关联应用的真实图标与本地化名称（macOS 通过系统 `NSWorkspace` 枚举默认与关联 `.app` 应用并用 `sips` 读取图标），默认应用置顶并标「默认」，最多直显 3 个，其余收进「更多打开方式」子菜单与「选择其他应用…」系统原生选择器，并提供在资源管理器/Finder 中显示、另存为（桌面端原生保存框流式写入原文件字节、覆盖失败不破坏原文件，Web 端下载）、复制绝对路径与复制相对路径。
 - 菜单单次选择应用只影响当前文件，不修改设置中的默认打开方式；主按钮始终遵循「设置 → 通用 → 默认打开方式」。
 - 按文件用途智能过滤关联应用：代码/文本文件（如 `.ts` 与视频格式同名）排除媒体播放器与纯媒体套件，图片排除纯播放器，音视频正常显示播放器，并剔除已卸载软件的失效残留；服务启动后后台预热常用文件类型关联，菜单按扩展名共享缓存，消除首次展开菜单的加载延迟；Windows 打包版随包预编译原生关联查询程序，避免运行时编译。
+- 代码评审（左侧栏「更多」→ 代码评审）：支持 GitHub、Gitee、CNB 三个平台，OAuth 登录（GitHub/CNB 设备码，Gitee 授权码 + 本机回环回调），凭据只存凭据文件，断开时清理该平台的会话与工作区绑定并对 CNB 撤销令牌。
+- 合并请求列表与详情：跨已连接仓库列出开放/已关闭/全部 PR，默认只显示「我创建的」与「待我评审」（可切换查看「仓库全部 PR」），GitHub 自动纳入当前账号创建的跨仓库 PR；文件树加单文件差异查看，缺失补丁、截断与二进制文件显式标注；列表列、文件树、状态栏与会话 PR 侧栏可拖拽调宽并记住；列表状态筛选、搜索与粘贴链接直接打开。
+- 评审与写回：AI 评审在独立上下文、无工具的请求中生成绑定 head/base 快照的草稿，PR 版本变化后自动过期；评论、正式评审、行内评论与评论下的行内回复（GitHub 行内评论走原生线程，其余平台以引用评论发布）都需二次确认，并在发布前复核版本；合并与关闭按仓库权限与作者身份控制，服务端写前复查并在合并前再次核对 head。
+- PR/issue 内对话：PR 页与议题页内置 composer 与绑定会话，可选模型、权限模式与推理强度；会话页按绑定显示可折叠的 PR 详情侧栏。
+- 远程议题：三平台 issue 列表、详情与评论，支持发表评论和关闭/重开。
+- 独立 worktree 修复：从 PR head 检出独立 worktree 并自动发送 PR 上下文，issue 从项目当前 HEAD 创建；修复后可合并回项目，干净合并在清理工作区与分支后将会话迁回项目，存在未提交/未跟踪/忽略文件、运行中会话或共享工作区时保留并说明原因；PR worktree 不加载远端提交里的 `.nexon` 项目配置（hooks、MCP、技能、指令）。
+- 左侧栏「更多」与自定义布局：默认把「定时任务」与「代码评审」收进「更多」；自定义模式支持拖拽与键盘排序、显示/隐藏、完成/取消/恢复默认，布局按设置持久化。
+
+#### Changed
+- 合并/关闭 PR 需具备仓库写权限或为 PR 作者本人；权限未知时按钮置灰并给出原因，服务端在写入前用同一规则复查；Gitee 议题状态更新改用其文档规定的 `PATCH /repos/{owner}/issues/{number}` 与表单 `repo` 参数。
+
+#### Security
+- 远端标题、正文、评论与差异作为不可信数据放入显式边界，进入模型提示前转义边界标记；OAuth 只面向官方域名并拒绝重定向，Gitee 回调仅监听本机回环并校验 state；令牌不写入设置、接口响应或日志，写回内容与目标评论在发送前复核。
 
 #### Fixed
+- 修复 CNB 仓库列表把 `Public` 枚举误判为私有、已连接平台但未添加仓库时 PR 列表不加载、仓库选择器的「私有」标签与名称紧贴，以及 OAuth 刷新在途时断开/重登导致凭据被覆盖等问题。
+- 代码评审账号与发布防护：断开后旧账号的列表/身份不再混入新账号，取消或切换账号时所有写回、AI 评审与修复会话在发送前复核登录身份；发布确认框展示服务端实际将发送的正文与行内评论数并绑定当前登录实例，AI 重试失败保留过期标记与未编辑保护；超长引用评论回复不再被误判为内容已变化；代码评审确认框统一使用 beUI 弹窗。
+- 修复 macOS JXA 脚本未返回结果导致关联应用列表为空/选择器被当作取消的问题；macOS `.app` 应用包打开前同样需要确认，Finder 中显示不会启动应用。
+- 合并回项目前的忽略文件检查覆盖大小写等价路径与目录前缀，预检查失败时拒绝合并。
 - 可执行与脚本文件（`.exe`/`.bat`/`.cmd`/`.ps1` 等）无论从主按钮、菜单候选、系统默认回退或「选择其他应用…」打开，统一先经确认对话框确认后才运行；点取消或确认后的重试失败均有明确结果且不残留后台异常。
 - 修复文件下载路由整文件读入内存与中文文件名导致 HTTP 头编码失败的问题，改为流式发送并按 RFC 5987 编码非 ASCII 文件名（纯 ASCII 文件名保持原响应头格式）。
 
@@ -26,8 +83,25 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - Unified file "Open" menu: the file preview header gets an `[app icon] Open ▾` split button, while file-row menus, changed-file cards and Review external-open controls share the same menu. On both Windows and macOS it lists the OS's associated applications with their real icons and localized names (on macOS via system `NSWorkspace` for default and associated `.app` apps with icons rendered through `sips`), with the default app pinned and marked Default, up to three shown directly, the rest in a "More open with" submenu plus "Choose another app…" using the OS picker, and offers Reveal in File Explorer / Finder, Save as (native save dialog streaming original bytes on desktop with atomic overwrite that never destroys the original on failure, browser download on Web), Copy absolute path, and Copy relative path.
 - Picking an application from the menu opens that file once without changing the default opener in Settings; the primary Open button always follows Settings → General → Default file opener.
 - Purpose-aware association filtering: code/text files (such as `.ts`, also a video suffix) exclude media players and media-only suites, images exclude pure players, audio/video keep players, and stale entries from uninstalled apps are dropped. The service pre-warms common file types in the background and the page caches candidates by extension to eliminate first-open menu lag; Windows packaged builds ship a precompiled helper executable so nothing is compiled at runtime.
+- Code review (sidebar More → Code review): GitHub, Gitee and CNB with OAuth sign-in (device flow for GitHub and CNB, authorization code with a local loopback callback for Gitee); credentials live only in the credential store, and disconnecting drops that platform's chat and worktree bindings and revokes the CNB token.
+- Pull request list and detail: open, closed and all pull requests across connected repositories, showing Mine and Awaiting my review by default with a switch to all repository PRs, and GitHub also including the signed-in account's authored pull requests across repositories; a file tree beside the single-file diff; omitted patches, truncation and binary files are labelled; list column, file tree, status rail and the conversation's PR side panel resize by dragging and remember their width; state filter, search and pasting a PR link open it directly.
+- Review and writeback: AI review runs in an isolated request with no conversation history and no tools, producing a draft bound to the head/base snapshot that turns stale when the pull request changes; comments, formal reviews, inline comments and inline replies (native threads for GitHub inline comments, quoted comments elsewhere) all require explicit confirmation and re-check the head/base before sending; merge and close follow repository permissions and authorship, re-checked server-side, with the head read again right before the merge request.
+- Conversations on PRs and issues: a composer with the bound conversation on both the PR and issue pages, with model, permission mode and reasoning effort choices; a conversation bound to a pull request shows a collapsible PR side panel on the session page.
+- Remote issues: issue lists, details and comments on all three platforms, with commenting and close/reopen.
+- Independent worktree fixes: a PR's head is checked out into its own managed worktree and the PR context is sent automatically, while an issue starts a worktree from the project's current HEAD; the fix can be merged back into the project, cleaning up the merged worktree and branch and returning the session to the project folder, and leaving the worktree in place with a stated reason when it holds uncommitted, untracked or ignored files, a running turn or a shared folder; the PR worktree never loads the remote commit's `.nexon` project configuration (hooks, MCP servers, skills, instructions).
+- Sidebar More and customizable layout: Schedules and Code review start in the More menu; customize mode supports drag and keyboard reordering, showing/hiding entries, done/cancel and reset to default, persisted as a setting.
+
+#### Changed
+- Merging or closing a pull request requires repository write access or being its author; with unknown permissions the button is disabled with a reason and the server re-checks with the same rule before writing; Gitee issue state updates use its documented `PATCH /repos/{owner}/issues/{number}` with `repo` in the form body.
+
+#### Security
+- Remote titles, bodies, comments and diffs are placed inside explicit boundaries as untrusted data and boundary markers are escaped before reaching a model prompt; OAuth targets only official hosts and refuses redirects, the Gitee callback listens on loopback only and validates state; tokens never enter settings, responses or logs, and writeback bodies and reply targets are re-checked before sending.
 
 #### Fixed
+- Fixed CNB repository lists marking `Public` repositories as private, PR lists not loading when a platform was connected without an added repository, the right-aligned Connect/Disconnect buttons, the privacy label crowding the repository name, and an OAuth refresh in flight overwriting a disconnect or re-login.
+- Code review account and publishing safeguards: lists and identities from a disconnected account never mix into a new sign-in, and writebacks, AI reviews and fix sessions re-check the sign-in before sending after a cancel or account switch; the confirmation dialog shows the exact body and inline count the service will send and is bound to one sign-in instance; failed AI retries keep stale marking and protect edits; replies quoting truncated comments are no longer falsely rejected; review confirmation dialogs use beUI modals.
+- Fixed macOS JXA scripts not returning their JSON result, which left associated app lists empty and treated app chooser results as cancellation; macOS `.app` bundles now require confirmation before opening and Reveal in Finder never launches them.
+- Merging back into the project now checks ignored files case-insensitively and by directory prefix, and refuses the merge if that pre-check fails.
 - Executable and script files (`.exe`/`.bat`/`.cmd`/`.ps1`, etc.) now require explicit confirmation before launching from the primary button, menu candidates, system-default fallback, or "Choose another app…"; cancelling never runs the file, and errors on confirmed retries are surfaced cleanly.
 - Fixed `/api/workbench/download` reading whole files into memory and failing on non-ASCII filenames in HTTP headers; downloads now stream with `Content-Length` and RFC 5987 filename encoding while ASCII filenames keep the exact previous header format.
 
@@ -1079,7 +1153,10 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.8.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v3.0.1...HEAD
+[3.0.1]: https://github.com/JochenYang/Nexon/compare/v3.0.0...v3.0.1
+[3.0.0]: https://github.com/JochenYang/Nexon/compare/v2.9.0...v3.0.0
+[2.9.0]: https://github.com/JochenYang/Nexon/compare/v2.8.0...v2.9.0
 [2.8.0]: https://github.com/JochenYang/Nexon/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/JochenYang/Nexon/compare/v2.6.5...v2.7.0
 [2.6.5]: https://github.com/JochenYang/Nexon/compare/v2.6.4...v2.6.5

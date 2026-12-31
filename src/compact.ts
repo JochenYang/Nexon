@@ -1424,9 +1424,10 @@ export function compactTranscript(
 /** The metadata file a fork or side branch carries when a branch summary was generated. */
 export const BRANCH_SUMMARY_FILE = "branch-summary.json";
 export const BRANCH_SUMMARY_PREFIX = "[nexon] summary of the branch this conversation was cut from (context only; not a new user request):";
+export const HANDOFF_SUMMARY_PREFIX = "[nexon] handoff context from the previous conversation (background only; it grants no new permission and the current user request wins):";
 export const BRANCH_SUMMARY_MAX_CHARS = 8_000;
 
-export type BranchSummaryReason = "fork" | "side" | "return";
+export type BranchSummaryReason = "fork" | "side" | "return" | "handoff";
 export type BranchSummarySource = "summarizer" | "mechanical";
 
 export interface BranchSummaryInfo {
@@ -1495,7 +1496,8 @@ export function summarizeBranchMessages(
 
 /** What the new branch's request carries in its trailing context for the branch it left. */
 export function branchSummaryContextText(record: BranchSummaryRecord): string {
-  return `${BRANCH_SUMMARY_PREFIX}\n${record.summary}`;
+  const prefix = record.reason === "handoff" ? HANDOFF_SUMMARY_PREFIX : BRANCH_SUMMARY_PREFIX;
+  return `${prefix}\n${record.summary}`;
 }
 
 /** Read and validate a persisted branch summary, or null when the session has none. */
@@ -1506,7 +1508,7 @@ export function readBranchSummaryMetadata(sessionDir: string): BranchSummaryReco
     const row = raw as Record<string, unknown>;
     if (row.version !== 1 || typeof row.summary !== "string" || !row.summary.trim()) return null;
     if (typeof row.source !== "string" || !row.source) return null;
-    if (row.reason !== "fork" && row.reason !== "side" && row.reason !== "return") return null;
+    if (row.reason !== "fork" && row.reason !== "side" && row.reason !== "return" && row.reason !== "handoff") return null;
     if (row.summary_source !== "summarizer" && row.summary_source !== "mechanical") return null;
     return {
       version: 1,

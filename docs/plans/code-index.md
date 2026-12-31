@@ -11,7 +11,7 @@
 ## Scope
 
 - Must-have:
-  - 复用 codegraph 引擎（`.mjs` + `languages/` + `grammars/` + `schema.sql`）作为打包资源，保留其算法与语言覆盖（35 行语言），去掉旧宿主路径/配置/钩子/MCP transport/扩展 UI。
+  - 复用代码索引引擎（`.mjs` + `languages/` + `grammars/` + `schema.sql`）作为打包资源，保留其算法与语言覆盖（35 行语言），去掉旧宿主路径/配置/钩子/MCP transport/扩展 UI。
   - 进程内 `CodeIndexManager`（每服务一个，归属 `WebHub`）：按规范化授权工作目录建 key，同项目共享一个执行环境（worker 线程）与一个索引；构建、查询、增量同步、关闭全部走后端隔离，不阻塞服务主线程。
   - 三个只读内置工具接入注册表、权限门控、只读判定、工具禁用、延迟加载、子智能体上限、`code_only`、`tool_search`。
   - 设置项（默认 `code_index_enabled=false`）与独立设置页「代码索引」（能力分区）：开关、当前项目状态、刷新/重建、存储位置、全部索引列表、清理策略、两步确认删除。
@@ -27,7 +27,7 @@
 
 | 方案 | 为什么排除 |
 |---|---|
-| 保留 codegraph 为独立 MCP server 随包分发 | MCP 上下文按进程 cwd/环境变量定位项目，多项目会话会串索引；权限、设置、清理、状态仍需额外桥接 |
+| 保留代码索引引擎为独立 MCP server 随包分发 | MCP 上下文按进程 cwd/环境变量定位项目，多项目会话会串索引；权限、设置、清理、状态仍需额外桥接 |
 | 把 8700 行 `.mjs` 重写为 TypeScript | 迁移面大、提取/解析/SQLite 行为易回退；保留 `.mjs` 引擎 + TS 适配层更稳 |
 | 引入 SQLite npm 依赖 | 项目规则不新增运行时依赖；`node:sqlite` 在 Node 26.13.1 与 Electron 39.8.10（Node 22.22.1，ELECTRON_RUN_AS_NODE）实测可用，FTS5 与嵌套 worker 已验证 |
 | 索引建在服务主线程 | `DatabaseSync` 同步调用会阻塞事件循环，构建与查询会拖慢所有会话 |
@@ -36,7 +36,7 @@
 
 | # | 类目 | 内容 | 状态 |
 |---|------|------|------|
-| W1 | P0 | 引擎入库：复制/精简 codegraph 引擎到 `resources/code-index/`（engine `.mjs`、`languages/`、`grammars/`、`schema.sql`、许可证）；清理旧宿主名称与 `.zcode` 路径，数据目录由宿主传入，项目根严格取授权目录（不向上找 `.git` 根） | [x] |
+| W1 | P0 | 引擎入库：复制/精简代码索引引擎到 `resources/code-index/`（engine `.mjs`、`languages/`、`grammars/`、`schema.sql`、许可证）；清理旧宿主名称与旧宿主的配置目录路径，数据目录由宿主传入，项目根严格取授权目录（不向上找 `.git` 根） | [x] |
 | W2 | P0 | 能力检测与打包：`src/code-index/capability.ts`（node:sqlite + FTS5 + worker + wasm 冒烟，结果缓存）；`electron-builder.yml` 增加 `resources/code-index` → `code-index` extraResources；开发/打包资源路径解析（`resourcesPath` / 仓库目录 / 环境变量覆盖） | [x] |
 | W3 | P0 | 管理器与执行环境：`src/code-index/manager.ts`、`worker.ts`（每项目一个 worker 线程持有 Indexer/DB/查询上下文；请求取消、重连、崩溃恢复、全局并发构建上限 1、关闭排空）；项目范围判定（信任、本地、非家目录/盘根/临时工作区/Nexon 数据目录）；凭据与忽略文件过滤；`markDirty` 与增量刷新 | [x] |
 | W4 | P0 | 工具接入：`src/tools/code-index.ts` 定义与执行（`code_index_lookup` 八种 operation、`code_index_map`、`code_index_status` 仅当前项目只读状态）；注册到 `builtinToolDefinitions`/`isBuiltinTool`/`runBuiltinTool`/`builtinToolSummaries`；`policy.ts` 只读判定、`NO_POLICY_TOOL_NAMES`、延迟工具集合、`subagents.ts` 只读上限、`agent.ts` 传 manager 与 SSH 场景隐藏（本地文件工具走远端时不提供） | [x] |

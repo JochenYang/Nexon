@@ -870,8 +870,28 @@ export class CodeIndexManager {
     return this.removeKey(key);
   }
 
-  private async removeKey(key: string): Promise<{ ok: boolean; error?: string }> {
-    if (this.building.has(key)) return { ok: false, error: "the index is being built right now; wait for it to finish" };
+  /**
+   * Why this index must not be deleted right now, or null when deletion may proceed: a build in
+   * this process, a worker that is still shutting down, or another live process's write lock.
+   */
+  private removalBlock(key: string): string | null {
+    if (this.building.has(key)) return "the index is being built right now; wait for it to finish";
+    const live = this.workers.get(key);
+    if (live?.progress()?.state === "building") return "the index is being built right now; wait for it to finish";
+    if (this.closing.has(key)) return "the index is being closed right now; try again in a moment";
+    if (this.lockBusy(key)) return "another Nexon process is writing this index right now; try again later";
+    return null;
+  }
+
+  /**
+   * Delete one index after the same checks the cleanup plan uses. The checks run before the
+   * worker is closed so a lock held by another process is never torn down under it, and again
+   * after the worker released its own lock in case another process took it meanwhile.
+   */
+  private async deleteKey(key: string): Promise<{ ok: boolean; error?: string }> {
+    if (this.removing.has(key)) return { ok: false, error: "the index is being removed right now; try again in a moment" };
+    const blocked = this.removalBlock(key);
+    if (blocked) return { ok: false, error: blocked };
     // No new worker may start (and recreate the directory) while the removal is under way.
     this.removing.add(key);
     try {
@@ -881,12 +901,18 @@ export class CodeIndexManager {
         this.dropWorker(worker);
         await worker.close();
       }
+      const locked = this.removalBlock(key);
+      if (locked) return { ok: false, error: locked };
       this.invalidateStore();
       return removeKeyDir(path.join(this.dir, "indexes"), key);
     } finally {
       this.invalidateStore();
       this.removing.delete(key);
     }
+  }
+
+  private async removeKey(key: string): Promise<{ ok: boolean; error?: string }> {
+    return this.deleteKey(key);
   }
 
   /** Whether another live process currently holds this index's write lock. */
@@ -898,8 +924,10 @@ export class CodeIndexManager {
       if (!Number.isInteger(pid) || pid <= 0) return true;
       if (pid === process.pid) return false; // our own worker's lock: handled by building/progress checks
       try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM"; }
-    } catch {
-      return false; // no lock file: free
+    } catch (err) {
+      // A missing lock file means free; an unreadable one stays on the safe side (held).
+      const code = (err as NodeJS.ErrnoException).code;
+      return code !== "ENOENT" && code !== "ENOTDIR";
     }
   }
 
@@ -937,21 +965,9 @@ export class CodeIndexManager {
     const removed: CodeIndexEntry[] = [];
     const busy: CodeIndexEntry[] = [];
     for (const entry of due) {
-      this.removing.add(entry.key);
-      try {
-        const live = this.workers.get(entry.key);
-        if (live) {
-          this.workers.delete(entry.key);
-          this.dropWorker(live);
-          await live.close();
-        }
-        this.invalidateStore();
-        const result = await removeKeyDir(path.join(this.dir, "indexes"), entry.key);
-        if (result.ok) removed.push(entry);
-        else busy.push({ ...entry, error: result.error });
-      } finally {
-        this.removing.delete(entry.key);
-      }
+      const result = await this.deleteKey(entry.key);
+      if (result.ok) removed.push(entry);
+      else busy.push({ ...entry, error: result.error });
     }
     return { removed, busy };
   }

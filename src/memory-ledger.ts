@@ -412,6 +412,44 @@ export class MemoryLedgerStore {
   }
 
   /**
+   * Pre-write review for an edit written outside `append` (a saved entry file edited on the
+   * memory page while the ledger is on). The outcome is logged like any ledger review and a
+   * denial throws; nothing is appended because the caller writes its own record.
+   */
+  async reviewDirectEdit(
+    entry: Pick<LedgerRow, "kind" | "name" | "description" | "body"> & { operationId?: string },
+    options: Omit<LedgerAppendOptions, "supersedeActive"> = {},
+  ): Promise<LedgerReviewOutcome> {
+    this.assertTrusted("saved");
+    const now = Date.now();
+    const draft: LedgerRow = {
+      id: crypto.randomUUID(),
+      operationId: entry.operationId ?? `edit:${entry.name}:${now}`,
+      kind: entry.kind,
+      name: entry.name,
+      description: entry.description,
+      body: entry.body,
+      status: "active",
+      closeReason: null,
+      closedAt: null,
+      source: { sessionId: "", messageIndex: null, excerpt: "" },
+      createdAt: now,
+      updatedAt: now,
+      supersedes: [],
+    };
+    const reviewer = options.reviewer ?? options.review ?? this.options.reviewer;
+    const outcome = reviewer
+      ? await this.runReviewer(reviewer, draft, options.reviewTimeoutMs ?? this.options.reviewTimeoutMs ?? LEDGER_REVIEW_TIMEOUT_MS, options.signal)
+      : { verdict: "unavailable" as const, reason: "no reviewer configured" };
+    const passed = outcome.verdict !== "deny";
+    this.logReview(draft, outcome, passed);
+    if (!passed) {
+      throw new LedgerError(`Ledger entry rejected by review${outcome.reason ? `: ${outcome.reason}` : "."}`, 422);
+    }
+    return outcome;
+  }
+
+  /**
    * Append one row. The review (when a reviewer is configured or passed) runs before anything is
    * written. A repeated operation id returns the existing row without writing or re-reviewing.
    */

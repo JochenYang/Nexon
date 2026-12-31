@@ -40,7 +40,7 @@ function run(argv) {
     }
   }
   const defPath = defUrl ? ObjC.unwrap(defUrl.path) : "";
-  JSON.stringify({ apps, defaultPath: defPath || "" });
+  return JSON.stringify({ apps, defaultPath: defPath || "" });
 }
 `;
 
@@ -54,7 +54,19 @@ function runOsaScript(source, arg) {
 export async function listMacFileApps(filePath) {
   if (process.platform !== "darwin") return { apps: [] };
   const { stdout } = await runOsaScript(LIST_SCRIPT, filePath);
-  const parsed = JSON.parse(String(stdout || "").trim() || "{}");
+  // An empty or malformed reply means the JXA query did not run or produced nothing: report it as
+  // a failure rather than presenting "no applications" as a real answer.
+  const raw = String(stdout || "").trim();
+  if (raw === "") throw new Error("macOS application enumeration returned no output");
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("macOS application enumeration returned invalid output");
+  }
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.apps)) {
+    throw new Error("macOS application enumeration returned an unexpected result");
+  }
   const defaultPath = typeof parsed.defaultPath === "string" ? parsed.defaultPath : "";
   const seen = new Set();
   const apps = [];
@@ -156,17 +168,28 @@ function run(argv) {
   const response = panel.runModal;
   if (response === $.NSModalResponseOK) {
     const url = panel.URLs.objectAtIndex(0);
-    JSON.stringify({ ok: true, appPath: ObjC.unwrap(url.path) });
+    return JSON.stringify({ ok: true, appPath: ObjC.unwrap(url.path) });
   } else {
-    JSON.stringify({ ok: false, cancelled: true });
+    return JSON.stringify({ ok: false, cancelled: true });
   }
 }
 `;
   const { stdout } = await runOsaScript(CHOOSE_SCRIPT, filePath);
-  const parsed = JSON.parse(String(stdout || "").trim() || "{}");
-  if (parsed && parsed.ok && typeof parsed.appPath === "string") {
+  const raw = String(stdout || "").trim();
+  // Empty output is a failed picker run, not a person cancelling the dialog.
+  if (raw === "") throw new Error("macOS application chooser returned no output");
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("macOS application chooser returned invalid output");
+  }
+  if (parsed && parsed.ok && typeof parsed.appPath === "string" && parsed.appPath !== "") {
     await execFileAsync("open", ["-a", parsed.appPath, filePath], { timeout: 15_000 });
     return { ok: true, cancelled: false };
   }
-  return { ok: true, cancelled: true };
+  if (parsed && parsed.ok === false && parsed.cancelled === true) {
+    return { ok: true, cancelled: true };
+  }
+  throw new Error("macOS application chooser returned an unexpected result");
 }

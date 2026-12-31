@@ -1,9 +1,10 @@
 /**
  * File association backend for the workbench "open with" menu.
  *
- * The candidate list comes from the Windows Shell helper (localized names, real icons, the
- * effective default handler). Candidate ids are opaque digests produced by the helper from the
- * handler identity; the client can only pick one back by id, never send a command or path.
+ * The candidate list comes from the Windows Shell helper or macOS NSWorkspace (localized names,
+ * real icons, the effective default handler). Candidate ids are opaque digests produced by the
+ * helper from the handler identity; the client can only pick one back by id, never send a
+ * command or path.
  */
 
 import path from "node:path";
@@ -151,7 +152,7 @@ const nativeBackend: FileAppBackend = process.platform === "win32"
 
 let testBackend: FileAppBackend | null = null;
 
-/** Test seam: `null` restores the native Windows backend. */
+/** Test seam: `null` restores the native Windows/macOS backend. */
 export function setFileAppBackendForTests(backend: FileAppBackend | null): void {
   testBackend = backend;
 }
@@ -162,7 +163,8 @@ function activeBackend(): FileAppBackend {
 
 /**
  * Whether launching this file through an application should ask for explicit confirmation first.
- * Executable/script/shortcut extensions can run code on open; the check is Windows-only.
+ * Executable/script/shortcut extensions can run code on open; the check covers Windows and macOS
+ * (including `.app` bundles, which are directories on disk).
  */
 const MAC_EXECUTABLE_EXTENSIONS = new Set([
   ".app", ".command", ".tool", ".terminal", ".scpt", ".scptd", ".applescript", ".workflow",
@@ -175,6 +177,17 @@ export function isExecutableFilePath(filePath: string, platform: NodeJS.Platform
   const normalized = filePath.normalize("NFKC").toLowerCase();
   const extension = path.win32.extname(normalized);
   return EXECUTABLE_EXTENSIONS.has(extension) || (platform === "darwin" && MAC_EXECUTABLE_EXTENSIONS.has(extension));
+}
+
+/**
+ * Whether the path names a macOS application bundle. A `.app` bundle is a directory, so it must be
+ * recognized separately from regular files before the OS open path can launch it.
+ */
+export function isMacAppBundlePath(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "darwin") return false;
+  if (typeof filePath !== "string" || filePath.trim() === "") return false;
+  const normalized = filePath.normalize("NFKC").toLowerCase();
+  return path.win32.extname(normalized) === ".app";
 }
 
 /** Accepts only a bounded PNG data URL with a valid signature; anything else becomes `null`. */

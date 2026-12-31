@@ -11,7 +11,15 @@ import { useState } from "react";
 
 const KEY = "nexon.layout";
 
-export type LayoutKey = "sidebarWidth" | "panelWidth" | "terminalHeight" | "tasksHeight";
+export type LayoutKey =
+  | "sidebarWidth"
+  | "panelWidth"
+  | "terminalHeight"
+  | "tasksHeight"
+  | "codeReviewListWidth"
+  | "codeReviewTreeWidth"
+  | "codeReviewRailWidth"
+  | "codeReviewSideWidth";
 
 export interface LayoutSize {
   value: number;
@@ -24,6 +32,10 @@ const DEFAULTS: Record<LayoutKey, number> = {
   panelWidth: 20 * 16,
   terminalHeight: 18 * 16,
   tasksHeight: 0,
+  codeReviewListWidth: 24 * 16,
+  codeReviewTreeWidth: 12 * 16,
+  codeReviewRailWidth: 14 * 16,
+  codeReviewSideWidth: 28 * 16,
 };
 
 function read(): Record<string, unknown> {
@@ -44,12 +56,24 @@ function write(layout: Record<string, unknown>): void {
 }
 
 /** The size `key` was last dragged to, or its default; `set` remembers the next one. */
-export function useLayoutSize(key: LayoutKey, fallback = DEFAULTS[key]): [number, (next: number) => void] {
+export function useLayoutSize(
+  key: LayoutKey,
+  fallback = DEFAULTS[key],
+): [number, (next: number | ((current: number) => number)) => void] {
   const [value, setValue] = useState<number>(() => {
     const stored = read()[key];
     return typeof stored === "number" && Number.isFinite(stored) && stored > 0 ? stored : fallback;
   });
-  const set = (next: number) => {
+  const set = (next: number | ((current: number) => number)) => {
+    // Functional updates let keyboard steps read the latest width without a stale closure.
+    if (typeof next === "function") {
+      setValue((current) => {
+        const resolved = next(current);
+        write({ ...read(), [key]: resolved });
+        return resolved;
+      });
+      return;
+    }
     setValue(next);
     write({ ...read(), [key]: next });
   };

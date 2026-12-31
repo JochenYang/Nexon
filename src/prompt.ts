@@ -431,6 +431,29 @@ function closingSection(): string {
   return "Long conversations are summarized automatically; keep working until done. If a call is denied or fails, read why and adjust. Give brief updates at findings or changes of approach. When done, stop calling tools and say what was produced and where.";
 }
 
+/**
+ * The code-index query tools a request actually offers: the gating shared by the prompt's code
+ * index section and the trailing code-index notes, so both name the same tools. Null when no
+ * query tool is offered (or the caller gave no tool list, which keeps the default prompt neutral).
+ */
+export function codeIndexPromptTools(availableTools: readonly string[] | undefined): {
+  names: string;
+  lookup: boolean;
+  map: boolean;
+  status: boolean;
+} | null {
+  if (!availableTools) return null;
+  const lookup = availableTools.includes("code_index_lookup");
+  const map = availableTools.includes("code_index_map");
+  if (!lookup && !map) return null;
+  return {
+    names: [lookup ? "code_index_lookup" : "", map ? "code_index_map" : ""].filter(Boolean).join(" / "),
+    lookup,
+    map,
+    status: availableTools.includes("code_index_status"),
+  };
+}
+
 export const RUNTIME_PROMPT = (
   transcriptPath: string,
   memory: MemoryOptions = {},
@@ -522,8 +545,9 @@ export const RUNTIME_PROMPT = (
     : "";
   // Code index tools are opt-in, so the guidance only appears when the request actually offers
   // them; the default prompt (no tool list given) describes the tools every session has.
-  const codeIndexLine = availableTools && (has("code_index_lookup") || has("code_index_map"))
-    ? `Code index: the project is indexed for symbols and relations. For where a function/class is defined, who calls or uses it, what a change impacts, or a repository outline, use ${has("code_index_lookup") ? "code_index_lookup" : ""}${has("code_index_lookup") && has("code_index_map") ? " / " : ""}${has("code_index_map") ? "code_index_map" : ""}${has("code_index_status") ? " (or code_index_status for its state)" : ""} BEFORE plain text search, then read only the file:line ranges they name. Relation marks: = resolved by import, ~ unique name, ? unresolved — verify a ? with grep. Plain text, variables, parameters and strings still belong to grep.`
+  const codeIndexTools = codeIndexPromptTools(availableTools);
+  const codeIndexLine = codeIndexTools
+    ? `Code index: the project is indexed for symbols and relations. For where a function/class is defined, who calls or uses it, what a change impacts, or a repository outline, use ${codeIndexTools.names}${codeIndexTools.status ? " (or code_index_status for its state)" : ""} BEFORE plain text search, then read only the file:line ranges they name. Relation marks: = resolved by import, ~ unique name, ? unresolved — verify a ? with grep. Plain text, variables, parameters and strings still belong to grep.`
     : "";
   const base = `You are Nexon, an engineering agent in the desktop workbench. Work across local and remote projects with the tools offered here. Reply in the person's language unless asked.
 

@@ -25,6 +25,7 @@
 | [assistant-and-perf-polish.md](assistant-and-perf-polish.md) | 精灵写脚本治理与运行态动画降耗 | done |
 | [assistant-bot.md](assistant-bot.md) | 侧边栏常驻助手与本地事务 | done |
 | [background-tasks.md](background-tasks.md) | 后台命令任务与完成通知（含通知弹窗与会话名、通知设置开关） | done |
+| [code-review-and-sidebar.md](code-review-and-sidebar.md) | 代码评审（GitHub/Gitee/CNB）与侧边栏自定义 | in-review |
 | [file-open-menu.md](file-open-menu.md) | 文件「打开」下拉菜单与应用真实图标 | in-review |
 | [borrowings-2.md](borrowings-2.md) | 借鉴项补全（第二批） | done |
 | [borrowings-3.md](borrowings-3.md) | Harness 能力补全（第三批） | done |

@@ -19,7 +19,6 @@ import {
 import * as media from "../src/media.js";
 import { MemoryLedgerStore } from "../src/memory-ledger.js";
 import type { Provider } from "../src/provider.js";
-import { ADVISOR_FAILURE_TEXT } from "../src/review.js";
 import { saveSettings } from "../src/session.js";
 import { searchSkills, skillPromptResult, type Skill } from "../src/skills.js";
 import type { ChatMessage, ContentPart, ModelReply } from "../src/types.js";
@@ -369,10 +368,11 @@ test("C8: an advisor switched on without a reviewer model says so instead of sta
   try {
     const result = await agent.run();
     assert.equal(result.status, "done");
-    const suggestion = events.find((event) => event.kind === "review_suggestion");
-    assert.ok(suggestion, "the advisor's failure is reported");
-    assert.equal(suggestion.data.failure, "model_unavailable");
-    assert.equal(suggestion.data.text, ADVISOR_FAILURE_TEXT.model_unavailable);
+    assert.equal(events.some((event) => event.kind === "review_suggestion"), false, "a missing reviewer model stays out of the conversation");
+    const check = events.find((event) => event.kind === "review_check");
+    assert.ok(check, "the missing reviewer is recorded as a diagnostic");
+    assert.equal(check.data.outcome, "model_unavailable");
+    assert.match(String(check.data.detail ?? ""), /no reviewer model|not configured|model/i);
   } finally {
     cleanup(home);
   }

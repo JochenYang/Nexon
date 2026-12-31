@@ -6,6 +6,7 @@
  * 所有失败都返回 `{ ok: false, text }`，不向调用方抛异常。
  */
 
+import fs from "node:fs";
 import path from "node:path";
 
 import type { ContentPart } from "../types.js";
@@ -424,14 +425,18 @@ export async function runOfficeTool(rawArgs: unknown, options: OfficeToolOptions
   const ext = path.extname(outputPath);
   if (ext === "") {
     outputPath = `${outputPath}.${givenFormat}`;
-    // Re-run the boundary check on the final name: a symlink at `<name>.docx` (or a folder link)
-    // must not be written through just because `<name>` itself was inside the workdir.
+    // The parent folder was checked by resolvePath; the final name is new, so only refuse an
+    // existing link/non-file at that exact path (writing through it could escape the folder).
     try {
-      const finalResolved = resolvePath(workdir, outputPath, options.extraDirs ?? []);
-      outputPath = finalResolved.absolute;
-      resolved = finalResolved;
-    } catch (err) {
-      return { ok: false, text: `[office] 输出路径无效：${errorText(err)}` };
+      const target = fs.lstatSync(outputPath);
+      if (target.isSymbolicLink()) {
+        return { ok: false, text: `[office] 输出路径是符号链接，拒绝写入：${outputPath}` };
+      }
+      if (!target.isFile()) {
+        return { ok: false, text: `[office] 输出路径不是普通文件：${outputPath}` };
+      }
+    } catch {
+      // 目标不存在是常态。
     }
   } else if (ext.toLowerCase() !== `.${givenFormat}`) {
     return {

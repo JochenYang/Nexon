@@ -152,7 +152,22 @@ function parseSection(lines: string[]): FilePatch {
 
 /** One file's patch into its header and hunks. An empty patch is a file with nothing to show. */
 export function parseFilePatch(patch: string): FilePatch {
-  return splitPatch(patch)[0] ?? { path: "", from: "", header: "", hunks: [], binary: false };
+  if (patch.trim() === "") return { path: "", from: "", header: "", hunks: [], binary: false };
+  const lines = patch.split("\n");
+  // A patch that ends with a newline yields one empty piece that is not a line of the file; a
+  // context line with no text is written as a single space by git, so nothing is lost here.
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  // A hosted API's per-file patch often starts at the first `@@` with no `diff --git` or
+  // `---`/`+++` header and no path; the caller already knows the path from the file entry.
+  // Parse it directly, so a removed line whose text begins with `-- ` (written `--- ` in the
+  // patch) is never mistaken for a new file header by the multi-file splitter.
+  const first = lines.findIndex((line) => line !== "");
+  if (first >= 0 && lines[first].startsWith("@@")) return parseSection(lines.slice(first));
+  const sections = splitPatch(patch);
+  if (sections.length > 0) return sections[0];
+  const hunk = lines.findIndex((line) => line.startsWith("@@"));
+  if (hunk >= 0) return parseSection(lines.slice(hunk));
+  return { path: "", from: "", header: "", hunks: [], binary: false };
 }
 
 /** A patch that may hold many files into one entry per file, in the order git wrote them. */

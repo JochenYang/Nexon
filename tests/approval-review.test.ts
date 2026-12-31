@@ -444,3 +444,118 @@ test("settings API reads, validates and clears auto_review_approvals", async () 
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("auto review on: the assistant (Nex精灵) skips automatic approval review and asks normally", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-approval-assistant-"));
+  const home = path.join(dir, "home");
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const store = new SessionStore(home);
+  const record = store.create(work, null, { kind: "assistant" });
+  trustFolder(work, home);
+  store.patch(record.id, { mode: "confirm" });
+  const stub = await reviewerStub([{ content: "APPROVE because mkdir is harmless." }]);
+  configureReviewer(home, stub.url);
+  saveSettings({ review_mode: "on_demand", proactive_advisor: true, auto_review_approvals: true }, home);
+  const events: UiEvent[] = [];
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider: providerFor("mkdir -p assistant-target") });
+  const unsubscribe = controller.subscribe((event) => events.push(event));
+  try {
+    controller.send("go");
+    const asks = () => events.filter((event) => event.type === "approval_request");
+    await waitFor(() => asks().length === 1, "the approval card");
+    assert.equal(stub.hits.length, 0, "the reviewer model is never called for an assistant approval");
+    controller.approve(String((asks()[0] as UiEvent).id), true);
+    await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
+    assert.equal(fs.existsSync(path.join(work, "assistant-target")), true, "the approved command runs under the normal permission rules");
+  } finally {
+    unsubscribe();
+    controller.close();
+    await stub.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("auto review on: standalone tasks, Team Workers and coordinator tasks skip automatic approval review", async () => {
+  for (const [label, prepare] of [
+    ["standalone", (store: SessionStore, work: string) => store.create(work, null)],
+    ["worker", (store: SessionStore, work: string) => {
+      const record = store.create(work);
+      store.patch(record.id, { team: { team_id: "team-1", role: "worker", lead_session_id: "lead-1", worker_id: "w1", role_name: "dev", label: "dev" } });
+      return record;
+    }],
+    ["task", (store: SessionStore, work: string) => {
+      const record = store.create(work);
+      store.patch(record.id, { task_id: "task-1" });
+      return record;
+    }],
+  ] as const) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `nexon-approval-${label}-`));
+    const home = path.join(dir, "home");
+    const work = path.join(dir, "work");
+    fs.mkdirSync(work, { recursive: true });
+    const store = new SessionStore(home);
+    const record = prepare(store, work);
+    trustFolder(work, home);
+    store.patch(record.id, { mode: "confirm" });
+    const stub = await reviewerStub([{ content: "APPROVE because mkdir is harmless." }]);
+    configureReviewer(home, stub.url);
+    saveSettings({ review_mode: "on_demand", proactive_advisor: true, auto_review_approvals: true }, home);
+    const events: UiEvent[] = [];
+    const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider: providerFor(`mkdir -p ${label}-target`) });
+    const unsubscribe = controller.subscribe((event) => events.push(event));
+    try {
+      controller.send("go");
+      const asks = () => events.filter((event) => event.type === "approval_request");
+      await waitFor(() => asks().length === 1, `the approval card for ${label}`);
+      assert.equal(stub.hits.length, 0, `${label} never hands an approval to the reviewer model`);
+      controller.approve(String((asks()[0] as UiEvent).id), true);
+      await waitFor(() => events.some((event) => event.type === "idle"), `the ${label} turn to end`);
+      assert.equal(fs.existsSync(path.join(work, `${label}-target`)), true, `${label} runs the command under normal permission rules`);
+    } finally {
+      unsubscribe();
+      controller.close();
+      await stub.close();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("auto review on: a sub-agent call inherits the gate but is not handed to automatic approval review", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-approval-subagent-"));
+  const home = path.join(dir, "home");
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const store = new SessionStore(home);
+  const record = store.create(work);
+  trustFolder(work, home);
+  store.patch(record.id, { mode: "confirm" });
+  const stub = await reviewerStub([{ content: "APPROVE because mkdir is harmless." }]);
+  configureReviewer(home, stub.url);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
+  const events: UiEvent[] = [];
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider: providerFor("mkdir -p never-run") });
+  const unsubscribe = controller.subscribe((event) => events.push(event));
+  const gate = (controller as unknown as {
+    gate: (command: string, tool?: { name: string; args: unknown }, context?: { subagent?: boolean }) => Promise<unknown>;
+  }).gate.bind(controller);
+  try {
+    // A sub-agent call: the person is asked normally and the reviewer is never invoked.
+    const pending = gate("mkdir -p sub-target", { name: "bash", args: { command: "mkdir -p sub-target" } }, { subagent: true });
+    const asks = () => events.filter((event) => event.type === "approval_request");
+    await waitFor(() => asks().length === 1, "the approval card for the sub-agent call");
+    assert.equal(stub.hits.length, 0, "a sub-agent call skips automatic approval review");
+    controller.approve(String((asks()[0] as UiEvent).id), true);
+    assert.equal(await pending, "allow");
+
+    // The same command from the main conversation still goes to the reviewer.
+    const mainVerdict = await gate("mkdir -p main-target", { name: "bash", args: { command: "mkdir -p main-target" } });
+    assert.equal(mainVerdict, "allow");
+    assert.equal(stub.hits.length, 1, "the main conversation still uses automatic approval review");
+  } finally {
+    unsubscribe();
+    controller.close();
+    await stub.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

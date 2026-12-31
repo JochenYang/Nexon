@@ -677,6 +677,8 @@ async function runTask(task: string): Promise<void> {
       task,
       configPath: cfgPath,
       configOverride: override,
+      // A one-off CLI run is unattended task work: no conversation review or advisor checks.
+      reviewExcluded: true,
       ...(fallbackModel ? { fallbackModel } : {}),
       ...(workerProvider ? { providerId: workerProvider } : {}),
       ...(subagentSuffix ? { promptSuffix: subagentSuffix } : {}),

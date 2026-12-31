@@ -169,6 +169,10 @@ test("the extraction sees the entries already saved, and may update or remove on
     const extraction = provider.prompts.find((p) => p.startsWith(EXTRACTION_PREFIX)) ?? "";
     assert.match(extraction, /- user-role \(user\): who the person is/);
     assert.match(extraction, /- stale-note \(project\): an old note/);
+    // Existing bodies ride along so an update keeps details the new text does not repeat.
+    assert.match(extraction, /Current text: They write in Chinese\./);
+    assert.match(extraction, /Current text: It was wrong\./);
+    assert.match(extraction, /keep every detail from its current text that is still true/);
   } finally {
     f.cleanup();
   }

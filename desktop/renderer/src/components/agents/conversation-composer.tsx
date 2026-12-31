@@ -158,7 +158,7 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
       const subagent = /^@agent:([A-Za-z0-9-]+) /.exec(text);
       if (subagent && subagents.some((entry) => entry.name === subagent[1])) return subagent[0].length;
       const command = /^\/([A-Za-z0-9._-]+) /.exec(text);
-      if (command && (command[1] === "worktree" || commands.some((entry) => entry.value === command[1]))) return command[0].length;
+      if (command && (command[1] === "worktree" || command[1] === "handoff" || commands.some((entry) => entry.value === command[1]))) return command[0].length;
       return 0;
     }, [skills, subagents, commands]);
 
@@ -196,7 +196,7 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
     }, [draft, draftCaret, chipPrefixLengthOf]);
     const slashMatch = useMemo(() => {
       const before = draft.slice(0, fullDraftCaret);
-      const found = /(?:^|\s)\/([\w.-]*)$/.exec(before);
+      const found = /(?:^|\s)\/([\p{L}\p{N}._-]*)$/u.exec(before);
       if (!found) return null;
       return { query: found[1] ?? "", start: found.index + found[0].indexOf("/"), end: fullDraftCaret };
     }, [draft, fullDraftCaret]);
@@ -251,10 +251,18 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
           source: "builtin",
         });
       }
+      if (!base.some((row) => row.value === "handoff")) {
+        base.push({
+          value: "handoff",
+          label: t("composerHandoff"),
+          description: t("composerHandoffHint"),
+          source: "builtin",
+        });
+      }
       return base;
     }, [commands, t]);
     const slashCommands = useMemo(
-      () => localizedCommands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
+      () => localizedCommands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "", row.label)),
       [localizedCommands, slashQuery],
     );
     // A prompt that starts with an expandable template command shows what the service will send
@@ -583,6 +591,7 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
               query={slashQuery ?? ""}
               commands={slashCommands.map((row) => ({
                 name: row.value, description: row.description ?? "",
+                ...(row.label && row.label !== row.value ? { label: row.label } : {}),
                 ...(row.argumentHint ? { argumentHint: row.argumentHint } : {}), source: row.source,
               }))}
               skills={slashSkills.map((row) => ({ name: row.name, description: row.description, source: row.source }))}

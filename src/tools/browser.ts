@@ -1,5 +1,7 @@
 /**
- * `browser`: drive the built-in desktop browser, and read the page it shows.
+ * `browser`: drive the browser the person chose in Settings (a connected Chrome/Edge extension
+ * first when the default is `auto`; the built-in desktop browser only when no extension is
+ * connected), and read the page it shows.
  *
  * The service is a separate process from the desktop app, so the tool does not
  * hold a browser itself: it forwards one call to the loopback bridge the desktop
@@ -135,7 +137,8 @@ export const BROWSER_TOOL = {
     name: "browser",
     description:
       "Operate the browser in the desktop app, which keeps the person's login state across sessions. "
-      + "By default it uses the built-in browser; the person may install the Chrome or Edge extension and switch the default target, or a call may name `target` explicitly. "
+      + "Which browser to drive comes from the person's setting in Settings: `auto` (the default there) uses a connected Chrome or Edge extension first and falls back to the built-in browser only when no extension is connected. "
+      + "Omit `target` so that setting decides; pass `target` only when the person explicitly asks for the built-in browser, Chrome or Edge. "
       + "Actions: open and read a page (returns text plus visible input/button controls, with optional character offset for long pages), "
       + "screenshot the current page, scroll down/up/top/bottom, swipe left/right/up/down as a touch gesture for H5 readers and touch carousels, wait for text or settle time, "
       + "click visible text, type into a field, press a navigation/submit key (Enter, Tab, Escape, PageDown, PageUp, etc.; touch-only readers that ignore keyboard keys need an explicit swipe), "
@@ -156,7 +159,7 @@ export const BROWSER_TOOL = {
         target: {
           type: "string",
           enum: [...TARGETS],
-          description: "Which browser to use: builtin, chrome, edge, or auto (a connected extension first, else the built-in browser). Defaults to the setting in Settings.",
+          description: "Which browser to use: builtin, chrome, edge, or auto (a connected extension first, else the built-in browser). Omit it to use the browser configured in Settings.",
         },
         url: {
           type: "string",

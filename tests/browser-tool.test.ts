@@ -54,6 +54,27 @@ test("browser: the tool definition names the action enum and requires only actio
   assert.equal(params.additionalProperties, false);
 });
 
+test("browser: the definition steers the model to omit target so the configured auto default wins", () => {
+  const fn = (BROWSER_TOOL as { function: { description: string; parameters: { properties: { target: { description: string } } } } }).function;
+  assert.match(fn.description, /Omit `target` so that setting decides/);
+  assert.match(fn.description, /connected Chrome or Edge extension first/);
+  assert.match(fn.description, /falls back to the built-in browser only when no extension is connected/);
+  assert.equal(/By default it uses the built-in browser/.test(fn.description), false, "the old builtin-first wording is gone");
+  assert.match(fn.parameters.properties.target.description, /Omit it to use the browser configured in Settings/);
+});
+
+test("browser: omitting target sends the configured default (auto uses the extension first)", async () => {
+  const { fetch, calls } = fakeFetch(() => Response.json({ ok: true, url: "https://example.com/", title: "Home" }));
+  const opened = await runBrowser({ action: "open", url: "https://example.com/" }, { bridge, fetch, target: "auto" });
+  assert.equal(opened.ok, true, opened.text);
+  assert.deepEqual(sentBody(calls[0]), { action: "open", url: "https://example.com/", target: "auto" }, "auto travels to the desktop; it chooses the extension before the built-in browser");
+
+  // An explicit call target still overrides the configured default.
+  const explicit = fakeFetch(() => Response.json({ ok: true, url: "https://example.com/", title: "Home" }));
+  await runBrowser({ action: "open", url: "https://example.com/", target: "builtin" }, { bridge, fetch: explicit.fetch, target: "auto" });
+  assert.deepEqual(sentBody(explicit.calls[0]), { action: "open", url: "https://example.com/" }, "explicit builtin keeps the legacy wire shape");
+});
+
 test("browser: the registry offers it and routes calls to the browser runner", async () => {
   assert.equal(isBuiltinTool("browser"), true);
   assert.ok(BUILTIN_TOOL_DEFINITIONS.includes(BROWSER_TOOL), "always defined");

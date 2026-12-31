@@ -56,7 +56,8 @@ test("the new conversation page is a centered composer with a directory row and 
   const sidebar = read("desktop/renderer/src/sidebar.tsx");
   assert.equal(sidebar.includes("new-task-projects"), false, "the sidebar new-task picker popup is gone");
   assert.equal(sidebar.includes("new-task-filter"), false, "nor its project search field");
-  assert.match(sidebar, /data-testid="nav-new"[\s\S]*?onSelect=\{\(\) => onNew\(\)\}/, "New task opens the blank page directly");
+  assert.match(sidebar, /data-testid={`nav-\$\{id\}`}/, "the navigation renders its registered destinations");
+  assert.match(sidebar, /\bnew: \{[^\n]*onSelect: \(\) => onNew\(\) \}/, "New task opens the blank page directly");
   const footer = app.slice(app.indexOf("data-testid=\"empty-state\""), app.indexOf("data-testid=\"composer-directory\""));
   assert.equal(footer.includes("welcomeTagline"), false, "no slogan text sits on the empty page");
 });

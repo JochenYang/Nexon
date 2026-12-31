@@ -66,6 +66,7 @@ import { isRemoteCwd, isWindowsRemoteCwd, probeSshHost, type SshShell, type SshT
 import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection, type SshConnection } from "./ssh-connections.js";
 import { getStoredSecret, putStoredSecret } from "./providers/store.js";
 import { oneLine } from "./text.js";
+import { cleanHandoffSummary, HandoffError, handoffPrompt, handoffTranscriptLines } from "./handoff.js";
 import {
   SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
   type SubagentRun, type SubagentStatus, type SubagentSummary,
@@ -665,6 +666,26 @@ const MEMORY_EXTRACTION_MESSAGE_CHARS = 1_500;
 const MEMORY_EXTRACTION_TIMEOUT_MS = 60_000;
 /** How many entries one answer may name, saved or removed. */
 const MEMORY_EXTRACTION_MAX_ENTRIES = 5;
+/** How much of an existing entry's text the extraction prompt shows, per entry and in total. */
+const MEMORY_EXTRACTION_BODY_CHARS = 400;
+const MEMORY_EXTRACTION_EXISTING_CHARS = 12_000;
+
+/**
+ * The existing entries for the extraction prompt: the index line plus a bounded preview of the
+ * current body. Updating an entry replaces its body, so without the old text in view an update
+ * could drop details the new text does not repeat.
+ */
+function existingExtractionLines(entries: Array<{ name: string; type: string; description: string; body?: string }>): string {
+  let budget = MEMORY_EXTRACTION_EXISTING_CHARS;
+  return entries.map((entry) => {
+    const line = `- ${entry.name} (${entry.type}): ${entry.description}`;
+    const body = typeof entry.body === "string" ? entry.body.replace(/\s+/g, " ").trim() : "";
+    if (!body || budget <= 0) return line;
+    const shown = body.slice(0, Math.min(MEMORY_EXTRACTION_BODY_CHARS, budget));
+    budget -= shown.length;
+    return `${line}\n  Current text: ${shown}${shown.length < body.length ? "…" : ""}`;
+  }).join("\n");
+}
 
 /** What an extraction answer may name; anything else in the answer is ignored. */
 interface MemoryExtraction {
@@ -1289,6 +1310,13 @@ export class SessionController {
       imageInput: () => this.modelTakesImages(),
       ...(this.kind === "assistant" ? { sessionKind: "assistant" as const, memoryScope: "global" as const } : {}),
       ...(this.sideBranch ? { sideBranch: true } : {}),
+      // Conversation review belongs to ordinary main conversations only: the assistant, standalone
+      // no-project tasks, coordinator task conversations, Team Workers and side branches stay out.
+      ...(record && (
+        record.project === null
+        || (typeof record.task_id === "string" && record.task_id !== "")
+        || record.team?.role === "worker"
+      ) ? { reviewExcluded: true } : {}),
       ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
       ...(opts.coordinatorTasks ? { coordinatorTasks: opts.coordinatorTasks } : {}),
       ...(opts.browser ? { browser: opts.browser } : {}),
@@ -1591,6 +1619,77 @@ export class SessionController {
       if (reply.toolCalls?.length || reply.cut) return "";
       const text = String(reply.content ?? "").trim();
       return text.length >= 40 ? text : "";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Ask the model for the brief a new conversation continues from. It reads the live transcript
+   * without changing this conversation, charges the call like the main loop, and fails loudly:
+   * no mechanical fallback may silently start a new session with a cut-off brief.
+   */
+  async handoffSummary(instruction = ""): Promise<{ summary: string; messageCount: number }> {
+    const provider = this.provider;
+    if (!provider) throw new HandoffError(503, "No model is set for this conversation, so no handoff brief could be written.");
+    const budget = loadSettings(this.store.home).token_budget;
+    if (typeof budget === "number" && Number.isInteger(budget) && budget > 0
+      && this.agent.meta.inputTokens + this.agent.meta.outputTokens >= budget) {
+      throw new HandoffError(429, "This conversation's token budget is used up; no handoff brief was written.");
+    }
+    const items = this.agent.transcript.get();
+    const lines = handoffTranscriptLines(items);
+    if (lines.length === 0) throw new HandoffError(400, "This conversation has nothing to hand off yet.");
+    // The handoff background of this conversation lives beside its transcript, not in it, and
+    // the live plan is stored on the record: carry both into the next brief so a second handoff
+    // or a folded conversation does not lose what the earlier one already established.
+    const previous = readBranchSummaryMetadata(this.store.dir(this.id));
+    if (previous?.reason === "handoff" && previous.summary.trim()) {
+      lines.unshift(`[earlier handoff summary] ${redactSecrets(previous.summary).slice(0, 8_000)}`);
+    }
+    const record = this.store.get(this.id);
+    const todos = Array.isArray(record?.todos) ? record.todos : [];
+    if (todos.length > 0) {
+      lines.unshift(`[current plan]\n${todos.map((todo) => `- [${todo.status}] ${todo.title}`).join("\n")}`);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    const startedAt = Date.now();
+    try {
+      let reply;
+      try {
+        reply = await provider.chat([{ role: "user", content: handoffPrompt(lines, instruction) }], [], this.agent.cfg, undefined,
+          { signal: controller.signal, disableNativeSearch: true });
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new HandoffError(504, "Writing the handoff brief timed out; nothing was changed.");
+        }
+        const detail = redactSecrets(error instanceof Error ? error.message : String(error));
+        throw new HandoffError(502, `The handoff brief could not be written: ${detail.slice(0, 300)}`);
+      }
+      const usage = reply.usage;
+      this.agent.meta.modelCalls += 1;
+      this.agent.meta.inputTokens += usage.promptTokens;
+      this.agent.meta.cachedTokens += usage.cachedPromptTokens ?? 0;
+      this.agent.meta.outputTokens += usage.completionTokens;
+      this.agent.meta.costUsd += costOf(
+        usage.promptTokens,
+        usage.completionTokens,
+        usage.cachedPromptTokens ?? 0,
+        this.agent.cfg.pricing,
+      );
+      addGoalUsage(this.agent.sessionDir, usage.promptTokens + usage.completionTokens, Date.now() - startedAt);
+      if (reply.toolCalls?.length) {
+        throw new HandoffError(502, "The handoff brief asked for a tool instead of writing the brief; nothing was changed.");
+      }
+      if (reply.cut) {
+        throw new HandoffError(502, "The handoff brief was cut off at the output limit; nothing was changed.");
+      }
+      const summary = cleanHandoffSummary(String(reply.content ?? ""));
+      if (!summary) {
+        throw new HandoffError(502, "The handoff brief was empty or too long; nothing was changed.");
+      }
+      return { summary, messageCount: items.filter((item) => item.role !== "system").length };
     } finally {
       clearTimeout(timer);
     }
@@ -2006,10 +2105,12 @@ export class SessionController {
         ? "Do not keep temporary greetings, one-off search results, transient task progress, or things that only matter to this conversation. If you are not sure it will matter later, leave it out."
         : "Do not keep what the repository already records (its structure, a past fix, its history), what only matters to this conversation, or a record of work that was merely finished. If you are not sure it will matter later, leave it out.",
       "When the person asked you to remember something, keep it.",
-      "When an entry below already covers it, save under that entry's name so it is updated rather than added twice. Only save an entry already listed below if the conversation adds new facts or changes it; do not re-emit unchanged entries. When an entry has turned out to be wrong, put its name in \"remove\".",
+      "When an entry below already covers it, save under that entry's name so it is updated rather than added twice. Only save an entry already listed below if the conversation adds new facts or changes it; do not re-emit unchanged entries. When updating an entry, keep every detail from its current text that is still true: the body you write replaces the old one. When an entry has turned out to be wrong, put its name in \"remove\".",
       "Never keep a credential, a key or a token.",
       "If nothing is worth keeping, answer {\"save\": [], \"remove\": []}.",
-      existing.length ? `Entries already saved:\n${existing.map((entry) => `- ${entry.name} (${entry.type}): ${entry.description}`).join("\n")}` : "No entries are saved yet.",
+      existing.length
+        ? `Entries already saved:\n${existingExtractionLines(existing.map((entry) => ({ ...entry, body: store.read(entry.name)?.body })))}`
+        : "No entries are saved yet.",
       "Conversation:",
       ...lines,
     ].join("\n");
@@ -2067,8 +2168,8 @@ export class SessionController {
         try {
           store.write({
             ...rest,
-            ...(source ? { source } : {}),
-            ...(confirmed !== undefined ? { confirmed } : {}),
+            source: source ?? "assistant",
+            confirmed: confirmed ?? false,
             anchor: anchorFor(evidence),
           });
           saved.push(entry.name);
@@ -2125,10 +2226,12 @@ export class SessionController {
         ? "Do not keep temporary greetings, one-off search results, transient task progress, or things that only matter to this conversation. If you are not sure it will matter later, leave it out."
         : "Do not keep what the repository already records (its structure, a past fix, its history), what only matters to this conversation, or a record of work that was merely finished. If you are not sure it will matter later, leave it out.",
       "When the person asked you to remember something, keep it.",
-      "When an entry below already covers it, save under that entry's name so the earlier entry is superseded rather than duplicated. When an entry has turned out to be wrong or finished, put its name in \"remove\" so it is closed.",
+      "When an entry below already covers it, save under that entry's name so the earlier entry is superseded rather than duplicated. When updating an entry, keep every detail from its current text that is still true: the new row supersedes the old one. When an entry has turned out to be wrong or finished, put its name in \"remove\" so it is closed.",
       "Never keep a credential, a key or a token.",
       "If nothing is worth keeping, answer {\"save\": [], \"remove\": []}.",
-      existing.length ? `Entries in effect:\n${existing.map((entry) => `- ${entry.name} (${entry.kind}): ${entry.description}`).join("\n")}` : "No entries are in effect yet.",
+      existing.length
+        ? `Entries in effect:\n${existingExtractionLines(existing.map((entry) => ({ name: entry.name, type: entry.kind, description: entry.description, body: entry.body })))}`
+        : "No entries are in effect yet.",
       "Conversation:",
       ...lines,
     ].join("\n");
@@ -2852,6 +2955,7 @@ export class SessionController {
             .filter(key => typeof d[key] === "number").map(key => [key, count(d[key])])),
           ...(usage ? { usage } : {}),
           inputChars: count(d.inputChars), images: count(d.images),
+          ...(typeof d.detail === "string" && d.detail.trim() ? { detail: sanitizeText(d.detail, 500) } : {}),
           model: sanitizeText(String(d.model ?? ""), 200),
           ...(d.effortSkipped === true ? { effortSkipped: true } : {}),
           at: typeof d.at === "number" && Number.isFinite(d.at) ? d.at : Date.now() / 1000,
@@ -2859,8 +2963,9 @@ export class SessionController {
         break;
       }
       case "review_suggestion": {
-        // A proactive advisor either names one of the six fixed hits with its advice, or stays
-        // quiet and says only why (the page words each fixed failure cause in its own language).
+        // Live advisor checks only produce a hit with advice (a clear or silent check has no row).
+        // Failure rows here are legacy journal history replayed by an older service; the page
+        // still words each fixed failure cause in its own language.
         const kind = d.kind === "final" ? "final" : "periodic";
         const hit = isAdvisorHit(d.hit) ? d.hit : undefined;
         const failure = isAdvisorFailure(d.failure) ? d.failure : undefined;
@@ -2885,7 +2990,7 @@ export class SessionController {
           };
         }
         const detail = typeof d.detail === "string" && d.detail.trim()
-          ? sanitizeText(d.detail, 500)
+          ? sanitizeText(redactSecrets(d.detail), 500)
           : undefined;
         this.emit({
           type: "review_suggestion",
@@ -5761,7 +5866,8 @@ export class SessionController {
     // and so does an action whose content cannot be shown to the reviewer whole.
     const reviewSettings = loadSettings(this.store.home);
     const reviewEnabled = isReviewEnabled(reviewSettings);
-    if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && ruled.manual !== true && reviewEnabled && reviewSettings.auto_review_approvals === true) {
+    if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && ruled.manual !== true && reviewEnabled && reviewSettings.auto_review_approvals === true
+      && this.agent.reviewEligible() && context?.subagent !== true) {
       const detail = approvalReviewDetail(tool ? { name: toolName, args: tool.args } : undefined);
       if (detail.complete) {
         const reviewed = await this.agent.reviewApproval({

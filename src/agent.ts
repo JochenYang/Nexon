@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, onDemandToolNote, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, AVAILABLE_SKILLS_OPEN, AVAILABLE_SKILLS_CLOSE, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, onDemandToolNote, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, AVAILABLE_SKILLS_OPEN, AVAILABLE_SKILLS_CLOSE, codeIndexPromptTools, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
 import { toolsSdkText } from "./code-sdk.js";
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText, invalidateGitEnvironmentCache } from "./environment.js";
@@ -42,7 +42,7 @@ import { resolveSubagent, listSubagents, userSubagents, installedSubagentOverrid
 import { reviewSeconds } from "./settings-schema.js";
 import { managedCliBinDirs } from "./connectors/cli-install.js";
 import { reviewEvidence, reviewRequest, reviewMilestone, ReviewCheckpoint } from "./review-policy.js";
-import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, isReviewEnabled, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type AdvisorOutcome, type ReviewMeta, type ReviewResult } from "./review.js";
+import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, isReviewEnabled, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, adviceFitsContext, type AdvisorOutcome, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { planToolLoadRequest, rankTools, toolNamespace, type DeferredTool } from "./tool-search.js";
 import { atomicWriteJson, modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
@@ -52,7 +52,7 @@ import { runSshCommand } from "./ssh-transport.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape, errorNudge, pollingNudge, type TurnFailure } from "./progress.js";
-import { BRANCH_SUMMARY_PREFIX, compactTranscript, foldCutIndex, foldInstruction, foldPrefixKey, foldSplitStart, hostCheckpointTodos, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
+import { BRANCH_SUMMARY_PREFIX, HANDOFF_SUMMARY_PREFIX, compactTranscript, foldCutIndex, foldInstruction, foldPrefixKey, foldSplitStart, hostCheckpointTodos, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
 import { estimateContextUsage, type ContextUsageAnchor, type ContextUsageParts, type ContextUsageSnapshot } from "./context-usage.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
@@ -325,6 +325,11 @@ export interface AgentOptions {
    * `review` tool is not offered and the prompt says nothing about one).
    */
   sideBranch?: boolean;
+  /**
+   * This run is background task work (a scheduled run or a coordinator task conversation):
+   * conversation review and advisor checks belong to ordinary conversations and stay off here.
+   */
+  reviewExcluded?: boolean;
   /** The scheduler behind the assistant's `schedule` tool. */
   scheduler?: Scheduler;
   /** Coordinator task service behind the assistant's `task_*` tools. */
@@ -538,6 +543,11 @@ export interface GateContext {
    * tools still ask or deny normally.
    */
   codeApproved?: boolean;
+  /**
+   * Set by a sub-agent's inherited gate: the call comes from nested sub-agent work, never from
+   * the person's main conversation, so automatic approval review is not applied to it.
+   */
+  subagent?: boolean;
 }
 
 /** Asks the session whether a command may run; the page's approval card answers it. */
@@ -1249,6 +1259,8 @@ export class Agent {
   private readonly sessionKind: "assistant" | undefined;
   /** A hidden branch beside another conversation: no reviewer of its own. */
   private readonly sideBranch: boolean;
+  /** A scheduled run or coordinator task conversation: no conversation review or advisor checks. */
+  private readonly reviewExcluded: boolean;
   /** Optional token budget for the compaction tail; absent derives from the context window. */
   private readonly compactionKeepRecentTokensOption: number | undefined;
   /** How long a background fold summary may run; defaults to 60 seconds. */
@@ -1809,9 +1821,21 @@ export class Agent {
     return this.lazyTools && !this.disabledToolNames().has(TOOL_SEARCH_NAME);
   }
 
+  /**
+   * Whether this session may use conversation review at all (on-demand tool, automatic and
+   * advisor checks, plan review, automatic approval review): only an ordinary main conversation.
+   * The assistant, coordinator task conversations, scheduled runs, standalone no-project tasks,
+   * Team Workers, side branches and sub-agents are excluded; the controller also queries this
+   * before handing an approval to the reviewer model.
+   */
+  reviewEligible(): boolean {
+    return this.allowedTools === null && this.depth === 0 && !this.sideBranch
+      && this.sessionKind !== "assistant" && !this.reviewExcluded;
+  }
+
   /** Whether the conversation has a reviewer to call: only the main run, only when set to on demand. */
   private reviewOffered(): boolean {
-    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return false;
+    if (!this.reviewEligible()) return false;
     return this.toolSettings().review;
   }
 
@@ -1945,16 +1969,26 @@ export class Agent {
     if (!view || view.status === null) return "";
     const state = view.status.state;
     if (state !== "ready" && state !== "building") return "";
+    // The advice may only name tools this call really offers: a switched-off, denied or
+    // sub-agent-excluded code index tool stays out of the note, the same gating as the prompt.
+    const codeIndexTools = codeIndexPromptTools(this.promptToolNames());
     if (state === "building") {
       const signature = `building:${view.status.filesTotal ?? 0}:${view.status.filesDone ?? 0}`;
       if (this.codeIndexAnnounced.startsWith("building:")) return "";
       this.codeIndexAnnounced = signature;
-      return `[nexon] code index is building for this project (${view.status.filesDone ?? 0} of ${view.status.filesTotal ?? 0} files); partial results are available now.`;
+      return `[nexon] code index is building for this project (${view.status.filesDone ?? 0} of ${view.status.filesTotal ?? 0} files)${codeIndexTools ? "; partial results are available now" : ""}.`;
     }
     const signature = `ready:${view.status.filesTotal}:${view.status.symbols}`;
     if (this.codeIndexAnnounced === signature) return "";
     this.codeIndexAnnounced = signature;
-    return `[nexon] code index ready for this project: ${view.status.filesTotal} files, ${view.status.symbols} symbols. For definitions, callers, impact or a repository map use code_index_lookup / code_index_map, then read only the ranges they name; plain text search still belongs to grep.`;
+    const base = `[nexon] code index ready for this project: ${view.status.filesTotal} files, ${view.status.symbols} symbols.`;
+    if (!codeIndexTools) return base;
+    const advice = codeIndexTools.lookup && codeIndexTools.map
+      ? `For definitions, callers, impact or a repository map use ${codeIndexTools.names}, then read only the ranges they name; plain text search still belongs to grep.`
+      : codeIndexTools.lookup
+        ? "For definitions, callers, impact or an outline use code_index_lookup, then read only the ranges it names; plain text search still belongs to grep."
+        : "For a repository map use code_index_map, then read only the ranges it names; plain text search still belongs to grep.";
+    return `${base} ${advice}${codeIndexTools.status ? " (or code_index_status for its state)" : ""}`;
   }
 
   /** The built-in definitions this session could offer, with the session's flags applied. */
@@ -2679,6 +2713,7 @@ export class Agent {
     this.toolReview = opts.toolReview ?? null;
     this.telemetry = opts.telemetry;
     this.sideBranch = opts.sideBranch === true;
+    this.reviewExcluded = opts.reviewExcluded === true;
     this.compactionKeepRecentTokensOption = typeof opts.compactionKeepRecentTokens === "number"
       && Number.isFinite(opts.compactionKeepRecentTokens) && opts.compactionKeepRecentTokens > 0
       ? Math.floor(opts.compactionKeepRecentTokens)
@@ -5101,6 +5136,7 @@ export class Agent {
     if (teamState) parts.push(teamState);
     if (this.branchSummaryText) {
       const branch = this.branchSummaryText.startsWith(BRANCH_SUMMARY_PREFIX)
+        || this.branchSummaryText.startsWith(HANDOFF_SUMMARY_PREFIX)
         ? this.branchSummaryText
         : `${BRANCH_SUMMARY_PREFIX}\n${this.branchSummaryText}`;
       parts.push(branch);
@@ -5577,7 +5613,11 @@ export class Agent {
         if (TRACED_EVENTS.has(kind)) appendTraceLine(trace, kind, data, Date.now() / 1000);
       },
     });
-    child.setGate(this.gate);
+    // The sub-agent inherits the session's gate but is never the main conversation: the context
+    // marks it so automatic approval review (which the parent controller may allow) is skipped.
+    child.setGate((command, tool, context) => this.gate
+      ? this.gate(command, tool, { ...(context ?? {}), subagent: true })
+      : Promise.resolve("allow"));
     // The person's stop is the request file the conversation writes beside the registration.
     let askedToStop = false;
     const stopFile = stopPath(folder, id);
@@ -5854,9 +5894,10 @@ export class Agent {
       this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
+    if (this.sessionKind === "assistant") return unavailable("the review tool is not available in the assistant conversation");
     if (settings.proactive_advisor === true) return unavailable("proactive advisor mode is active; the review tool is disabled");
     if (settings.review_mode !== "on_demand") return unavailable("on-demand review is not enabled in settings");
-    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return unavailable("only the main conversation may ask for a review");
+    if (!this.reviewEligible()) return unavailable("only the main conversation may ask for a review");
     if (signal?.aborted) return unavailable("the turn was stopped before the review started");
     let profile: ReviewerProfile | null;
     try {
@@ -6023,25 +6064,27 @@ export class Agent {
   /** The diagnostic record fields for one advisor check. */
   private advisorCheckEvent(settlement: AdvisorSettlement, outcome: AdvisorOutcome): Record<string, unknown> {
     const usage = reviewUsageEvent(settlement.result.usage);
+    // The model-side failure text (gateway error, timeout detail) is the only place the real
+    // cause lives now that failures stay out of the conversation; keep a bounded redacted line.
+    const detail = settlement.result.unavailable ? reviewErrorDetail(settlement.result.text) : undefined;
     return {
       kind: settlement.kind, outcome, durationMs: settlement.durationMs, ...reviewDiagnostics(settlement.result),
       ...(usage ? { usage } : {}),
       inputChars: settlement.inputChars, images: settlement.images,
       model: settlement.model,
       ...(settlement.effortSkipped ? { effortSkipped: true } : {}),
+      ...(detail ? { detail } : {}),
       at: Date.now() / 1000,
     };
   }
 
   /**
-   * Apply a settled advisor check at a turn boundary: a hit is admitted and injected as a hidden
-   * advice message, a failure is reported once per cause with its real reason, and every check
-   * leaves one `review_check` diagnostic record. An aborted check leaves only that record.
+   * Apply a settled advisor check at a turn boundary: a hit whose advice fits the remaining
+   * context is admitted and injected as a hidden advice message; everything else (clear, silent,
+   * unavailable, overflow) stays silent for the person and leaves only one `review_check`
+   * diagnostic record. An aborted check leaves only that record.
    */
-  private applyAdvisorSettlement(
-    settlement: AdvisorSettlement,
-    reportedFailures?: Set<string>,
-  ): { outcome: AdvisorOutcome; injected: boolean } {
+  private applyAdvisorSettlement(settlement: AdvisorSettlement): { outcome: AdvisorOutcome; injected: boolean } {
     if (settlement.aborted) {
       this.observe("review_check", this.advisorCheckEvent(settlement, "aborted"));
       return { outcome: "aborted", injected: false };
@@ -6052,36 +6095,20 @@ export class Agent {
     const usage = reviewUsageEvent(result.usage);
     const raw = advisorOutcomeOf(settlement);
     const card = { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" };
-    if (result.unavailable === "invalid_format" && /^HIT:/i.test(result.text)) {
-      this.observe("review_check", this.advisorCheckEvent(settlement, raw));
-      return { outcome: raw, injected: false };
-    }
     if (result.unavailable) {
-      const failure = advisorFailureOf(result);
-      const detail = reviewErrorDetail(result.text);
-      if (!reportedFailures?.has(failure)) {
-        reportedFailures?.add(failure);
-        this.observe("review_suggestion", {
-          kind, failure, text: advisorFailureText(failure),
-          durationMs, ...(usage ? { usage } : {}), ...(detail ? { detail } : {}),
-        });
-      }
       this.observe("review_check", this.advisorCheckEvent(settlement, raw));
       return { outcome: raw, injected: false };
     }
     if (raw === "hit") {
       const hit = result.hit!;
       const advice = typeof result.advice === "string" ? result.advice.trim() : "";
+      if (!advice) {
+        this.observe("review_check", this.advisorCheckEvent(settlement, "invalid_format"));
+        return { outcome: "invalid_format", injected: false };
+      }
       const note = reviewerAdvice(kind, advice);
       // Admission probe: the advice must still fit the remaining context before it is injected.
       if (!adviceFitsContext(note, this.contextTokens(), this.cfg.contextWindow)) {
-        if (!reportedFailures?.has("context_overflow")) {
-          reportedFailures?.add("context_overflow");
-          this.observe("review_suggestion", {
-            kind, failure: "context_overflow", text: advisorFailureText("context_overflow"),
-            durationMs, ...(usage ? { usage } : {}),
-          });
-        }
         this.observe("review_check", this.advisorCheckEvent(settlement, "context_overflow"));
         return { outcome: "context_overflow", injected: false };
       }
@@ -6122,41 +6149,27 @@ export class Agent {
   }
 
   /**
-   * Automatic mode: review without the working model asking. A final review runs before a no-tool
-   * reply is delivered and concerns become one more turn; a periodic review runs every saved
-   * `review_every_steps` tool rounds when enabled (off by default). Only the main conversation is reviewed, and an
-   * unreachable reviewer never blocks delivery — it is reported as unavailable, not as clearance.
-   *
-   * `proactive_advisor` drives this same automatic flow in the structured advisor shape (silence
-   * unless one of the six fixed hits is named), so the two switches never run duplicate reviews and
-   * `off` / `on_demand` keep their existing meaning.
+   * Legacy automatic mode: review without the working model asking. A final review runs before a
+   * no-tool reply is delivered and concerns become one more turn; a periodic review runs every
+   * saved `review_every_steps` tool rounds when enabled (off by default). Only the main
+   * conversation is reviewed, and an unreachable reviewer never blocks delivery — it is reported
+   * as unavailable, not as clearance. The proactive advisor has its own path (launchAdvisorCheck /
+   * applyAdvisorSettlement); this function never runs in advisor mode.
    */
   private async autoReview(
     kind: "periodic" | "final",
     signal?: AbortSignal,
-    reportedFailures?: Set<string>,
   ): Promise<ReviewResult | null> {
     if (signal?.aborted) return null;
-    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return null;
+    if (!this.reviewEligible()) return null;
     const settings = loadSettings(this.home);
-    const advisor = settings.proactive_advisor === true;
-    if (settings.review_mode !== "auto" && !advisor) return null;
+    if (settings.review_mode !== "auto") return null;
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
-    if (!model) {
-      // The switch is on and nothing can answer: say so once per turn with the fixed wording.
-      // Silence here would read as "the advisor looked and found nothing".
-      if (advisor && !signal?.aborted && !reportedFailures?.has("model_unavailable")) {
-        reportedFailures?.add("model_unavailable");
-        this.observe("review_suggestion", { kind, failure: "model_unavailable", text: advisorFailureText("model_unavailable") });
-      }
-      return null;
-    }
+    if (!model) return null;
     return this.runAutomaticReviewer(
       kind,
       { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" },
       signal,
-      advisor,
-      reportedFailures,
     );
   }
 
@@ -6168,7 +6181,7 @@ export class Agent {
    */
   private async reviewPlanChange(signal?: AbortSignal): Promise<ReviewResult | null> {
     if (signal?.aborted) return null;
-    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return null;
+    if (!this.reviewEligible()) return null;
     this.setComputerPaused(true, "plan");
     try {
       return await this.runAutomaticReviewer("final", { description: "automatic review of a plan change" }, signal);
@@ -6182,103 +6195,49 @@ export class Agent {
     kind: "periodic" | "final",
     card: { description: string },
     signal?: AbortSignal,
-    advisor = false,
-    reportedFailures?: Set<string>,
   ): Promise<ReviewResult | null> {
-    if (advisor && signal?.aborted) return null;
     const settings = loadSettings(this.home);
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
-    // A silent failure still says why it stayed quiet once per turn, with its fixed wording.
-    const failQuietly = (failure: Parameters<typeof advisorFailureText>[0]): void => {
-      if (!advisor || signal?.aborted) return;
-      if (reportedFailures?.has(failure)) return;
-      reportedFailures?.add(failure);
-      this.observe("review_suggestion", { kind, failure, text: advisorFailureText(failure) });
-    };
     let profile: ReviewerProfile;
     try {
       const found = this.reviewerProfile();
       if (!found) {
         const text = "model_unavailable: no reviewer model is set in settings";
-        if (!advisor) {
-          const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
-            { model: model || "unset", durationMs: 0 });
-          this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
-          this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
-        }
-        failQuietly("model_unavailable");
-        return { ok: false, clear: false, text, unavailable: "model_unavailable", ...(advisor ? { injected: false } : {}) };
-      }
-      profile = found;
-    } catch (error) {
-      const text = `model_unavailable: ${error instanceof Error ? error.message : String(error)}`;
-      if (!advisor) {
         const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
           { model: model || "unset", durationMs: 0 });
         this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
         this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
+        return { ok: false, clear: false, text, unavailable: "model_unavailable" };
       }
-      failQuietly("model_unavailable");
-      return { ok: false, clear: false, text, unavailable: "model_unavailable", ...(advisor ? { injected: false } : {}) };
+      profile = found;
+    } catch (error) {
+      const text = `model_unavailable: ${error instanceof Error ? error.message : String(error)}`;
+      const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
+        { model: model || "unset", durationMs: 0 });
+      this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
+      return { ok: false, clear: false, text, unavailable: "model_unavailable" };
     }
-    if (advisor && signal?.aborted) return null;
-    // Proactive advisor stays silent unless a structured hit is actually injected; regular
-    // automatic review always records its live step row.
-    if (!advisor) this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+    this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
     const startedMs = Date.now();
     const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
       signal, kind, seesImages: profile.seesImages,
       timeoutMs: profile.timeoutMs,
       goal: readGoal(this.sessionDir),
       cacheKey: this.promptCacheKey(profile.cfg.model),
-      ...(advisor ? { advisor: true } : {}),
     });
     const durationMs = Date.now() - startedMs;
     this.recordReviewUsage(result, durationMs);
-    // A stopped turn leaves no trace of a proactive check: no tool row, suggestion or advice.
-    if (advisor && signal?.aborted) return null;
     const review: ReviewMeta = reviewSummary(result, {
       model: profile.cfg.model, ...(profile.providerId ? { provider: profile.providerId } : {}), durationMs,
     });
     if (result.unavailable) {
-      if (!advisor) {
-        this.observe("tool_end", {
-          name: REVIEW_TOOL_NAME, args: card,
-          output: `model_unavailable: ${result.unavailable}${result.text ? ` (${result.text})` : ""}`,
-          ok: false, status: "error", review,
-        });
-      }
-      if (advisor) {
-        failQuietly(advisorFailureOf(result));
-        return { ...result, injected: false };
-      }
+      this.observe("tool_end", {
+        name: REVIEW_TOOL_NAME, args: card,
+        output: `model_unavailable: ${result.unavailable}${result.text ? ` (${result.text})` : ""}`,
+        ok: false, status: "error", review,
+      });
       return result;
-    }
-    if (advisor) {
-      // Silence is the default: only a structured hit with a fixed category and advice speaks.
-      const hit = result.hit;
-      const advice = typeof result.advice === "string" ? result.advice.trim() : "";
-      if (hit && advice) {
-        const note = reviewerAdvice(kind, advice);
-        // Admission probe: the advice must still fit the remaining context before it is injected.
-        if (!adviceFitsContext(note, this.contextTokens(), this.cfg.contextWindow)) {
-          failQuietly("context_overflow");
-          return { ...result, injected: false };
-        }
-        // The person may have stopped the turn while the advice was being computed.
-        if (signal?.aborted) return null;
-        this.transcript.append({ role: "user", content: note });
-        this.transcript.save();
-        this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
-        this.observe("tool_end", {
-          name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
-          status: "concerns", clear: false, review,
-        });
-        this.observe("review_suggestion", { kind, hit, advice, text: advice });
-        return { ...result, injected: true };
-      }
-      // CLEAR and unstructured non-hits stay completely silent in the conversation stream.
-      return { ...result, injected: false };
     }
     this.observe("tool_end", {
       name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
@@ -8042,10 +8001,12 @@ export class Agent {
     let reviewFollowUps = 0;
     /** Times a Stop hook has sent this turn on; it may at most three, counted for the whole turn. */
     let stopContinuations = 0;
-    /** Dedup advisor failure notes (e.g. missing model) so one turn reports each cause once. */
-    const advisorFailuresThisTurn = new Set<string>();
-    /** Proactive advisor checks run beside the working model; legacy automatic review stays in line. */
-    const advisorMode = settings.proactive_advisor === true;
+    /**
+     * Proactive advisor checks run beside the working model; legacy automatic review stays in
+     * line. Only the main ordinary conversation takes part: the assistant (Nex精灵) never runs
+     * conversation review, advisor checks or plan review.
+     */
+    const advisorMode = settings.proactive_advisor === true && this.reviewEligible();
     this.lastReview = undefined;
     const checkpoint = new ReviewCheckpoint();
     const automatic = settings.review_every_steps == null;
@@ -8081,7 +8042,7 @@ export class Agent {
       if (!pendingAdvisor || !pendingAdvisor.settled || !pendingAdvisor.settlement) return null;
       const settlement = pendingAdvisor.settlement;
       pendingAdvisor = null;
-      const applied = this.applyAdvisorSettlement(settlement, advisorFailuresThisTurn);
+      const applied = this.applyAdvisorSettlement(settlement);
       noteAdvisorOutcome(applied.outcome);
       return applied;
     };
@@ -8721,12 +8682,12 @@ export class Agent {
               if (controller.signal.aborted) {
                 // Stopped while the final check was out: its answer is recorded as aborted and
                 // nothing more is written, whatever it would have said.
-                this.applyAdvisorSettlement({ ...settlement, aborted: true }, advisorFailuresThisTurn);
+                this.applyAdvisorSettlement({ ...settlement, aborted: true });
                 this.observe("interrupted", {});
                 this.writeResultReport("interrupted", finalReply || lastReply);
                 return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
               }
-              const applied = this.applyAdvisorSettlement(settlement, advisorFailuresThisTurn);
+              const applied = this.applyAdvisorSettlement(settlement);
               noteAdvisorOutcome(applied.outcome);
               if (applied.injected) {
                 reviewFollowUps += 1;
@@ -8736,7 +8697,7 @@ export class Agent {
                 continue;
               }
             } else {
-              const reviewed = await this.autoReview("final", controller.signal, advisorFailuresThisTurn);
+              const reviewed = await this.autoReview("final", controller.signal);
               if (controller.signal.aborted) {
                 this.observe("interrupted", {});
                 this.writeResultReport("interrupted", finalReply || lastReply);
@@ -8941,7 +8902,7 @@ export class Agent {
             if (returned && pending.settled) {
               if (stoppedWhileWaiting) {
                 pendingAdvisor = null;
-                this.applyAdvisorSettlement({ ...pending.settlement!, aborted: true }, advisorFailuresThisTurn);
+                this.applyAdvisorSettlement({ ...pending.settlement!, aborted: true });
               } else {
                 applyPendingAdvisor();
               }
@@ -8958,7 +8919,7 @@ export class Agent {
           // The same: an interval of zero means no periodic review.
           if (reviewEvery > 0 && roundsSinceReview >= reviewEvery && roomForAnotherCall() && !goalBudgetBlocked()) {
             roundsSinceReview = 0;
-            const reviewed = await this.autoReview("periodic", controller.signal, advisorFailuresThisTurn);
+            const reviewed = await this.autoReview("periodic", controller.signal);
             if (controller.signal.aborted) {
               this.transcript.save();
               this.observe("interrupted", {});
