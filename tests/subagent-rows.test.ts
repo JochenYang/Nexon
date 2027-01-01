@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   foldSubagentStart,
   subagentEnded,
+  subagentFlavours,
   subagentSeconds,
   subagentStarted,
   subagentsInListOrder,
@@ -101,4 +102,30 @@ test("sub-agents: resuming an existing agentId reopens its card in place without
   assert.equal(resumed[0].status, "running");
   assert.equal(resumed[0].startedAt, 40);
   assert.equal(resumed[0].endedAt, undefined);
+});
+
+test("sub-agents: each run keeps one mascot flavour, a new run takes another, and runs together never share one", () => {
+  const run = (agentId: string, name: string, startedAt = 1): SubagentRow => ({
+    id: `sa-${agentId}`, kind: "subagent", agentId, name, description: "", status: "running", startedAt,
+  });
+  const rows = [
+    run("0a1b2c3d4e5f", "advisor"),
+    run("1a1b2c3d4e5f", "reviewer"),
+    run("2a1b2c3d4e5f", "explore"),
+    run("3a1b2c3d4e5f", "advisor"),
+    run("4a1b2c3d4e5f", "guard"),
+    run("5a1b2c3d4e5f", "detective"),
+  ];
+  const flavours = subagentFlavours(rows, 5);
+  // Runs appearing together spread over the flavours: the first five are all different.
+  const firstFive = rows.slice(0, 5).map((row) => flavours.get(row.agentId));
+  assert.equal(new Set(firstFive).size, 5, `expected five distinct flavours, got ${firstFive.join(",")}`);
+  // A new run of the same role (a new agentId) gets a different flavour from the earlier run.
+  assert.notEqual(flavours.get(rows[3].agentId), flavours.get(rows[0].agentId));
+  // A resumed run keeps its agentId, so it keeps its flavour, and a prefix gives the same one.
+  const resumed = subagentFlavours([rows[0], run(rows[0].agentId, "advisor", 2)], 5);
+  assert.equal(resumed.get(rows[0].agentId), flavours.get(rows[0].agentId));
+  assert.equal(subagentFlavours(rows.slice(0, 1), 5).get(rows[0].agentId), flavours.get(rows[0].agentId));
+  // A flavour is always inside the palette.
+  for (const value of flavours.values()) assert.ok(Number.isInteger(value) && value >= 0 && value < 5);
 });

@@ -210,7 +210,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 
 ## 4. Iconography
 
-- **唯一来源**：`lucide-react`（stroke 风格，24 网格，round 端点）。品牌标记（N 一笔）与字标为自绘 SVG（`Brand.tsx`），与 lucide 风格参数一致（round linecap/linejoin）。
+- **唯一来源**：`lucide-react`（stroke 风格，24 网格，round 端点）。自绘 SVG 仅限品牌与专属状态标记：品牌标记（N 一笔）与字标（`Brand.tsx`）；子智能体「纸角」标记（`components/subagents.tsx` `SubagentMark`，2027-01-01，16 网格：带右上折角的纸片 + 两只圆点墨眼，折角叠 20% 墨 `agent-shade`；按运行实例 `agentId` 分配五种中调色之一（`agent-coral`/`-amber`/`-teal`/`-iris`/`-slate`，新运行取新色并优先避开同会话已用色、五种用尽后按哈希重复，`send_message` 复用保持原色，由 `subagentFlavours` 分配）；尺寸由外层决定：右侧列表 24px、会话卡片 20px、状态条 16px，SVG `size-full`；运行中=眼睛先看左、再看右、回正中间后眨眼一次（4.2s 一轮，眨眼约 0.25s），仅动眼睛 `transform`，纸片本体不动，减动效/应用内减弱动效静止；结束态纸片右下角几何挖圆槽放状态徽标：完成绿勾、失败粉 ×、停止中性方块、中断橙暂停条，徽标 160ms 缩放入场（减动效静止），眼睛回正视）。与 lucide 风格参数一致（round linecap/linejoin）。
 - **动态内容图标例外**：「打开方式」菜单中的应用图标属于系统返回的内容图片（`iconDataUrl` 的 PNG 位图），允许以 `img` 原样展示（16px、`object-contain`、圆角 3px）；加载失败或系统未提供图标时回退到 `AppWindow` lucide 占位，不借用其他应用的图标。菜单本身的操作图标（定位、另存为、复制、箭头）仍只用 lucide。
 - **禁止**：混用第二套图标库；图标内写死色值；为状态另存异色图标文件；用填充风格图标（选中态用颜色与背景表达，不用 fill）。
 - **尺寸档**：`icon-xs 12`（行内）/ `icon-s 16`（控件内，默认）/ `icon-m 20`（独立操作位）/ `icon-l 24`（面板标题）/ `icon-xl 32`（空态）。

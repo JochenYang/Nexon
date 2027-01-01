@@ -48,8 +48,12 @@ test("mentions (renderer helpers): detects @ at word start, skips emails, derive
   const atEnd = insertMentionToken("read @a", { query: "a", start: 5, end: 7 }, "@app.ts");
   assert.deepEqual(atEnd, { text: "read @app.ts ", caret: 13 });
 
-  const subagent = insertMentionToken("check tests @ex", { query: "ex", start: 12, end: 15 }, "@agent:explore", true);
-  assert.deepEqual(subagent, { text: "@agent:explore check tests", caret: 26 });
+  const subagent = insertMentionToken("check tests @ex", { query: "ex", start: 12, end: 15 }, "@agent:explore");
+  assert.deepEqual(subagent, { text: "check tests @agent:explore ", caret: 27 }, "a picked sub-agent stays where it was typed");
+  const midSentence = insertMentionToken("让 @ad 进行复审", { query: "ad", start: 2, end: 5 }, "@agent:advisor");
+  assert.deepEqual(midSentence, { text: "让 @agent:advisor 进行复审", caret: 17 }, "the words after the token keep their order");
+  const nextLine = insertMentionToken("第一行\n@ad\n第三行", { query: "ad", start: 4, end: 7 }, "@agent:advisor");
+  assert.deepEqual(nextLine, { text: "第一行\n@agent:advisor\n第三行", caret: 18 }, "a newline after the token is kept as it was");
 });
 
 test("mentions (backend): extracts safe paths and formats hint", () => {

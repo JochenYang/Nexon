@@ -314,6 +314,8 @@ export interface TemplateExpansion {
   text: string;
   /** Present when argument parsing failed; `text` is still expanded with the best-effort split. */
   error?: string;
+  /** Whether the body actually substituted an argument placeholder (a literal like `${HOME}` does not). */
+  usedArgs: boolean;
 }
 
 export function parseCommandArguments(input: string): ParsedCommandArguments {
@@ -426,11 +428,9 @@ function expandBrace(content: string, parsed: ParsedCommandArguments): string | 
   return null;
 }
 
-function replacePlaceholder(match: string, brace: string | undefined, parsed: ParsedCommandArguments): string {
-  if (brace !== undefined) {
-    const expanded = expandBrace(brace, parsed);
-    return expanded === null ? match : expanded;
-  }
+/** The placeholder's replacement, or null when the brace names no argument (a literal like `${HOME}`). */
+function placeholderValue(match: string, brace: string | undefined, parsed: ParsedCommandArguments): string | null {
+  if (brace !== undefined) return expandBrace(brace, parsed);
   if (match === "$ARGUMENTS") return parsed.raw;
   if (match === "$@") return parsed.args.join(" ");
   const index = Number(match.slice(1));
@@ -447,9 +447,16 @@ export function expandCommandTemplate(
   args: string | ParsedCommandArguments,
 ): TemplateExpansion {
   const parsed = typeof args === "string" ? parseCommandArguments(args) : args;
-  const text = body.replace(PLACEHOLDER, (match: string, brace: string | undefined) =>
-    replacePlaceholder(match, brace, parsed));
-  return parsed.error ? { text, error: parsed.error } : { text };
+  let usedArgs = false;
+  const text = body.replace(PLACEHOLDER, (match: string, brace: string | undefined) => {
+    const value = placeholderValue(match, brace, parsed);
+    if (value === null) return match;
+    // A real placeholder counts as reading arguments even when its value happens to look like the
+    // placeholder itself (`${1}` whose argument is the text `${1}`).
+    usedArgs = true;
+    return value;
+  });
+  return parsed.error ? { text, error: parsed.error, usedArgs } : { text, usedArgs };
 }
 
 /** Alias for callers that treat a command body as a plain template. */

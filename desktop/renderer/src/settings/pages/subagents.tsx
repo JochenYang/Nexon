@@ -533,7 +533,7 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
         ariaLabel={drawerTitle}
         labels={{ close: t("subagentClose") }}
         backdropClassName="z-modal"
-        className="z-modal w-[640px] max-w-[90vw]"
+        className="z-modal w-[720px] max-w-[90vw]"
       >
         {draft !== null ? (
           <div className="flex h-full min-h-0 flex-col" data-testid="subagent-editor-page">
@@ -681,7 +681,9 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, defaultModelLabel, 
             </p>
           </div>
           {customModelOpen ? (
-            <div className="grid gap-3 rounded-lg border border-border bg-sidebar/30 p-3 sm:grid-cols-3">
+            // The model column takes the most room: model names are far longer than a provider
+            // name or an effort word, and an equal three-way split squeezed them into a wrap.
+            <div className="grid gap-3 rounded-lg border border-border bg-sidebar/30 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,0.7fr)]">
               <Field label={t("subagentProvider")} hint={t("subagentProviderNamedHint")}>
                 <Select value={providerId} onValueChange={(value) => {
                   // A model the new provider does not list would be sent to it and fail: the choice
@@ -690,10 +692,10 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, defaultModelLabel, 
                   setDraft({ ...draft, provider: value || undefined, ...(keep ? {} : { model: undefined }) });
                 }}>
                   <SelectTrigger compact aria-label={t("subagentProvider")} data-testid="subagent-named-provider"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">{t("subagentDefault")}</SelectItem>
+                  <SelectContent className="right-auto w-max min-w-full max-w-[320px]">
+                    <SelectItem value="" className="whitespace-nowrap">{t("subagentDefault")}</SelectItem>
                     {providerRows.map((row) => (
-                      <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>
+                      <SelectItem key={row.id} value={row.id} className="whitespace-nowrap">{row.name}</SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
@@ -701,10 +703,10 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, defaultModelLabel, 
               <Field label={t("subagentModel")} hint={t("subagentModelNamedHint")}>
                 <Select value={model} onValueChange={(value) => setDraft({ ...draft, model: value || undefined })}>
                   <SelectTrigger compact aria-label={t("subagentModel")} data-testid="subagent-named-model"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">{t("subagentDefault")}</SelectItem>
+                  <SelectContent className="right-auto w-max min-w-full max-w-[360px]">
+                    <SelectItem value="" className="whitespace-nowrap">{t("subagentDefault")}</SelectItem>
                     {models.map((id) => (
-                      <SelectItem key={id} value={id}>{id}</SelectItem>
+                      <SelectItem key={id} value={id} className="whitespace-nowrap">{id}</SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
@@ -712,10 +714,10 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, defaultModelLabel, 
               <Field label={t("effortLabel")} hint={t("subagentEffortHint")}>
                 <Select value={draft.effort ?? ""} onValueChange={(value) => setDraft({ ...draft, effort: value || undefined })}>
                   <SelectTrigger compact aria-label={t("effortLabel")} data-testid="subagent-effort"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">{t("effortNone")}</SelectItem>
+                  <SelectContent className="right-auto w-max min-w-full max-w-[240px]">
+                    <SelectItem value="" className="whitespace-nowrap">{t("effortNone")}</SelectItem>
                     {EFFORTS.filter((value) => value !== "").map((value) => (
-                      <SelectItem key={value} value={value}>{t(EFFORT_LABELS[value])}</SelectItem>
+                      <SelectItem key={value} value={value} className="whitespace-nowrap">{t(EFFORT_LABELS[value])}</SelectItem>
                     ))}
                   </SelectContent>
                 </Select>

@@ -173,6 +173,11 @@ export interface PromptInputProps extends Omit<
   onPredictionAccept?: () => void;
   /** Reports the caret position (in the displayed text) after edits and selection changes. */
   onCaretChange?: (caret: number) => void;
+  /**
+   * Report plain caret moves too, not only around tokens. Used while a panel is open that inserts
+   * a token at the caret: moving the caret through ordinary text is not reported otherwise.
+   */
+  reportPlainCaret?: boolean;
   /** Places the caret after a programmatic draft change; positions count the full draft. */
   selectionRequest?: { start: number; end: number; nonce: number } | null;
   /** Override any built-in string. */
@@ -206,6 +211,7 @@ export function PromptInput({
   prediction = "",
   onPredictionAccept,
   onCaretChange,
+  reportPlainCaret = false,
   selectionRequest,
   labels,
   className,
@@ -319,11 +325,18 @@ export function PromptInput({
     setCaret(caretShown);
     if (composingRef.current) return;
     const hasToken = caretHasCommandToken(text, caretShown);
-    if (force || hasToken || lastCaretHadTokenRef.current) {
+    if (force || hasToken || lastCaretHadTokenRef.current || reportPlainCaret) {
       lastCaretHadTokenRef.current = hasToken;
       onCaretChange?.(caretShown);
     }
   };
+  // A caret moved through plain text before the panel opened was never reported: read it from the
+  // field once the panel asks, so a token picked there lands where the person's caret really is.
+  useEffect(() => {
+    if (!reportPlainCaret) return;
+    const textarea = textareaRef.current;
+    if (textarea) reportCaret(textarea.selectionStart ?? 0, textarea.value, true);
+  }, [reportPlainCaret]);
 
   const publishText = (next: string) => {
     draftTextRef.current = next;

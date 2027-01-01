@@ -7,6 +7,38 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [3.2.0] - 2027-01-01
+
+### 中文
+
+#### Added
+- 子智能体标记改为「纸角」纸片加圆点眼睛：按运行实例分配五种颜色（新创建运行取新色并避开同会话已用色，`send_message` 复用的运行保持原色）；运行中眼睛先看左、再看右、回正中间后眨眼一次，结束态在右下角显示状态徽标（完成绿勾、失败粉叉、停止方块、中断暂停条）；右侧列表 24px、会话卡片 20px、输入框状态条 16px，减动效时静止。
+- 输入框在已有文本之后调用命令、技能或子智能体时按光标原位插入；发送时服务端在句中展开（命令以 token 之后的文字为参数、之前的文字保留在前；技能与子智能体以整句为请求），`/compact`、`/handoff`、`/worktree` 仍只在行首生效，外部报告与通知不参与句中展开。
+
+#### Changed
+- 会话「来源」只列出 `fetch`/`websearch` 读到的外链；本地文件不再作为来源（回复正文里的文件路径引用不再生成来源列表，只读文件保留在工具步骤，变更归变更卡片与审查面板）。
+
+#### Fixed
+- 后台任务或子智能体报告结束后的通知轮次保留全部回复，选项列表等正文不再被收进「已完成」折叠块。
+- 回复中的超长裸链接显示为短标签（域名加前段路径），跳转地址保持完整，已有 Markdown 链接标题与 `mailto:` 不变。
+- 子智能体详情与主会话一致只显示外链来源，并修复子智能体记录未携带外链来源的问题。
+- 子智能体设置抽屉加宽并优先给模型列空间，长模型名不再被挤压换行，下拉选项保持单行。
+
+### English
+
+#### Added
+- The sub-agent mark is now a folded-corner sheet with two dot eyes: five colours assigned per run (a new run takes a fresh colour that avoids ones already used in the conversation, while a run resumed via `send_message` keeps its colour); while running the eyes look left, look right, return to the centre, then blink once; ended runs show a status badge in the lower-right socket (done check, failed cross, stopped square, interrupted pause bars); 24px in the side list, 20px in the thread card, 16px in the composer chip, still under reduced motion.
+- Typing a command, skill or sub-agent token after existing text in the composer inserts it at the caret; on send, the service expands such tokens mid-sentence (a command takes the words after it as arguments and keeps the words before it ahead; a skill or sub-agent takes the whole sentence as its request). `/compact`, `/handoff` and `/worktree` still work only at the head of a message, and notices, reports and team messages are never mid-sentence expanded.
+
+#### Changed
+- A conversation's Sources list shows only external links read by `fetch`/`websearch`; local files are no longer sources (file-path references in reply text no longer produce a source list, read-only files stay in the tool steps and changes belong to the change card and review panel).
+
+#### Fixed
+- A notice turn after a background task or sub-agent report keeps all of its replies, so an options list earlier in the turn is no longer folded away.
+- A long bare URL in a reply shows a short label (host plus the leading path) while the link target stays complete; Markdown link titles and `mailto:` links are unchanged.
+- Sub-agent details show only external sources like the main conversation, and sub-agent trace events now carry their external sources.
+- The sub-agent settings drawer is wider with more room for the model column, so long model names no longer wrap and menu options stay on one line.
+
 ## [3.1.1] - 2026-12-31
 
 ### 中文
@@ -1201,7 +1233,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v3.1.1...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/JochenYang/Nexon/compare/v3.1.1...v3.2.0
 [3.1.1]: https://github.com/JochenYang/Nexon/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/JochenYang/Nexon/compare/v3.0.1...v3.1.0
 [3.0.1]: https://github.com/JochenYang/Nexon/compare/v3.0.0...v3.0.1

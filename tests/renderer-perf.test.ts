@@ -56,7 +56,9 @@ test("renderer perf: running indicators animate with CSS keyframes, never an inf
     assert.ok(!/repeat:\s*Infinity|POSITIVE_INFINITY/.test(source), `${file} must not run an infinite JS animation`);
   }
   // Running marks are visible again, by CSS class only.
-  assert.match(read("components/subagents.tsx"), /LoaderCircle className="size-3 animate-spin/, "running sub-agents spin");
+  assert.match(read("components/subagents.tsx"), /agent-running/, "running sub-agents animate via CSS");
+  assert.match(read("index.css"), /@keyframes agent-scan/, "the sub-agent eye animation is CSS keyframes");
+  assert.match(read("index.css"), /prefers-reduced-motion:\s*reduce[\s\S]{0,400}agent-running \.agent-eyes/, "reduced motion stops the sub-agent eyes");
   assert.match(read("components/agents/prompt-input.tsx"), /animate-spin text-primary/, "the stop-button arc spins via CSS");
   assert.match(read("components/agents/prompt-input.tsx"), /working = running/, "the button has a separate working state");
   assert.match(read("App.tsx"), /working=\{busy \|\| subagentRows\.some/, "background sub-agents keep the button's working ring");

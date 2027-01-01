@@ -471,7 +471,10 @@ generic tool calls are counted only when the stretch did nothing else concrete, 
 shown only while the stretch is still working. Thinking rows keep their own line and duration.
 While a turn runs its steps stay visible as live groups; once it ends with a final reply, every row
 before that reply — calls, thoughts, intermediate replies, notes and steered messages — folds into
-one summary line. Turn blocks use `content-visibility: auto` (including the current one when it is
+one summary line. A notice turn (opened by the line naming a finished background task or sub-agent
+report) is the exception: every reply it wrote stays on the timeline and only the work around them
+folds, because an earlier reply may be the choices offered to the person. Turn blocks use
+`content-visibility: auto` (including the current one when it is
 scrolled away); the navigation rail resolves its active item from cached geometry rather than
 measuring every message on each scroll frame, and a streaming reply pauses its reveal while it is
 offscreen. A line naming a finished background task or sub-agent report opens a new turn of
@@ -507,8 +510,13 @@ Under the input sit the permission mode, the model and the context meter.
   `/team`, `/browser`), the person's
   commands, and the skills the agent knows; typing narrows every group (there is no separate
   search field, and a slash-prefixed line echoes what was typed), and Enter or Tab puts the choice
-  into the prompt. The panel floats above the composer within the room available there, scrolling
-  inside and staying below the title bar even when the empty-page composer is centred.
+  into the prompt. A picked command, skill or sub-agent token is inserted where the caret is, not
+  moved to the head; the service expands a token written mid-sentence in a message the person typed
+  (words after it are the arguments/request, words before it stay ahead), while `/compact`,
+  `/handoff` and `/worktree` are page actions only at the head of a message, and notices, reports
+  and team messages are never mid-sentence expanded. The panel floats above the composer within the
+  room available there, scrolling inside and staying below the title bar even when the empty-page
+  composer is centred.
 - **Permission mode** decides what happens before a command runs (below). Turning on *Full access*
   asks first: it is the one mode that stops asking, and it is shown in the warning colour.
 - **Ctrl/Cmd+Enter** queues a message for the turn that is running.
@@ -851,8 +859,10 @@ Three rules sit on top of the table. A command that reads a credential file (`cr
 can be echoed into a URL on the next call. The built-in `fetch` and `websearch` tools ask for
 approval in Plan and Confirm, because a URL or request body can carry data out; `fetch` keeps the
 network allowlist and address checks on every hop and its POST body is not copied into cards or logs.
-A turn lists its sources under the reply: web pages read by `fetch`/`websearch` as links and local
-files opened by `read` as file rows (each list de-duplicated and bounded).
+A turn lists its sources under the reply: the web pages read by `fetch`/`websearch` as links
+(de-duplicated and bounded). Local files are working material, never sources: a file a turn only
+read stays in its tool step, and the files it changed belong to the change card and the review
+panel.
 A read that returns more than its text names — a glob (`cat .e*`), a recursive search (`grep -rn`, `rg` over a folder), a history
 dump (`git show`, `git log -p`) or `printenv` — asks as well, because what it read cannot be judged
 from the command. The credential and broad-read rules are judged on the command text: a path a

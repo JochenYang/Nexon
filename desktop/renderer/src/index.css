@@ -105,6 +105,14 @@
     --color-pen-orange: var(--pen-orange);
     --color-pen-purple: var(--pen-purple);
     --color-pen-green: var(--pen-green);
+    /* The sub-agent mark's five block colours are mid-tones in every theme; its eyes stay ink. */
+    --color-agent-coral: #e4775d;
+    --color-agent-amber: #d1932a;
+    --color-agent-teal: #469c94;
+    --color-agent-iris: #8783da;
+    --color-agent-slate: #828b98;
+    --color-agent-eye: #25282d;
+    --color-agent-shade: rgb(37 40 45 / 0.2);
     --font-serif: "Noto Serif SC", "Source Han Serif SC", Georgia, "Times New Roman", serif;
 
     /* —— design.md §2.3 Semantic 补充（工具类入口） —— */
@@ -163,6 +171,78 @@
     background-position: -200% 0;
         }
     }
+}
+
+/* The sub-agent mark while a run goes: the two eyes look left, look right, come back to the
+   middle, then blink once and rest (4.2s a cycle; the blink is about 0.25s so it is easy to see).
+   The sheet itself never moves, so its edges stay on whole pixels at 16, 20 and 24px. Only
+   transform animates; reduced motion rests with the eyes forward. */
+@keyframes agent-scan {
+    0%,
+    8% {
+        transform: translate(0, 0) scaleY(1);
+        animation-timing-function: var(--easing-decelerate);
+    }
+    12%,
+    26% {
+        transform: translate(-1.6px, 0) scaleY(1);
+        animation-timing-function: var(--easing-decelerate);
+    }
+    30%,
+    44% {
+        transform: translate(1.6px, 0) scaleY(1);
+        animation-timing-function: var(--easing-decelerate);
+    }
+    48%,
+    56% {
+        transform: translate(0, 0) scaleY(1);
+        animation-timing-function: cubic-bezier(0.4, 0, 0.6, 1);
+    }
+    59% {
+        transform: translate(0, 0) scaleY(0.12);
+        animation-timing-function: cubic-bezier(0.4, 0, 0.6, 1);
+    }
+    62%,
+    100% {
+        transform: translate(0, 0) scaleY(1);
+    }
+}
+
+@keyframes agent-badge-in {
+    from {
+        transform: scale(0.6);
+        opacity: 0;
+    }
+    to {
+        transform: scale(1);
+        opacity: 1;
+    }
+}
+
+.agent-eyes,
+.agent-badge {
+    transform-box: fill-box;
+    transform-origin: center;
+}
+
+.agent-running .agent-eyes {
+    animation: agent-scan 4.2s linear infinite;
+}
+
+.agent-badge {
+    animation: agent-badge-in 160ms var(--easing-decelerate) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .agent-running .agent-eyes,
+    .agent-badge {
+        animation: none;
+    }
+}
+
+html[data-reduce-motion="always"] .agent-running .agent-eyes,
+html[data-reduce-motion="always"] .agent-badge {
+    animation: none;
 }
 
 /* Text is selected in the conversation and the terminal only (the page root turns it off). What a

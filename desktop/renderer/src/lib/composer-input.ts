@@ -113,6 +113,27 @@ export function leadingChipPrefixOf(text: string, prefix: string | undefined): s
   return prefix && text.startsWith(prefix) ? prefix : "";
 }
 
+/**
+ * Insert a picked picker token (`/name`, `$name`, `@agent:name`) at `[start, end)` — the token
+ * being typed, if any — so the words before and after stay where the person wrote them. A token
+ * picked after text is not moved to the head: the sentence keeps its order, and the model reads
+ * it the way it was written. Returns the new draft and the caret right after the token's space.
+ */
+export function insertPickerToken(draft: string, start: number, end: number, token: string): { text: string; caret: number } {
+  const from = Math.max(0, Math.min(draft.length, start));
+  const to = Math.max(from, Math.min(draft.length, end));
+  const rawBefore = draft.slice(0, from);
+  const rawAfter = draft.slice(to);
+  const before = rawBefore && !/\s$/.test(rawBefore) ? `${rawBefore} ` : rawBefore;
+  // A newline right after the token starts the next block: keep it and add no space. Horizontal
+  // whitespace there is kept as written (the token's own single space stands for the first one).
+  const newline = rawAfter.startsWith("\n") || rawAfter.startsWith("\r\n");
+  const after = newline ? rawAfter : (rawAfter.startsWith(" ") || rawAfter.startsWith("\t") ? rawAfter.slice(1) : rawAfter);
+  const sep = newline ? "" : " ";
+  const text = `${before}${token}${sep}${after}`;
+  return { text, caret: before.length + token.length + sep.length };
+}
+
 export interface SmoothCaretRect {
   left: number;
   top: number;

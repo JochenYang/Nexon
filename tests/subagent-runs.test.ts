@@ -1459,3 +1459,29 @@ test("the journal readers skip the two sub-agent event types", () => {
     cleanup(project);
   }
 });
+
+test("a sub-agent trace keeps only external links as sources, through the same UI reduction as the conversation", async () => {
+  const { reduceEvent } = await import("../desktop/renderer/src/lib/thread-items.js");
+  const { collectTurnSources } = await import("../desktop/renderer/src/lib/turn-sources.js");
+  const records = [
+    { line: 1, k: "tool_end", d: {
+      name: "fetch", ok: true, output: "page",
+      sources: [
+        { title: "Example page", url: "https://example.com/a?token=secret" },
+        { title: "Local file", path: "src/agent.ts" },
+        { title: "Not a link", url: "file:///etc/passwd" },
+        { title: "Example page again", url: "https://example.com/a?token=secret" },
+      ],
+    } },
+    { line: 2, k: "tool_end", d: { name: "read", ok: true, output: "text", sources: [{ title: "src/agent.ts", path: "src/agent.ts" }] } },
+  ];
+  const events = traceToUiEvents(records);
+  const toolEnd = events.find((event) => event.type === "tool_end");
+  const sources = toolEnd?.sources as Array<{ title: string; url: string }> | undefined;
+  assert.deepEqual(sources, [{ title: "Example page", url: "https://example.com/a" }],
+    "only an http(s) link survives, sanitized and de-duplicated");
+  const items = events.reduce((rows, event) => reduceEvent(rows as never[], event as never, false), [] as unknown[]);
+  const turnSources = collectTurnSources(items as Array<{ kind?: string; sources?: unknown[] }>);
+  assert.deepEqual(turnSources, [{ title: "Example page", url: "https://example.com/a" }],
+    "the sub-agent trace yields the same external source list the conversation shows");
+});

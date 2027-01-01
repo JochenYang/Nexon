@@ -158,6 +158,37 @@ export function subagentSeconds(row: SubagentRow, now: number): number {
   return Math.max(0, Math.round((row.endedAt ?? now) - row.startedAt));
 }
 
+/**
+ * The mascot flavour (0..count-1) of each sub-agent run in a conversation, keyed by the run's
+ * `agentId`. A newly started run starts at its id's hash so two runs of the same role usually
+ * differ; a colour already taken in this conversation is skipped, so runs that appear together
+ * never share one. A resumed run (`send_message`) keeps its `agentId`, so it keeps its colour.
+ * When every flavour is in use the hash is reused.
+ */
+export function subagentFlavours(rows: readonly SubagentRow[], count: number): Map<string, number> {
+  const assigned = new Map<string, number>();
+  const used = new Set<number>();
+  for (const row of rows) {
+    if (assigned.has(row.agentId)) continue;
+    let hash = 0;
+    for (let index = 0; index < row.agentId.length; index += 1) hash = (hash * 31 + row.agentId.charCodeAt(index)) >>> 0;
+    const start = hash % count;
+    let pick = start;
+    for (let step = 0; step < count; step += 1) {
+      const candidate = (start + step) % count;
+      if (!used.has(candidate)) { pick = candidate; break; }
+    }
+    used.add(pick);
+    assigned.set(row.agentId, pick);
+  }
+  return assigned;
+}
+
+/** One run's flavour for those callers that only hold the rows and the agent id. */
+export function subagentFlavour(rows: readonly SubagentRow[], agentId: string, count: number): number {
+  return subagentFlavours(rows, count).get(agentId) ?? 0;
+}
+
 /** The key of the word for how a sub-agent stands, in the page's strings. */
 export function subagentStatusKey(status: SubagentStatus): string {
   switch (status) {

@@ -8,6 +8,7 @@ import {
   caretHasCommandToken,
   composerActionOf,
   displayedCaretAfterEdit,
+  insertPickerToken,
   leadingChipPrefixOf,
   resolveComposerPublication,
   smoothCaretRect,
@@ -199,4 +200,43 @@ test("composer input: page-side slash actions are recognised before they become 
   assert.equal(builtinCompactActive([{ value: "compact", source: "user" }]), false);
   assert.equal(builtinCompactActive([{ value: "compact", source: "plugin" }]), false);
   assert.equal(builtinCompactActive([{ value: "init", source: "builtin" }]), false);
+});
+
+test("composer input: a picked command, skill or sub-agent stays where the person is typing", () => {
+  // Typing `/ad` after words: the token replaces the typed one in place, the words after it stay.
+  assert.deepEqual(
+    insertPickerToken("让 /ad 进行复审", 2, 5, "@agent:advisor"),
+    { text: "让 @agent:advisor 进行复审", caret: 17 },
+  );
+  // At the start of an empty draft it is still just the token plus its space.
+  assert.deepEqual(insertPickerToken("/ad", 0, 3, "/advisor"), { text: "/advisor ", caret: 9 });
+  // A skill picked from the add panel goes in at the caret, not at the head.
+  assert.deepEqual(insertPickerToken("请用", 2, 2, "$pdf"), { text: "请用 $pdf ", caret: 8 });
+  assert.deepEqual(insertPickerToken("用 处理这份文档", 2, 2, "$pdf"), { text: "用 $pdf 处理这份文档", caret: 7 });
+  // The composer inserts every picker token through this helper, never by moving it to the head.
+  const composer = read("components/agents/conversation-composer.tsx");
+  assert.match(composer, /insertPickerToken\(draft, slashMatch\.start, slashMatch\.end, token\)/);
+  assert.match(composer, /insertPickerToken\(draftRef\.current, fullDraftCaret, fullDraftCaret, `\$\$\{name\}`\)/);
+  assert.doesNotMatch(composer, /const next = rest \? `\$\{token\}\$\{rest\}` : token/, "the old head-only insertion is gone");
+  // The slash panel hands over bare tokens; the helper adds the single space after them.
+  assert.match(composer, /onPickCommand=\{\(name\) => insertSlashToken\(`\/\$\{name\}`\)\}/);
+  assert.match(composer, /onPickSkill=\{\(name\) => insertSlashToken\(`\$\$\{name\}`\)\}/);
+  assert.match(composer, /onPickSubagent=\{\(name\) => insertSlashToken\(`@agent:\$\{name\}`\)\}/);
+});
+
+test("composer input: inserting a token into a multi-line draft keeps its line breaks", () => {
+  assert.deepEqual(
+    insertPickerToken("第一行\n/ad\n第三行", 4, 7, "/cmd"),
+    { text: "第一行\n/cmd\n第三行", caret: 8 },
+    "the newline after the token stays, and the next line is not pulled up",
+  );
+  assert.deepEqual(
+    insertPickerToken("第一行\n请用", 6, 6, "$pdf"),
+    { text: "第一行\n请用 $pdf ", caret: 12 },
+  );
+  assert.deepEqual(
+    insertPickerToken("第一行\n", 4, 4, "$pdf"),
+    { text: "第一行\n$pdf ", caret: 9 },
+    "a token at the start of a new line gets no leading space",
+  );
 });

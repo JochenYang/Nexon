@@ -46,25 +46,21 @@ export function deriveMentionFolders(files: readonly string[], query: string, li
 }
 
 /**
- * Insert a picked mention token into `draft`. File/folder mentions replace inline so multiple
- * references fit anywhere in a sentence; head-only tokens (`@agent:name`) move to the start.
+ * Insert a picked mention token into `draft` at the token being typed: the words before and after
+ * stay where the person wrote them, so a mention picked mid-sentence keeps the sentence's order.
  */
 export function insertMentionToken(
   draft: string,
   match: MentionMatch,
   token: string,
-  moveToHead = false,
 ): { text: string; caret: number } {
   const before = draft.slice(0, match.start);
-  const after = draft.slice(match.end);
-  if (moveToHead) {
-    const rest = `${before}${after}`.trim();
-    const head = `${token} `;
-    const text = rest ? `${head}${rest}` : head;
-    return { text, caret: text.length };
-  }
-  const suffix = /^\s/.test(after) ? after : ` ${after}`;
-  const text = `${before}${token}${suffix}`;
-  const caret = before.length + token.length + 1;
+  const rawAfter = draft.slice(match.end);
+  // A newline after the token starts the next line: keep it as it is and add no space.
+  const newline = rawAfter.startsWith("\n") || rawAfter.startsWith("\r\n");
+  const sep = newline ? "" : " ";
+  const after = newline ? rawAfter : (rawAfter.startsWith(" ") || rawAfter.startsWith("\t") ? rawAfter.slice(1) : rawAfter);
+  const text = `${before}${token}${sep}${after}`;
+  const caret = before.length + token.length + sep.length;
   return { text, caret };
 }

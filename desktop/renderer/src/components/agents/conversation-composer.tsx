@@ -27,7 +27,7 @@ import { TeamTemplatePanel } from "@/components/teams/team-template-panel";
 import { PromptInput } from "./prompt-input";
 import { useI18n } from "@/i18n";
 import { deriveMentionFolders, findMentionMatch, insertMentionToken } from "@/lib/mentions";
-import { builtinCompactActive } from "@/lib/composer-input";
+import { builtinCompactActive, insertPickerToken } from "@/lib/composer-input";
 import { cn } from "@/lib/utils";
 
 export interface SlashCommand {
@@ -202,7 +202,17 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
       return { query: found[1] ?? "", start: found.index + found[0].indexOf("/"), end: fullDraftCaret };
     }, [draft, fullDraftCaret]);
     const slashQuery = slashMatch ? slashMatch.query : null;
-    const slashOpen = slashMatch !== null;
+    // Keyed by where the token starts, like the mention panel: after a pick that leaves the caret
+    // right before a newline the token still ends at the caret, and the panel must stay closed for
+    // that token instead of reopening and catching the next Enter.
+    const slashKey = slashMatch ? String(slashMatch.start) : null;
+    const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
+    useEffect(() => {
+      if (slashKey === null || (slashDismissed !== null && slashDismissed !== slashKey)) {
+        setSlashDismissed(null);
+      }
+    }, [slashKey, slashDismissed]);
+    const slashOpen = slashMatch !== null && slashKey !== slashDismissed;
     const composerPanelRef = useRef<HTMLDivElement>(null);
     const [panelRoom, setPanelRoom] = useState<number | null>(null);
     // `@` mentions never open alongside the `/` panel so only one autocomplete owns the keyboard.
@@ -437,36 +447,38 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
     }, [draft, localizedCommands, skills, subagents]);
 
     /**
-     * A picked slash token replaces the token being typed wherever it sits. A token picked after
-     * other text moves to the head of the draft, because the service expands `/name`, `$skill`
-     * and `@agent:name` only at the head; the text already written follows it as its arguments.
+     * A picked slash token replaces the token being typed wherever it sits: the words before and
+     * after stay in order, so a token picked after text (`让 /advisor 进行复审`) is not moved to
+     * the head. The service expands a token written inside a sentence the same way it expands a
+     * leading one, with the rest of the message as its arguments or request.
      */
     const insertSlashToken = (token: string) => {
       if (!slashMatch) return;
-      const before = draft.slice(0, slashMatch.start);
-      const after = draft.slice(slashMatch.end);
-      const rest = `${before}${after}`.trim();
-      const next = rest ? `${token}${rest}` : token;
-      placeDraft(next, next.length);
+      const next = insertPickerToken(draft, slashMatch.start, slashMatch.end, token);
+      placeDraft(next.text, next.caret);
+      setSlashDismissed(String(slashMatch.start));
+      // A sub-agent token picked from the `/` panel is an `@agent:…` token: when the caret stays
+      // right before a newline, the mention panel would open on it and take the next Enter.
+      if (token.startsWith("@")) setMentionDismissed(String(slashMatch.start));
     };
     const pickSlash = (index: number) => {
       const command = slashCommands[index];
       if (command) {
-        insertSlashToken(`/${command.value} `);
+        insertSlashToken(`/${command.value}`);
         return;
       }
       const skill = slashSkills[index - slashCommands.length];
       if (skill) {
-        insertSlashToken(`$${skill.name} `);
+        insertSlashToken(`$${skill.name}`);
         return;
       }
       const subagent = slashSubagents[index - slashCommands.length - slashSkills.length];
-      if (subagent) insertSlashToken(`@agent:${subagent.name} `);
+      if (subagent) insertSlashToken(`@agent:${subagent.name}`);
     };
-    const applyMentionToken = (token: string, moveToHead = false) => {
+    const applyMentionToken = (token: string) => {
       if (!mentionMatch) return;
-      const next = insertMentionToken(draft, mentionMatch, token, moveToHead);
-      setMentionDismissed(null);
+      const next = insertMentionToken(draft, mentionMatch, token);
+      setMentionDismissed(String(mentionMatch.start));
       placeDraft(next.text, next.caret);
     };
     const pickMention = (index: number) => {
@@ -481,15 +493,15 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
         return;
       }
       const subagent = mentionSubagents[index - mentionFiles.length - mentionFolders.length];
-      if (subagent) applyMentionToken(`@agent:${subagent.name}`, true);
+      if (subagent) applyMentionToken(`@agent:${subagent.name}`);
     };
     /**
-     * A skill picked from the panel goes into the prompt as a leading `$name`, which the service
-     * expands; whatever was already written follows it as the skill's arguments.
+     * A skill picked from the panel goes in at the caret as `$name`, wherever the caret is; the
+     * service expands the skill and keeps the words around the token in order.
      */
     const pickSkill = (name: string) => {
-      const rest = draftRef.current.trim();
-      applyDraft(rest ? `$${name} ${rest} ` : `$${name} `);
+      const next = insertPickerToken(draftRef.current, fullDraftCaret, fullDraftCaret, `$${name}`);
+      placeDraft(next.text, next.caret);
       onCloseAdd();
     };
 
@@ -614,9 +626,9 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
                 project: t("slashProject"),
                 plugin: t("slashPlugin"),
               }}
-              onPickCommand={(name) => insertSlashToken(`/${name} `)}
-              onPickSkill={(name) => insertSlashToken(`$${name} `)}
-              onPickSubagent={(name) => insertSlashToken(`@agent:${name} `)}
+              onPickCommand={(name) => insertSlashToken(`/${name}`)}
+              onPickSkill={(name) => insertSlashToken(`$${name}`)}
+              onPickSubagent={(name) => insertSlashToken(`@agent:${name}`)}
             />
           ) : null}
           {mentionOpen ? (
@@ -645,7 +657,7 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
               }}
               onPickFile={(file) => applyMentionToken(`@${file}`)}
               onPickFolder={(folder) => applyMentionToken(`@${folder}`)}
-              onPickSubagent={(name) => applyMentionToken(`@agent:${name}`, true)}
+              onPickSubagent={(name) => applyMentionToken(`@agent:${name}`)}
             />
           ) : null}
           {teamPickerOpen ? (
@@ -680,6 +692,7 @@ export const ConversationComposer = forwardRef<ComposerHandle, ConversationCompo
             className={cn(!sessionId && "p-2.5")}
             onValueChange={handleValueChange}
             onCaretChange={setDraftCaret}
+            reportPlainCaret={addOpen}
             selectionRequest={selectionRequest}
             prediction={prediction}
             onPredictionAccept={onPredictionAccept}

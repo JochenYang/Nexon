@@ -43,7 +43,7 @@ import { codeIndexAccess } from "./code-index/view.js";
 import { formatMentionedFilesHint, stripMentionedFilesHint } from "./mentions.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookEvent, type HookLogEvent, type HookResult, type HookSpec } from "./hooks.js";
-import { listCommands, expandCommand, type UserCommand } from "./commands.js";
+import { listCommands, expandCommand, expandCommandTemplate, type UserCommand } from "./commands.js";
 import { resolveTeamCommand, teamCommandInstruction } from "./team-command.js";
 import { SnapshotStore, type RetractChange, type Snapshot } from "./snapshots.js";
 import { backfillFileDiffs, diffCachePath, loadDiffCache, saveDiffCache } from "./diff-backfill.js";
@@ -833,6 +833,109 @@ export function formatScheduledRunContext(run: {
   const prompt = String(run.prompt ?? "").trim().slice(0, 300);
   const reply = String(run.reply ?? "").trim().slice(0, 1200);
   return `[nexon] Scheduled job "${run.scheduleId}" ${status}.\nPrompt: ${prompt}${reply ? `\nResult:\n${reply}` : ""}`;
+}
+
+/**
+ * A picker token written inside a sentence: `/command`, `$skill` or `@agent:name`, at the start
+ * or after whitespace and before whitespace, the end, or punctuation. `.` is only allowed inside
+ * a name (two segments), so an English sentence period ends the token; a path (`/etc/passwd`), a
+ * URL (`https://…`) and `$1` never match.
+ */
+const MID_TOKEN = /(^|\s)(\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|\$[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|@agent:[A-Za-z0-9-]+)(?=$|\s|[，。、；：！？,.;:!?)）】\]])/g;
+
+/**
+ * The [start, end) ranges of fenced code blocks and inline code spans in the text. A fence opens
+ * on a line of its own with three or more backticks (or tildes) and closes on a line of the same
+ * character at least as long; a fence never closed runs to the end of the text, as `withoutCode`
+ * treats it. An inline span is a run of N backticks closed by a run of exactly N.
+ */
+function codeRanges(text: string): Array<[number, number]> {
+  const fences: Array<[number, number]> = [];
+  let offset = 0;
+  let fence: { char: string; length: number; start: number } | null = null;
+  for (const rawLine of text.split("\n")) {
+    const lineStart = offset;
+    offset += rawLine.length + 1;
+    // A CRLF line's trailing \r is a line ending, not content: match against the line without it.
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (fence) {
+      const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (close && close[1]![0] === fence.char && close[1]!.length >= fence.length) {
+        fences.push([fence.start, Math.min(text.length, lineStart + line.length)]);
+        fence = null;
+      }
+      continue;
+    }
+    const open = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    // A backtick fence's info string may not contain a backtick (so ```` inside text is inline code).
+    if (open && !(open[1]![0] === "`" && open[2]!.includes("`"))) {
+      fence = { char: open[1]![0]!, length: open[1]!.length, start: lineStart };
+    }
+  }
+  if (fence) fences.push([fence.start, text.length]);
+  // The scan only moves forward, so one cursor over the sorted fence ranges is enough.
+  let cursor = 0;
+  const inFence = (at: number): [number, number] | undefined => {
+    while (cursor < fences.length && fences[cursor]![1] <= at) cursor += 1;
+    const range = fences[cursor];
+    return range && range[0] <= at ? range : undefined;
+  };
+  const inline: Array<[number, number]> = [];
+  let i = 0;
+  while (i < text.length) {
+    const block = inFence(i);
+    if (block) { i = block[1]; continue; }
+    if (text[i] !== "`") { i += 1; continue; }
+    let n = 0;
+    while (text[i + n] === "`") n += 1;
+    let j = i + n;
+    let close = -1;
+    while (j < text.length) {
+      const blockAt = inFence(j);
+      if (blockAt) { j = blockAt[1]; continue; }
+      if (text[j] === "`") {
+        let m = 0;
+        while (text[j + m] === "`") m += 1;
+        if (m === n) { close = j; break; }
+        j += m;
+        continue;
+      }
+      j += 1;
+    }
+    if (close >= 0) { inline.push([i, close + n]); i = close + n; } else i += n;
+  }
+  return [...fences, ...inline].sort((a, b) => a[0] - b[0]);
+}
+
+interface MidSentenceToken {
+  kind: "command" | "skill" | "subagent";
+  name: string;
+  start: number;
+  end: number;
+}
+
+/** The picker tokens in a sentence that are not inside code. */
+function midSentenceTokens(text: string): MidSentenceToken[] {
+  const ranges = codeRanges(text);
+  const out: MidSentenceToken[] = [];
+  let rangeAt = 0;
+  for (const found of text.matchAll(MID_TOKEN)) {
+    const lead = found[1] ?? "";
+    const raw = found[2] ?? "";
+    const start = (found.index ?? 0) + lead.length;
+    while (rangeAt < ranges.length && ranges[rangeAt]![1] <= start) rangeAt += 1;
+    const range = ranges[rangeAt];
+    if (range && start >= range[0] && start < range[1]) continue;
+    const kind: MidSentenceToken["kind"] = raw.startsWith("@agent:") ? "subagent" : raw.startsWith("/") ? "command" : "skill";
+    const name = raw.startsWith("@agent:") ? raw.slice("@agent:".length) : raw.slice(1);
+    out.push({ kind, name, start, end: start + raw.length });
+  }
+  return out;
+}
+
+/** The text with `[start, end)` replaced by `replacement`, the words around it left as written. */
+function replaceSpan(text: string, start: number, end: number, replacement: string): string {
+  return `${text.slice(0, start)}${replacement}${text.slice(end)}`;
 }
 
 export class SessionController {
@@ -1700,8 +1803,12 @@ export class SessionController {
    * A leading `/name` becomes that command's template; otherwise a leading
    * `$name` becomes that skill's prompt block, or a leading `@agent:name` directs
    * the model to delegate to that sub-agent; anything else is sent as written.
+   * A token written mid-sentence (`让 @agent:advisor 进行复审`, `用 $pdf 处理这份文档`)
+   * expands the same way, with the rest of the message as its arguments or request,
+   * so the person's sentence keeps the order they wrote. Only a message the person typed gets
+   * this mid-sentence pass: notices, sub-agent reports and team messages go in as written.
    */
-  private expand(text: string): string {
+  private expand(text: string, midSentence = true): string {
     const match = /^\/([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
     if (match) {
       const command = this.userCommands.find((row) => row.name === match[1]);
@@ -1738,24 +1845,108 @@ export class SessionController {
       return hint ? `${base}\n\n${hint}` : base;
     };
     const subagent = /^@agent:([A-Za-z0-9-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
-    if (!subagent) return withMentionHint(text);
-    try {
-      const profile = listSubagents(this.store.home).find((row) => row.name === subagent[1]);
-      if (!profile) return withMentionHint(text);
-      const task = (subagent[2] ?? "").trim();
-      const lines = [
-        `<subagent_request name="${profile.name}">`,
-        `Delegate this request to the \`agent\` tool with \`subagent_type: "${profile.name}"\` instead of doing the whole task inline.`,
-        profile.description ? `Role: ${profile.description}` : "",
-        task
-          ? `Request:\n${task}`
-          : "Request: Ask the user what task they want this sub-agent to carry out if no task details were given.",
-        `</subagent_request>`,
-      ].filter(Boolean);
-      return withMentionHint(lines.join("\n"));
-    } catch {
-      return withMentionHint(text);
+    if (subagent) {
+      try {
+        const profile = listSubagents(this.store.home).find((row) => row.name === subagent[1]);
+        if (profile) {
+          const task = (subagent[2] ?? "").trim();
+          const lines = [
+            `<subagent_request name="${profile.name}">`,
+            `Delegate this request to the \`agent\` tool with \`subagent_type: "${profile.name}"\` instead of doing the whole task inline.`,
+            profile.description ? `Role: ${profile.description}` : "",
+            task
+              ? `Request:\n${task}`
+              : "Request: Ask the user what task they want this sub-agent to carry out if no task details were given.",
+            `</subagent_request>`,
+          ].filter(Boolean);
+          return withMentionHint(lines.join("\n"));
+        }
+      } catch {
+        // An unreadable sub-agent list leaves the message as written, like an unknown name.
+      }
     }
+    return withMentionHint((midSentence ? this.expandMidSentence(text) : null) ?? text);
+  }
+
+  /**
+   * A command, skill or sub-agent token written inside a sentence (`让 @agent:advisor 进行复审`,
+   * `用 $pdf 处理这份文档`) expands like a leading one: the words after the token become the
+   * command's arguments, the whole sentence (with the token named) the skill's arguments or the
+   * sub-agent's request. Only the first token that names a known command, skill or profile
+   * expands; a token inside code, a path, a URL or an unknown name stays as written. Returns null
+   * when the text carries no such token.
+   */
+  private expandMidSentence(text: string): string | null {
+    // The sub-agent profiles are read once per message, not once per token.
+    let loaded: ReturnType<typeof listSubagents> | null = null;
+    const subagents = () => {
+      if (loaded === null) loaded = listSubagents(this.store.home);
+      return loaded;
+    };
+    for (const token of midSentenceTokens(text)) {
+      if (token.kind === "command") {
+        const command = this.userCommands.find((row) => row.name === token.name);
+        // The page's own actions are only the head of a message; mid-sentence they are just words.
+        if (!command || this.isPageActionCommand(command)) continue;
+        try {
+          const before = text.slice(0, token.start).trim();
+          const after = text.slice(token.end).trim();
+          const expansion = expandCommandTemplate(command.body, after);
+          const expanded = expansion.text;
+          const body = command.name === "team" && command.source === "builtin"
+            ? `${expanded}\n\n${teamCommandInstruction(resolveTeamCommand(this.store.home, after))}`
+            : expanded;
+          // A template that reads its arguments already carries `after`; one without a real
+          // placeholder ignores them, so the words after the token are kept after the template.
+          const parts = [
+            before,
+            body,
+            expansion.usedArgs ? "" : after,
+          ].filter(Boolean);
+          return parts.join("\n\n");
+        } catch {
+          continue;
+        }
+      }
+      if (token.kind === "skill") {
+        // Only a skill the loaded catalog knows can expand: an unknown `$name` or `$1` must not
+        // scan the skill folders again on every message.
+        if (!this.skills.some((row) => row.name === token.name)) continue;
+        try {
+          const body = replaceSpan(text, token.start, token.end, token.name);
+          const expanded = expandSkill(token.name, body, {
+            cwd: this.cwd, home: this.store.home, trusted: this.trusted(),
+          });
+          if (expanded === null) continue;
+          const note = this.skillMcpNote(this.skills.find((row) => row.name === token.name));
+          return note ? `${expanded}\n\n${note}` : expanded;
+        } catch {
+          continue;
+        }
+      }
+      try {
+        const profile = subagents().find((row) => row.name === token.name);
+        if (!profile) continue;
+        const body = replaceSpan(text, token.start, token.end, profile.name);
+        const lines = [
+          `<subagent_request name="${profile.name}">`,
+          `Delegate this request to the \`agent\` tool with \`subagent_type: "${profile.name}"\` instead of doing the whole task inline.`,
+          profile.description ? `Role: ${profile.description}` : "",
+          `Request:\n${body}`,
+          `</subagent_request>`,
+        ].filter(Boolean);
+        return lines.join("\n");
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  /** Commands the page runs itself at the head of a message: `/compact`, `/handoff`, `/worktree`. */
+  private isPageActionCommand(command: UserCommand): boolean {
+    if (command.name === "handoff" || command.name === "worktree") return true;
+    return command.name === "compact" && command.source === "builtin";
   }
 
   private info(): SessionRecord | null {
@@ -1767,18 +1958,52 @@ export class SessionController {
    * `$skill` is the picker's syntax, not part of what the person is working on; a skill chosen
    * with no text falls back to its name.
    */
-  /** Strip leading `$skill`, `@agent:name`, or `/command` picker syntax while keeping file paths intact. */
+  /** Strip `$skill`, `@agent:name`, or `/command` picker syntax while keeping file paths intact. */
   private stripPromptSyntax(text: string): string {
     const trimmed = text.trim();
     const skill = /^\$([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
     if (skill && this.skills.some((row) => row.name === skill[1])) {
       return (skill[2] ?? "").trim() || skill[1];
     }
+    // A leading token is picker syntax only when it names something the message would expand; an
+    // unknown `@agent:…` or `/…` is the person's own words and stays.
+    let profiles: ReturnType<typeof listSubagents> | null = null;
+    const knownSubagent = (name: string): boolean => {
+      try {
+        if (profiles === null) profiles = listSubagents(this.store.home);
+        return profiles.some((entry) => entry.name === name);
+      } catch {
+        return false;
+      }
+    };
     const subagent = /^@agent:([A-Za-z0-9-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-    if (subagent) return (subagent[2] ?? "").trim() || subagent[1];
+    if (subagent && knownSubagent(subagent[1]!)) return (subagent[2] ?? "").trim() || subagent[1];
     const command = /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-    if (command) return (command[2] ?? "").trim() || command[1];
-    return text;
+    if (command && this.isKnownCommandName(command[1]!)) return (command[2] ?? "").trim() || command[1];
+    // A token written inside a sentence keeps the words around it; only the picker's prefix goes,
+    // and only when the token names something the message would actually expand, never in code.
+    const tokens = midSentenceTokens(text).filter((token) => {
+      if (token.kind === "command") {
+        const row = this.userCommands.find((entry) => entry.name === token.name);
+        return Boolean(row) && !this.isPageActionCommand(row!);
+      }
+      if (token.kind === "skill") return this.skills.some((entry) => entry.name === token.name);
+      return knownSubagent(token.name);
+    });
+    if (tokens.length === 0) return text;
+    let out = "";
+    let last = 0;
+    for (const token of tokens) {
+      out += `${text.slice(last, token.start)}${token.name}`;
+      last = token.end;
+    }
+    return `${out}${text.slice(last)}`;
+  }
+
+  /** Whether a command name is one the composer knows: a user command or a page action. */
+  private isKnownCommandName(name: string): boolean {
+    if (name === "handoff" || name === "worktree") return true;
+    return this.userCommands.some((row) => row.name === name);
   }
 
   /**
@@ -2712,7 +2937,7 @@ export class SessionController {
             const item = row as { title?: unknown; url?: unknown };
             if (typeof item.title !== "string" || typeof item.url !== "string") continue;
             const url = sanitizeUrl(item.url);
-            if (!/^https?:\/\//i.test(url) || seenSources.has(`u:${url}`)) continue;
+            if (!/^https?:\/\//i.test(url) || url.length > 2048 || seenSources.has(`u:${url}`)) continue;
             seenSources.add(`u:${url}`);
             sources.push({ title: sanitizeText(item.title, 200) || url, url });
           }
@@ -3989,8 +4214,9 @@ export class SessionController {
     const sender = opts.sender;
     if (this.busy) {
       if (mode === "steer") {
-        // No person message number: an external steer is never a retractable person message.
-        this.agent.steer(this.expand(clean), undefined, { source, ...(sender ? { sender } : {}) });
+        // No person message number: an external steer is never a retractable person message, and
+        // its words are not the person's: mid-sentence picker tokens stay as written.
+        this.agent.steer(this.expand(clean, false), undefined, { source, ...(sender ? { sender } : {}) });
         this.emit({
           type: "user", text: clean, steer: true, source, at: Date.now() / 1000,
           ...(sender ? { sender } : {}),
@@ -5624,7 +5850,7 @@ export class SessionController {
     }
     const n = this.asked;
     this.agent.steer(
-      this.expand(entry.text),
+      this.expand(entry.text, !external),
       external ? undefined : n,
       external
         ? { source: entry.source!, ...(entry.sender ? { sender: entry.sender } : {}) }
@@ -6594,8 +6820,9 @@ export class SessionController {
     let status = "error";
     try {
       // A sub-agent's report is not the person's words: it goes in as a tool result, so nothing in
-      // it can be read as their consent or instruction.
-      const result = await this.agent.send(this.expand(text), {
+      // it can be read as their consent or instruction. Mid-sentence picker tokens expand only for
+      // a message the person typed; a report that mentions `/init` or `@agent:x` stays as written.
+      const result = await this.agent.send(this.expand(text, counted), {
         parts,
         ...(userLine !== undefined ? { line: userLine } : {}),
         ...(notice ? { external: true } : {}),

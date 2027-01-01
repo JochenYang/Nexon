@@ -23,7 +23,6 @@ import {
   ClipboardList,
   Copy,
   Download,
-  FileCode2,
   FileSearch,
   FolderGit2,
   GitBranch,
@@ -56,7 +55,7 @@ import { ApprovalRow, RowTriangle, STEP_LINE, StatusLine, StepGroup, StepRow, Th
 import { clearAgentCodeCache } from "@/components/agents/agent-code";
 import { dropSessionCaches, pruneSessionCaches } from "@/lib/cache-budget";
 import { builtinCompactActive, composerActionOf } from "@/lib/composer-input";
-import { Citations, type CitationItem } from "@/components/agents/citations";
+import { Citations } from "@/components/agents/citations";
 import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
 import { ResponseAction, StreamingResponse } from "@/components/agents/streaming-response";
@@ -100,12 +99,13 @@ import { collectSessionImages } from "@/lib/session-images";
 import { forkHostIndexes, opensNoticeTurn, stepRuns, threadTurns, turnProcessFolds, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
+  subagentFlavour,
   subagentStatusKey,
   useSubagents,
   type SubagentRow,
   type SubagentsApi,
 } from "@/lib/subagents";
-import { SubagentMark, SubagentStatusChip } from "@/components/subagents";
+import { SUBAGENT_FLAVOURS, SubagentMark, SubagentStatusChip } from "@/components/subagents";
 import { BackgroundTasksStatusChip } from "@/components/background-tasks";
 import { CodeIndexStatusChip } from "@/components/code-index-status";
 import { compactDurationText, durationText } from "@/lib/duration";
@@ -238,14 +238,6 @@ function contextKindLabel(kind: string, t: Translate): string {
   }
 }
 
-/** A `path:line` reference in an answer, e.g. `src/agent.ts:226`. */
-const REFERENCE = /(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z][\w]{0,9}:\d{1,7}/g;
-const MAX_REFERENCES = 12;
-
-/**
- * The files an answer points at, as citations. Fenced code is a sample rather than a reference to
- * this project's files, and a URL is not a path, so neither becomes a source.
- */
 /**
  * The prose of a reply without the plan fence the model wrote: `TodoList` draws that plan from the
  * session state, so the message must not show the same JSON a second time. A `todo` fence inside
@@ -285,23 +277,6 @@ function withoutPlanFence(text: string, streaming: boolean): string {
   }
   if (pending && !streaming) kept.push(...pending);
   return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-}
-
-function answerCitations(text: string): CitationItem[] {
-  const body = text.replace(/```[\s\S]*?```/g, " ").replace(/https?:\/\/\S+/g, " ");
-  const found = new Map<string, CitationItem>();
-  for (const match of body.matchAll(REFERENCE)) {
-    const reference = match[0];
-    if (!found.has(reference)) {
-      found.set(reference, {
-        id: reference,
-        title: reference,
-        icon: <FileCode2 className="size-3.5" />,
-      });
-    }
-    if (found.size >= MAX_REFERENCES) break;
-  }
-  return [...found.values()];
 }
 
 /** What a running turn is doing, read from what it has produced so far — never assumed. */
@@ -5742,7 +5717,7 @@ function ScheduledRow({ item }: { item: Extract<Item, { kind: "scheduled" }> }) 
  */
 function SubagentCard({ item }: { item: SubagentRow }) {
   const { t } = useI18n();
-  const { open } = useSubagents();
+  const { open, rows } = useSubagents();
   const status = t(subagentStatusKey(item.status));
   return (
     <button
@@ -5754,7 +5729,7 @@ function SubagentCard({ item }: { item: SubagentRow }) {
       aria-label={`${item.name}: ${status}`}
       className={STEP_LINE}
     >
-      <span className="grid size-3.5 shrink-0 place-items-center"><SubagentMark status={item.status} /></span>
+      <span className="grid size-icon-m shrink-0 place-items-center"><SubagentMark status={item.status} seed={item.agentId} tone={subagentFlavour(rows, item.agentId, SUBAGENT_FLAVOURS)} /></span>
       <span className="shrink-0 text-caption">{item.name}</span>
       <span data-line className="min-w-0 truncate text-caption text-tertiary">{item.description}</span>
       {/* What the service actually gave it, so the card cannot disagree with the role's ceiling. */}
@@ -6572,6 +6547,9 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
       .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
   }, [settled]);
   const task = settled.find((row) => row.kind === "user");
+  // The external pages this run read — the same source list the conversation's turns show: links
+  // its search and fetch calls opened, never the local files it read or mentioned.
+  const sources = useMemo(() => collectTurnSources(settled), [settled]);
   return (
     <div
       ref={box}
@@ -6608,6 +6586,13 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
           </div>
         );
       })}
+      {sources.length > 0 ? (
+        <div data-testid="subagent-sources">
+          <Citations citations={sources.map((source) => (
+            { id: source.url, title: source.title, domain: sourceDomain(source.url), url: source.url }
+          ))} />
+        </div>
+      ) : null}
       {running ? <StatusLine text={t("subagentRunning")} /> : null}
       {error ? (
         <p data-testid="subagent-trace-error" className="text-caption text-pen-pink">{t("subagentLoadFailed", { error })}</p>
@@ -6753,10 +6738,7 @@ const ReplyRow = memo(function ReplyRow({ item }: {
     return () => observer.disconnect();
   }, [live]);
   const text = useRevealed(item.text, live, inView, pageHidden);
-  const { plain, citations } = useMemo(
-    () => ({ plain: withoutPlanFence(text, item.live === true), citations: answerCitations(text) }),
-    [text, item.live],
-  );
+  const plain = useMemo(() => withoutPlanFence(text, item.live === true), [text, item.live]);
   const body = useMemo(() => {
     // Nexon: a reply is prose, and prose wraps. An address, a path or an unbroken run of characters
     // in it used to push the whole reply sideways into a scrollbar of its own; a fenced block keeps
@@ -6785,12 +6767,9 @@ const ReplyRow = memo(function ReplyRow({ item }: {
   return (
     <div ref={replyRef} className="w-full" data-testid="reply-row">
       {/* Turn-level copy and fork actions live in `TurnBottomBar` at the end of the turn status row;
-          here `StreamingResponse` only shows a footer row when citations exist. */}
-      <StreamingResponse
-        status={item.live === true ? "streaming" : "complete"}
-        sources={citations}
-        showActions={citations.length > 0}
-      >
+          a reply carries no source list of its own: the turn's sources are the external pages its
+          tools read (see the turn's Citations), never the local files a reply mentions. */}
+      <StreamingResponse status={item.live === true ? "streaming" : "complete"} showActions={false}>
         {body}
       </StreamingResponse>
     </div>

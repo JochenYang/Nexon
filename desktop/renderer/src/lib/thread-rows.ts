@@ -141,6 +141,9 @@ function staysOnTimeline(row: { kind: string; note?: string }): boolean {
  * user instructions remain visible on the main timeline instead of disappearing inside a fold. A
  * sub-agent's card and the line that says whose report started the turn stay out for the same
  * reason: what ran and how it ended is still to be read once the turn is over.
+ * A notice turn answers a background task or a sub-agent report; every reply it wrote is part of
+ * that answer — an earlier reply that listed the choices offered to the person must stay readable
+ * instead of folding into the process history — so its assistant rows stay on the timeline too.
  * When no such row precedes the final reply, this matches `turnProcessFold` as a single stretch.
  */
 export function turnProcessFolds<T extends { kind: string; note?: string }>(rows: T[], turnOver: boolean): Array<{
@@ -154,10 +157,12 @@ export function turnProcessFolds<T extends { kind: string; note?: string }>(rows
     if (rows[index].kind === "assistant") { replyAt = index; break; }
   }
   if (replyAt <= 0) return [];
+  const noticeTurn = rows.some((row) => opensNoticeTurn(row));
+  const stays = (row: T) => staysOnTimeline(row) || (noticeTurn && row.kind === "assistant");
   const folds: Array<{ at: number; end: number; rows: { item: T; index: number }[] }> = [];
   let start = 0;
   for (let index = 0; index <= replyAt; index += 1) {
-    if (index < replyAt && !staysOnTimeline(rows[index])) continue;
+    if (index < replyAt && !stays(rows[index])) continue;
     const held = rows.slice(start, index)
       .map((item, offset) => ({ item, index: start + offset }))
       .filter(({ item }) => item.kind !== "stats");

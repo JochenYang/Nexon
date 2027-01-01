@@ -180,6 +180,29 @@ test("a background task notice starts a new turn without folding the previous fi
     "the previous final reply stays outside the process fold");
 });
 
+test("a notice turn keeps every reply on the timeline while its work still folds", () => {
+  // The reported conversation: after a background task ended, the model listed the choices in one
+  // reply and asked again in a second one; the first reply was swallowed into the process fold.
+  const rows = [
+    row("note", "task", "task-finished"),
+    row("reasoning", "th1"), row("tool", "t1"),
+    row("assistant", "choices"),
+    row("reasoning", "th2"), row("tool", "t2"),
+    row("assistant", "second"),
+  ];
+  const folds = turnProcessFolds(rows, true);
+  assert.deepEqual(folds.map((fold) => names(fold.rows.map((held) => held.item))), ["th1 t1", "th2 t2"]);
+  const folded = new Set(folds.flatMap((fold) => fold.rows.map((held) => held.index)));
+  assert.equal(folded.has(3), false, "the earlier reply with the choices stays on the timeline");
+  assert.equal(folded.has(6), false, "the final reply stays on the timeline");
+  assert.equal(folded.has(1), true, "the work before the first reply still folds");
+
+  // An ordinary turn keeps folding its earlier draft replies: only a notice turn answers with
+  // every reply it wrote.
+  const ordinary = [row("tool", "t1"), row("assistant", "draft"), row("assistant", "final")];
+  assert.deepEqual(turnProcessFolds(ordinary, true).map((fold) => names(fold.rows.map((held) => held.item))), ["t1 draft"]);
+});
+
 test("a sub-agent report notice starts a new turn too", () => {
   const rows = [
     row("user", "u1"), row("tool", "t1"), row("assistant", "final-1"),
@@ -239,8 +262,11 @@ test("a notice turn folds only its own work before its final reply", () => {
   ]);
   assert.equal(turns.length, 2);
   const folds = turnProcessFolds(turns[1].rows, true);
-  assert.deepEqual(folds.map((fold) => fold.rows.map((held) => held.item.name)), [["t1", "mid"]]);
+  // A reply written in a notice turn is part of the answer to the notice: it stays readable, and
+  // only the work between the replies folds.
+  assert.deepEqual(folds.map((fold) => fold.rows.map((held) => held.item.name)), [["t1"]]);
   assert.equal(folds.some((fold) => fold.rows.some((held) => held.item.name === "final-1")), false);
+  assert.equal(folds.some((fold) => fold.rows.some((held) => held.item.name === "mid")), false);
 });
 
 test("a notice turn that grows is a new object while the turn before it is reused", () => {

@@ -3,6 +3,7 @@ import type { Components } from "react-markdown";
 import { Check, Copy } from "lucide-react";
 import { CodeBlock } from "@/components/agents/code-block";
 import { codeLanguageOf } from "@/lib/patch";
+import { shortLinkLabel } from "@/lib/link-label";
 
 export function markdownCodeText(children: unknown): string {
   const flat = Array.isArray(children)
@@ -72,6 +73,10 @@ export function createMarkdownComponents(opts: {
   };
   return {
     ...(opts.renderImage ? { img: opts.renderImage } : {}),
+    a: ({ href, children }) => {
+      const label = href ? shortLinkLabel(markdownCodeText(children), href) : null;
+      return <a href={href}>{label ?? children}</a>;
+    },
     pre: ({ children }) => {
       const only = Array.isArray(children) ? children[0] : children;
       const childProps = isValidElement(only) ? (only.props as { className?: string }) : undefined;

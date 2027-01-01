@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { truncateMiddle } from "./bash.js";
+import { sanitizeText, sanitizeUrl } from "./trace.js";
 
 /**
  * Registrations and traces written by a one-off sub-agent run. A sub-agent cannot report its state
@@ -257,6 +258,29 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 /**
+ * The external pages a sub-agent's call read: only plain http(s) links count, each sanitized the
+ * way the conversation's own tool events are (credentials stripped, bounded and de-duplicated).
+ * A local file is working material, never a source, so entries without a link (or with a path)
+ * are dropped here too.
+ */
+function traceSources(raw: unknown): Array<{ title: string; url: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<{ title: string; url: string }> = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= 20) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = item as { title?: unknown; url?: unknown };
+    if (typeof row.title !== "string" || typeof row.url !== "string") continue;
+    const url = sanitizeUrl(row.url);
+    if (!/^https?:\/\//i.test(url) || url.length > 2048 || seen.has(url)) continue;
+    seen.add(url);
+    out.push({ title: sanitizeText(row.title, 200) || url, url });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
  * Which call a tool event belongs to, when the run recorded one. Without it the page pairs an end
  * with the last row it finds, which is the wrong row as soon as a run has parallel calls going.
  */
@@ -383,13 +407,15 @@ export function traceToUiEvents(records: TraceRecord[], opts: { truncate?: boole
         // whole, up to a cap that keeps one line from being an answer of any size.
         const cap = truncate ? TRACE_OUTPUT_LIMIT : TRACE_LINE_LIMIT;
         const cut = whole.length > cap;
+        const sources = traceSources(d.sources);
         out.push({
           type: "tool_end", name: str(d.name) || "bash", args: d.args ?? {}, ...callIdOf(d),
           // Cut in the middle, as the conversation cuts a call's output: what a command said last —
           // an error, a summary — is what is most often being looked for.
           output: cut ? truncateMiddle(whole, cap).text : whole,
           ...(cut ? { truncated: true } : {}),
-          ok: d.ok !== false, status: str(d.status), line: record.line, ...withAt,
+          ok: d.ok !== false, status: str(d.status), ...(sources ? { sources } : {}),
+          line: record.line, ...withAt,
         });
         break;
       }

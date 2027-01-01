@@ -82,6 +82,7 @@
 | [runtime-efficiency-optimization.md](runtime-efficiency-optimization.md) | 运行时与上下文效率优化（前两批 A1–A5、B1–B5） | done |
 | [runtime-host-hardening.md](runtime-host-hardening.md) | 本地服务与守护进程：两处加固 | done |
 | [session-id-sharing.md](session-id-sharing.md) | 会话 ID 与跨会话读取 | done |
+| [session-ux-todo.md](session-ux-todo.md) | 会话体验优化待办（折叠、长链、来源、设置宽度、斜杠位置） | done |
 | [ssh-and-harness-polish.md](ssh-and-harness-polish.md) | SSH 配置补全、选择框与上下文动画、Harness 工程提优 | active |
 | [settings-completeness.md](settings-completeness.md) | 设置功能完整度：补齐审查发现的缺口 | draft |
 | [settings-window.md](settings-window.md) | 设置窗口重做（对齐参考应用的侧栏页面 + 卡片行） | active |

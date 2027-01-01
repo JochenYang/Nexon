@@ -32,6 +32,26 @@ test("fenced markdown with a known language renders CodeBlock in that language, 
     assert.ok(plainHtml.includes("<pre"), `language-less block should render a pre container: ${plainHtml}`);
     assert.equal(/<pre[^>]*>\s*<div[^>]*>[^]*?<pre/.test(plainHtml), false, "must not nest a CodeBlock pre inside an outer pre");
     assert.equal(plainHtml.toUpperCase().includes("TEXT</span>"), false, `language-less block should not show TEXT label: ${plainHtml.slice(0, 300)}`);
+
+    // Links: a long bare address shows a short label while href keeps the full address; a Markdown
+    // link with its own title, a short address and a mailto link keep exactly what the model wrote.
+    const long = "https://docs.example.com/guide/project/detail/card_0000000000000000001_ext?_withType=true&tab_name=workshop";
+    const links = [
+      "see " + long,
+      "[作品详情](" + long + ")",
+      "short https://example.com/a/b",
+      "mail [us](mailto:hi@example.com)",
+    ].join("\n\n");
+    const linkHtml = renderToStaticMarkup(React.createElement(ReactMarkdownMod.default, { remarkPlugins: [remarkMod.default], components: comps }, links));
+    const anchors = [...linkHtml.matchAll(/<a href="([^"]*)"[^>]*>([^<]*)<\/a>/g)].map((match) => ({ href: match[1], text: match[2] }));
+    const bare = anchors.find((anchor) => anchor.href.startsWith("https://docs.example.com/"));
+    assert.ok(bare, `the bare long URL should render as a link: ${linkHtml.slice(0, 500)}`);
+    assert.equal(bare!.text, "docs.example.com/guide/project/detail/…", "the bare long URL's visible text is the short label");
+    assert.ok(bare!.href.includes("card_0000000000000000001_ext?_withType=true"), "href keeps the full address");
+    const titled = anchors.filter((anchor) => anchor.href.startsWith("https://docs.example.com/")).at(-1);
+    assert.equal(titled!.text, "作品详情", "a Markdown link with its own title keeps it");
+    assert.ok(anchors.some((anchor) => anchor.href === "https://example.com/a/b" && anchor.text === "https://example.com/a/b"), "a short URL is left as is");
+    assert.ok(anchors.some((anchor) => anchor.href === "mailto:hi@example.com" && anchor.text === "us"), "a mailto link is left as written");
   } finally {
     await server.close();
   }
