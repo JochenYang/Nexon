@@ -642,7 +642,7 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
     <>
       <Card title={t("cardTheme")}>
         <Row label={t("theme")} hint={t("themeHint")}>
-          <Select value={String(settings.web_theme ?? "system")} onValueChange={(value) => change("web_theme", value)}>
+          <Select instantCommit value={String(settings.web_theme ?? "system")} onValueChange={(value) => change("web_theme", value)}>
             <SelectTrigger compact className="w-44" aria-label={t("theme")}><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="system">{t("themeSystem")}</SelectItem>

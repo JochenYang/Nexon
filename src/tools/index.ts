@@ -833,6 +833,12 @@ export async function runBuiltinTool(
         ? {
             parts: [
               { type: "text", text: outcome.text },
+              // Oldest frame first and the current screenshot last: the transcript, compaction and
+              // image-pruning code all treat the end of a content array as the newest picture.
+              ...[...(outcome.history ?? [])].reverse().map((frame) => ({
+                type: "image_url" as const,
+                image_url: { url: `data:${frame.mime};base64,${frame.base64}`, detail: "auto" as const },
+              })),
               { type: "image_url", image_url: { url: `data:${outcome.image.mime};base64,${outcome.image.base64}`, detail: "auto" } },
             ],
           }

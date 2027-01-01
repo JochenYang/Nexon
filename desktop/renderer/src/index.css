@@ -64,6 +64,8 @@
     --color-accent-foreground: var(--accent-foreground);
     --color-accent: var(--accent);
     --color-muted-foreground: var(--muted-foreground);
+    --color-thread-process: var(--thread-process-fg);
+    --color-thread-meta: var(--thread-meta-fg);
     --color-muted: var(--muted);
     --color-secondary-foreground: var(--secondary-foreground);
     --color-secondary: var(--secondary);
@@ -366,6 +368,10 @@ textarea,
 
     /* —— design.md §2.3 Semantic 补充 —— */
     --text-tertiary: #666e7b;
+    /* Conversation process colours: derived on <html> from semantic tokens so every palette
+       preset follows automatically. Light theme separates process text from metadata. */
+    --thread-process-fg: color-mix(in srgb, var(--muted-foreground) 50%, var(--text-tertiary) 50%);
+    --thread-meta-fg: var(--text-tertiary);
     --surface-active: #ece8dc;
     --surface-sunken: #f6f3ea;
     --brand-mark: #23262d;
@@ -376,6 +382,10 @@ textarea,
 .dark {
     --background: #16181c;
     --foreground: #f5f2e8;
+    /* Dark themes share muted-foreground and text-tertiary; step both back toward background
+       so process text and metadata stay distinct and calmer than the answer. */
+    --thread-process-fg: color-mix(in srgb, var(--muted-foreground) 85%, var(--background) 15%);
+    --thread-meta-fg: color-mix(in srgb, var(--text-tertiary) 75%, var(--background) 25%);
     --card: #1d2025;
     --card-foreground: #f5f2e8;
     --popover: #1d2025;
@@ -1084,6 +1094,33 @@ html[data-reduce-motion="always"] *::after {
 .chart-tone-cache { background: color-mix(in srgb, var(--chart-5) 68%, var(--background)); }
 .chart-tone-fresh { background: color-mix(in srgb, var(--chart-2) 66%, var(--background)); }
 .chart-tone-output { background: color-mix(in srgb, var(--chart-3) 76%, var(--background)); }
+
+/*
+ * Conversation process rows (step summaries, group summaries, thought lines and thought body):
+ * 14px body scale from a plain CSS rule on the wrapper so the size is inherited consistently even
+ * when children carry their own colour or `cn()` utilities.
+ */
+.thread-process {
+    font-size: var(--font-size-body);
+}
+
+.thread-thought {
+    font-size: var(--font-size-body);
+}
+
+/* Running shimmer inside process rows: keeps the sweep, but its base tone is the calmer process
+   colour rather than muted-foreground, and its highlight peaks at muted-foreground. */
+.thread-process .beui-text-shimmer,
+.thread-thought.beui-text-shimmer {
+    background-image:
+        linear-gradient(110deg, transparent calc(50% - var(--shimmer-spread, 24px)), var(--muted-foreground) 50%, transparent calc(50% + var(--shimmer-spread, 24px))),
+        linear-gradient(var(--thread-process-fg), var(--thread-process-fg));
+}
+
+/* Settings navigation items use 14px body text under a 12px section label (overrides Button size sm's 0.8rem). */
+.settings-nav-item {
+    font-size: var(--font-size-body);
+}
 
 /*
  * Markdown documents (assistant replies, Worker/Lead reports, scheduled replies and the split

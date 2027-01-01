@@ -45,6 +45,7 @@
 | [composer-input-smooth.md](composer-input-smooth.md) | 输入框光标平滑与中文组合输入可见 | done |
 | [conversation-turns.md](conversation-turns.md) | 会话区按轮组装、显示真实推理、已归档会话的管理 | in-review |
 | [conversation-ui-polish.md](conversation-ui-polish.md) | 主会话展示与 UI 规范一致性打磨（两批） | done |
+| [computer-frames-stall.md](computer-frames-stall.md) | computer 历史帧与 stall 反馈 | done |
 | [cua-code-polish.md](cua-code-polish.md) | CUA 与 code 工具增强（相对位移、暂停态、SDK 提示词与结构化结果） | done |
 | [cua-ptc-roadmap.md](cua-ptc-roadmap.md) | CUA 与 PTC 后续路线（工具面、持久 REPL、应用授权、边框高亮、后台 UIA、macOS） | active |
 | [desktop-chrome-and-parity.md](desktop-chrome-and-parity.md) | 桌面外壳修复与功能对齐（beUI 组件 + 外部参考差距项） | draft |

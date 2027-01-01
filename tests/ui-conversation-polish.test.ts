@@ -66,3 +66,26 @@ test("conversation images open centered lightbox, StepGroup keeps elapsed and us
   const markdown = read("desktop/renderer/src/lib/markdown.tsx");
   assert.match(markdown, /data-testid="plain-code-copy"/);
 });
+
+test("conversation process rows render at the body font size via CSS class, while metadata stays caption", () => {
+  const steps = read("desktop/renderer/src/components/thread-steps.tsx");
+  const css = read("desktop/renderer/src/index.css");
+  const design = read("design.md");
+
+  // Process rows use a plain CSS rule: `text-body` inside a string merged by tw-merge gets dropped
+  // beside `text-muted-foreground`, so these wrappers must carry `thread-process` / `thread-thought`.
+  assert.match(steps, /STEP_LINE = "thread-process /);
+  for (const testId of ["step-row", "step-group", "thought-status", "thread-reasoning"]) {
+    const tag = steps.match(new RegExp(`<div[^>]*data-testid="${testId}"[^>]*>`))?.[0] ?? "";
+    assert.ok(tag.includes("thread-process"), `${testId} wrapper uses thread-process: ${tag}`);
+  }
+  const thought = steps.match(/data-testid="thought-text"[\s\S]*?className="([^"]+)"/)?.[1] ?? "";
+  assert.ok(thought.includes("thread-thought"), `thought-text uses thread-thought: ${thought}`);
+  assert.match(css, /\.thread-process\s*\{\s*font-size:\s*var\(--font-size-body\);/);
+  assert.match(css, /\.thread-thought\s*\{\s*font-size:\s*var\(--font-size-body\);/);
+
+  // Reply prose keeps its own font size, and right-hand metadata stays caption.
+  assert.match(css, /\.prose\s*\{[^}]*font-size:\s*var\(--text-body\);/);
+  assert.match(steps, /data-testid="group-elapsed" className="shrink-0 text-caption/);
+  assert.match(design, /过程区主行/);
+});

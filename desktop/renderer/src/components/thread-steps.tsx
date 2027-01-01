@@ -86,7 +86,7 @@ export function RowTriangle({ open }: { open: boolean }) {
 }
 
 /** The classes every step's line shares: one row high, quiet until the pointer is on it. */
-export const STEP_LINE = "group flex h-7 min-w-0 w-full items-center gap-1.5 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground  ";
+export const STEP_LINE = "thread-process group flex h-7 min-w-0 w-full items-center gap-1.5 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground";
 
 /**
  * A row whose tool read a picture, from before the event carried the bytes (or with an image too
@@ -273,23 +273,23 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
         : undefined),
   });
   return (
-    <div data-testid="step-row" data-state={item.status} className="w-full min-w-0">
+    <div data-testid="step-row" data-state={item.status} className="thread-process w-full min-w-0">
       <button
         ref={ref}
         type="button"
         aria-expanded={canOpen ? open : undefined}
         disabled={!canOpen}
         onClick={() => setOpen(!open)}
-        className={cn(STEP_LINE, "disabled:cursor-default disabled:hover:text-muted-foreground")}
+        className={cn(STEP_LINE, "text-thread-process hover:text-muted-foreground disabled:cursor-default disabled:hover:text-thread-process")}
       >
         <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
-        <span data-line className="min-w-0 max-w-[min(34rem,100%)] truncate text-caption">{line}</span>
+        <span data-line className="min-w-0 max-w-[min(34rem,100%)] truncate">{line}</span>
         {item.completed ? (
-          <span data-testid="step-completed" className="shrink-0 text-caption text-tertiary">{t("stepCompleted", { count: item.completed })}</span>
+          <span data-testid="step-completed" className="shrink-0 text-caption text-thread-meta">{t("stepCompleted", { count: item.completed })}</span>
         ) : null}
         {canOpen ? <RowTriangle open={open} /> : null}
         {review?.model ? (
-          <span data-testid="review-model" className="min-w-0 shrink truncate text-caption text-tertiary">{review.model}</span>
+          <span data-testid="review-model" className="min-w-0 shrink truncate text-caption text-thread-meta">{review.model}</span>
         ) : null}
         {!running && review?.verdict ? (
           <span
@@ -321,7 +321,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
         {diffTotal ? (
           <span data-testid="step-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
             {diffTotal.files > 1 ? (
-              <span className="mr-1 text-tertiary">{t("stepCodeFiles", { count: diffTotal.files })}</span>
+              <span className="mr-1 text-thread-meta">{t("stepCodeFiles", { count: diffTotal.files })}</span>
             ) : null}
             <span className="text-pen-green">+{diffTotal.additions}</span>
             {" "}
@@ -329,7 +329,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
           </span>
         ) : null}
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
-        {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
+        {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-thread-meta">{elapsed}</span> : null}
       </button>
       {/* A write the harness refused for what had not been read says which of the two it was, and
           offers the one thing that unblocks it: read the file first. */}
@@ -355,7 +355,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
       {/* A result too large for the history was written out as an artifact: the row says so and
           offers the file itself, so what was dropped from the conversation is still reachable. */}
       {item.artifact ? (
-        <p data-testid="step-artifact" className="flex flex-wrap items-center gap-2 px-2 pt-0.5 text-caption text-tertiary">
+        <p data-testid="step-artifact" className="flex flex-wrap items-center gap-2 px-2 pt-0.5 text-caption text-thread-meta">
           <span>{t("artifactStored", { bytes: item.artifact.bytes })}</span>
           {item.artifact.path ? (
             <button
@@ -626,14 +626,14 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
     }
   };
   return (
-    <div data-testid="step-group" data-open={open ? "true" : "false"} className="w-full min-w-0">
+    <div data-testid="step-group" data-open={open ? "true" : "false"} className="thread-process w-full min-w-0">
       <button
         ref={toggleRef}
         type="button"
         aria-expanded={open}
         onClick={handleToggle}
         className={cn(
-          "group flex w-full min-w-0 flex-col rounded-lg px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground",
+          "group flex w-full min-w-0 flex-col rounded-lg px-1 text-left text-thread-process outline-none transition-colors hover:text-muted-foreground",
           open && "sticky top-0 z-(--z-raised) border-b border-border/50 bg-background",
         )}
       >
@@ -648,12 +648,12 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
                   ? <CircleAlert className="size-3 text-pen-orange" aria-hidden="true" />
                   : stoppedCount === tools.length && tools.length > 0
                     ? <Ban className="size-3" aria-hidden="true" />
-                    : <Check className="size-3" aria-hidden="true" />}
+                    : <Check className="size-3 text-thread-meta" aria-hidden="true" />}
           </span>
           <span
             data-line
             data-testid={!working ? "group-summary" : undefined}
-            className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && TEXT_SHIMMER_CLASS_NAME)}
+            className={cn("min-w-0 max-w-[min(38rem,100%)] truncate font-medium", working && TEXT_SHIMMER_CLASS_NAME)}
             style={working ? textShimmerStyle(2.2) : undefined}
           >
             {baseLabel}
@@ -661,12 +661,12 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
           <RowTriangle open={open} />
           {/* The triangle and what follows both belong to the name: nothing of a step sits at the far end. */}
           {elapsed !== null ? (
-            <span data-testid="group-elapsed" className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span>
+            <span data-testid="group-elapsed" className="shrink-0 text-caption tabular-nums text-thread-meta">{elapsed}</span>
           ) : null}
           {!working && groupChanges.files.length > 0 ? (
             <span data-testid="group-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
               {groupChanges.files.length > 1 ? (
-                <span className="mr-1 text-tertiary">{t("stepCodeFiles", { count: groupChanges.files.length })}</span>
+                <span className="mr-1 text-thread-meta">{t("stepCodeFiles", { count: groupChanges.files.length })}</span>
               ) : null}
               <span className="text-pen-green">+{groupChanges.totalAdditions}</span>
               {" "}
@@ -715,7 +715,7 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
 /** A line that says what the turn is doing now, with nothing to open. */
 export function StatusLine({ text, busy = false }: { text: string; busy?: boolean }) {
   return (
-    <div data-testid="thought-status" className="flex h-7 items-center gap-1.5 px-1 text-caption text-muted-foreground">
+    <div data-testid="thought-status" className="thread-process flex h-7 items-center gap-1.5 px-1 text-thread-process">
       {busy ? <style>{TEXT_SHIMMER_KEYFRAMES}</style> : null}
       {busy
         ? <LoaderCircle className="size-3 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -775,10 +775,10 @@ export function ThoughtRow({ item, current, show }: { item: ReasoningRow; curren
     ? t("thinkingFor", { duration: durationText(seconds, t) })
     : t("thoughtFor", { duration: durationText(seconds, t) });
   return (
-    <div data-testid="thread-reasoning" data-seconds={seconds} data-open={open ? "true" : "false"} className="w-full">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
+    <div data-testid="thread-reasoning" data-seconds={seconds} data-open={open ? "true" : "false"} className="thread-process w-full">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={cn(STEP_LINE, "text-thread-process hover:text-muted-foreground")}>
         <span className="grid size-3.5 shrink-0 place-items-center"><Sparkles className="size-3" aria-hidden="true" /></span>
-        <span data-line className="min-w-0 truncate text-caption">{label}</span>
+        <span data-line className="min-w-0 truncate">{label}</span>
         <RowTriangle open={open} />
       </button>
       <AgentDisclosure open={open} className="px-1">
@@ -790,7 +790,7 @@ export function ThoughtRow({ item, current, show }: { item: ReasoningRow; curren
             if (placed.current !== null && Math.abs(node.scrollTop - placed.current) < 1) return;
             following.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 4;
           }}
-          className="max-h-52 overflow-auto whitespace-pre-wrap break-words border-l border-border pl-2 text-caption text-muted-foreground"
+          className="thread-thought max-h-52 overflow-auto whitespace-pre-wrap break-words border-l border-border pl-2 leading-6 text-thread-process"
         >
           {item.text}
         </p>
@@ -884,7 +884,7 @@ export function ApprovalRow({ item, onApprove }: { item: Extract<Item, { kind: "
       }
       preview={item.preview ? (
         <div className="grid gap-2" data-testid="approval-preview">
-          <div className="text-xs font-medium text-foreground">
+          <div className="text-caption font-medium text-foreground">
             {item.preview.kind === "write"
               ? t("approvalPreviewWrite")
               : item.preview.kind === "mail"

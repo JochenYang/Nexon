@@ -1,10 +1,18 @@
 import { createContext, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MotionConfig, motion, useReducedMotion } from "motion/react";
 import { codeFontFamily, customFontFamily, resolveTerminalFont } from "./lib/fonts";
 import { greetingKeys } from "./lib/greeting";
 import { isWorkModeOnboardingOpen, loadSettingsWithTimeout, settingWriteIsOptimistic, settingsAfterFailedWrite } from "./lib/onboarding-gate";
+import {
+  resolveThemeIsDark,
+  runThemeReveal,
+  writeDocumentDark,
+  writeDocumentPreset,
+} from "./lib/theme-transition";
+import { ThemeCommitController } from "./lib/theme-commit";
 import {
   Archive,
   CalendarClock,
@@ -363,19 +371,44 @@ function TurnProgress({ items }: { items: Item[] }) {
   );
 }
 
-function useTheme(theme: string | undefined) {  useEffect(() => {
+/**
+ * Single combined sync for `dark`/`color-scheme` and palette preset on <html>. Combining both in
+ * one layout effect guarantees an external snapshot changing light/warm -> dark/frost runs ONE
+ * view transition writing both attributes, never two effects cancelling each other.
+ * Local clicks already applied both via `ThemeCommitController`, so this effect is idempotent.
+ */
+function useThemeSurface(webTheme: string | undefined, preset: string | undefined, reduceMotionSetting: unknown) {
+  const reduceRef = useRef(reduceMotionSetting);
+  reduceRef.current = reduceMotionSetting;
+  useLayoutEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const isReduced = () => {
+      const rm = reduceRef.current;
+      return rm === "always" || (rm !== "off" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    };
     const apply = () => {
-      const dark = theme === "dark" || ((theme === undefined || theme === "system") && media.matches);
-      document.documentElement.classList.toggle("dark", dark);
-      document.documentElement.style.colorScheme = dark ? "dark" : "light";
+      const wantDark = resolveThemeIsDark(webTheme, media.matches);
+      const wantPreset = preset && ["frost", "moss", "dusk"].includes(preset) ? preset : "";
+      const root = document.documentElement;
+      const isDark = root.classList.contains("dark");
+      const hasPreset = root.dataset.theme ?? "";
+      if (isDark === wantDark && hasPreset === wantPreset) {
+        const scheme = wantDark ? "dark" : "light";
+        if (root.style.colorScheme !== scheme) root.style.colorScheme = scheme;
+        return;
+      }
+      runThemeReveal(() => {
+        writeDocumentDark(wantDark);
+        writeDocumentPreset(preset);
+      }, { start: "top-right", reduceMotion: isReduced() });
     };
     apply();
-    if (theme === undefined || theme === "system") {
-      media.addEventListener("change", apply);
-      return () => media.removeEventListener("change", apply);
+    if (webTheme === undefined || webTheme === "system") {
+      const onChange = () => apply();
+      media.addEventListener("change", onChange);
+      return () => media.removeEventListener("change", onChange);
     }
-  }, [theme]);
+  }, [webTheme, preset]);
 }
 
 /**
@@ -402,7 +435,6 @@ function useAppearance(settings: Record<string, unknown>) {
       if (typeof value === "string" && value !== fallback && choices.includes(value)) root.dataset[name] = value;
       else delete root.dataset[name];
     };
-    apply("theme", settings.theme_preset, ["frost", "moss", "dusk"], "warm");
     apply("messageWidth", settings.message_width, ["narrow", "wide"], "standard");
     apply("messageLineHeight", settings.message_line_height, ["compact", "relaxed"], "default");
     apply("codeFont", settings.code_font, ["cascadia", "jetbrains"], "system");
@@ -412,7 +444,6 @@ function useAppearance(settings: Record<string, unknown>) {
     apply("reduceMotion", settings.reduce_motion, ["always"], "system");
     apply("density", settings.density, ["compact", "spacious"], "comfortable");
   }, [
-    settings.theme_preset,
     settings.message_width,
     settings.message_line_height,
     settings.code_font,
@@ -454,6 +485,64 @@ export default function App() {
   const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
   /** Incremented when the settings window asks to show the onboarding again. */
   const [onboardingReplay, setOnboardingReplay] = useState(0);
+  const themeControllerRef = useRef<ThemeCommitController | null>(null);
+  const getThemeController = useCallback(() => {
+    if (!themeControllerRef.current) {
+      themeControllerRef.current = new ThemeCommitController({
+        readState: () => settingsRef.current,
+        applyVisual: (apply) => {
+          const reduceMotion = settingsRef.current.reduce_motion === "always"
+            || (settingsRef.current.reduce_motion !== "off" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+          const handle = runThemeReveal(apply, { start: "top-right", reduceMotion });
+          return handle.committed;
+        },
+        applyDom: (webTheme, preset) => {
+          writeDocumentDark(resolveThemeIsDark(
+            webTheme as string | undefined,
+            window.matchMedia("(prefers-color-scheme: dark)").matches,
+          ));
+          writeDocumentPreset(preset as string | undefined);
+        },
+        commitState: (next, sync) => {
+          settingsRef.current = next;
+          if (sync) flushSync(() => setSettings(next));
+          else setSettings(next);
+        },
+        save: async (key, value, timeoutMs) => (await api.saveSetting(key, value, false, timeoutMs)) as unknown as Record<string, unknown>,
+        readServer: async (timeoutMs) => {
+          const data = await api.settings(timeoutMs);
+          return { ...data, ...data.values } as unknown as Record<string, unknown>;
+        },
+      });
+    }
+    return themeControllerRef.current;
+  }, []);
+
+  /** Applies a settings snapshot returned by a service call without clobbering local theme choices. */
+  const applyExternalSettings = useCallback((
+    data: Record<string, unknown>,
+    requestEpoch?: number,
+    pendingAtRequest?: { web_theme: boolean; theme_preset: boolean },
+  ) => {
+    // Never re-expand nested `values` onto top-level fields (top-level is authoritative once
+    // optimistic writes are applied); update nested `values` from top-level inside the controller.
+    return getThemeController().applyExternalPayload({ ...data }, requestEpoch, pendingAtRequest);
+  }, [getThemeController]);
+
+  /** Fetches an external snapshot and merges it once it arrives (protecting local theme clicks). */
+  const runExternalSnapshot = useCallback(async (fetcher: () => Promise<unknown>) => {
+    const requestEpoch = getThemeController().currentEpoch();
+    const pendingAtRequest = getThemeController().pendingFlags();
+    const raw = (await fetcher()) as Record<string, unknown>;
+    const top = { ...raw, ...(raw.values as Record<string, unknown> | undefined) };
+    return applyExternalSettings(top, requestEpoch, pendingAtRequest);
+  }, [applyExternalSettings, getThemeController]);
+
+  /** Local UI-only settings patch (e.g. sidebar fold): never touches theme values or triggers theme work. */
+  const applyLocalSettingsPatch = useCallback((value: Record<string, unknown>) => {
+    settingsRef.current = value;
+    setSettings(value);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -463,7 +552,10 @@ export default function App() {
       if (cancelled) return;
       if (result.ok) {
         const data = result.data;
-        setSettings({ ...data, ...data.values });
+        const merged = { ...data, ...data.values };
+        getThemeController().seed(merged);
+        settingsRef.current = merged;
+        setSettings(merged);
         setLocale(resolveLocale(data.values.language as string | undefined));
         setSettingsLoaded(true);
       } else {
@@ -472,20 +564,27 @@ export default function App() {
         setSettingsLoaded(true);
       }
     });
-    return () => { cancelled = true; };
-  }, []);
+      return () => { cancelled = true; };
+  }, [applyExternalSettings, getThemeController]);
 
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
 
-  useTheme(settings.web_theme as string | undefined);
+  useThemeSurface(
+    settings.web_theme as string | undefined,
+    settings.theme_preset as string | undefined,
+    settings.reduce_motion,
+  );
   useFontScale(settings.font_scale as string | undefined);
   useAppearance(settings);
   const motionPreference = settings.reduce_motion === "always" ? "always" : "user";
 
   const changeSetting = useCallback(async (key: string, value: unknown): Promise<string | null> => {
     const previous = settingsRef.current;
+    if (key === "web_theme" || key === "theme_preset") {
+      return getThemeController().set(key, value);
+    }
     const next = settingWriteIsOptimistic(key) ? { ...previous, [key]: value } : previous;
     if (next !== previous) {
       settingsRef.current = next;
@@ -493,21 +592,13 @@ export default function App() {
     }
     if (key === "language") setLocale(resolveLocale(value as string | undefined));
     try {
-      const data = await api.saveSetting(key, value);
-      const merged = { ...data, ...data.values };
-      settingsRef.current = merged;
-      setSettings(merged);
+      await runExternalSnapshot(() => api.saveSetting(key, value));
       setSettingsLoadFailed(false);
       return null;
     } catch (failure) {
-      // A refused save must not look like a saved one: the control goes back to what the service
-      // holds, and the caller is given the reason to show. Confirm-first settings never moved.
       try {
-        const data = await api.settings();
-        const merged = { ...data, ...data.values };
-        settingsRef.current = merged;
-        setSettings(merged);
-        setLocale(resolveLocale(data.values.language as string | undefined));
+        await runExternalSnapshot(() => api.settings());
+        setLocale(resolveLocale(settingsRef.current.language as string | undefined));
       } catch {
         const rolled = settingsAfterFailedWrite(previous, settingsRef.current, key);
         if (rolled !== settingsRef.current) {
@@ -517,7 +608,7 @@ export default function App() {
       }
       return failure instanceof Error ? failure.message : String(failure);
     }
-  }, []);
+  }, [applyExternalSettings, getThemeController, runExternalSnapshot]);
 
   // A window that is not the workspace says so in its address: the shell opens this same page
   // with `?window=quick`, and that view takes the workspace's place. An approval is never a window.
@@ -538,7 +629,8 @@ export default function App() {
           <Workbench
             settings={settings}
             changeSetting={changeSetting}
-            setSettings={(value) => setSettings(value)}
+            setSettings={applyLocalSettingsPatch}
+            reloadExternal={(fetcher) => runExternalSnapshot(fetcher)}
             settingsLoaded={settingsLoaded}
             settingsLoadFailed={settingsLoadFailed}
             onSettingsRecovered={() => { setSettingsLoadFailed(false); setSettingsLoaded(true); }}
@@ -560,12 +652,14 @@ function withTokenTrailingSpace(text: string): string {
   return /^(?:\/|\$|@agent:)[A-Za-z0-9._-]+$/.test(trimmed) ? `${trimmed} ` : text;
 }
 
-function Workbench({ settings, changeSetting, setSettings, settingsLoaded, settingsLoadFailed, onSettingsRecovered, onboardingReplay, onReplayOnboarding }: {
+function Workbench({ settings, changeSetting, setSettings, reloadExternal, settingsLoaded, settingsLoadFailed, onSettingsRecovered, onboardingReplay, onReplayOnboarding }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
-  /** Replaces the settings snapshot after a service answer that returns it whole. */
+  /** Merges a settings snapshot safely with any in-flight local theme choice. */
   setSettings: (value: Record<string, unknown>) => void;
+  /** Fetches a settings snapshot at call time (epoch captured before fetch) and merges it safely. */
+  reloadExternal: (fetcher: () => Promise<unknown>) => Promise<unknown>;
   /** Whether the settings snapshot from the service has arrived. */
   settingsLoaded?: boolean;
   /** True when the settings read failed; the onboarding must not pop over an empty snapshot. */
@@ -593,13 +687,12 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
   /** Removes one setting from the folder's `.nexon/settings.json`, restoring the inherited value. */
   const restoreSettingOverride = useCallback(async (key: string): Promise<string | null> => {
     try {
-      const data = await api.clearProjectOverride(key, session?.cwd ?? null);
-      setSettings({ ...data.settings, ...data.settings.values });
+      await reloadExternal(() => api.clearProjectOverride(key, session?.cwd ?? null).then((r) => ({ ...r.settings, ...r.settings.values })));
       return null;
     } catch (failure) {
       return failure instanceof Error ? failure.message : String(failure);
     }
-  }, [session?.cwd]);
+  }, [reloadExternal, session?.cwd]);
   /**
    * The assistant's own conversation: it belongs to no project, keeps what it did across every
    * other conversation, and is never put away. The service makes it the first time it is asked
@@ -1068,13 +1161,12 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
   /** Re-reads the whole snapshot: for pages whose state also lives in files the page can edit by hand. */
   const reloadSettings = useCallback(async () => {
     try {
-      const data = await api.settings();
-      setSettings({ ...data, ...data.values });
+      await reloadExternal(() => api.settings());
       onSettingsRecovered?.();
     } catch {
       // A failed re-read keeps what is shown; the next save or reopen reads again.
     }
-  }, [setSettings, onSettingsRecovered]);
+  }, [reloadExternal, onSettingsRecovered]);
   const notifyRef = useRef<unknown>(settings.notify);
   const notifyTasksRef = useRef<unknown>(settings.notify_tasks);
   const notifySoundRef = useRef<unknown>(settings.notify_sound);
@@ -1326,13 +1418,11 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
     const onFocus = () => {
       void loadOverview();
       // Re-read settings so another web window's completed/skipped guide also closes this window's guide.
-      void api.settings().then((data) => {
-        setSettings({ ...data, ...data.values });
-      }).catch(() => {});
+      void reloadExternal(() => api.settings()).catch(() => {});
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [loadOverview, setSettings]);
+  }, [loadOverview, reloadExternal]);
 
   const loadSession = useCallback(async (id: string) => {
     try {
@@ -1825,10 +1915,8 @@ function Workbench({ settings, changeSetting, setSettings, settingsLoaded, setti
     setRecentProject(project);
     // Stored in NEXON_HOME: localStorage changes origin with the service's port every launch. An
     // empty string records "no project" because the settings file drops null values.
-    void api.saveSetting("recent_project", project ?? "").then((data) => {
-      setSettings({ ...data, ...data.values });
-    }).catch(() => undefined);
-  }, []);
+    void reloadExternal(() => api.saveSetting("recent_project", project ?? "")).catch(() => undefined);
+  }, [reloadExternal]);
   /** Whether the sidebar's project picker is open; the shortcut and the menu open it too. */
   useEffect(() => {
     if (session?.id === sessionId && session.cwd) setLastCwd(session.cwd);

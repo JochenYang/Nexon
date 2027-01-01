@@ -5473,6 +5473,8 @@ export class SessionController {
       this.agent.transcript.save();
       // A message was taken back: what was injected into the history that is gone is sent again.
       this.agent.clearInjectionBaseline();
+      // Kept desktop screenshots and stall counts from the taken-back turns must not come back.
+      this.agent.clearComputerHistory();
       fs.renameSync(tmp, this.journal);
       // The record is shorter now: lines written while it was being rewritten belong to the old
       // file, and line numbers start again from what was kept.

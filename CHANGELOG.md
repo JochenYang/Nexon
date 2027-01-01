@@ -7,6 +7,30 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [3.3.0] - 2027-01-01
+
+### 中文
+
+#### Added
+- 电脑操控（`computer`）新增多帧对比与停滞反馈：工具结果附带本对话最近两张不同历史截图（排在当前截图之前，随附来源说明），清空、撤回或关闭会话时一并清理；同一动作连续两次无可见变化或同一元素连续两次过期被拒时，结果给出明确的停滞提示与重新定位指引（结构化结果携带 `stalled` / `stallCount`），便于模型及时换策略而不是反复重试。
+
+#### Changed
+- 主题与配色切换改用自右上角生长的圆形过渡（圆盘内部新主题清晰锐利、圆周边缘柔焦羽化）；点击选择后下拉面板立即收起、选中项与新主题在同一快照中一起切换，本地保存响应不再抢先触发二次切换或导致后续切换硬切，开启减少动效时直接切换。
+- 会话过程区（步骤行、折叠汇总行、思考状态与思考正文）字号统一为 14px，并采用独立于正文的层级配色（折叠汇总加粗、右侧耗时与元信息徽章弱化），与正文答案拉开主从对比；正文保持 14px 不变。
+- 设置页左侧导航菜单项调为 14px、分组标题调为 12px 次要色，修正原分组标题大于菜单项的层级反差。
+
+### English
+
+#### Added
+- `computer` now includes multi-frame comparison and stall feedback: tool results attach up to two earlier distinct screenshots from the same conversation (placed before the current screenshot, with their source actions labelled) and clear them when a conversation is cleared, retracted or closed. Two consecutive unchanged outcomes for the same action, or two consecutive stale refusals for the same element, add an explicit stalled message with recovery guidance (and `stalled` / `stallCount` in structured output) so the model switches strategy instead of retrying blindly.
+
+#### Changed
+- Theme and palette switches now use a circle reveal growing from the top-right corner (crisp new-theme colours inside the circle, a soft blurred feather along its rim). Choosing an option closes the dropdown at once and commits the selected label and the new theme together in one snapshot; local save responses never race ahead to trigger a second transition or turn later switches into hard cuts, and reduced motion switches immediately.
+- Conversation process rows (step rows, collapsed group summaries, thinking status and expanded thought text) use 14px text with dedicated process colours (medium-weight group summaries, quieter 12px elapsed/metadata badges), separating them from the 14px answer body.
+
+#### Fixed
+- Settings navigation items now render at 14px beneath 12px secondary-colour section labels, fixing section headers appearing larger than the items they group.
+
 ## [3.2.0] - 2027-01-01
 
 ### 中文
@@ -1233,7 +1257,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v3.2.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v3.3.0...HEAD
+[3.3.0]: https://github.com/JochenYang/Nexon/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/JochenYang/Nexon/compare/v3.1.1...v3.2.0
 [3.1.1]: https://github.com/JochenYang/Nexon/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/JochenYang/Nexon/compare/v3.0.1...v3.1.0

@@ -1,11 +1,12 @@
 import { clsx, type ClassValue } from "clsx"
 import { extendTailwindMerge } from "tailwind-merge"
 
-// Register custom `@theme inline` tokens so `text-caption` / `shadow-elevation-*` never strip color utilities.
+// Register custom `@theme inline` tokens so `text-caption` / `text-thread-process` never strip color utilities.
 const twMerge = extendTailwindMerge({
   extend: {
     classGroups: {
       "font-size": [{ text: ["caption", "body", "subtitle", "title", "display"] }],
+      "text-color": [{ text: ["thread-process", "thread-meta"] }],
       shadow: [{ shadow: ["elevation-low", "elevation-high"] }],
     },
   },

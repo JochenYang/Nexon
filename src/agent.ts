@@ -109,7 +109,7 @@ export {
   outputFileName, fingerprintRequest, classifyRequestPrefix,
   type RequestFingerprint,
 };
-import { computerBatchRetargets, computerBatchRisk, computerSnapshotFor, parseComputerBatch, probeComputerTarget, type ComputerAppIdentity } from "./computer.js";
+import { clearComputerConversation, computerBatchRetargets, computerBatchRisk, computerSnapshotFor, parseComputerBatch, probeComputerTarget, type ComputerAppIdentity } from "./computer.js";
 import { compileJsonSchema, parseJsonReply } from "./json-schema.js";
 import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall, Usage } from "./types.js";
@@ -3495,7 +3495,7 @@ export class Agent {
     resultText: string,
     parts: ContentPart[],
     meta: { name: string; path?: string; tool?: string },
-    announceDegraded: (reason: MediaDegradeReason) => void,
+    announceDegraded: (reason: MediaDegradeReason, omitted?: number) => void,
   ): ChatMessage["content"] {
     // The file was read; only the model's own input capability is the reason the image is not
     // attached. Saying "read failed" would send the model looking for a problem that is not there.
@@ -3511,21 +3511,40 @@ export class Agent {
       (part): part is Extract<ContentPart, { type: "image_url" }> => part.type === "image_url",
     );
     const limits = this.mediaLimits();
+    let kept = parts;
+    let dropped = 0;
+    let droppedReason: MediaDegradeReason | null = null;
     let mediaReason: MediaDegradeReason | null = null;
     if (!takesImages) {
       mediaReason = "model_does_not_accept_image";
     } else {
-      for (const part of imageParts) {
+      const drop = new Set<number>();
+      imageParts.forEach((part, index) => {
         const info = imageUrlInfo(part.image_url.url);
-        if (!info) continue;
-        if (!isInlineImageMime(info.mime)) {
-          mediaReason = "media_type_unsupported";
-          break;
+        if (!info) return;
+        const why: MediaDegradeReason | null = !isInlineImageMime(info.mime)
+          ? "media_type_unsupported"
+          : info.bytes > limits.maxImageBytes
+            ? "image_too_large"
+            : null;
+        if (!why) return;
+        // The last picture is the newest (the current state); an earlier picture (a history frame)
+        // is dropped on its own instead of degrading the whole result to text.
+        if (index === imageParts.length - 1) {
+          mediaReason = why;
+          return;
         }
-        if (info.bytes > limits.maxImageBytes) {
-          mediaReason = "image_too_large";
-          break;
-        }
+        drop.add(index);
+        dropped += 1;
+        droppedReason = why;
+      });
+      if (mediaReason === null && drop.size > 0) {
+        let imageIndex = -1;
+        kept = parts.filter((part) => {
+          if (part.type !== "image_url") return true;
+          imageIndex += 1;
+          return !drop.has(imageIndex);
+        });
       }
     }
     if (mediaReason) {
@@ -3537,12 +3556,35 @@ export class Agent {
     // Images stay in the transcript forever, so a long session that keeps reading them would
     // grow the request body without bound. Prune older images down to the low-water mark of the
     // per-request cap when approaching the byte budget; if a single frame or remaining frames
-    // still exceed it, withhold.
+    // still exceed it, withhold. Earlier pictures (history frames) are dropped before the newest.
     let existing = this.transcriptImageBytes();
-    const added = imageBytes(parts);
+    let added = imageBytes(kept);
     if (existing + added > this.imageBudgetBytes) {
       this.pruneOldTranscriptImages(added, imageLowWater(limits.maxImagesPerRequest));
       existing = this.transcriptImageBytes();
+    }
+    if (existing + added > this.imageBudgetBytes) {
+      let trimmed = kept;
+      while (existing + added > this.imageBudgetBytes) {
+        const firstImage = trimmed.findIndex((part) => part.type === "image_url");
+        const lastImage = trimmed.map((part) => part.type).lastIndexOf("image_url");
+        if (firstImage < 0 || firstImage === lastImage) break;
+        const removed = trimmed[firstImage] as Extract<ContentPart, { type: "image_url" }>;
+        trimmed = [...trimmed.slice(0, firstImage), ...trimmed.slice(firstImage + 1)];
+        added -= Buffer.byteLength(removed.image_url.url, "utf8");
+        dropped += 1;
+        droppedReason = "transcript_image_budget_exceeded";
+      }
+      if (trimmed !== kept) {
+        kept = trimmed;
+        added = imageBytes(kept);
+        // The prune above ran with the larger pre-trim addition and may have bailed out; with the
+        // history frames gone, pruning existing pictures can make room for the current screenshot.
+        if (existing + added > this.imageBudgetBytes) {
+          this.pruneOldTranscriptImages(added, imageLowWater(limits.maxImagesPerRequest));
+          existing = this.transcriptImageBytes();
+        }
+      }
     }
     if (existing + added > this.imageBudgetBytes) {
       const reason: MediaDegradeReason = "transcript_image_budget_exceeded";
@@ -3553,10 +3595,20 @@ export class Agent {
         + "Remove old image parts from your editable transcript if you need to attach a new one; "
         + `the image file is still on disk and only this text is attached. ${mediaDegradedNotice(reason, { name: meta.name })}`;
     }
+    if (dropped > 0) {
+      const reason = droppedReason ?? "history_image_dropped";
+      announceDegraded(reason, dropped);
+      const notice = `\n[nexon] ${dropped} earlier picture${dropped === 1 ? " was" : "s were"} left out of this result to stay within the image limits. (media degraded: reason: ${reason})`;
+      const updated = `${resultText}${notice}`;
+      const replaced = kept.map((part) => (part.type === "text" && part.text === resultText ? { ...part, text: updated } : part));
+      return replaced.some((part) => part.type === "text" && part.text === updated)
+        ? replaced
+        : [{ type: "text" as const, text: updated }, ...replaced];
+    }
     // Keep the result's text (including an artifact receipt) beside its media parts.
-    return parts.some((part) => part.type === "text" && part.text === resultText)
-      ? parts
-      : [{ type: "text" as const, text: resultText }, ...parts];
+    return kept.some((part) => part.type === "text" && part.text === resultText)
+      ? kept
+      : [{ type: "text" as const, text: resultText }, ...kept];
   }
 
   /**
@@ -4079,7 +4131,10 @@ export class Agent {
     // tool opened — shows it on its row: the page can then open it full size, the way a picture in
     // the conversation opens. Only a bounded copy travels on the event stream; the model's own
     // tool result carries the frame itself.
-    const shot = result.parts?.find((part) => part.type === "image_url") as { image_url?: { url?: string } } | undefined;
+    const imageParts = result.parts?.filter((part) => part.type === "image_url") as Array<{ image_url?: { url?: string } }> | undefined;
+    // A computer result lists earlier frames first and the current screenshot last, so its card
+    // preview is the last picture; other tools keep showing their first.
+    const shot = tc.name === "computer" ? imageParts?.[imageParts.length - 1] : imageParts?.[0];
     const thumb = typeof shot?.image_url?.url === "string" ? shot.image_url.url : "";
     const failureCode = classifyToolFailure({ ok: result.ok });
     this.observe("tool_end", {
@@ -4106,9 +4161,9 @@ export class Agent {
           ? result.parts
           : [{ type: "text" as const, text: result.text }, ...result.parts];
       } else {
-        content = this.attachToolImages(result.text, result.parts, { name: imageName, ...(targetPath ? { path: targetPath } : {}), tool: tc.name }, (reason) => {
+        content = this.attachToolImages(result.text, result.parts, { name: imageName, ...(targetPath ? { path: targetPath } : {}), tool: tc.name }, (reason, omitted = 1) => {
           this.observe("media_degraded", {
-            source: "tool", tool: tc.name, callId: tc.id, reason, omitted: 1,
+            source: "tool", tool: tc.name, callId: tc.id, reason, omitted,
             ...(targetPath ? { name: imageName, path: targetPath } : {}),
           });
         });
@@ -4444,6 +4499,12 @@ export class Agent {
     this.cancelPrecompute();
     // Session-scoped desktop grants live in memory only: ending the session drops them.
     this.computerAppGrants.clear();
+    clearComputerConversation(this.sessionDir);
+  }
+
+  /** Drops kept computer screenshots and stall history after messages are taken back. */
+  clearComputerHistory(): void {
+    clearComputerConversation(this.sessionDir);
   }
 
   /** Drop a held or in-flight background summary; used on stop, close and reset. */
@@ -4669,9 +4730,9 @@ export class Agent {
       const imageName = firstPath ? firstPath.split(/[\\/]/).pop() ?? firstPath : "image";
       content = this.attachToolImages(outputText, attachableImages.map((row) => row.part), {
         name: imageName, ...(firstPath ? { path: firstPath } : {}), tool: tc.name,
-      }, (reason) => {
+      }, (reason, omitted = 1) => {
         this.observe("media_degraded", {
-          source: "tool", tool: tc.name, reason, omitted: 1,
+          source: "tool", tool: tc.name, reason, omitted,
           ...(firstPath ? { name: imageName, path: firstPath } : {}),
         });
       });

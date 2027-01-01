@@ -354,7 +354,7 @@ export function SettingsWindow({
                 <Fragment key={row.id}>
                   {showSection ? (
                     <p
-                      className="mt-3 px-2 pb-1 text-body font-semibold tracking-normal text-foreground first:mt-0"
+                      className="mt-3 px-2 pb-1 text-caption font-semibold tracking-normal text-muted-foreground first:mt-0"
                       data-testid={`settings-section-${row.section}`}
                     >
                       {t(row.section)}
@@ -367,7 +367,7 @@ export function SettingsWindow({
                     aria-current={page === row.id ? "page" : undefined}
                     onMouseEnter={() => setHoverNav(row.id)}
                     className={cn(
-                      "relative isolate h-7 w-full shrink-0 justify-start gap-2 rounded-md px-2",
+                      "settings-nav-item relative isolate h-8 w-full shrink-0 justify-start gap-2 rounded-md px-2",
                       page === row.id ? "bg-sidebar-accent text-foreground hover:bg-sidebar-accent" : "hover:bg-transparent",
                     )}
                     onClick={() => changePage(row.id)}

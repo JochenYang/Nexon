@@ -1554,7 +1554,20 @@ returns a line-level diff keyed by runtime id against the previous read of the s
 falling back to the full tree on the first read, truncation, window or limit changes; other
 platforms refuse both actions. A batch also returns a structured object (`width`, `height`,
 `elements`, `tree`, `changed`, `activated`, …) for `code` programs, serialized as JSON across the
-sandbox boundary so no host object enters the program's realm. While a turn that used foreground
+sandbox boundary so no host object enters the program's realm. Each successful batch keeps its
+screenshot per conversation scope (last two frames); the next result attaches up to two earlier
+frames ahead of the current screenshot, oldest first, skipping frames identical to the current or
+each other, with an age label and the actions that produced each frame (`history` in the
+structured object; the current picture stays last so transcript and compaction pruning drop older
+history frames first). Clearing, retracting or closing a conversation drops its kept frames, stall
+counter and recent-action log while leaving the element table, tree and snapshot numbers as they
+were. When the same screen-changing action leaves the screen unchanged twice in a row
+(`changed: false`, `invoke get_text` and read-only batches excluded) or the same failed
+`element_id` is refused with `stale_target` twice in a row (identified by the action at the
+helper's `ran` index, never by the whole batch and never when `ran` is missing), the result text
+says `stalled` and tells the model to re-read the screen and change target or approach, and the
+structured object carries `stalled` and `stallCount`; a visible change or any other intervening
+batch clears the run. While a turn that used foreground
 control waits on an approval, an `ask` question or an automatic plan review, the desktop HUD
 shows a paused state (cool gray, "等待你的确认/回答/正在评审方案") and freezes its hide timer
 until the last overlapping wait ends; a session with no foreground control never opens the HUD.

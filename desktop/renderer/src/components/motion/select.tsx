@@ -162,6 +162,11 @@ export interface SelectProps {
   disabled?: boolean;
   /** Play open and close swishes and a select on a pick. Off by default; a `SoundProvider` can mute it app-wide. */
   sound?: boolean;
+  /**
+   * When the value change is revealed by an outer transition (e.g. a theme switch), close the
+   * panel at once and update the trigger label in place instead of playing its own roll/fold.
+   */
+  instantCommit?: boolean;
   /** Classes merged onto the root element. */
   className?: string;
   children: ReactNode;
@@ -211,6 +216,7 @@ export function Select({
   onOpenChange,
   disabled = false,
   sound = false,
+  instantCommit = false,
   className,
   children,
 }: SelectProps) {
@@ -271,12 +277,21 @@ export function Select({
   const select = useCallback(
     (next: string, now = false) => {
       playSelect();
+      if (instantCommit) {
+        // Close immediately (instant=true drops exit) and update the label in place; React's
+        // batched commit on this click finishes before the browser captures the old snapshot.
+        close(true, true);
+        picked.current = false;
+        if (!controlled) setInternal(next);
+        onValueChange?.(next);
+        return;
+      }
       picked.current = true;
       if (!controlled) setInternal(next);
       onValueChange?.(next);
       close(true, now);
     },
-    [controlled, onValueChange, close, playSelect],
+    [controlled, onValueChange, close, playSelect, instantCommit],
   );
 
   // Options written as elements already told us their names, so they never register. An option the
@@ -564,7 +579,9 @@ export function SelectContent({ className, children }: SelectContentProps) {
     setWasOpen(open);
     if (!open) setExiting(true);
   }
-  const present = open || exiting;
+  // When `instant` is set (keyboard pick or an outer theme reveal), skip the exit phase entirely
+  // so the panel is already out of the DOM when the browser captures the old snapshot.
+  const present = open || (exiting && !ctx.instant);
   useMotionValueEvent(progress, "animationComplete", () => {
     if (progress.get() === 0) setExiting(false);
   });

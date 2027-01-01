@@ -1189,13 +1189,16 @@ export interface AutomationLedgerRow {
   error?: string;
 }
 
-async function request<T>(path: string, body?: unknown, method?: string): Promise<T> {
+async function request<T>(path: string, body?: unknown, method?: string, timeoutMs?: number): Promise<T> {
   const response = await fetch(path, {
     method: method ?? (body === undefined ? "GET" : "POST"),
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
+    ...(timeoutMs && timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
-  const data = (await response.json().catch(() => ({}))) as T & { error?: string; code?: string; host?: string };
+  const data = timeoutMs
+    ? await response.json() as T & { error?: string; code?: string; host?: string }
+    : await response.json().catch(() => ({})) as T & { error?: string; code?: string; host?: string };
   if (!response.ok) {
     // What kind of refusal it was travels with the error: a save the person has to confirm carries
     // its code and the host it is about, and a missing resource its HTTP status.
@@ -1769,7 +1772,7 @@ export interface CodeReviewWritebackResult {
 export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
-  settings: () => request<Settings>("/api/settings"),
+  settings: (timeoutMs?: number) => request<Settings>("/api/settings", undefined, undefined, timeoutMs),
   codeIndex: (cwd?: string | null) =>
     request<CodeIndexPayload>(`/api/code-index${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
   /** Light poll for the composer status chip: no index store listing or cleanup plan. */
@@ -1781,8 +1784,8 @@ export const api = {
   codeIndexSweep: (cwd?: string | null) =>
     request<CodeIndexPayload & { removed: CodeIndexEntryRow[]; busy: CodeIndexEntryRow[] }>("/api/code-index/sweep", { cwd }),
   /** `confirm` answers a refusal the service asks the person about; without it a refused save changes nothing. */
-  saveSetting: (key: string, value: unknown, confirm = false) =>
-    request<Settings>("/api/settings", confirm ? { key, value, confirm: true } : { key, value }),
+  saveSetting: (key: string, value: unknown, confirm = false, timeoutMs?: number) =>
+    request<Settings>("/api/settings", confirm ? { key, value, confirm: true } : { key, value }, undefined, timeoutMs),
   /** Removes one key from the trusted folder's `.nexon/settings.json`, restoring the inherited value. */
   clearProjectOverride: (key: string, cwd?: string | null) =>
     request<{ ok: boolean; removed: boolean; settings: Settings }>(

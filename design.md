@@ -142,6 +142,8 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 | `--approval-approved` | `feedback-success` | 审批通过态 |
 | `--approval-denied` | `feedback-error` | 审批拒绝态 |
 | `--scrim` | `rgb(0 0 0 / .4)`（暗色 `.55`） | 模态遮罩；全站唯一允许的中性黑，明暗两套都不参与主题；卡片弹出时叠加 `backdrop-blur-xs` 高斯模糊（让背景隐约可见），图片预览遮罩可用 `backdrop-blur-lg/xl` |
+| `--thread-process-fg`（工具类 `text-thread-process`） | 浅色：`color-mix(in srgb, var(--muted-foreground) 50%, var(--text-tertiary) 50%)`；深色：`color-mix(in srgb, var(--muted-foreground) 85%, var(--background) 15%)` | 会话过程区主文字：步骤行（动词与目标）、折叠组汇总行（汇总 `font-medium`）、正在思考/已思考标题行、展开的思考正文。工作行对背景对比度约 5.3–6.1:1，与正文（约 14:1）的对比度比约 2.5–2.8 倍，一眼区分过程与答案；hover 只回到 `muted-foreground` |
+| `--thread-meta-fg`（工具类 `text-thread-meta`） | 浅色：`var(--text-tertiary)`；深色：`color-mix(in srgb, var(--text-tertiary) 75%, var(--background) 25%)` | 过程行右侧元信息（12px `text-caption`）：耗时、`N 个文件`、完成数、模型名、全文已存档。深色下与 `--thread-process-fg` 拉开对比（不沿用 `--text-tertiary` 与 `--muted-foreground` 同值的全局设置）；过程区的运行中文字扫光（`.thread-process .beui-text-shimmer`）底色也用 `--thread-process-fg`、扫光峰值用 `--muted-foreground` |
 
 ### 2.5 Z-index 分层（禁止散值）
 
@@ -168,7 +170,11 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 
 ### 2.7 主题切换策略
 
-- 机制：`documentElement.classList.toggle("dark")` + `documentElement.style.colorScheme`；设置项 `system` 时监听 `prefers-color-scheme`。
+- 机制：在 `<html>` 的 layout effect（首帧 paint 前）同步切换 `classList.toggle("dark")` + `style.colorScheme`；设置项 `system` 时监听 `prefers-color-scheme`。
+- 切换动效：圆形生长 + 柔边模糊一体（View Transition API，径向遮罩驱动）：新主题快照从右上角（`--theme-vt-origin: 100% 0%`，主题选择器所在一侧）以圆盘形式向外覆盖旧主题——**圆盘内部完全不模糊**（新主题色与文字清晰锐利），只有圆周外沿一圈 `36px` 柔焦羽化。实现上用 `@property --nexon-vt-radius`（`<length>`，`0px → 160vmax`）驱动 `radial-gradient(circle at var(--theme-vt-origin), #000 var(--nexon-vt-radius), transparent calc(var(--nexon-vt-radius) + 36px))` 的 `mask-image`，时长 `650ms`、曲线 `cubic-bezier(0.32, 0.72, 0, 1)`。**禁止**对整个快照用 `filter: blur(...)`（会把圆内界面一起糊掉，看起来只剩一团模糊在扩散而不是主题色圆盘切换）。浅色/深色切换与配色方案（`theme_preset`）切换共用 `runThemeReveal`（`src/lib/theme-transition.ts`）。连续点击（非回调内部）用 `skipTransition()` 替换未播完的上一次揭示；`reduce_motion` 为 `always` 或不支持 View Transition 时降级为同步直切。
+- 防自取消约束：`runThemeReveal` 在 transition 回调执行期间持有 `inRevealCallback` 标记，回调内部（含 `flushSync` 同步触发的 `useLayoutEffect`）再次调用 `runThemeReveal` 只合并执行 DOM 更新，**绝不嵌套调用 `startViewTransition`、绝不 `skipTransition` 当前动画**。同时提交顺序必须先写 `<html>` 主题属性（`writeDocumentDark` / `writeDocumentPreset`）再 `flushSync` 提交 React 状态，保证幂等的 `useTheme` 布局效应看到已更新的 `<html>` 后直接跳过。
+- 切换时机（原子提交，避免“先显示选中、随后才换肤”与后续硬切）：主题/配色点击后由 `ThemeCommitController`（`src/lib/theme-commit.ts`）统一调度。选择框关闭自己的局部动画（`Select` 传 `instantCommit`：面板立即关闭且跳过退出阶段渲染、触发框文字不滚动），并立即启动 `runThemeReveal`；更新回调内读取**控制器当时的最新 `intent` 组合**，先写 `<html>` 主题属性（`writeDocumentDark` / `writeDocumentPreset`）再 `flushSync` 提交 React 选中状态，任何迟到的旧回调或被跨键回滚改写过的值都不会落屏。持久化请求随后在同键串行链上发出（带 15s 超时与超时回读校验），但**响应合并与失败回滚只在视觉提交结果出来后进行**，且只按本键合并服务端确认值/回滚到本键 `confirmed`（绝不拿整份快照覆盖另一键的新选择，跨键失败也能纠正已经被其他回调顺带展示的失败值）。代际保护（`revealGeneration` + `visualGen`）保证被取代回调不写过期状态。外部整包快照（focus 刷新、其他设置保存响应、项目覆盖恢复）一律走 `mergeExternal` 带发起时 `epoch` 合并：有本地在途主题写入或本地点击晚于该外部请求发起时保留本地主题值；无本地在途时采纳外部值并同步更新控制器的 `intent`/`confirmed`。`useThemeSurface` 把明暗与配色合并为单个布局效应一次对比、一次 `runThemeReveal` 同时写两个属性，杜绝两个布局效应互相取消。`reduce_motion` 为 `always` 或系统减少动效时不播动画。
+- 防撕裂约束：主题写入必须在 transition 回调 / layout effect 内同步完成 DOM 修改（不能只在 `useEffect` 里等 paint 后改），并在整个过渡期间（以及降级直切时的一次强制样式重算）给 `<html>` 加 `.theme-switching { transition: none !important }`。`theme-switching` 只允许随 `transition.finished` 或同步重算结束而移除，禁止依赖 RAF（隐藏窗口会卡住 RAF 导致全局过渡永久关闭）。原因：`motion.button` 等组件外层有 `transition-colors` 而内层 label 无过渡，裸切 `.dark` 会让按钮背景与文字色错位（黑底深字）。
 - 只切换 Semantic 层：`.dark { --background: …; --foreground: … }`，Component token 与页面代码零改动。
 - 例外：`--highlighter-400` 在两种主题下同值（品牌色不参与主题），已显式登记。
 - 暗色不是反色：状态色在暗底重新校准对比度（见上表）。
@@ -194,8 +200,8 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 
 | 档 | 字号 | 行高 | 用途 |
 |---|---|---|---|
-| `caption` | 12px | 1.5 | 时间戳、辅助说明、快捷键提示 |
-| `body` | 14px | 1.6 | 正文、列表、工具卡 |
+| `caption` | 12px | 1.5 | 时间戳、辅助说明、快捷键提示、过程行右侧的耗时/增删/文件数等元信息徽章、展开的工具输出详情 |
+| `body` | 14px | 1.6 | 正文、列表、工具卡、会话过程区主行（步骤摘要、折叠组汇总、正在思考状态行、思考正文） |
 | `subtitle` | 16px | 1.5 | 分组标题、设置分区 |
 | `title` | 20px | 1.4 | 线程标题、对话框标题 |
 | `display` | 28px | 1.25 | 空状态品牌字、启动画面 |
