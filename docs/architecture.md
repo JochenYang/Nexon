@@ -1043,11 +1043,30 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   probing); HTTP servers negotiate automatically and fall back to SSE only for non-auth failures —
   401/403 and authorization errors are classified and reported instead of retried. Config stays in
   `~/.nexon/mcp.json`, enabled plugins' `mcpServers`, and `<cwd>/.nexon/mcp.json` (trusted only).
+  Every server status carries its `sourceKind` (`user`, `project`, `plugin`, `connector`), its
+  per-tool details (`name`, `qualified`, `description`, `disabled`, `policy`) and any parse/connect
+  error located by file/server/field with line and column (including truncated JSON at end of
+  file) but never the raw config text. User-level `headers` expand `$VAR` (whole value or embedded,
+  e.g. `Bearer $TOKEN`; a missing variable is reported by name); project-level `env`/`headers`
+  containing `$` stay blocked. Config files are read after refusing symlinks/junctions in any path
+  component below the trusted base, with `O_NOFOLLOW` and a `dev`/`ino` re-check on the opened
+  handle. An optional `enabledTools` list is a positive whitelist: `[]` exposes no tools,
+  unlisted/new tools stay off, direct calls to them are refused, and it never widens approval;
+  qualified names are allocated over the full tool list so allowlist or server-state changes never
+  move a saved policy/disabled entry onto another tool. `McpRegistry.retryServer` reconnects one
+  server from its latest config and re-registers its qualified tool names without disturbing
+  others (`POST /api/mcp/retry`, `POST /api/sessions/:id/mcp/retry`), serialized with MCP restarts;
+  a server not yet in the registry starts from files once and retries. Tool failures carry a
+  stable `errorKind` (`connector-auth`, `connector-disabled`, `connector-unavailable`,
+  `mcp-auth`, `mcp-unavailable`, `invalid-arguments`, `timeout`, `aborted`, `call-failed`) and a
+  recovery hint pointing at the settings page; the kernel never retries a tool call itself.
 - **Connectors** are host-managed external apps (`src/connectors/`): a built-in catalog
   (`catalog.ts`) names the carrier — remote MCP with OAuth (`notion`, `linear`, `tencent-docs`,
   `atlassian`, `airtable`), vendor CLI (`feishu`, `wecom`, `dingtalk`, `tencent-meeting`), or the
-  built-in mail adapter (QQ, Foxmail, 163). User instances (including custom HTTP/stdio connectors
-  defined on the connectors page) live in `~/.nexon/connectors.json` (never in `mcp.json`); secrets —
+  built-in mail adapter (QQ, Foxmail, 163, Gmail, Outlook; Outlook's SMTP uses STARTTLS on 587
+  and the adapter sets `requireTLS` whenever `secure` is false). User instances (including custom
+  HTTP/stdio connectors defined on the connectors page) live in `~/.nexon/connectors.json` (never
+  in `mcp.json`); secrets —
   OAuth grants, mail authorization codes and a custom connector's headers/env — live in the
   credential store under `connector:<id>`, and `connectors.json` keeps only key names or masked
   values for custom headers/env. `runtime.ts` turns an authorized instance into a `connector:<id>`
@@ -1065,9 +1084,18 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   (including a `verified: false` answer and a non-zero exit code) and logs out when the CLI
   supports it — otherwise disconnect only switches the connector off in Nexon. `/api/connectors`
   lists the catalog plus custom rows with derived state (connected, starting, needs auth,
-  needs-reauth, disabled, dependency-missing, error), and
-  `connect`/`cancel`/`disconnect`/`enabled`/`refresh` plus `add-custom`/`update-custom`/
-  `delete-custom` actions drive the carriers.
+  needs-reauth, disabled, dependency-missing, error), each carrying `configured`, localized
+  `hint`, a structured `diagnostic` (`kind`/`action`/`message`/`retryable`) and `toolDetails` when
+  available; `connect`/`cancel`/`disconnect`/`enabled`/`add-custom`/`update-custom`/
+  `delete-custom` drive the carriers, and `refresh` retries a single `mcp-oauth`/`custom` server.
+  An authorized connector with tokens whose registry server is not ready reports `starting`
+  rather than connected; a failed registry server reports the classified error instead of a tool
+  count; unconfigured catalog entries never appear as faults. The connectors page (`ConnectorsPage`,
+  under Settings → Connectors) places configured rows with a diagnostic in a needs-attention group
+  first, shows recovery actions (retry/reauth), and expands a row's tools with the existing
+  disabled switch and policy selector (the MCP page mirrors per-server tool groups, source labels
+  and single-server retry). Tool toggles start from the complete saved `disabled_tools` set so
+  toggling one visible tool never drops disabled entries for offline/hidden tools.
 - **Office documents** (`src/office/`) are one tool, `office` (`action: read | create`), over
   pdf/docx/xlsx/pptx with size, page and zip-entry limits; the public `read` tool also routes
   pdf/docx/xlsx/pptx through the same reader. PDF generation embeds a CJK font found on the machine
@@ -1095,9 +1123,12 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   is a manual replay (`onboardingReplayOpen`) and keeps the mode when leaving. It never removes
   tools or changes permission settings; `tool_surface: code_only` keeps working. The connectors
   page (`ConnectorsPage`) groups the catalog into collaboration & docs and mail cards with local
-  brand marks, state badges, an inline mail form and inline errors; custom connectors are added,
-  edited and deleted inline on the same page (never in the MCP manager), with local-command
-  connectors asking for a confirmation before saving, and stored header/env values shown masked.
+  brand marks, state badges, localized hints (including Gmail/Outlook-specific setup notes),
+  an inline mail form and inline errors; configured rows needing attention are shown first with
+  recovery actions, and each connector row can expand its tools with the existing disable switch
+  and policy selector. Custom connectors are added, edited and deleted inline on the same page
+  (never in the MCP manager), with local-command connectors asking for a confirmation before
+  saving, and stored header/env values shown masked.
 
 ## Runtime behaviour
 

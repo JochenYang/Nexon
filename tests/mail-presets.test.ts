@@ -26,7 +26,7 @@ const QQ: MailAccountConfig = {
 };
 
 test("mail presets: endpoints, TLS and IMAP ID flags", () => {
-  assert.deepEqual([...MAIL_PRESET_IDS], ["qq", "foxmail", "163"]);
+  assert.deepEqual([...MAIL_PRESET_IDS], ["qq", "foxmail", "163", "gmail", "outlook"]);
 
   assert.equal(MAIL_PRESETS.qq.label["zh-CN"], "QQ 邮箱");
   assert.equal(MAIL_PRESETS.qq.imap.host, "imap.qq.com");
@@ -51,10 +51,30 @@ test("mail presets: endpoints, TLS and IMAP ID flags", () => {
   assert.equal(MAIL_PRESETS["163"].smtp.secure, true);
   assert.equal(MAIL_PRESETS["163"].needsImapId, true);
 
-  assert.equal(listMailPresets().length, 3);
+  assert.equal(MAIL_PRESETS.gmail.label["zh-CN"], "Gmail");
+  assert.equal(MAIL_PRESETS.gmail.imap.host, "imap.gmail.com");
+  assert.equal(MAIL_PRESETS.gmail.imap.port, 993);
+  assert.equal(MAIL_PRESETS.gmail.imap.secure, true);
+  assert.equal(MAIL_PRESETS.gmail.smtp.host, "smtp.gmail.com");
+  assert.equal(MAIL_PRESETS.gmail.smtp.port, 465);
+  assert.equal(MAIL_PRESETS.gmail.smtp.secure, true);
+  assert.equal(MAIL_PRESETS.gmail.needsImapId, false);
+
+  assert.equal(MAIL_PRESETS.outlook.label["zh-CN"], "Outlook");
+  assert.equal(MAIL_PRESETS.outlook.imap.host, "outlook.office365.com");
+  assert.equal(MAIL_PRESETS.outlook.imap.port, 993);
+  assert.equal(MAIL_PRESETS.outlook.imap.secure, true);
+  assert.equal(MAIL_PRESETS.outlook.smtp.host, "smtp.office365.com");
+  assert.equal(MAIL_PRESETS.outlook.smtp.port, 587);
+  assert.equal(MAIL_PRESETS.outlook.smtp.secure, false);
+  assert.equal(MAIL_PRESETS.outlook.needsImapId, false);
+
+  assert.equal(listMailPresets().length, 5);
   assert.equal(getMailPreset("163").id, "163");
   assert.equal(isMailPresetId("qq"), true);
-  assert.equal(isMailPresetId("gmail"), false);
+  assert.equal(isMailPresetId("gmail"), true);
+  assert.equal(isMailPresetId("outlook"), true);
+  assert.equal(isMailPresetId("unknown-preset"), false);
   assert.equal(isMailPresetId(123), false);
 });
 
@@ -105,7 +125,7 @@ test("account config validation checks preset, address and secret without echoin
     }
   }
 
-  const badPreset = validateMailAccountConfig({ preset: "gmail", address: "a@b.co", secret: "x" });
+  const badPreset = validateMailAccountConfig({ preset: "unknown-preset", address: "a@b.co", secret: "x" });
   assert.equal(badPreset.ok, false);
 
   const badAddress = validateMailAccountConfig({ preset: "qq", address: "not-an-email", secret: "x" });

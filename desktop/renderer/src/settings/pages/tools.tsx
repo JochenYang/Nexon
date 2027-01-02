@@ -49,9 +49,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The name of a source as the page shows it: the user's own, or this folder's. */
+/** The name of a source as the page shows it: the user's own, this folder's, a plugin or a connector. */
 function sourceLabel(source: string, t: SettingsTranslate): string {
   if (source === "builtin") return t("sourceBuiltin");
+  if (source === "plugin") return t("sourcePlugin");
+  if (source === "connector") return t("sourceConnector");
   return source === "project" ? t("sourceProject") : t("sourceUser");
 }
 
@@ -263,6 +265,7 @@ function McpCard({ sessionId, servers, failure, reload }: {
   const [editor, setEditor] = useState<McpEditor | null>(null);
   /** The server whose removal is being confirmed; one at a time. */
   const [asking, setAsking] = useState<string | null>(null);
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   // Leaving the editor must not leave the row a person was working on somewhere else: the editor
@@ -512,12 +515,16 @@ function McpCard({ sessionId, servers, failure, reload }: {
       {editor?.original === null ? editorBlock : null}
       {failure ? <ReadFailed reason={failure} /> : servers.length === 0 ? <Empty>{t("mcpEmpty")}</Empty> : servers.map((server) => {
         if (editor?.original === server.name) return <Fragment key={server.name}>{editorBlock}</Fragment>;
-        const own = server.scope !== "project";
+        const own = (server.sourceKind ?? server.scope) === "user";
+        const source = sourceLabel(server.sourceKind ?? server.scope ?? "user", t);
+        const detail = server.blocked || server.error
+          || (own ? server.type : server.sourceKind === "plugin" ? t("mcpReadOnlyPlugin") : t("mcpReadOnly"));
         return (
+          <Fragment key={server.name}>
           <Row
             key={server.name}
             label={server.name}
-            hint={server.blocked || server.error || (own ? server.type : `${server.type} · ${t("mcpReadOnly")}`)}
+            hint={`${source} · ${detail}`}
           >
             <div className="flex items-center gap-2">
               <Value>
@@ -525,6 +532,31 @@ function McpCard({ sessionId, servers, failure, reload }: {
                 {" · "}
                 {t("toolsCount", { count: server.tools })}
               </Value>
+              {server.toolDetails && server.toolDetails.length > 0 ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid={`mcp-tools-toggle-${server.name}`}
+                  onClick={() => setExpandedTools((prev) => ({ ...prev, [server.name]: !prev[server.name] }))}
+                >
+                  {t("connectorToolsCount", { count: server.toolDetails.length })}
+                </Button>
+              ) : null}
+              {server.state === "failed" ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid={`mcp-retry-${server.name}`}
+                  disabled={busy}
+                  onClick={() => void run(async () => {
+                    const result = await api.retryMcpServer(server.name);
+                    if (!result.ok) throw new Error(result.error ?? t("mcpActionFailed"));
+                    reload();
+                  })}
+                >
+                  {t("mcpRetry")}
+                </Button>
+              ) : null}
               {own && (
                 <>
                   <Switch
@@ -564,6 +596,22 @@ function McpCard({ sessionId, servers, failure, reload }: {
               )}
             </div>
           </Row>
+          {expandedTools[server.name] && server.toolDetails && server.toolDetails.length > 0 ? (
+            <div
+              data-testid={`mcp-tools-${server.name}`}
+              className="flex flex-col gap-1 border-t border-border px-4 py-2"
+            >
+              {server.toolDetails.map((tool) => (
+                <div key={tool.qualified} className="flex min-w-0 flex-col">
+                  <span className="truncate text-caption text-foreground">{tool.name}</span>
+                  <span className="truncate text-caption text-tertiary">
+                    {tool.qualified}{tool.description ? ` · ${tool.description}` : ""}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          </Fragment>
         );
       })}
       {problem && <Problem reason={problem} title={t("mcpActionFailed")} testId="mcp-problem" />}
@@ -689,12 +737,14 @@ function ApprovalGrantsCard() {
  * Every tool this conversation offers the model, with a switch for each. The switches show what
  * the service applies, so a save it refused leaves the tool as it was.
  */
-function ToolsCard({ mcp, change, note, policies }: {
+function ToolsCard({ mcp, change, note, policies, disabledNames }: {
   mcp: McpData;
   change: (key: string, value: unknown) => void;
   /** Said under the rows when the list is not the whole story, as it is with no conversation open. */
   note?: string;
   policies: Record<string, string>;
+  /** The complete saved disabled list, so tools not shown here keep their disabled state. */
+  disabledNames: string[];
 }) {
   const { t } = useSettingsStrings();
   const pendingPolicies = useRef<Record<string, string>>({});
@@ -735,9 +785,8 @@ function ToolsCard({ mcp, change, note, policies }: {
     pending.current.clear();
   }, [mcp]);
   const switchTool = (name: string, on: boolean) => {
-    // The names come from what the service says is off now, not from the saved setting: a name
-    // that no longer belongs to any tool must not be carried along.
-    const off = new Set(rows.filter((row) => row.disabled).map((row) => row.name));
+    // Start from the complete saved list: hidden, offline or other-group tools keep their entries.
+    const off = new Set(disabledNames);
     pending.current.set(name, !on);
     for (const [pendingName, disabled] of pending.current) {
       if (disabled) off.add(pendingName);
@@ -745,31 +794,47 @@ function ToolsCard({ mcp, change, note, policies }: {
     }
     change("disabled_tools", [...off]);
   };
+  const rowView = (row: (typeof rows)[number]) => (
+    <Row key={row.name} label={row.name} hint={row.description}>
+      <div className="flex items-center gap-2">
+        {row.policy ? (
+          <Select value={policies[row.name] ?? "auto"} onValueChange={(next) => setPolicy(row.name, next)}>
+            <SelectTrigger compact className="w-44" aria-label={t("toolsPolicyLabel", { name: row.name })} data-testid={`tool-policy-${row.name}`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">{t("toolsPolicyAuto")}</SelectItem>
+              <SelectItem value="always_ask">{t("toolsPolicyAsk")}</SelectItem>
+              <SelectItem value="always_allow">{t("toolsPolicyAllow")}</SelectItem>
+            </SelectContent>
+          </Select>
+        ) : null}
+        <Switch
+          checked={!row.disabled}
+          ariaLabel={t("toolsUse", { name: row.name })}
+          onCheckedChange={(on) => switchTool(row.name, on)}
+        />
+      </div>
+    </Row>
+  );
+  const builtins = rows.filter((row) => (mcp.builtin ?? []).some((tool) => tool.name === row.name));
+  const serverNames = [...new Set([...mcp.servers.map((server) => server.name), ...mcp.tools.map((tool) => tool.server)])];
   return (
     <Card title={t("cardTools")}>
-      {rows.length === 0 ? <Empty>{t("toolsNone")}</Empty> : rows.map((row) => (
-        <Row key={row.name} label={row.name} hint={row.description}>
-          <div className="flex items-center gap-2">
-            {row.policy ? (
-              <Select value={policies[row.name] ?? "auto"} onValueChange={(next) => setPolicy(row.name, next)}>
-                <SelectTrigger compact className="w-44" aria-label={t("toolsPolicyLabel", { name: row.name })} data-testid={`tool-policy-${row.name}`}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="auto">{t("toolsPolicyAuto")}</SelectItem>
-                  <SelectItem value="always_ask">{t("toolsPolicyAsk")}</SelectItem>
-                  <SelectItem value="always_allow">{t("toolsPolicyAllow")}</SelectItem>
-                </SelectContent>
-              </Select>
-            ) : null}
-            <Switch
-              checked={!row.disabled}
-              ariaLabel={t("toolsUse", { name: row.name })}
-              onCheckedChange={(on) => switchTool(row.name, on)}
-            />
-          </div>
-        </Row>
-      ))}
+      {rows.length === 0 ? <Empty>{t("toolsNone")}</Empty> : (
+        <>
+          {builtins.length > 0 ? <div data-testid="tools-builtin">{builtins.map(rowView)}</div> : null}
+          {serverNames.map((serverName) => {
+            const serverRows = rows.filter((row) => mcp.tools.some((tool) => tool.server === serverName && tool.qualified === row.name));
+            return (
+              <div key={serverName} data-testid={`tools-server-${serverName}`}>
+                <p className="px-4 pt-2 text-caption text-tertiary">{serverName}</p>
+                {serverRows.length > 0 ? serverRows.map(rowView) : <p className="px-4 pb-2 text-caption text-tertiary">{t("toolsNone")}</p>}
+              </div>
+            );
+          })}
+        </>
+      )}
       <p className="px-4 pb-3 text-caption text-tertiary" data-testid="tools-policy-note">{t("toolsPolicyNote")}</p>
       {note ? <p className="px-4 pb-3 text-caption text-tertiary" data-testid="tools-note">{note}</p> : null}
     </Card>
@@ -1593,7 +1658,10 @@ export function ToolsPage({ session, settings, change, section }: {
         <>
           <ToolRuntimeCard settings={settings} change={change} session={session} />
           {data?.mcp
-            ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
+            ? <ToolsCard mcp={data.mcp} change={change} note={session || (data.mcp.tools?.length ?? 0) > 0 ? undefined : t("toolsNoSessionMcp")}
+                disabledNames={Array.isArray(settings.disabled_tools)
+                  ? (settings.disabled_tools as unknown[]).filter((name): name is string => typeof name === "string")
+                  : []}
                 policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
                   ? settings.tool_policies as Record<string, string> : {}} />
             : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>}

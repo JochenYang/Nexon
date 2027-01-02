@@ -90,7 +90,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ...page("connectors", "connectors.tsx", [
     ["connectorsEmpty", ["connectors", "connect", "连接器", "连接"]],
     ["connectorSectionCollab", ["connectors", "collaboration", "连接器", "协作"]],
-    ["connectorSectionMail", ["connectors", "mail", "连接器", "邮箱"]],
+    ["connectorSectionMail", ["connectors", "mail", "gmail", "outlook", "连接器", "邮箱"]],
     ["connectorAddCustom", ["connectors", "custom", "mcp", "连接器", "自定义"]],
     ["customConnectorDelete", ["connectors", "custom", "delete", "连接器", "删除"]],
     ["connectorUninstall", ["connectors", "uninstall", "cli", "连接器", "卸载"]],

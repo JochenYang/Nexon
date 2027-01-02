@@ -18,6 +18,8 @@ import airtable from "@/assets/connector-icons/airtable.svg";
 import qqMail from "@/assets/connector-icons/qq-mail.ico";
 import foxmail from "@/assets/connector-icons/foxmail.ico";
 import mail163 from "@/assets/connector-icons/mail-163.png";
+import gmailRaw from "@/assets/connector-icons/gmail.svg?raw";
+import outlookRaw from "@/assets/connector-icons/outlook.svg?raw";
 
 const MARKS: Record<string, { src?: string; raw?: string; contain?: boolean }> = {
   notion: { src: notion },
@@ -32,6 +34,8 @@ const MARKS: Record<string, { src?: string; raw?: string; contain?: boolean }> =
   "qq-mail": { src: qqMail, contain: true },
   foxmail: { src: foxmail, contain: true },
   "mail-163": { src: mail163, contain: true },
+  gmail: { raw: gmailRaw },
+  outlook: { raw: outlookRaw },
 };
 
 /** One connector's mark; unknown ids (custom connectors) fall back to the first letter tile. */

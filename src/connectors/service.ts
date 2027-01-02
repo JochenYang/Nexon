@@ -25,7 +25,16 @@ import {
   type ConnectorInstance,
   type CustomConnectorSpec,
 } from "./store.js";
-import type { McpRegistry } from "../mcp.js";
+import {
+  argsHaveMaskedSecret,
+  maskedArgs,
+  maskedUrl,
+  mergeMaskedArgs,
+  mergeUrlSecrets,
+  originOf,
+  urlHasMaskedSecret,
+  type McpRegistry,
+} from "../mcp.js";
 import { connectorServerName } from "./runtime.js";
 import {
   LARK_AUTH_HOSTS,
@@ -51,7 +60,8 @@ import {
 } from "./cli.js";
 import { uninstallManagedCli } from "./cli-install.js";
 import { resolveNexonHome } from "../profile.js";
-import { getMailPreset, testConnection, type MailPresetId } from "../mail/index.js";
+import { disabledTools } from "../session.js";
+import { testConnection, type MailPresetId } from "../mail/index.js";
 import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "../providers/store.js";
 
 export type ConnectorState =
@@ -66,6 +76,39 @@ export type ConnectorState =
 /** Placeholder shown instead of a stored custom connector header or env value. */
 export const CUSTOM_SECRET_MASK = "••••••";
 
+export type ConnectorDiagnosticKind =
+  | "needs-auth"
+  | "reauth"
+  | "dependency-missing"
+  | "config"
+  | "network"
+  | "auth"
+  | "service"
+  | "not-ready";
+
+export type ConnectorRecoveryAction =
+  | "connect"
+  | "reauth"
+  | "retry"
+  | "check-dependency"
+  | "edit-config"
+  | "reload";
+
+export interface ConnectorDiagnostic {
+  kind: ConnectorDiagnosticKind;
+  action?: ConnectorRecoveryAction;
+  message?: string;
+  retryable?: boolean;
+}
+
+export interface ConnectorToolDetail {
+  name: string;
+  qualified: string;
+  description: string;
+  disabled: boolean;
+  policy: boolean;
+}
+
 export interface ConnectorRow {
   id: string;
   connectorId: string;
@@ -75,11 +118,19 @@ export interface ConnectorRow {
   carrier: ConnectorCatalogEntry["carrier"];
   state: ConnectorState;
   enabled: boolean;
+  /** True when a saved instance exists for this catalog entry (custom connectors are always true). */
+  configured?: boolean;
   label?: string;
   /** Server name in the MCP registry for mcp-oauth carriers. */
   serverName?: string;
+  /** Setup hint from the catalog entry (app passwords, IMAP enablement). */
+  hint?: Record<string, string>;
   error?: string;
+  /** Structured reason the connector cannot be used and the recovery action the page should offer. */
+  diagnostic?: ConnectorDiagnostic;
   tools?: number;
+  /** Per-tool details for a connected MCP-backed connector (disabled state from settings). */
+  toolDetails?: ConnectorToolDetail[];
   /** Definition of a custom connector (editable on the connectors page). */
   custom?: CustomConnectorSpec;
   /** CLI login in progress: the URL the page should open next and which step it is. */
@@ -87,6 +138,48 @@ export interface ConnectorRow {
   authStep?: "config" | "login";
   /** True when Nexon has a managed CLI package installed under <home>/tools/<program>. */
   cliInstalled?: boolean;
+}
+
+function isAuthFailureText(message: string | undefined): boolean {
+  return typeof message === "string" && /invalid_grant|unauthorized|forbidden|\b401\b|\b403\b|oauth|invalid_token|needs.?auth|reauth|授权/i.test(message);
+}
+
+function isNetworkFailureText(message: string | undefined): boolean {
+  return typeof message === "string" && /timeout|timed out|network|econnrefused|econnreset|econnaborted|enotfound|etimedout|eai_again|ehostunreach|fetch failed|socket|dns/i.test(message);
+}
+
+function isConfigFailureText(message: string | undefined): boolean {
+  return typeof message === "string" && /配置|config|缺少|未设置|未启用|missing|required|必填/i.test(message);
+}
+
+/** Turn a failed server error string into the page's state + recovery action. */
+function classifyFailure(message: string | undefined): { state: ConnectorState; diagnostic: ConnectorDiagnostic } {
+  const text = typeof message === "string" && message.length > 0 ? message : undefined;
+  const withMessage = text !== undefined ? { message: text } : {};
+  if (isNetworkFailureText(text)) {
+    return { state: "error", diagnostic: { kind: "network", action: "retry", retryable: true, ...withMessage } };
+  }
+  if (isAuthFailureText(text)) {
+    return { state: "needs-reauth", diagnostic: { kind: "reauth", action: "reauth", ...withMessage } };
+  }
+  if (isConfigFailureText(text)) {
+    return { state: "error", diagnostic: { kind: "config", action: "edit-config", ...withMessage } };
+  }
+  return { state: "error", diagnostic: { kind: "service", action: "retry", ...withMessage } };
+}
+
+function toolDetailsOf(
+  status: { toolDetails?: Array<{ name: string; qualified: string; description: string }> },
+  off: Set<string>,
+): ConnectorToolDetail[] {
+  return (status.toolDetails ?? []).map((tool) => ({
+    name: tool.name,
+    qualified: tool.qualified,
+    description: tool.description,
+    disabled: off.has(tool.qualified),
+    // MCP tools go through the permission gate, so every one of them has a policy selector.
+    policy: true,
+  }));
 }
 
 function catalogNames(entry: ConnectorCatalogEntry): Record<string, string> {
@@ -129,6 +222,7 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
     if (!byConnector.has(instance.connectorId)) byConnector.set(instance.connectorId, instance);
   }
   const rows: ConnectorRow[] = [];
+  const off = new Set(disabledTools(home));
   for (const entry of CONNECTOR_CATALOG) {
     const instance = byConnector.get(entry.id);
     const row: ConnectorRow = {
@@ -143,6 +237,8 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
       // false once the person explicitly disables an instance.
       enabled: instance?.enabled ?? true,
     };
+    if (instance) row.configured = true;
+    if (entry.hint) row.hint = { ...entry.hint };
     if (instance?.label) row.label = instance.label;
     if (entry.carrier === "mcp-oauth") {
       const serverName = connectorServerName(instance?.id ?? entry.id);
@@ -153,14 +249,20 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
         row.state = "disabled";
       } else if (!instance || !grant?.tokens) {
         row.state = "needs-auth";
+        if (instance) row.diagnostic = { kind: "needs-auth", action: "connect" };
       } else if (status?.state === "ready") {
         row.state = "connected";
         row.tools = status.tools;
+        row.toolDetails = toolDetailsOf(status, off);
       } else if (status?.state === "failed") {
-        row.state = "error";
-        row.error = status.error;
+        const classified = classifyFailure(status.error);
+        row.state = classified.state;
+        row.diagnostic = classified.diagnostic;
+        if (status.error !== undefined) row.error = status.error;
       } else {
-        row.state = "connected";
+        // The grant exists but the server is not ready yet: never show it as connected.
+        row.state = "starting";
+        row.diagnostic = { kind: "not-ready", action: "retry" };
       }
     } else if (entry.carrier === "cli") {
       // A CLI connector is connected when the vendor CLI reports a signed-in account.
@@ -177,12 +279,29 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
           row.error = flow.error;
         }
       }
+      if (row.state === "dependency-missing") {
+        row.diagnostic = { kind: "dependency-missing", action: "check-dependency" };
+      } else if (row.state === "error") {
+        const message = row.error;
+        row.diagnostic = isNetworkFailureText(message)
+          ? { kind: "network", action: "retry", retryable: true, ...(message ? { message } : {}) }
+          : { kind: "service", action: "retry", ...(message ? { message } : {}) };
+      } else if (row.state === "needs-reauth" && row.configured) {
+        row.diagnostic = { kind: "reauth", action: "reauth" };
+      } else if (row.state === "needs-auth" && row.configured) {
+        row.diagnostic = { kind: "needs-auth", action: "connect" };
+      }
     } else if (entry.carrier === "mail") {
       if (instance && !instance.enabled) row.state = "disabled";
       else if (!instance) row.state = "needs-auth";
       else {
         const hasSecret = instance.credentialRef !== undefined && getStoredSecret(home, instance.credentialRef) !== null;
-        row.state = hasSecret && instance.config?.address ? "connected" : "needs-auth";
+        if (hasSecret && instance.config?.address) {
+          row.state = "connected";
+        } else {
+          row.state = "needs-auth";
+          row.diagnostic = { kind: "needs-auth", action: "connect" };
+        }
       }
     }
     rows.push(row);
@@ -192,18 +311,20 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
     if (!instance.custom) continue;
     const serverName = connectorServerName(instance.id);
     const status = registry?.status().find((item) => item.name === serverName);
+    const descriptionFallback = instance.custom.description
+      ?? (instance.custom.transport === "http"
+        ? maskedUrl(instance.custom.url ?? "")
+        : instance.custom.command ?? "");
     const row: ConnectorRow = {
       id: instance.id,
       connectorId: instance.id,
       name: { "zh-CN": instance.custom.name, en: instance.custom.name },
-      description: {
-        "zh-CN": instance.custom.description ?? (instance.custom.transport === "http" ? instance.custom.url ?? "" : instance.custom.command ?? ""),
-        en: instance.custom.description ?? (instance.custom.transport === "http" ? instance.custom.url ?? "" : instance.custom.command ?? ""),
-      },
+      description: { "zh-CN": descriptionFallback, en: descriptionFallback },
       category: "developer",
       carrier: "custom",
       state: "starting",
       enabled: instance.enabled,
+      configured: true,
       serverName,
       custom: maskCustomSpec(instance.custom),
     };
@@ -212,11 +333,15 @@ export function listConnectorRows(home: string, registry?: McpRegistry | null): 
     } else if (status?.state === "ready") {
       row.state = "connected";
       row.tools = status.tools;
+      row.toolDetails = toolDetailsOf(status, off);
     } else if (status?.state === "failed") {
-      row.state = "error";
-      row.error = status.error;
-    } else if (status?.state === "starting") {
+      const classified = classifyFailure(status.error);
+      row.state = classified.state;
+      row.diagnostic = classified.diagnostic;
+      if (status.error !== undefined) row.error = status.error;
+    } else {
       row.state = "starting";
+      row.diagnostic = { kind: "not-ready", action: "retry" };
     }
     rows.push(row);
   }
@@ -286,7 +411,7 @@ function newCustomConnectorId(home: string): string {
   return `custom-${Date.now().toString(16)}`;
 }
 
-/** Mask stored header/env values so the page never receives a custom connector's secrets. */
+/** Mask stored header/env/args values and URL credentials so the page never receives them. */
 function maskCustomSpec(spec: CustomConnectorSpec): CustomConnectorSpec {
   const mask = (map: Record<string, string> | undefined): Record<string, string> | undefined => {
     if (!map) return undefined;
@@ -299,6 +424,8 @@ function maskCustomSpec(spec: CustomConnectorSpec): CustomConnectorSpec {
   if (headers) copy.headers = headers; else delete copy.headers;
   const env = mask(spec.env);
   if (env) copy.env = env; else delete copy.env;
+  if (spec.url !== undefined) copy.url = maskedUrl(spec.url);
+  if (spec.args !== undefined) copy.args = maskedArgs(spec.args);
   return copy;
 }
 
@@ -408,7 +535,13 @@ function canonicalJson(value: unknown): string {
 
 function sameCustomTarget(left: CustomConnectorSpec, right: CustomConnectorSpec): boolean {
   if (left.transport !== right.transport) return false;
-  if (left.transport === "http") return left.url === right.url;
+  if (left.transport === "http") {
+    try {
+      return new URL(left.url ?? "").toString() === new URL(right.url ?? "").toString();
+    } catch {
+      return left.url === right.url;
+    }
+  }
   return left.command === right.command
     && JSON.stringify(left.args ?? []) === JSON.stringify(right.args ?? [])
     && (left.cwd ?? "") === (right.cwd ?? "");
@@ -426,15 +559,42 @@ export function updateCustomConnector(home: string, id: string, input: unknown):
   if (!existing || !existing.custom) return { ok: false, error: "没有这个自定义连接器。" };
   const validated = validateCustomConnector(input);
   if (!validated.ok) return validated;
+  // The page receives URL credentials and credential-shaped args masked. Restore those masked
+  // slots from the stored target only while the target itself did not change; otherwise require
+  // the person to re-enter them so old credentials are never carried to another host/command.
+  const incoming = validated.spec;
+  if (incoming.transport === "http" && incoming.url !== undefined && urlHasMaskedSecret(incoming.url)) {
+    const storedUrl = existing.custom.transport === "http" ? existing.custom.url : undefined;
+    if (storedUrl === undefined || originOf(storedUrl) !== originOf(incoming.url)) {
+      return { ok: false, error: "连接目标已变化，请重新填写 URL 中的凭据。" };
+    }
+    incoming.url = mergeUrlSecrets(storedUrl, incoming.url);
+    if (urlHasMaskedSecret(incoming.url)) {
+      return { ok: false, error: "URL 中的凭据未填写完整，请重新填写。" };
+    }
+  }
+  if (incoming.transport === "stdio" && incoming.args !== undefined && argsHaveMaskedSecret(incoming.args)) {
+    if (
+      existing.custom.transport !== "stdio"
+      || existing.custom.command !== incoming.command
+      || (existing.custom.cwd ?? "") !== (incoming.cwd ?? "")
+    ) {
+      return { ok: false, error: "连接目标已变化，请重新填写参数中的凭据。" };
+    }
+    incoming.args = mergeMaskedArgs(existing.custom.args ?? [], incoming.args);
+    if (argsHaveMaskedSecret(incoming.args)) {
+      return { ok: false, error: "参数中的凭据未填写完整，请重新填写。" };
+    }
+  }
   // Stored values belong to the old target: a URL, command or working folder change must be
   // followed by re-entering the headers/env instead of silently carrying them to the new target.
-  const sameTarget = sameCustomTarget(existing.custom, validated.spec);
-  if (!sameTarget && hasUnfilledSecret(validated.spec)) {
+  const sameTarget = sameCustomTarget(existing.custom, incoming);
+  if (!sameTarget && hasUnfilledSecret(incoming)) {
     return { ok: false, error: "连接目标已变化，请重新填写请求头或环境变量的值。" };
   }
   const previousSecret = readCustomSecret(home, id);
   const previousPublicSpec = existing.custom;
-  const { publicSpec, secret } = splitCustomSecrets(validated.spec, sameTarget ? previousSecret : {});
+  const { publicSpec, secret } = splitCustomSecrets(incoming, sameTarget ? previousSecret : {});
   existing.custom = publicSpec;
   writeCustomSecret(home, id, secret);
   try {
@@ -782,7 +942,23 @@ export function mailPresetOf(connectorId: string): MailPresetId | undefined {
   if (connectorId === "qq-mail") return "qq";
   if (connectorId === "foxmail") return "foxmail";
   if (connectorId === "mail-163") return "163";
+  if (connectorId === "gmail") return "gmail";
+  if (connectorId === "outlook") return "outlook";
   return undefined;
+}
+
+/**
+ * Runtime MCP server name backing a connector on the connectors page (mcp-oauth or custom), or
+ * undefined for carriers that are not MCP servers (CLI and mail).
+ */
+export function connectorServerNameFor(home: string, connectorId: string): string | undefined {
+  const instance = listConnectorInstances(home).find(
+    (item) => item.connectorId === connectorId || item.id === connectorId,
+  );
+  if (instance?.custom) return connectorServerName(instance.id);
+  const entry = connectorEntry(instance?.connectorId ?? connectorId);
+  if (entry?.carrier !== "mcp-oauth") return undefined;
+  return connectorServerName(instance?.id ?? connectorId);
 }
 
 function tryResolveNexonHome(): string | undefined {

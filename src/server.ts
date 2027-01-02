@@ -54,8 +54,8 @@ import { maybeAutoCleanTrash } from "./gc.js";
 import { insideRoot } from "./boundary.js";
 import { chooseFileWithApp, closeFileAppsHelper, isExecutableFilePath, isMacAppBundlePath, openFileWithApp, queryFileApps, warmupFileApps, type FileAppCandidate } from "./file-apps.js";
 import { closeComputerHelper } from "./computer.js";
-import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, isReservedConnectorName, type McpTool } from "./mcp.js";
-import { listConnectorRows, setConnectorEnabled, disconnectConnector, uninstallCliConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState, addCustomConnector, updateCustomConnector, removeCustomConnector } from "./connectors/service.js";
+import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, isReservedConnectorName, type McpServerConfig, type McpTool } from "./mcp.js";
+import { listConnectorRows, setConnectorEnabled, disconnectConnector, uninstallCliConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState, addCustomConnector, updateCustomConnector, removeCustomConnector, connectorServerNameFor } from "./connectors/service.js";
 import { connectorEntry as connectorEntryOf } from "./connectors/catalog.js";
 import { networkAllowlist } from "./policy.js";
 import { SUBAGENT_ID, readRuns, summaryOf, type SubagentSummary } from "./subagent-runs.js";
@@ -1449,6 +1449,54 @@ export class WebHub {
    */
   startMcpInBackground(): void {
     void this.startMcp().catch(() => undefined);
+  }
+
+  /** Reconnect one MCP server without restarting the others, then refresh the shared tool list. */
+  retryMcpServer(name: string): Promise<{ ok: boolean; error?: string }> {
+    // Serialize with startMcp() so a configuration restart cannot close this registry mid-retry.
+    const run = this.mcpStart.then(() => this.retryMcpServerInner(name));
+    this.mcpStart = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async retryMcpServerInner(name: string): Promise<{ ok: boolean; error?: string }> {
+    const freshConfig = (): McpServerConfig | undefined => {
+      try {
+        return readMcpConfig({
+          cwd: this.cwd,
+          home: this.store.home,
+          trusted: isTrusted(this.cwd, this.store.home),
+        }).find((config) => config.name === name);
+      } catch {
+        return undefined;
+      }
+    };
+    let active = this.mcp;
+    if (!active) {
+      await this.startMcpInner();
+      active = this.mcp;
+      if (!active) return { ok: false, error: "MCP 服务器尚未运行" };
+    }
+    let result = await active.registry.retryServer(name, freshConfig());
+    if (!result.ok && /未找到 MCP 服务器/.test(result.error ?? "")) {
+      // A connector authorized after the last start (or a server added on disk) is not in the
+      // current registry yet: start from the files once, then retry the single server.
+      await this.startMcpInner();
+      active = this.mcp;
+      if (!active) return result;
+      result = await active.registry.retryServer(name, freshConfig());
+    }
+    if (this.mcp === active) {
+      let tools: McpTool[] = [];
+      try {
+        tools = await active.registry.listTools();
+      } catch {
+        tools = [];
+      }
+      active.tools = tools;
+      for (const controller of this.controllers.values()) controller.setMcp(active);
+    }
+    return result;
   }
 
   /** The global instructions changed: every open conversation updates its system prompt. */
@@ -5833,6 +5881,23 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         const state = await refreshCliState(hub.store.home, connectorId);
         return json(res, 200, { state });
       }
+      const serverName = connectorServerNameFor(hub.store.home, connectorId);
+      if (serverName) {
+        // Reconnect only this connector's server; other connectors and MCP servers stay untouched.
+        const result = await hub.retryMcpServer(serverName);
+        const row = listConnectorRows(hub.store.home, hub.mcp?.registry ?? null).find(
+          (item) => item.id === connectorId || item.connectorId === connectorId,
+        );
+        const payload: Record<string, unknown> = {
+          state: row?.state ?? (result.ok ? "connected" : "error"),
+        };
+        if (!result.ok) {
+          payload.ok = false;
+          const message = result.error ?? row?.error;
+          if (message) payload.error = message;
+        }
+        return json(res, 200, payload);
+      }
       return json(res, 200, { state: "unknown" });
     }
     if (typeof data.enabled === "boolean") {
@@ -5866,6 +5931,17 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     await hub.startMcp();
     return json(res, 200, { ok: true });
   }
+  // Reconnect one MCP server without restarting the others; the page reads the list again after.
+  if (parts.join("/") === "api/mcp/retry") {
+    let name: string;
+    try {
+      name = mcpServerName(data.name);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: errorText(err) });
+    }
+    const result = await hub.retryMcpServer(name);
+    return json(res, 200, result);
+  }
   if (parts.join("/") === "api/plugins/marketplace/refresh") {
     return json(res, 200, await marketplacePayload(hub, {
       locale: normalizeLocale(data.locale),
@@ -5897,6 +5973,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const c = session(parts[2]);
     await hub.startMcp();
     return json(res, 200, mcpPayload(hub, c));
+  }
+  // Reconnect one server for this conversation's MCP view; other servers and the session's other
+  // routes are untouched. The body names the server; the response is { ok, error? }.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "mcp" && parts[4] === "retry") {
+    session(parts[2]);
+    let name: string;
+    try {
+      name = mcpServerName(data.name);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: errorText(err) });
+    }
+    const result = await hub.retryMcpServer(name);
+    return json(res, 200, result);
   }
 
   // The queue while a turn runs: its order, and sending one message into the current turn now.
@@ -6957,13 +7046,16 @@ function normalizeExtraDirs(home: string, raw: unknown): { ok: true; dirs: strin
 
 /** One server as the files configure it, for a row the running registry does not have yet. */
 function configuredServerRow(config: ReturnType<typeof readMcpConfig>[number], state: string): Record<string, unknown> {
+  const sourceKind = config.sourceKind ?? (config.scope === "project" ? "project" : "user");
   return {
     name: config.name,
     type: config.type,
     scope: config.scope,
+    sourceKind,
     enabled: config.enabled,
     state,
     tools: 0,
+    toolDetails: [],
     config: maskedServerConfig(config),
     ...(config.blocked !== undefined
       ? { blocked: config.blocked }
@@ -6971,6 +7063,17 @@ function configuredServerRow(config: ReturnType<typeof readMcpConfig>[number], s
         ? { blocked: DISABLED_SERVER_REASON }
         : {}),
   };
+}
+
+/** Per-server tool list for the settings page, restricted to the fields the row shape carries. */
+function serverToolDetails(
+  details: Array<{ name: string; qualified: string; description: string }> | undefined,
+): Array<{ name: string; qualified: string; description: string }> {
+  return (details ?? []).map((tool) => ({
+    name: tool.name,
+    qualified: tool.qualified,
+    description: tool.description,
+  }));
 }
 
 /** The one shape both the MCP read route and the manual reload answer with. */
@@ -7005,6 +7108,8 @@ function mcpPayload(hub: WebHub, c: SessionController): Record<string, unknown> 
         ...row,
         state: running.state,
         tools: running.tools,
+        toolDetails: serverToolDetails(running.toolDetails),
+        ...(running.sourceKind !== undefined ? { sourceKind: running.sourceKind } : {}),
         ...(running.error !== undefined ? { error: running.error } : {}),
       };
     }),
@@ -7037,7 +7142,13 @@ function mcpPayloadWithoutSession(hub: WebHub): Record<string, unknown> {
   // The hub's own registry runs whether or not a conversation is open, so a row says what its
   // server is really doing. Listing every server as "stopped" here read as a server that had
   // failed to start, and hid the reason when it had.
-  let live = new Map<string, { state: string; tools: number; error?: string }>();
+  let live = new Map<string, {
+    state: string;
+    tools: number;
+    error?: string;
+    sourceKind?: "user" | "project" | "plugin" | "connector";
+    toolDetails?: Array<{ name: string; qualified: string; description: string }>;
+  }>();
   try {
     live = new Map((hub.mcp?.registry.status() ?? []).map((row) => [row.name, row]));
   } catch {
@@ -7053,10 +7164,15 @@ function mcpPayloadWithoutSession(hub: WebHub): Record<string, unknown> {
         ...row,
         state: running.state,
         tools: running.tools,
+        toolDetails: serverToolDetails(running.toolDetails),
+        ...(running.sourceKind !== undefined ? { sourceKind: running.sourceKind } : {}),
         ...(running.error !== undefined ? { error: running.error } : {}),
       };
     }),
-    tools: [],
+    tools: (hub.mcp?.tools ?? []).map((tool) => ({
+      ...tool,
+      ...(off.has(tool.qualified) ? { disabled: true } : {}),
+    })),
     builtin,
   };
 }
@@ -7079,7 +7195,7 @@ function mcpServerName(value: unknown): string {
 
 function projectServerNames(hub: WebHub): Set<string> {
   try {
-    const root = readMcpConfigFile(path.join(hub.cwd, ".nexon", "mcp.json"));
+    const root = readMcpConfigFile(path.join(hub.cwd, ".nexon", "mcp.json"), hub.cwd);
     const servers = root?.mcpServers;
     return plainObject(servers) ? new Set(Object.keys(servers)) : new Set();
   } catch {

@@ -108,7 +108,7 @@ function resolveAccount(options: MailToolOptions, requested?: string): { ok: tru
   const pool = requested ? mailInstances : mailInstances.length > 0 ? mailInstances : instances;
   const instance = pool[0];
   if (!instance) {
-    return { ok: false, error: "还没有连接邮箱账号：请先在「设置 › 连接器」里连接 QQ 邮箱、Foxmail 或 163 邮箱。" };
+    return { ok: false, error: "还没有连接邮箱账号：请先在「设置 › 连接器」里连接 QQ 邮箱、Foxmail、163 邮箱、Gmail 或 Outlook。" };
   }
   const preset = presetOf(instance.connectorId);
   if (!preset) return { ok: false, error: `连接器 "${instance.connectorId}" 不是邮箱账号。` };
@@ -128,6 +128,8 @@ function presetOf(connectorId: string): MailPresetId | undefined {
   if (connectorId === "qq-mail") return "qq";
   if (connectorId === "foxmail") return "foxmail";
   if (connectorId === "mail-163") return "163";
+  if (connectorId === "gmail") return "gmail";
+  if (connectorId === "outlook") return "outlook";
   return undefined;
 }
 

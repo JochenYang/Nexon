@@ -28,9 +28,12 @@ import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js"
 import { readManagedConnectorConfigs } from "./connectors/runtime.js";
 import { ConnectorOAuthProvider, connectorAuthProvider, readConnectorGrant } from "./connectors/oauth.js";
 import { listConnectorInstances } from "./connectors/store.js";
+import { connectorEntry } from "./connectors/catalog.js";
 
 /** Where a server entry came from; project entries are a trust boundary. */
 export type McpScope = "user" | "project";
+/** Which surface contributed the entry: the person's file, a folder, a plugin or a managed connector. */
+export type McpServerSourceKind = "user" | "project" | "plugin" | "connector";
 
 export interface McpServerConfig {
   name: string;
@@ -45,12 +48,20 @@ export interface McpServerConfig {
   scope: McpScope;
   /** Config file this entry came from. */
   source: string;
+  /** Origin of the entry; absent means inferred from `scope` (user unless project). */
+  sourceKind?: McpServerSourceKind;
   /** Set when this entry must not start; the reason is shown in the status. */
   blocked?: string;
   /** Optional protocol negotiation override; absent keeps the per-transport default. */
   versionNegotiation?: "legacy" | "auto";
   /** Set for a managed connector server: it cannot be edited or shadowed by user/plugin/project entries. */
   managedConnectorId?: string;
+  /**
+   * Positive tool allowlist: when present, only the named upstream tools are exposed. An empty
+   * list exposes none; tools added by the server later stay hidden until listed. It narrows the
+   * tool surface only and never grants approval.
+   */
+  enabledTools?: string[];
 }
 
 export interface McpTool {
@@ -63,17 +74,31 @@ export interface McpTool {
   qualified: string;
 }
 
+export type McpCallErrorKind =
+  | "connector-auth"
+  | "connector-disabled"
+  | "connector-unavailable"
+  | "mcp-unavailable"
+  | "mcp-auth"
+  | "invalid-arguments"
+  | "timeout"
+  | "aborted"
+  | "call-failed";
+
 export interface McpCallResult {
   ok: boolean;
   text: string;
   isError: boolean;
   structured?: unknown;
+  /** Stable failure category for a failed call (conversation guidance uses this). */
+  errorKind?: McpCallErrorKind;
 }
 
 export interface McpServerStatus {
   name: string;
   type: "stdio" | "http";
   scope: McpScope;
+  sourceKind?: McpServerSourceKind;
   /** Whether this server is switched on; a blocked project/plugin entry is off. */
   enabled: boolean;
   state: "starting" | "ready" | "failed" | "stopped";
@@ -81,6 +106,8 @@ export interface McpServerStatus {
   /** Why this server is not running although it is configured. */
   blocked?: string;
   tools: number;
+  /** The server's currently exposed tools (ready state only; empty otherwise). */
+  toolDetails?: Array<{ name: string; qualified: string; description: string }>;
   /** The entry as the page may edit it; `env` / `headers` values are masked. */
   config: Record<string, unknown>;
 }
@@ -157,29 +184,137 @@ function configHome(opts?: { home?: string }): string {
   return path.resolve(resolveNexonHome());
 }
 
-function readConfigFile(file: string): Record<string, unknown> | null {
-  let raw: string;
-  try {
-    // A project file is repository-controlled: cap it before reading it in, and
-    // refuse anything that is not a regular file (a symlink to /dev/zero would
-    // otherwise be read forever).
-    const stat = fs.statSync(file);
-    if (!stat.isFile()) throw new Error(`MCP 配置不是普通文件 ${file}`);
-    if (stat.size > MAX_CONFIG_BYTES) {
-      throw new Error(`MCP 配置过大 ${file}: ${stat.size} 字节（上限 ${MAX_CONFIG_BYTES}）`);
+/** Line and column (both 1-based) of a JSON parse failure, from its position without echoing text. */
+function jsonErrorLocation(message: string, raw: string): { line: number; column: number } | undefined {
+  const position = /position\s+(\d+)/i.exec(message);
+  if (position) {
+    const index = Math.max(0, Math.min(raw.length, Number(position[1])));
+    let line = 1;
+    let column = 1;
+    for (let i = 0; i < index; i++) {
+      if (raw.charCodeAt(i) === 10) {
+        line += 1;
+        column = 1;
+      } else {
+        column += 1;
+      }
     }
-    raw = fs.readFileSync(file, "utf8");
+    return { line, column };
+  }
+  const lineColumn = /line\s+(\d+)\s+column\s+(\d+)/i.exec(message);
+  if (lineColumn) return { line: Number(lineColumn[1]), column: Number(lineColumn[2]) };
+  if (/end of json|unexpected end/i.test(message)) {
+    // Truncated input has no position in the parser message; the fault is at the end of the file.
+    let line = 1;
+    let column = 1;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw.charCodeAt(i) === 10) {
+        line += 1;
+        column = 1;
+      } else {
+        column += 1;
+      }
+    }
+    return { line, column };
+  }
+  return undefined;
+}
+
+/** Reject a symlink or junction in the config path below `base`, including the final file. */
+function assertNoLinkComponents(file: string, base: string): void {
+  const root = path.resolve(base);
+  const target = path.resolve(file);
+  const relative = path.relative(root, target);
+  if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(`MCP 配置路径不在允许目录内 ${file}`);
+  }
+  const parts = relative.split(path.sep);
+  let current = root;
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return;
+      throw new Error(`读取 MCP 配置失败 ${file}: ${errorMessage(err)}`, { cause: err });
+    }
+    if (stat.isSymbolicLink()) {
+      if (i === parts.length - 1) throw new Error(`MCP 配置不是普通文件 ${file}`);
+      throw new Error(`MCP 配置路径包含符号链接 ${file}`);
+    }
+    if (i < parts.length - 1 && !stat.isDirectory()) {
+      throw new Error(`MCP 配置路径不是目录 ${current}`);
+    }
+  }
+}
+
+function readConfigFile(file: string, base?: string): Record<string, unknown> | null {
+  const resolvedFile = path.resolve(file);
+  // Project files and their `.nexon` folder are repository-controlled: refuse links in any
+  // component below the trusted base, not only on the final file.
+  const baseDir = base ?? (path.basename(resolvedFile) === "mcp.json"
+    ? path.dirname(path.dirname(resolvedFile))
+    : path.dirname(resolvedFile));
+  assertNoLinkComponents(resolvedFile, baseDir);
+  let raw: string;
+  let linkStat: fs.Stats;
+  try {
+    linkStat = fs.lstatSync(resolvedFile);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return null;
     throw new Error(`读取 MCP 配置失败 ${file}: ${errorMessage(err)}`, { cause: err });
   }
+  if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
+    throw new Error(`MCP 配置不是普通文件 ${file}`);
+  }
+  if (linkStat.size > MAX_CONFIG_BYTES) {
+    throw new Error(`MCP 配置过大 ${file}: ${linkStat.size} 字节（上限 ${MAX_CONFIG_BYTES}）`);
+  }
+  let fd: number | undefined;
+  try {
+    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+    fd = fs.openSync(resolvedFile, fs.constants.O_RDONLY | noFollow);
+    // Re-check the file actually opened: a swap after lstat must not slip past the link/size check.
+    const openedStat = fs.fstatSync(fd);
+    if (!openedStat.isFile()) throw new Error(`MCP 配置不是普通文件 ${file}`);
+    if (openedStat.dev !== linkStat.dev || openedStat.ino !== linkStat.ino) {
+      throw new Error(`MCP 配置在读取前发生变化 ${file}`);
+    }
+    if (openedStat.size > MAX_CONFIG_BYTES) {
+      throw new Error(`MCP 配置过大 ${file}: ${openedStat.size} 字节（上限 ${MAX_CONFIG_BYTES}）`);
+    }
+    const buffer = Buffer.alloc(openedStat.size);
+    let offset = 0;
+    while (offset < openedStat.size) {
+      const read = fs.readSync(fd, buffer, offset, openedStat.size - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    raw = buffer.subarray(0, offset).toString("utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (err instanceof Error && err.message.startsWith("MCP 配置")) throw err;
+    throw new Error(`读取 MCP 配置失败 ${file}: ${errorMessage(err)}`, { cause: err });
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
+  } catch (err) {
     // The parser's own message can quote the file around the fault; an `env` value there may be a
-    // token, and this text reaches the page as `mcpError`. The reason stays: it is not valid JSON.
+    // token, and this text reaches the page as `mcpError`. Only the numeric position is used.
+    const message = err instanceof Error ? err.message : "";
+    const location = jsonErrorLocation(message, raw);
+    if (location) {
+      throw new Error(`MCP 配置不是合法的 JSON ${file}（第 ${location.line} 行，第 ${location.column} 列）`);
+    }
     throw new Error(`MCP 配置不是合法的 JSON ${file}`);
   }
   if (!isRecord(parsed)) {
@@ -189,8 +324,8 @@ function readConfigFile(file: string): Record<string, unknown> | null {
 }
 
 /** One MCP config file's raw root, or null when it is absent. Throws when it cannot be read. */
-export function readMcpConfigFile(file: string): Record<string, unknown> | null {
-  return readConfigFile(file);
+export function readMcpConfigFile(file: string, base?: string): Record<string, unknown> | null {
+  return readConfigFile(file, base);
 }
 
 function requireString(
@@ -232,6 +367,9 @@ function requireStringMap(
 
 const UNTRUSTED_REASON = "该文件夹尚未被信任：项目级 MCP 服务器不会启动";
 const PROJECT_ENV_REASON = "项目级配置的 env 不能引用 $VAR（需要时请写进用户级 mcp.json）";
+const PROJECT_HEADERS_REASON = "项目级配置的 headers 不能引用 $VAR（需要时请写进用户级 mcp.json）";
+const MAX_ENABLED_TOOLS = 200;
+const MAX_TOOL_NAME_CHARS = 200;
 /** A config file bigger than this is a mistake or an attack, never a server list. */
 const MAX_CONFIG_BYTES = 1 * 1024 * 1024;
 
@@ -251,7 +389,13 @@ function transportOf(value: unknown): "stdio" | "http" | undefined {
   return undefined;
 }
 
-export function parseServerConfig(file: string, name: string, raw: unknown, scope: McpScope): McpServerConfig {
+export function parseServerConfig(
+  file: string,
+  name: string,
+  raw: unknown,
+  scope: McpScope,
+  sourceKind?: McpServerSourceKind,
+): McpServerConfig {
   if (!isRecord(raw)) {
     throw new Error(`${file}: mcpServers.${name} 必须是对象`);
   }
@@ -295,6 +439,30 @@ export function parseServerConfig(file: string, name: string, raw: unknown, scop
     throw new Error(`${file}: mcpServers.${name}.versionNegotiation 必须是 "legacy" 或 "auto"`);
   }
 
+  let enabledTools: string[] | undefined;
+  if (raw.enabledTools !== undefined) {
+    if (!Array.isArray(raw.enabledTools) || raw.enabledTools.some((entry) => typeof entry !== "string")) {
+      throw new Error(`${file}: mcpServers.${name}.enabledTools 必须是字符串数组`);
+    }
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of raw.enabledTools as string[]) {
+      if (entry.length < 1 || entry.length > MAX_TOOL_NAME_CHARS) {
+        throw new Error(
+          `${file}: mcpServers.${name}.enabledTools 每一项必须是 1-${MAX_TOOL_NAME_CHARS} 个字符的字符串`,
+        );
+      }
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        unique.push(entry);
+      }
+    }
+    if (unique.length > MAX_ENABLED_TOOLS) {
+      throw new Error(`${file}: mcpServers.${name}.enabledTools 最多 ${MAX_ENABLED_TOOLS} 项`);
+    }
+    enabledTools = unique;
+  }
+
   if (type === "http" && url !== undefined) {
     let parsed: URL;
     try {
@@ -309,11 +477,15 @@ export function parseServerConfig(file: string, name: string, raw: unknown, scop
 
   let enabled = raw.enabled ?? true;
   let blocked: string | undefined;
-  if (scope === "project" && Object.values(env ?? {}).some((value) => value.startsWith("$"))) {
+  if (scope === "project" && Object.values(env ?? {}).some((value) => value.includes("$"))) {
     // `$KEY` in a file that came with the repository would hand an API key to a
     // command that came with the repository too. Never expand it there.
     enabled = false;
     blocked = PROJECT_ENV_REASON;
+  } else if (scope === "project" && Object.values(headers ?? {}).some((value) => value.includes("$"))) {
+    // Headers come with the repository too; any `$` reference stays blocked for project configs.
+    enabled = false;
+    blocked = PROJECT_HEADERS_REASON;
   }
 
   return {
@@ -328,6 +500,8 @@ export function parseServerConfig(file: string, name: string, raw: unknown, scop
     enabled,
     scope,
     source: file,
+    sourceKind: sourceKind ?? (scope === "project" ? "project" : "user"),
+    ...(enabledTools !== undefined ? { enabledTools } : {}),
     ...(raw.versionNegotiation === "legacy" || raw.versionNegotiation === "auto"
       ? { versionNegotiation: raw.versionNegotiation }
       : {}),
@@ -342,9 +516,9 @@ export function parseServerConfig(file: string, name: string, raw: unknown, scop
  * the list (so callers can show them) but are never started.
  *
  * `trusted` gates the project file: until the folder is trusted its entries are reported as
- * blocked, and they can neither start nor replace a user-level server. Plugin servers are
+ * blocked, and they can neither start nor replace a user-level server. User plugin servers are
  * user-level for loading (parent environment, `$VAR` allowed) but the settings routes keep them
- * read-only.
+ * read-only; a trusted project plugin's servers follow project scope like the folder's mcp.json.
  */
 export function readMcpConfig(opts?: {
   cwd?: string;
@@ -372,6 +546,7 @@ export function readMcpConfig(opts?: {
     file: string,
     scope: McpScope,
     strict: boolean,
+    sourceKind: McpServerSourceKind,
   ): Array<[string, McpServerConfig]> => {
     if (!root) return [];
     const servers = root.mcpServers;
@@ -386,7 +561,7 @@ export function readMcpConfig(opts?: {
       // fail the whole file, and the runtime config comes only from connectors.json.
       if (isManagedName(name)) continue;
       try {
-        out.push([name, parseServerConfig(file, name, raw, scope)]);
+        out.push([name, parseServerConfig(file, name, raw, scope, sourceKind)]);
       } catch (err) {
         if (strict) throw err;
       }
@@ -395,7 +570,7 @@ export function readMcpConfig(opts?: {
   };
 
   const userFile = path.join(home, "mcp.json");
-  for (const [name, config] of entriesOf(readConfigFile(userFile), userFile, "user", true)) {
+  for (const [name, config] of entriesOf(readConfigFile(userFile, home), userFile, "user", true, "user")) {
     if (isManagedName(name)) continue;
     order.push(name);
     byName.set(name, config);
@@ -403,36 +578,44 @@ export function readMcpConfig(opts?: {
 
   // Plugin servers come after the person's own file: a name in `mcp.json` always wins. A
   // manifest's config is the same shape as an `mcp.json` entry and is validated by the same parser.
+  // Iterate each active plugin object rather than matching contributions by name: a user plugin
+  // and a trusted project plugin can share a name, and the project plugin's servers must still
+  // carry the project scope (safe environment, no `$VAR`) and its own folder.
   const plugins = opts?.plugins ?? listPluginsSafe({ cwd, home, trusted });
-  for (const entry of pluginContributions(plugins).mcpServers) {
-    if (byName.has(entry.name) || isManagedName(entry.name)) continue;
-    const owner = plugins.find((plugin) => plugin.name === entry.plugin);
-    const source = path.join(owner?.dir ?? path.join(home, "plugins", entry.plugin), "plugin.json");
-    try {
-      // A plugin's server follows the rules of the scope the plugin came from: a folder's own
-      // plugin is repository-controlled like the folder's `mcp.json`, so it gets the project's
-      // safe environment and no `$VAR` — not the person's whole environment.
-      const config = parseServerConfig(source, entry.name, entry.config, owner?.scope ?? "user");
-      // A relative program path such as `server.mjs` is written relative to the plugin folder,
-      // the way its author sees it. Without an explicit cwd the server would start in the app's
-      // own working directory and fail to find the file, so the plugin folder is the default.
-      if (config.type === "stdio" && config.cwd === undefined) {
-        config.cwd = owner?.dir ?? path.join(home, "plugins", entry.plugin);
+  const activePlugins = plugins
+    .filter((plugin) => plugin.enabled && plugin.blocked === undefined)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const owner of activePlugins) {
+    for (const entry of pluginContributions([owner]).mcpServers) {
+      if (byName.has(entry.name) || isManagedName(entry.name)) continue;
+      const source = path.join(owner.dir, "plugin.json");
+      try {
+        // A plugin's server follows the rules of the scope the plugin came from: a folder's own
+        // plugin is repository-controlled like the folder's `mcp.json`, so it gets the project's
+        // safe environment and no `$VAR` — not the person's whole environment.
+        const config = parseServerConfig(source, entry.name, entry.config, owner.scope, "plugin");
+        // A relative program path such as `server.mjs` is written relative to the plugin folder,
+        // the way its author sees it. Without an explicit cwd the server would start in the app's
+        // own working directory and fail to find the file, so the plugin folder is the default.
+        if (config.type === "stdio" && config.cwd === undefined) {
+          config.cwd = owner.dir;
+        }
+        order.push(entry.name);
+        byName.set(entry.name, config);
+      } catch (err) {
+        // One broken plugin must not take the person's own servers down; it is listed as blocked
+        // with the reason, which names the field and never echoes an env/header value.
+        order.push(entry.name);
+        byName.set(entry.name, {
+          name: entry.name,
+          type: "stdio",
+          enabled: false,
+          scope: owner.scope,
+          sourceKind: "plugin",
+          source,
+          blocked: `插件 "${entry.plugin}" 的服务器配置不合法: ${errorMessage(err)}`,
+        });
       }
-      order.push(entry.name);
-      byName.set(entry.name, config);
-    } catch (err) {
-      // One broken plugin must not take the person's own servers down; it is listed as blocked
-      // with the reason, which names the field and never echoes an env/header value.
-      order.push(entry.name);
-      byName.set(entry.name, {
-        name: entry.name,
-        type: "stdio",
-        enabled: false,
-        scope: owner?.scope ?? "user",
-        source,
-        blocked: `插件 "${entry.plugin}" 的服务器配置不合法: ${errorMessage(err)}`,
-      });
     }
   }
 
@@ -442,11 +625,11 @@ export function readMcpConfig(opts?: {
     // An untrusted folder must not be able to break the user's own servers: a project file that
     // does not parse is skipped instead of failing the load. Once the folder is trusted its config
     // is validated strictly again.
-    projectRoot = readConfigFile(projectFile);
+    projectRoot = readConfigFile(projectFile, cwd);
   } catch (err) {
     if (trusted) throw err;
   }
-  for (const [name, config] of entriesOf(projectRoot, projectFile, "project", trusted)) {
+  for (const [name, config] of entriesOf(projectRoot, projectFile, "project", trusted, "project")) {
     // A managed connector owns its server name: neither an untrusted folder nor a trusted project
     // file can swap the account or switch the connector off behind the connector page's back.
     if (isManagedName(name)) continue;
@@ -535,11 +718,43 @@ function secretSlots(args: readonly unknown[]): SecretSlot[] {
 
 const slotKey = (slot: SecretSlot) => `${slot.prefix}#${slot.occurrence}`;
 
-function maskedArgs(args: readonly string[]): string[] {
+export function maskedArgs(args: readonly string[]): string[] {
   const out = [...args];
   for (const slot of secretSlots(args)) {
     if (slot.index >= out.length) continue;
     out[slot.index] = slot.inline ? `${slot.prefix}${MCP_SECRET_MASK}` : MCP_SECRET_MASK;
+  }
+  return out;
+}
+
+/** Whether an argument list still carries a masked credential placeholder. */
+export function argsHaveMaskedSecret(args: readonly string[]): boolean {
+  for (const slot of secretSlots(args)) {
+    if (slot.index >= args.length) continue;
+    const value = args[slot.index];
+    const secret = slot.inline ? value.slice(slot.prefix.length) : value;
+    if (secret === MCP_SECRET_MASK) return true;
+  }
+  return false;
+}
+
+/** Restore masked credential arguments from the previously stored argument list, by slot name. */
+export function mergeMaskedArgs(stored: readonly string[], incoming: readonly string[]): string[] {
+  const previous = new Map<string, string>();
+  for (const slot of secretSlots(stored)) {
+    if (slot.index >= stored.length) continue;
+    const value = stored[slot.index];
+    previous.set(slotKey(slot), slot.inline ? value.slice(slot.prefix.length) : value);
+  }
+  const out = [...incoming];
+  for (const slot of secretSlots(incoming)) {
+    if (slot.index >= out.length) continue;
+    const current = out[slot.index];
+    const secret = slot.inline ? current.slice(slot.prefix.length) : current;
+    if (secret !== MCP_SECRET_MASK) continue;
+    const storedValue = previous.get(slotKey(slot));
+    if (storedValue === undefined) continue;
+    out[slot.index] = slot.inline ? `${slot.prefix}${storedValue}` : storedValue;
   }
   return out;
 }
@@ -549,7 +764,7 @@ function maskedArgs(args: readonly string[]): string[] {
  * host, path and every other parameter. A string that does not parse is masked whole rather than
  * shown as it is: it is no longer possible to tell which part is the secret.
  */
-function maskedUrl(raw: string): string {
+export function maskedUrl(raw: string): string {
   let url: URL;
   try {
     url = new URL(raw);
@@ -567,6 +782,21 @@ function maskedUrl(raw: string): string {
   return url.toString();
 }
 
+/** Whether a URL still carries a masked credential placeholder in userinfo or a secret query. */
+export function urlHasMaskedSecret(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.username === MCP_SECRET_MASK || url.password === MCP_SECRET_MASK) return true;
+  for (const [name, value] of url.searchParams) {
+    if (SECRET_QUERY_NAME.test(name) && value === MCP_SECRET_MASK) return true;
+  }
+  return false;
+}
+
 export function userMcpFile(home: string): string {
   return path.join(home, "mcp.json");
 }
@@ -576,7 +806,7 @@ export function userMcpFile(home: string): string {
  * being replaced: its other keys are the person's too, and their content is not echoed.
  */
 export function readUserMcpConfig(home: string): Record<string, unknown> {
-  return readConfigFile(userMcpFile(home)) ?? {};
+  return readConfigFile(userMcpFile(home), home) ?? {};
 }
 
 /**
@@ -590,7 +820,7 @@ export function updateUserMcpConfig(
 ): void {
   const file = userMcpFile(home);
   withFileLock(file, () => {
-    const root = readConfigFile(file) ?? {};
+    const root = readConfigFile(file, home) ?? {};
     const current = root.mcpServers;
     if (current !== undefined && !isRecord(current)) {
       throw new Error(`${file}: "mcpServers" 必须是对象`);
@@ -619,6 +849,7 @@ export function serverConfigEntry(config: McpServerConfig): Record<string, unkno
     ...(config.url !== undefined ? { url: config.url } : {}),
     ...(config.headers !== undefined ? { headers: { ...config.headers } } : {}),
     ...(config.versionNegotiation !== undefined ? { versionNegotiation: config.versionNegotiation } : {}),
+    ...(config.enabledTools !== undefined ? { enabledTools: [...config.enabledTools] } : {}),
     enabled: config.enabled,
   };
 }
@@ -636,12 +867,13 @@ export function maskedServerConfig(config: McpServerConfig): Record<string, unkn
     ...(config.url !== undefined ? { url: maskedUrl(config.url) } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(config.versionNegotiation !== undefined ? { versionNegotiation: config.versionNegotiation } : {}),
+    ...(config.enabledTools !== undefined ? { enabledTools: [...config.enabledTools] } : {}),
     enabled: config.enabled,
   };
 }
 
 /** A masked userinfo or query value keeps the stored component; a missing one is removed. */
-function mergeUrlSecrets(stored: string | undefined, incoming: string): string {
+export function mergeUrlSecrets(stored: string | undefined, incoming: string): string {
   let next: URL;
   try {
     next = new URL(incoming);
@@ -676,7 +908,7 @@ function mergeUrlSecrets(stored: string | undefined, incoming: string): string {
 }
 
 /** The scheme, host and port of a URL, or "" when it does not parse. */
-function originOf(raw: string): string {
+export function originOf(raw: string): string {
   try {
     return new URL(raw).origin;
   } catch {
@@ -1175,6 +1407,8 @@ interface Runtime {
   client?: Client;
   rawTools: RawTool[];
   tools: McpTool[];
+  /** In-flight single-server retry, so concurrent requests share one reconnect. */
+  retrying?: Promise<{ ok: boolean; error?: string }>;
 }
 
 interface ToolTarget {
@@ -1210,6 +1444,11 @@ function resolveStdioEnv(config: McpServerConfig): Record<string, string> {
     : { ...getDefaultEnvironment() };
   for (const [key, value] of Object.entries(config.env ?? {})) {
     if (!value.startsWith("$")) {
+      if (config.scope !== "user" && value.includes("$")) {
+        throw new Error(
+          `MCP 服务器 "${config.name}" 的环境变量 "${key}" 不能包含 $：项目级配置不读取父进程环境（配置: ${config.source}）`,
+        );
+      }
       env[key] = value;
       continue;
     }
@@ -1237,6 +1476,209 @@ function resolveStdioEnv(config: McpServerConfig): Record<string, string> {
     }
   }
   return env;
+}
+
+/**
+ * Resolve `$VAR` references in HTTP headers. Only user-level servers read the parent environment;
+ * a project-level server must never receive a secret this way. Missing variables fail with the
+ * header name and the variable name — never the header value or the environment value.
+ */
+function resolveHttpHeaders(config: McpServerConfig): Record<string, string> | undefined {
+  if (!config.headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(config.headers)) {
+    if (config.scope !== "user" && value.includes("$")) {
+      throw new Error(
+        `MCP 服务器 "${config.name}" 的请求头 "${key}" 不能引用 $：项目级配置不读取父进程环境（配置: ${config.source}）`,
+      );
+    }
+    if (!value.includes("$")) {
+      out[key] = value;
+      continue;
+    }
+    // User-level headers expand `$VAR` (whole value or embedded, e.g. `Bearer $TOKEN`).
+    const missing: string[] = [];
+    const expanded = value.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (match, name: string) => {
+      const resolved = process.env[name];
+      if (resolved === undefined) {
+        missing.push(name);
+        return match;
+      }
+      return resolved;
+    });
+    if (missing.length > 0) {
+      throw new Error(
+        `MCP 服务器 "${config.name}" 的请求头 "${key}" 引用了未设置的 $${missing[0]}（配置: ${config.source}）`,
+      );
+    }
+    out[key] = expanded;
+  }
+  return out;
+}
+
+/** Display name of a managed connector instance for recovery hints (catalog or custom name). */
+function managedConnectorDisplayName(instanceId: string): string {
+  try {
+    const home = resolveNexonHome();
+    const instance = listConnectorInstances(home).find((item) => item.id === instanceId);
+    if (!instance) return instanceId;
+    if (instance.custom) return instance.custom.name || instanceId;
+    return connectorEntry(instance.connectorId)?.name["zh-CN"] ?? instance.connectorId;
+  } catch {
+    return instanceId;
+  }
+}
+
+/** Fixed setup-page recovery hint shown when a managed connector cannot serve a tool call. */
+function connectorRecoveryHint(instanceId: string): string {
+  return `请在 设置 → 连接器 → ${managedConnectorDisplayName(instanceId)} 重新登录或重新连接后重试`;
+}
+
+/** Whether a managed connector instance is usable: "ok", "disabled" (off/removed) or "auth". */
+function managedConnectorState(instanceId: string): "ok" | "disabled" | "auth" {
+  try {
+    const home = resolveNexonHome();
+    const instance = listConnectorInstances(home).find((item) => item.id === instanceId);
+    if (!instance || !instance.enabled) return "disabled";
+    if (instance.custom) return "ok";
+    const grant = readConnectorGrant(home, instanceId);
+    return grant?.tokens !== undefined ? "ok" : "auth";
+  } catch {
+    return "disabled";
+  }
+}
+
+/** Secret values configured for a server, used to scrub error text before it leaves the registry. */
+function secretsOfConfig(config: McpServerConfig): string[] {
+  const values: string[] = [];
+  const add = (value: string | undefined, minLength = 4): void => {
+    if (typeof value !== "string" || value.length < minLength) return;
+    values.push(value);
+    try {
+      const encoded = encodeURIComponent(value);
+      if (encoded !== value) values.push(encoded);
+    } catch {
+      // An unencodable string still gets its raw form scrubbed.
+    }
+  };
+  const CREDENTIAL_HEADER = /authorization|api[-_]?key|token|secret|password|cookie|credential/i;
+  const addHeader = (name: string, value: string, minLength: number): void => {
+    let resolved = value;
+    if (config.scope === "user" && value.includes("$")) {
+      const missing: string[] = [];
+      const expandedValues: string[] = [];
+      resolved = value.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (match, key: string) => {
+        const found = process.env[key];
+        if (found === undefined) {
+          missing.push(key);
+          return match;
+        }
+        expandedValues.push(found);
+        return found;
+      });
+      // A missing variable fails the connection with a message naming only the header and
+      // variable; nothing was sent, and the placeholder itself must stay readable.
+      if (missing.length > 0) return;
+      for (const item of expandedValues) add(item, 1);
+    }
+    add(resolved, CREDENTIAL_HEADER.test(name) ? 1 : minLength);
+    // A header written as `Bearer <token>` carries the credential in its second part too.
+    const scheme = /^(?:Bearer|Basic)\s+(.+)$/i.exec(resolved);
+    if (scheme) add(scheme[1], 1);
+  };
+  for (const [name, value] of Object.entries(config.headers ?? {})) {
+    addHeader(name, value, 4);
+  }
+  for (const [name, value] of Object.entries(config.env ?? {})) {
+    // stdio env only resolves a whole-value `$VAR`; a literal value containing `$` is sent as is.
+    const resolved = value.startsWith("$") ? process.env[value.slice(1)] : value;
+    add(resolved, CREDENTIAL_HEADER.test(name) ? 1 : 4);
+  }
+  if (config.args !== undefined) {
+    for (const slot of secretSlots(config.args)) {
+      if (slot.index >= config.args.length) continue;
+      const value = config.args[slot.index];
+      add(slot.inline ? value.slice(slot.prefix.length) : value, 1);
+    }
+  }
+  if (config.url !== undefined) {
+    try {
+      const url = new URL(config.url);
+      const decode = (value: string): string => {
+        try { return decodeURIComponent(value); } catch { return value; }
+      };
+      if (url.username !== "") add(decode(url.username), 1);
+      if (url.password !== "") add(decode(url.password), 1);
+      for (const [name, value] of url.searchParams) {
+        if (SECRET_QUERY_NAME.test(name)) add(value, 1);
+      }
+    } catch {
+      // An unparsable URL is rejected elsewhere; nothing reliable to extract here.
+    }
+  }
+  if (config.managedConnectorId !== undefined) {
+    try {
+      const home = resolveNexonHome();
+      const grant = readConnectorGrant(home, config.managedConnectorId);
+      add(grant?.tokens?.access_token, 1);
+      add(grant?.tokens?.refresh_token, 1);
+      add(grant?.tokens?.id_token, 1);
+      add(grant?.codeVerifier, 1);
+      const clientInfo = grant?.clientInformation as Record<string, unknown> | undefined;
+      if (typeof clientInfo?.client_secret === "string") add(clientInfo.client_secret, 1);
+    } catch {
+      // An unreadable grant store only limits which values can be scrubbed.
+    }
+  }
+  return [...new Set(values)];
+}
+
+/** Remove known secret values and bearer/basic credentials from text that may reach the page. */
+function redactWithSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    out = out.split(secret).join("***");
+  }
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi, "$1 ***");
+  return out;
+}
+
+function redactSecrets(text: string, config: McpServerConfig): string {
+  return redactWithSecrets(text, secretsOfConfig(config));
+}
+
+/** Recursively scrub secret values from a structured error payload (arrays/plain objects). */
+function redactStructured(value: unknown, config: McpServerConfig): unknown {
+  const secrets = secretsOfConfig(config);
+  let visited = 0;
+  const walk = (item: unknown, seen: WeakSet<object>): unknown => {
+    if (visited >= 5000) return "[truncated]";
+    visited += 1;
+    if (typeof item === "string") return redactWithSecrets(item, secrets);
+    if (Array.isArray(item)) {
+      if (seen.has(item)) return "[circular]";
+      seen.add(item);
+      return item.map((entry) => walk(entry, seen));
+    }
+    if (isRecord(item)) {
+      if (seen.has(item)) return "[circular]";
+      seen.add(item);
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(item)) {
+        const safeKey = redactWithSecrets(key, secrets);
+        Object.defineProperty(out, safeKey, {
+          value: walk(entry, seen),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      return out;
+    }
+    return item;
+  };
+  return walk(value, new WeakSet<object>());
 }
 
 function blockLine(block: Record<string, unknown>): string {
@@ -1272,19 +1714,6 @@ function renderContent(content: unknown): string {
 /** 存量 stdio 默认保持旧握手；显式配置 auto 才探测，避免额外启动探测子进程。 */
 function stdioNegotiation(config: McpServerConfig): VersionNegotiationMode {
   return config.versionNegotiation === "auto" ? "auto" : "legacy";
-}
-
-/**
- * Whether a managed connector instance is still usable: a custom connector is usable while enabled;
- * a catalog connector needs a stored grant carrying tokens.
- */
-function managedConnectorStillAuthorized(instanceId: string): boolean {
-  const home = resolveNexonHome();
-  const instance = listConnectorInstances(home).find((item) => item.id === instanceId);
-  if (!instance || !instance.enabled) return false;
-  if (instance.custom) return true;
-  const grant = readConnectorGrant(home, instanceId);
-  return grant?.tokens !== undefined;
 }
 
 /** Whether a managed connector instance is a custom (non-OAuth) connector. */
@@ -1354,7 +1783,7 @@ export class McpRegistry {
               : await this.connectHttp(runtime.config);
           client = connected.client;
           const rawTools = await withTimeout(
-            this.fetchTools(client),
+            this.fetchTools(client, runtime.config),
             LIST_TOOLS_TIMEOUT_MS,
             `列出 MCP 服务器 "${runtime.config.name}" 的工具超时`,
           );
@@ -1369,14 +1798,103 @@ export class McpRegistry {
           runtime.client = client;
           runtime.rawTools = rawTools;
           runtime.state = "ready";
+          runtime.error = undefined;
         } catch (err) {
           runtime.state = "failed";
-          runtime.error = errorMessage(err);
+          runtime.error = redactSecrets(errorMessage(err), runtime.config);
           await client?.close().catch(() => undefined);
         }
       }),
     );
     this.assignQualifiedNames();
+  }
+
+  /**
+   * Reconnect one server without touching the others. The target moves to `starting` while it
+   * reconnects, keeps its error on failure, and qualified names/tool targets are recomputed so
+   * status() and listTools() stay accurate.
+   */
+  async retryServer(name: string, fresh?: McpServerConfig): Promise<{ ok: boolean; error?: string }> {
+    if (this.closed) return { ok: false, error: "MCP 服务器集已关闭" };
+    const runtime = this.runtimes.find((item) => item.config.name === name);
+    if (!runtime) return { ok: false, error: `未找到 MCP 服务器 "${name}"` };
+    if (fresh !== undefined && fresh.name === name) runtime.config = fresh;
+    if (!runtime.config.enabled) {
+      // A fresh config that disables/removes this server must stop the old connection too, not
+      // leave it serving tools behind a disabled status.
+      const previous = runtime.client;
+      runtime.client = undefined;
+      runtime.tools = [];
+      runtime.rawTools = [];
+      runtime.state = "stopped";
+      runtime.error = undefined;
+      if (previous) await previous.close().catch(() => undefined);
+      this.assignQualifiedNames();
+      return { ok: false, error: runtime.config.blocked ?? DISABLED_SERVER_REASON };
+    }
+    if (runtime.config.managedConnectorId !== undefined) {
+      const state = managedConnectorState(runtime.config.managedConnectorId);
+      if (state !== "ok") {
+        return {
+          ok: false,
+          error: state === "disabled"
+            ? `连接器已停用，无法重连（${runtime.config.name}）`
+            : `连接器需要重新授权后才能重连（${runtime.config.name}）`,
+        };
+      }
+    }
+    if (runtime.retrying) return await runtime.retrying;
+    const run = this.reconnectRuntime(runtime);
+    runtime.retrying = run;
+    try {
+      return await run;
+    } finally {
+      if (runtime.retrying === run) runtime.retrying = undefined;
+    }
+  }
+
+  private async reconnectRuntime(runtime: Runtime): Promise<{ ok: boolean; error?: string }> {
+    // Only this runtime's connection is replaced; other clients, targets and tools stay untouched.
+    const previous = runtime.client;
+    runtime.client = undefined;
+    runtime.tools = [];
+    runtime.state = "starting";
+    runtime.error = undefined;
+    if (previous) await previous.close().catch(() => undefined);
+
+    let client: Client | undefined;
+    try {
+      if (this.closed) throw new Error("MCP 服务器集已关闭");
+      const connected =
+        runtime.config.type === "stdio"
+          ? await this.connectStdio(runtime.config)
+          : await this.connectHttp(runtime.config);
+      client = connected.client;
+      const rawTools = await withTimeout(
+        this.fetchTools(client, runtime.config),
+        LIST_TOOLS_TIMEOUT_MS,
+        `列出 MCP 服务器 "${runtime.config.name}" 的工具超时`,
+      );
+      if (this.closed) {
+        runtime.state = "failed";
+        runtime.error = "closed while starting";
+        await client.close().catch(() => undefined);
+        this.assignQualifiedNames();
+        return { ok: false, error: runtime.error };
+      }
+      runtime.client = client;
+      runtime.rawTools = rawTools;
+      runtime.state = "ready";
+      runtime.error = undefined;
+      this.assignQualifiedNames();
+      return { ok: true };
+    } catch (err) {
+      runtime.state = "failed";
+      runtime.error = redactSecrets(errorMessage(err), runtime.config);
+      await client?.close().catch(() => undefined);
+      this.assignQualifiedNames();
+      return { ok: false, error: runtime.error };
+    }
   }
 
   async listTools(): Promise<McpTool[]> {
@@ -1388,24 +1906,46 @@ export class McpRegistry {
     args: unknown,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<McpCallResult> {
-    const fail = (text: string): McpCallResult => ({ ok: false, text, isError: true });
+    const fail = (text: string, errorKind: McpCallErrorKind): McpCallResult => ({
+      ok: false, text, isError: true, errorKind,
+    });
     const target = this.toolTargets.get(qualified);
-    if (!target) return fail(`未知的 MCP 工具: ${qualified}`);
+    if (!target) return fail(`未知的 MCP 工具: ${qualified}`, "mcp-unavailable");
 
     const runtime = target.runtime;
+    const config = runtime.config;
+    const managedId = config.managedConnectorId;
     if (runtime.state !== "ready" || !runtime.client) {
-      const detail = runtime.error ? `: ${runtime.error}` : "";
-      return fail(`MCP 服务器 "${runtime.config.name}" 当前不可用（state=${runtime.state}）${detail}`);
+      if (managedId !== undefined) {
+        const state = managedConnectorState(managedId);
+        const hint = connectorRecoveryHint(managedId);
+        if (state === "disabled") {
+          return fail(`连接器已停用，无法调用工具（${config.name}）。${hint}`, "connector-disabled");
+        }
+        if (state === "auth" || (runtime.error !== undefined && isAuthOrSecurityFailure(runtime.error))) {
+          return fail(`连接器已断开或授权已失效（${config.name}）。${hint}`, "connector-auth");
+        }
+        const detail = runtime.error ? `：${redactSecrets(runtime.error, config)}` : "";
+        return fail(`连接器服务当前不可用（${config.name}）${detail}。${hint}`, "connector-unavailable");
+      }
+      const detail = runtime.error ? `: ${redactSecrets(runtime.error, config)}` : "";
+      return fail(`MCP 服务器 "${config.name}" 当前不可用（state=${runtime.state}）${detail}`, "mcp-unavailable");
     }
     // A managed connector that was disconnected (or disabled) since this runtime started must stop
     // serving its tools immediately, even while an old registry is still held by a running turn.
-    if (runtime.config.managedConnectorId !== undefined && !managedConnectorStillAuthorized(runtime.config.managedConnectorId)) {
-      return fail(`连接器已断开或已停用，请先在连接器页面重新连接（${runtime.config.name}）。`);
+    if (managedId !== undefined) {
+      const state = managedConnectorState(managedId);
+      if (state === "disabled") {
+        return fail(`连接器已停用，无法调用工具（${config.name}）。${connectorRecoveryHint(managedId)}`, "connector-disabled");
+      }
+      if (state === "auth") {
+        return fail(`连接器已断开或授权已失效（${config.name}）。${connectorRecoveryHint(managedId)}`, "connector-auth");
+      }
     }
 
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      return fail(`无效的超时时间: ${String(timeoutMs)}ms（${qualified}）`);
+      return fail(`无效的超时时间: ${String(timeoutMs)}ms（${qualified}）`, "invalid-arguments");
     }
 
     let argsObject: Record<string, unknown>;
@@ -1414,7 +1954,7 @@ export class McpRegistry {
     } else if (isRecord(args)) {
       argsObject = args;
     } else {
-      return fail(`工具参数必须是 JSON 对象: ${qualified}`);
+      return fail(`工具参数必须是 JSON 对象: ${qualified}`, "invalid-arguments");
     }
 
     const controller = new AbortController();
@@ -1436,11 +1976,21 @@ export class McpRegistry {
         { name: target.wireName, arguments: argsObject },
         { signal: controller.signal },
       );
-      return this.mapResult(qualified, result);
+      return this.mapResult(qualified, result, runtime);
     } catch (err) {
-      if (timedOut) return fail(`MCP 工具调用超时（${timeoutMs}ms）: ${qualified}`);
-      if (externalSignal?.aborted) return fail(`MCP 工具调用已中止: ${qualified}`);
-      return fail(`MCP 工具调用失败（${qualified}）: ${errorMessage(err)}`);
+      if (timedOut) return fail(`MCP 工具调用超时（${timeoutMs}ms）: ${qualified}`, "timeout");
+      if (externalSignal?.aborted) return fail(`MCP 工具调用已中止: ${qualified}`, "aborted");
+      const detail = redactSecrets(errorMessage(err), config);
+      if (isAuthOrSecurityFailure(err)) {
+        if (managedId !== undefined) {
+          return fail(
+            `连接器授权失败（${config.name}）: ${detail}。${connectorRecoveryHint(managedId)}`,
+            "connector-auth",
+          );
+        }
+        return fail(`MCP 服务器 "${config.name}" 需要授权或认证失败: ${detail}`, "mcp-auth");
+      }
+      return fail(`MCP 工具调用失败（${qualified}）: ${detail}`, "call-failed");
     } finally {
       clearTimeout(timer);
       externalSignal?.removeEventListener("abort", forwardAbort);
@@ -1449,13 +1999,22 @@ export class McpRegistry {
 
   status(): McpServerStatus[] {
     return this.runtimes.map((r) => {
+      const tools = r.state === "ready" ? r.tools : [];
+      const sourceKind: McpServerSourceKind =
+        r.config.sourceKind ?? (r.config.scope === "project" ? "project" : "user");
       const status: McpServerStatus = {
         name: r.config.name,
         type: r.config.type,
         scope: r.config.scope,
+        sourceKind,
         enabled: r.config.enabled,
         state: r.state,
-        tools: r.state === "ready" ? r.tools.length : 0,
+        tools: tools.length,
+        toolDetails: tools.map((tool) => ({
+          name: tool.name,
+          qualified: tool.qualified,
+          description: tool.description,
+        })),
         config: maskedServerConfig(r.config),
       };
       if (r.error !== undefined) status.error = r.error;
@@ -1543,9 +2102,10 @@ export class McpRegistry {
       throw new Error(`MCP 服务器 "${config.name}" 缺少 url（配置: ${config.source}）`);
     }
     const url = new URL(config.url);
+    const resolvedHeaders = resolveHttpHeaders(config);
     const requestInit: RequestInit | undefined =
-      config.headers && Object.keys(config.headers).length > 0
-        ? { headers: config.headers }
+      resolvedHeaders && Object.keys(resolvedHeaders).length > 0
+        ? { headers: resolvedHeaders }
         : undefined;
     // Catalog connectors with OAuth authenticate through the grant stored by the connector page;
     // ordinary servers and custom connectors keep their static headers and never see a provider.
@@ -1593,12 +2153,12 @@ export class McpRegistry {
         }
         return { client };
       } catch (err) {
-        failures.push(`${attempt.label}: ${errorMessage(err)}`);
+        failures.push(`${attempt.label}: ${redactSecrets(errorMessage(err), config)}`);
         await client.close().catch(() => undefined);
         // 401/403、授权取消、TLS 等认证或安全错误不能盲目降级到 SSE 再试一次（会重复授权、掩盖真因）。
         if (isAuthOrSecurityFailure(err)) {
           throw new Error(
-            `连接 MCP 服务器 "${config.name}" 需要授权或认证失败（${safeUrl(url)}）: ${errorMessage(err)}`,
+            `连接 MCP 服务器 "${config.name}" 需要授权或认证失败（${safeUrl(url)}）: ${redactSecrets(errorMessage(err), config)}`,
             { cause: err },
           );
         }
@@ -1608,11 +2168,11 @@ export class McpRegistry {
     }
     // Never echo request headers here: they may carry credentials.
     throw new Error(
-      `连接 MCP 服务器 "${config.name}" 失败（${safeUrl(url)}）: ${failures.join("; ")}`,
+      `连接 MCP 服务器 "${config.name}" 失败（${safeUrl(url)}）: ${redactSecrets(failures.join("; "), config)}`,
     );
   }
 
-  private async fetchTools(client: Client): Promise<RawTool[]> {
+  private async fetchTools(client: Client, config: McpServerConfig): Promise<RawTool[]> {
     const tools: RawTool[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_TOOL_PAGES; page++) {
@@ -1627,6 +2187,9 @@ export class McpRegistry {
       cursor = result.nextCursor;
       if (!cursor) break;
     }
+    // A positive allowlist narrows what the model may call; unnamed tools (including ones the
+    // server adds later) stay hidden. An empty list exposes no tools. The full list is kept so
+    // qualified names stay stable when the allowlist changes (see assignQualifiedNames).
     return tools;
   }
 
@@ -1636,22 +2199,30 @@ export class McpRegistry {
     const used = new Set<string>();
     for (const runtime of this.runtimes) {
       runtime.tools = [];
-      if (runtime.state !== "ready") continue;
+      const allowed = runtime.config.enabledTools === undefined
+        ? undefined
+        : new Set(runtime.config.enabledTools);
       for (const raw of runtime.rawTools) {
+        // Every tool of every server consumes its qualified name, including hidden tools and
+        // servers that are currently failed/starting, so allowlist changes or one server dropping
+        // never shift a name onto a different upstream tool (and its saved policy/disabled state).
         const qualified = allocateQualified(runtime.config.name, raw.name, used);
-        runtime.tools.push({
-          server: runtime.config.name,
-          name: raw.name,
-          description: raw.description,
-          inputSchema: raw.inputSchema,
-          qualified,
-        });
+        if (allowed !== undefined && !allowed.has(raw.name)) continue;
+        if (runtime.state === "ready") {
+          runtime.tools.push({
+            server: runtime.config.name,
+            name: raw.name,
+            description: raw.description,
+            inputSchema: raw.inputSchema,
+            qualified,
+          });
+        }
         this.toolTargets.set(qualified, { runtime, wireName: raw.name });
       }
     }
   }
 
-  private mapResult(qualified: string, result: unknown): McpCallResult {
+  private mapResult(qualified: string, result: unknown, runtime: Runtime): McpCallResult {
     const record = isRecord(result) ? result : {};
     const isError = record.isError === true;
     const structured = record.structuredContent;
@@ -1665,7 +2236,25 @@ export class McpRegistry {
     }
     if (!text && isError) text = `MCP 工具返回错误（无文本）: ${qualified}`;
     const mapped: McpCallResult = { ok: !isError, text, isError };
-    if (structured !== undefined) mapped.structured = structured;
+    if (isError) {
+      const managedId = runtime.config.managedConnectorId;
+      mapped.text = redactSecrets(text, runtime.config);
+      if (isAuthOrSecurityFailure(text)) {
+        if (managedId !== undefined) {
+          mapped.text = `${mapped.text}\n${connectorRecoveryHint(managedId)}`;
+          mapped.errorKind = "connector-auth";
+        } else {
+          mapped.errorKind = "mcp-auth";
+        }
+      } else {
+        mapped.errorKind = "call-failed";
+      }
+    }
+    if (structured !== undefined) {
+      // Error structured content reaches the model/CodeMode too: scrub configured secrets there
+      // as well instead of only redacting the text block.
+      mapped.structured = isError ? redactStructured(structured, runtime.config) : structured;
+    }
     return mapped;
   }
 }

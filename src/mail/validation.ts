@@ -62,7 +62,7 @@ export function validateMailAccountConfig(input: unknown): MailResult<MailAccoun
   const row = asRecord(input);
   if (!row) return fail("Mail account config must be an object.");
   if (!isMailPresetId(row.preset)) {
-    return fail('Unknown mail preset: expected "qq", "foxmail" or "163".');
+    return fail('Unknown mail preset: expected "qq", "foxmail", "163", "gmail" or "outlook".');
   }
   if (!isValidEmailAddress(row.address)) {
     return fail("Invalid email address.");

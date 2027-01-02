@@ -1,14 +1,15 @@
 /**
  * Built-in mail provider presets.
  *
- * Every preset uses implicit TLS on the standard ports (993 / 465). QQ and
- * Foxmail share the same endpoints; Foxmail addresses are full QQ mail addresses
- * too, so the login name is always the full address. Authorization codes, not
- * account passwords, are required by these providers — the caller stores that
- * code as the account secret and passes it in.
+ * Presets use implicit TLS on the standard ports (993 / 465) unless declared
+ * otherwise (Outlook SMTP uses 587 with STARTTLS). QQ and Foxmail share the same
+ * endpoints; Foxmail addresses are full QQ mail addresses too, so the login name
+ * is always the full address. Authorization codes, not account passwords, are
+ * required by these providers — the caller stores that code as the account
+ * secret and passes it in.
  */
 
-export type MailPresetId = "qq" | "foxmail" | "163";
+export type MailPresetId = "qq" | "foxmail" | "163" | "gmail" | "outlook";
 
 export interface MailPresetEndpoint {
   host: string;
@@ -50,9 +51,23 @@ export const MAIL_PRESETS: Readonly<Record<MailPresetId, MailPreset>> = Object.f
     smtp: { host: "smtp.163.com", port: 465, secure: true },
     needsImapId: true,
   }),
+  gmail: Object.freeze({
+    id: "gmail",
+    label: { "zh-CN": "Gmail", en: "Gmail" },
+    imap: { host: "imap.gmail.com", port: 993, secure: true },
+    smtp: { host: "smtp.gmail.com", port: 465, secure: true },
+    needsImapId: false,
+  }),
+  outlook: Object.freeze({
+    id: "outlook",
+    label: { "zh-CN": "Outlook", en: "Outlook" },
+    imap: { host: "outlook.office365.com", port: 993, secure: true },
+    smtp: { host: "smtp.office365.com", port: 587, secure: false },
+    needsImapId: false,
+  }),
 });
 
-export const MAIL_PRESET_IDS: readonly MailPresetId[] = Object.freeze(["qq", "foxmail", "163"]);
+export const MAIL_PRESET_IDS: readonly MailPresetId[] = Object.freeze(["qq", "foxmail", "163", "gmail", "outlook"]);
 
 export function listMailPresets(): MailPreset[] {
   return MAIL_PRESET_IDS.map((id) => MAIL_PRESETS[id]);

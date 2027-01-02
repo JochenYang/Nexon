@@ -31,11 +31,13 @@ export interface SendMailFailure {
 
 export type SendMailResult = SendMailSuccess | SendMailFailure;
 
-function createSmtpTransport(config: MailAccountConfig, preset: MailPreset): Transporter {
-  const options: SMTPTransportOptions = {
+export function smtpTransportOptions(config: MailAccountConfig, preset: MailPreset): SMTPTransportOptions {
+  return {
     host: preset.smtp.host,
     port: preset.smtp.port,
     secure: preset.smtp.secure,
+    // Non-implicit-TLS presets (Outlook SMTP 587) must upgrade with STARTTLS before AUTH.
+    ...(preset.smtp.secure ? {} : { requireTLS: true }),
     auth: { user: config.address, pass: config.secret },
     connectionTimeout: SMTP_CONNECT_TIMEOUT_MS,
     greetingTimeout: SMTP_GREETING_TIMEOUT_MS,
@@ -43,7 +45,10 @@ function createSmtpTransport(config: MailAccountConfig, preset: MailPreset): Tra
     logger: false,
     debug: false,
   };
-  return createTransport(options);
+}
+
+function createSmtpTransport(config: MailAccountConfig, preset: MailPreset): Transporter {
+  return createTransport(smtpTransportOptions(config, preset));
 }
 
 function buildMessage(config: MailAccountConfig, input: SendMailInput): SendMailOptions {

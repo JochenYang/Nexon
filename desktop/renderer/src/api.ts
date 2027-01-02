@@ -573,12 +573,16 @@ export interface McpServerRow {
   type: string;
   /** Whose server it is: the person's own (`user`) is editable, this folder's (`project`) is not. */
   scope?: "user" | "project";
+  /** Where the entry came from: user, project, plugin or managed connector. */
+  sourceKind?: "user" | "project" | "plugin" | "connector";
   /** Whether the person has the server switched on. */
   enabled?: boolean;
   state: string;
   error?: string;
   blocked?: string;
   tools: number;
+  /** Tools this server exposes, for per-server management. */
+  toolDetails?: Array<{ name: string; qualified: string; description: string }>;
   /**
    * The server's configuration as it can be shown: values of `env` and `headers` come back as
    * masks, and a mask sent back means "keep what is stored".
@@ -1430,6 +1434,31 @@ export interface CustomConnectorInput {
   cwd?: string;
 }
 
+export type ConnectorFailureKind =
+  | "needs-auth"
+  | "reauth"
+  | "dependency-missing"
+  | "config"
+  | "network"
+  | "auth"
+  | "service"
+  | "not-ready";
+export type ConnectorRecoveryAction =
+  | "connect"
+  | "reauth"
+  | "retry"
+  | "check-dependency"
+  | "edit-config"
+  | "reload";
+
+export interface ConnectorToolDetail {
+  name: string;
+  qualified: string;
+  description: string;
+  disabled: boolean;
+  policy: boolean;
+}
+
 export interface ConnectorRow {
   id: string;
   connectorId: string;
@@ -1439,10 +1468,19 @@ export interface ConnectorRow {
   carrier: "mcp-oauth" | "cli" | "mail" | "custom";
   state: "connected" | "starting" | "needs-auth" | "needs-reauth" | "disabled" | "dependency-missing" | "error";
   enabled: boolean;
+  configured?: boolean;
   label?: string;
   serverName?: string;
+  hint?: Record<string, string>;
   error?: string;
+  diagnostic?: {
+    kind: ConnectorFailureKind;
+    action?: ConnectorRecoveryAction;
+    message?: string;
+    retryable?: boolean;
+  };
   tools?: number;
+  toolDetails?: ConnectorToolDetail[];
   /** CLI login in progress: link to open next and which step it is. */
   authorizationUrl?: string;
   authStep?: "config" | "login";
@@ -2229,6 +2267,9 @@ export const api = {
       builtin?: { name: string; description: string; disabled: boolean; policy?: boolean }[];
       error?: string }>("/api/mcp"),
   reloadMcpWithoutSession: () => request<{ ok: true }>("/api/mcp/reload", {}),
+  retryMcpServer: (name: string) => request<{ ok: boolean; error?: string }>("/api/mcp/retry", { name }),
+  refreshConnector: (connectorId: string) =>
+    request<{ state?: string; ok?: boolean; error?: string }>("/api/connectors", { connectorId, action: "refresh" }),
   skillsWithoutSession: () =>
     request<SkillsApiPayload>("/api/skills"),
   subagentChoices: () =>

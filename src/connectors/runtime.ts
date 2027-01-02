@@ -75,6 +75,7 @@ export function readManagedConnectorConfigs(home: string): McpServerConfig[] {
             }),
         enabled: true,
         scope: "user",
+        sourceKind: "connector",
         source: `connector:custom:${instance.id}`,
         managedConnectorId: instance.id,
       });
@@ -90,6 +91,7 @@ export function readManagedConnectorConfigs(home: string): McpServerConfig[] {
       url: entry.url,
       enabled: grant?.tokens !== undefined,
       scope: "user",
+      sourceKind: "connector",
       source: `connector:${instance.connectorId}`,
       managedConnectorId: instance.id,
       ...(grant?.tokens === undefined

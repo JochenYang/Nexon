@@ -499,7 +499,7 @@ export function SettingsWindow({
             <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" || page === "subagents" ? "max-w-4xl" : "max-w-3xl")}>
               {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
               {page === "work-mode" ? <WorkModePage settings={settings} change={change} onReplayOnboarding={onReplayOnboarding} /> : null}
-              {page === "connectors" ? <ConnectorsPage /> : null}
+              {page === "connectors" ? <ConnectorsPage settings={settings} change={change} /> : null}
               {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
               {page === "notifications" ? <NotificationsPage settings={settings} change={change} /> : null}
               {page === "personalization" ? <PersonalizationPage /> : null}

@@ -12,10 +12,13 @@ import { useEffect, useState } from "react";
 import { AlertCircle, Check } from "lucide-react";
 import { api, type ConnectorRow, type CustomConnectorInput } from "../../api";
 import { Button } from "@/components/motion/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
+import { Switch } from "@/components/motion/switch";
 import { Card, ConfirmButton, Empty, Input } from "../shared";
 import { Textarea } from "@/components/motion/textarea";
 import { PasswordReveal } from "@/components/motion/password-reveal";
 import { useSettingsStrings } from "../use-settings-strings";
+import { useI18n } from "../../i18n";
 import { ConnectorIcon } from "./connector-icons";
 
 function openExternalUrl(url: string): void {
@@ -181,11 +184,16 @@ function Badge({ row, t, authorizing }: { row: ConnectorRow; t: (key: string, va
   return <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">{t("connectorNeedsAuth")}</span>;
 }
 
-export function ConnectorsPage() {
+export function ConnectorsPage({ settings, change }: {
+  settings: Record<string, unknown>;
+  change: (key: string, value: unknown) => void;
+}) {
   const { t } = useSettingsStrings();
+  const { locale } = useI18n();
   const [rows, setRows] = useState<ConnectorRow[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string>("");
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [authorizing, setAuthorizing] = useState<Record<string, boolean>>({});
   const [mailAddress, setMailAddress] = useState<Record<string, string>>({});
   const [mailSecret, setMailSecret] = useState<Record<string, string>>({});
@@ -202,7 +210,6 @@ export function ConnectorsPage() {
   useEffect(() => {
     setStdioArmed(false);
   }, [customForm]);
-  const locale = typeof document !== "undefined" && document.documentElement.lang ? document.documentElement.lang : "zh-CN";
 
   const load = async (): Promise<void> => {
     try {
@@ -352,6 +359,45 @@ export function ConnectorsPage() {
     }
   };
 
+  /** Retry a configured connector's service without touching any other connector or MCP server. */
+  const retry = async (row: ConnectorRow): Promise<void> => {
+    setBusy(row.connectorId);
+    clearRowError(row.connectorId);
+    try {
+      const result = await api.refreshConnector(row.connectorId);
+      if (result.error) setRowErrors((prev) => ({ ...prev, [row.connectorId]: result.error ?? "" }));
+      await load();
+    } catch (err) {
+      setRowErrors((prev) => ({ ...prev, [row.connectorId]: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const offTools = new Set(
+    Array.isArray(settings.disabled_tools)
+      ? (settings.disabled_tools as unknown[]).filter((name): name is string => typeof name === "string")
+      : [],
+  );
+  const policies = settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
+    ? settings.tool_policies as Record<string, string>
+    : {};
+  const toggleTool = (qualified: string, on: boolean): void => {
+    // Start from the complete saved set: tools that are not shown here (another server, a
+    // connector that is offline) keep their disabled entries.
+    const next = new Set(offTools);
+    if (on) next.delete(qualified);
+    else next.add(qualified);
+    change("disabled_tools", [...next]);
+  };
+  const setToolPolicy = (qualified: string, value: string): void => {
+    const next = { ...policies, [qualified]: value };
+    for (const [key, val] of Object.entries(next)) {
+      if (val === "auto") delete next[key];
+    }
+    change("tool_policies", next);
+  };
+
   const saveCustom = async (): Promise<void> => {
     if (!customForm || savingCustom) return;
     const parsed = formToCustom(customForm);
@@ -456,7 +502,7 @@ export function ConnectorsPage() {
                   <span>{rowError}</span>
                 </p>
               ) : null}
-              <p className="text-[11.5px] text-tertiary">{t("connectorMailHint")}</p>
+              <p className="text-[11.5px] text-tertiary">{row.hint?.[locale] ?? row.hint?.["zh-CN"] ?? t("connectorMailHint")}</p>
             </div>
           ) : null}
           {rowError && row.carrier !== "mail" ? (
@@ -465,12 +511,67 @@ export function ConnectorsPage() {
               <span>{rowError}</span>
             </p>
           ) : null}
+          {row.toolDetails && row.toolDetails.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              <Button
+                size="sm"
+                variant="ghost"
+                className="w-fit px-2"
+                data-testid={`connector-tools-toggle-${row.connectorId}`}
+                onClick={() => setExpandedTools((prev) => ({ ...prev, [row.connectorId]: !prev[row.connectorId] }))}
+              >
+                {t("connectorToolsCount", { count: row.toolDetails.length })}
+                {" · "}
+                {row.toolDetails.filter((tool) => !offTools.has(tool.qualified)).length}/{row.toolDetails.length}
+              </Button>
+              {expandedTools[row.connectorId] ? (
+                <div data-testid={`connector-tools-${row.connectorId}`} className="flex flex-col gap-0.5 rounded-lg border border-border p-1">
+                  {row.toolDetails.map((tool) => (
+                    <div key={tool.qualified} className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5 hover:bg-hover">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-caption text-foreground">{tool.name}</div>
+                        {tool.description ? <div className="truncate text-caption text-tertiary">{tool.description}</div> : null}
+                      </div>
+                      {tool.policy ? (
+                        <Select value={policies[tool.qualified] ?? "auto"} onValueChange={(next) => setToolPolicy(tool.qualified, next)}>
+                          <SelectTrigger compact className="w-40" aria-label={t("toolsPolicyLabel", { name: tool.qualified })} data-testid={`connector-tool-policy-${tool.qualified}`}>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="auto">{t("toolsPolicyAuto")}</SelectItem>
+                            <SelectItem value="always_ask">{t("toolsPolicyAsk")}</SelectItem>
+                            <SelectItem value="always_allow">{t("toolsPolicyAllow")}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      ) : null}
+                      <Switch
+                        checked={!offTools.has(tool.qualified)}
+                        ariaLabel={t("toolsUse", { name: tool.qualified })}
+                        onCheckedChange={(on) => toggleTool(tool.qualified, on)}
+                      />
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3">
           <span className="truncate text-[11.5px] text-tertiary">{noteFor(row)}</span>
           <div className="flex shrink-0 items-center gap-2">
             {row.carrier === "custom" ? (
               <>
+                {(row.diagnostic?.action === "retry" || row.diagnostic?.action === "reload") ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid={`connector-retry-${row.connectorId}`}
+                    disabled={busy === row.connectorId}
+                    onClick={() => void retry(row)}
+                  >
+                    {busy === row.connectorId ? t("actionLoading") : t("mcpRetry")}
+                  </Button>
+                ) : null}
                 <Button
                   size="sm"
                   variant="outline"
@@ -503,6 +604,16 @@ export function ConnectorsPage() {
                   <Button size="sm" variant="outline" disabled={busy === row.connectorId} onClick={() => void disconnect(row)}>
                     {t("connectorDisconnect")}
                   </Button>
+                ) : (row.diagnostic?.action === "retry" || row.diagnostic?.action === "reload") ? (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    data-testid={`connector-retry-${row.connectorId}`}
+                    disabled={busy === row.connectorId || !row.enabled}
+                    onClick={() => void retry(row)}
+                  >
+                    {busy === row.connectorId ? t("actionLoading") : t("mcpRetry")}
+                  </Button>
                 ) : (
                   <Button
                     size="sm"
@@ -514,7 +625,9 @@ export function ConnectorsPage() {
                       ? t("actionLoading")
                       : row.carrier === "mail" && lastFailed[row.connectorId]
                         ? t("connectorRetryConnect")
-                        : t("connectorConnect")}
+                        : row.state === "needs-reauth"
+                          ? t("connectorNeedsReauth")
+                          : t("connectorConnect")}
                   </Button>
                 )}
                 <Button size="sm" variant="ghost" disabled={busy === row.connectorId} onClick={() => void toggle(row)}>
@@ -541,8 +654,13 @@ export function ConnectorsPage() {
     );
   };
 
-  const collaboration = (rows ?? []).filter((row) => row.carrier !== "mail");
-  const mail = (rows ?? []).filter((row) => row.carrier === "mail");
+  const allRows = rows ?? [];
+  const attention = allRows.filter((row) => row.configured === true && row.diagnostic !== undefined
+    && ["error", "needs-reauth", "dependency-missing"].includes(row.state));
+  const attentionIds = new Set(attention.map((row) => row.connectorId));
+  const remaining = allRows.filter((row) => !attentionIds.has(row.connectorId));
+  const collaboration = remaining.filter((row) => row.carrier !== "mail");
+  const mail = remaining.filter((row) => row.carrier === "mail");
 
   return (
     <div className="flex flex-col gap-2">
@@ -551,6 +669,17 @@ export function ConnectorsPage() {
         <Empty>{t("connectorsEmpty")}</Empty>
       ) : (
         <>
+          {attention.length > 0 ? (
+            <div className="mb-5 flex flex-col gap-2" data-testid="connector-attention">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[13px] font-semibold text-foreground">{t("connectorNeedsAttention")}</h3>
+                <span className="text-[13px] text-tertiary">{attention.length}</span>
+              </div>
+              <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+                {attention.map(renderCard)}
+              </div>
+            </div>
+          ) : null}
           <div className="mb-3 flex items-center gap-2">
             <h3 className="text-[13px] font-semibold text-foreground">{t("connectorSectionCollab")}</h3>
             <span className="text-[13px] text-tertiary">{collaboration.length}</span>
