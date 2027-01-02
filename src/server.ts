@@ -58,6 +58,7 @@ import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, pars
 import { listConnectorRows, setConnectorEnabled, disconnectConnector, uninstallCliConnector, connectConnector, connectMailConnector, connectCliConnector, refreshCliState, addCustomConnector, updateCustomConnector, removeCustomConnector, connectorServerNameFor } from "./connectors/service.js";
 import { connectorEntry as connectorEntryOf } from "./connectors/catalog.js";
 import { networkAllowlist } from "./policy.js";
+import { SseSender } from "./sse-send.js";
 import { SUBAGENT_ID, readRuns, summaryOf, type SubagentSummary } from "./subagent-runs.js";
 import { searchSessions } from "./search.js";
 import { fileIndexFor } from "./file-index.js";
@@ -668,7 +669,7 @@ export class WebHub {
   mcp: { registry: McpRegistry; tools: McpTool[] } | null = null;
   /** Isolated user-level plugin runtime processes started by this hub. */
   pluginRuntime: PluginRuntimeHost | null = null;
-  /** Runtime hosts replaced while a turn was still using them; closed with the hub. */
+  /** Runtime hosts replaced while a turn was still using them; closed when no session has active work. */
   private retiredRuntimes: PluginRuntimeHost[] = [];
   /** Runtime host currently booting so closing/stopping the hub cancels it cleanly. */
   private pluginRuntimeBooting: PluginRuntimeHost | null = null;
@@ -684,8 +685,10 @@ export class WebHub {
   get mcpStarting(): boolean {
     return this.mcpPending > 0;
   }
-  /** Registries replaced while a turn was still using them; closed with the hub. */
+  /** Registries replaced while a turn was still using them; closed when no session has active work. */
   private retired: McpRegistry[] = [];
+  /** Closes of already reclaimed retired instances still settling; awaited by `close()`. */
+  private readonly retiredCloseTasks = new Set<Promise<void>>();
   /** The registry whose servers are being started right now, so closing the hub can stop it. */
   private mcpBooting: McpRegistry | null = null;
   /**
@@ -841,6 +844,7 @@ export class WebHub {
     this.idleSweep = setInterval(() => {
       try { this.teams.sweepIdleWorkers(); } catch { /* best effort */ }
       try { this.sweepIdleControllers(); } catch { /* best effort */ }
+      try { void this.reclaimRetiredRuntimes().catch(() => undefined); } catch { /* best effort */ }
       // Check trash auto-clean at most once an hour (only removes entries when the setting is on).
       if (Date.now() - this.lastTrashAutoCleanAt >= 60 * 60_000) {
         this.lastTrashAutoCleanAt = Date.now();
@@ -895,6 +899,54 @@ export class WebHub {
       if (this.releaseController(row.id)) released += 1;
     }
     return released;
+  }
+
+  /**
+   * Close the MCP registries and plugin runtimes that were replaced while a session was still
+   * using them, once no session has active work (busy turn, queued message, approval, ask,
+   * subagent) and no MCP/plugin start is in flight. The instances are detached before closing, so
+   * a failure on one is logged and never blocks the others or a later pass. Returns how many were
+   * reclaimed.
+   */
+  reclaimRetiredRuntimes(): Promise<number> {
+    if (this.closed) return Promise.resolve(0);
+    if (this.mcpPending > 0 || this.mcpBooting || this.pluginRuntimeBooting) return Promise.resolve(0);
+    if (this.retired.length === 0 && this.retiredRuntimes.length === 0) return Promise.resolve(0);
+    for (const controller of this.controllers.values()) {
+      if (controller.hasActiveWork()) return Promise.resolve(0);
+    }
+    const registries = this.retired;
+    const runtimes = this.retiredRuntimes;
+    this.retired = [];
+    this.retiredRuntimes = [];
+    const tasks: Promise<void>[] = [];
+    for (const registry of registries) {
+      tasks.push(this.closeRetired("MCP registry", () => registry.close()));
+    }
+    for (const runtime of runtimes) {
+      tasks.push(this.closeRetired("plugin runtime", () => runtime.close()));
+    }
+    const done = Promise.all(tasks).then(() => undefined);
+    this.retiredCloseTasks.add(done);
+    void done.finally(() => { this.retiredCloseTasks.delete(done); });
+    return done.then(() => registries.length + runtimes.length);
+  }
+
+  /** Close one retired instance, turning a synchronous throw or rejection into a log line. */
+  private closeRetired(label: string, close: () => unknown): Promise<void> {
+    const failed = (err: unknown) => {
+      try {
+        process.stderr.write(`[nexon:service] failed to close retired ${label}: ${errorText(err).slice(0, 200)}\n`);
+      } catch {
+        // Logging is best effort; the caller still continues with the other instances.
+      }
+    };
+    try {
+      return Promise.resolve(close()).then(() => undefined, failed);
+    } catch (err) {
+      failed(err);
+      return Promise.resolve();
+    }
   }
 
   /** Re-read the team context for one session after its membership or teammates changed. */
@@ -2936,14 +2988,15 @@ export class WebHub {
     // A start that is still under way stops here too: its servers' children would otherwise keep
     // running until their connect timeout, after the app they belong to has gone.
     const pending: Array<Promise<unknown>> = [];
-    if (this.mcpBooting) pending.push(this.mcpBooting.close());
-    if (this.mcp) pending.push(this.mcp.registry.close());
-    for (const registry of this.retired) pending.push(registry.close());
+    if (this.mcpBooting) pending.push(this.closeRetired("MCP registry", () => this.mcpBooting!.close()));
+    if (this.mcp) pending.push(this.closeRetired("MCP registry", () => this.mcp!.registry.close()));
+    for (const registry of this.retired) pending.push(this.closeRetired("MCP registry", () => registry.close()));
     this.retired = [];
-    if (this.pluginRuntimeBooting) pending.push(this.pluginRuntimeBooting.close());
-    if (this.pluginRuntime) pending.push(this.pluginRuntime.close());
-    for (const runtime of this.retiredRuntimes) pending.push(runtime.close());
+    if (this.pluginRuntimeBooting) pending.push(this.closeRetired("plugin runtime", () => this.pluginRuntimeBooting!.close()));
+    if (this.pluginRuntime) pending.push(this.closeRetired("plugin runtime", () => this.pluginRuntime!.close()));
+    for (const runtime of this.retiredRuntimes) pending.push(this.closeRetired("plugin runtime", () => runtime.close()));
     this.retiredRuntimes = [];
+    for (const task of this.retiredCloseTasks) pending.push(task);
     // Code-index workers live for the process; closing the hub stops them too.
     this.closing = Promise.allSettled([...pending, closeCodeIndexManager(this.store.home)]).then(() => undefined);
     return this.closing;
@@ -3470,29 +3523,81 @@ function staticFile(res: http.ServerResponse, webDir: string, pathname: string):
   res.end(body);
 }
 
-function sse(req: http.IncomingMessage, res: http.ServerResponse, controller: SessionController, onClose?: () => void): void {
+export function sse(req: http.IncomingMessage, res: http.ServerResponse, controller: SessionController, onClose?: () => void): void {
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-store",
     Connection: "keep-alive",
   });
-  res.write(`data: ${JSON.stringify({ type: "hello", state: controller.state(), resumed: false, seq: 0 })}\n\n`);
   let closed = false;
-  const unsubscribe = controller.subscribe((ev) => {
-    res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
+  let ping: ReturnType<typeof setInterval> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const sender = new SseSender({
+    write: (chunk) => {
+      if (closed || res.writableEnded || res.destroyed) {
+        close(true);
+        return true;
+      }
+      try {
+        // Only a normal `false` return is backpressure; a thrown write is a broken socket.
+        return res.write(chunk);
+      } catch {
+        close(true);
+        return true;
+      }
+    },
+  }, {
+    // The subscriber fell too far behind: end this response so EventSource reconnects and the
+    // page's hello + read catch up from the journal, instead of dropping a frame on this stream.
+    onOverflow: () => close(true),
   });
-  const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
-  const close = () => {
-    clearInterval(ping);
-    unsubscribe();
-    if (!closed) {
-      closed = true;
-      onClose?.();
+  function onDrain(): void {
+    sender.drain();
+  }
+  function onError(): void {
+    close(true);
+  }
+  function close(endResponse = false): void {
+    if (closed) return;
+    closed = true;
+    if (ping) clearInterval(ping);
+    unsubscribe?.();
+    res.removeListener("drain", onDrain);
+    res.removeListener("error", onError);
+    sender.close();
+    if (endResponse) {
+      try {
+        if (!res.writableEnded && !res.destroyed) res.end();
+      } catch {
+        try { res.destroy(); } catch { /* already gone */ }
+      }
     }
-  };
-  req.on("close", close);
-  req.on("error", close);
-  res.on("close", close);
+    onClose?.();
+  }
+  sender.send(`data: ${JSON.stringify({ type: "hello", state: controller.state(), resumed: false, seq: 0 })}\n\n`);
+  if (closed || sender.isClosed) {
+    close(true);
+    return;
+  }
+  const un = controller.subscribe((ev) => {
+    if (closed || sender.isClosed) return;
+    sender.send(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
+  });
+  unsubscribe = un;
+  if (closed) {
+    // A synchronous event during subscribe failed and closed the stream before `unsubscribe` was set.
+    un();
+    return;
+  }
+  ping = setInterval(() => {
+    // A blocked stream skips pings: the queued events already keep the connection alive once read.
+    if (!closed && !sender.isClosed && !sender.isBlocked) sender.send(": ping\n\n");
+  }, 15_000);
+  res.on("drain", onDrain);
+  res.on("error", onError);
+  req.on("close", () => close());
+  req.on("error", () => close());
+  res.on("close", () => close());
 }
 
 /**

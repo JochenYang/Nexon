@@ -134,7 +134,15 @@ node scripts/perf-gate.mjs --list      # list benchmark paths
 ```
 
 `run-gates.mjs` runs gates one at a time and stops at the first failure; `perf-gate.mjs` runs each
-path in an independent child process with a fixed seed so two runs can be compared. The `deps`
+path in an independent child process with a fixed seed so two runs can be compared. Paths cover
+command policy, transcript budget, config loading, session open/history replay (`session-open`),
+long-session event replay and streamed text deltas (`stream-long-session`), context usage over a
+long message list (`context-long`), large bash output spilling (`tool-output`), session overview
+listing (`overview-scale`) and code worker lifecycle (`worker-lifecycle`); select a subset with
+`node scripts/perf-gate.mjs --only session-open,tool-output`. Every record carries a checksum
+derived from deterministic inputs/outcomes so equal seeds compare across runs, plus a
+`memoryAfter` snapshot (`rss`, `heapUsed`, `external` in bytes) taken after timing and assertions —
+it is a post-run reading, not a peak measurement. The `deps`
 gate uses `scripts/check-deps.mjs` (TypeScript compiler API) to require every external import under
 `src/` to be declared in `package.json`; `deps-pinned` checks version specs are explicit semver
 ranges or exact versions (no `*`/`latest`/URLs/`file:`/`workspace:`). The `structure` gate uses

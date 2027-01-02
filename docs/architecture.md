@@ -226,8 +226,9 @@ saving so it cannot undo a completion.
 Live changes received during an overview request take precedence over that snapshot. Opening a conversation clears its unseen end,
 a wait clears when it is answered, and the dot does not follow the notification settings. While
 something runs the page keeps refreshing the overview when hidden, so the dot hears of a
-conversation ending out of sight. Scheduled and automation completions are not counted: they have
-their own notices.
+conversation ending out of sight. The page coalesces overview refreshes: a trigger during an
+in-flight request reuses that request and schedules one trailing refresh. Scheduled and automation
+completions are not counted: they have their own notices.
 
 **Right-hand panels and Git.** `src/preview-types.ts` is the single preview description: the
 file kinds and extensions, the `PREVIEW_ASSET` allowlist, the `previewDescriptor` sent with a
@@ -1056,7 +1057,12 @@ starts switched off, with `validate`/`preview` read-only and `install` following
   move a saved policy/disabled entry onto another tool. `McpRegistry.retryServer` reconnects one
   server from its latest config and re-registers its qualified tool names without disturbing
   others (`POST /api/mcp/retry`, `POST /api/sessions/:id/mcp/retry`), serialized with MCP restarts;
-  a server not yet in the registry starts from files once and retries. Tool failures carry a
+  a server not yet in the registry starts from files once and retries. Old MCP registries and
+  plugin runtimes replaced while a turn was running are closed once no controller has active work
+  (busy turn, queue, approval, ask, subagent); hub close remains the fallback. Session SSE frames
+  go through a bounded ordered sender: a slow consumer pauses direct writes and drains its queue
+  in order, and a queue over the byte cap ends that response so EventSource reconnects and reads
+  the record again. Tool failures carry a
   stable `errorKind` (`connector-auth`, `connector-disabled`, `connector-unavailable`,
   `mcp-auth`, `mcp-unavailable`, `invalid-arguments`, `timeout`, `aborted`, `call-failed`) and a
   recovery hint pointing at the settings page; the kernel never retries a tool call itself.
@@ -1600,6 +1606,9 @@ every call.
 **Tool results as artifacts.** A result larger than the per-tool inline limit is written to
 `<sessionDir>/artifacts/` and the transcript keeps a receipt — id, byte size, digest and path —
 plus a bounded preview, so a huge output costs the context a few lines instead of everything.
+Local Bash output over the inline limit streams to its `log/outputs` file while the command runs
+(only a bounded head/tail preview stays in memory), then the artifact is copied from that file in
+chunks; spill write failures or outputs over the artifact limit fall back to the bounded preview.
 `GET /api/sessions/<id>/artifacts/<artifactId>?offset=&limit=` reads one piece by character
 offset and answers with the next offset and whether more remains; the conversation's tool row can
 open the file or read it on in place. When the folder refuses the write, the result degrades to a

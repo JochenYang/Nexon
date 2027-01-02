@@ -103,45 +103,120 @@ function sumComponents(components: Record<ContextComponent, number>): number {
   return total;
 }
 
-/**
- * Count quarter-tokens the way the transcript does: an ASCII character is a quarter of a token,
- * any other code point is a whole one. Image payloads are skipped — their bytes are not text the
- * model reads as tokens. Returned as an integer number of tokens, rounded at the end.
- */
-function valueQuarters(value: unknown): number {
+function countStringQuarters(input: string): number {
   let quarters = 0;
-  const walk = (input: unknown): void => {
-    if (typeof input === "string") {
-      for (const character of input) {
-        quarters += (character.codePointAt(0) ?? 0) < 0x80 ? 1 : 4;
-      }
-    } else if (Array.isArray(input)) {
-      for (const item of input) walk(item);
-    } else if (input && typeof input === "object") {
-      for (const [key, item] of Object.entries(input)) {
-        if (key === "image_url" || key === "image") continue;
-        walk(item);
-      }
-    }
-  };
-  walk(value);
+  for (const character of input) {
+    quarters += (character.codePointAt(0) ?? 0) < 0x80 ? 1 : 4;
+  }
   return quarters;
 }
 
+/**
+ * Bounded cache for text estimates: strings cannot be WeakMap keys, so entries are evicted
+ * oldest-first once either the entry count or the total retained characters exceeds the limit.
+ * A single string larger than the character budget is counted without being retained.
+ */
+const TEXT_CACHE_MAX_ENTRIES = 256;
+const TEXT_CACHE_MAX_CHARS = 256 * 1024;
+const textQuartersCache = new Map<string, number>();
+let textCacheChars = 0;
+
+function cachedStringQuarters(input: string): number {
+  if (input.length === 0) return 0;
+  const cached = textQuartersCache.get(input);
+  if (cached !== undefined) {
+    // Refresh recency so a hot string survives eviction of older entries.
+    textQuartersCache.delete(input);
+    textQuartersCache.set(input, cached);
+    return cached;
+  }
+  const quarters = countStringQuarters(input);
+  if (input.length <= TEXT_CACHE_MAX_CHARS) {
+    while (
+      textQuartersCache.size >= TEXT_CACHE_MAX_ENTRIES
+      || textCacheChars + input.length > TEXT_CACHE_MAX_CHARS
+    ) {
+      const oldest = textQuartersCache.keys().next();
+      if (oldest.done) break;
+      textQuartersCache.delete(oldest.value);
+      textCacheChars -= oldest.value.length;
+    }
+    textQuartersCache.set(input, quarters);
+    textCacheChars += input.length;
+  }
+  return quarters;
+}
+
+/**
+ * Count quarter-tokens the way the transcript does: an ASCII character is a quarter of a token,
+ * any other code point is a whole one. Image payloads are skipped — their bytes are not text the
+ * model reads as tokens. Returned as an integer number of quarters, rounded at the end.
+ */
+function countValueQuarters(value: unknown): number {
+  if (typeof value === "string") return cachedStringQuarters(value);
+  if (Array.isArray(value)) {
+    let quarters = 0;
+    for (const item of value) quarters += countValueQuarters(item);
+    return quarters;
+  }
+  if (value && typeof value === "object") {
+    let quarters = 0;
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "image_url" || key === "image") continue;
+      quarters += countValueQuarters(item);
+    }
+    return quarters;
+  }
+  return 0;
+}
+
+/**
+ * Quarter-token counts per message object, shared with `Transcript.estimateTokens`. A message is
+ * treated as immutable: a changed message is a new object, so its count is recomputed. The WeakMap
+ * lets old message objects be collected with the transcript that owned them.
+ */
+const messageQuartersCache = new WeakMap<object, number>();
+
+/** Quarter-tokens of one message, counted once per object identity. */
+export function messageQuarters(message: ChatMessage): number {
+  if (message !== null && typeof message === "object") {
+    const cached = messageQuartersCache.get(message);
+    if (cached !== undefined) return cached;
+    const quarters = countValueQuarters(message);
+    messageQuartersCache.set(message, quarters);
+    return quarters;
+  }
+  return countValueQuarters(message);
+}
+
+/** Quarter-token counts per stable tool-definition object (array or object). */
+const toolsQuartersCache = new WeakMap<object, number>();
+
 /** Approximate tokens of plain text using the transcript's rule. */
 export function estimateTextTokens(text: string): number {
-  return Math.round(valueQuarters(text) / 4);
+  return Math.round((typeof text === "string" ? cachedStringQuarters(text) : countValueQuarters(text)) / 4);
 }
 
 /** Approximate tokens of a list of chat messages, skipping image payloads. */
 export function estimateMessagesTokens(messages: readonly ChatMessage[]): number {
-  return Math.round(valueQuarters(messages) / 4);
+  let quarters = 0;
+  for (const message of messages) quarters += messageQuarters(message);
+  return Math.round(quarters / 4);
 }
 
 /** Approximate tokens of tool definitions as the provider receives them. */
 export function estimateToolsTokens(tools: unknown): number {
   if (tools === undefined || tools === null) return 0;
-  return Math.round(valueQuarters(tools) / 4);
+  if (typeof tools === "object" || typeof tools === "function") {
+    const key = tools as object;
+    let quarters = toolsQuartersCache.get(key);
+    if (quarters === undefined) {
+      quarters = countValueQuarters(tools);
+      toolsQuartersCache.set(key, quarters);
+    }
+    return Math.round(quarters / 4);
+  }
+  return Math.round(countValueQuarters(tools) / 4);
 }
 
 /** Split a total into the component shapes without scaling anything. */

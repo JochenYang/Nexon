@@ -62,6 +62,7 @@ import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { ApprovalRow, RowTriangle, STEP_LINE, StatusLine, StepGroup, StepRow, ThoughtRow, isActiveStepRun } from "@/components/thread-steps";
 import { clearAgentCodeCache } from "@/components/agents/agent-code";
 import { dropSessionCaches, pruneSessionCaches } from "@/lib/cache-budget";
+import { createCoalescedRunner } from "@/lib/coalesced-runner";
 import { builtinCompactActive, composerActionOf } from "@/lib/composer-input";
 import { Citations } from "@/components/agents/citations";
 import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
@@ -1280,7 +1281,7 @@ function Workbench({ settings, changeSetting, setSettings, reloadExternal, setti
   /** Which look at the overview is the newest: an older answer that arrives late is left alone. */
   const overviewGateRef = useRef(createOverviewGate());
   const attentionChanges = useRef(new Map<string, AttentionRow>());
-  const loadOverview = useCallback(async () => {
+  const loadOverviewOnce = useCallback(async () => {
     const look = overviewGateRef.current.begin();
     attentionChanges.current.clear();
     try {
@@ -1302,6 +1303,9 @@ function Workbench({ settings, changeSetting, setSettings, reloadExternal, setti
       // The sidebar keeps its last list.
     }
   }, []);
+  // Polls, focus changes and events can arrive together; share one request and refresh once more
+  // after it settles so no trigger's update is lost.
+  const loadOverview = useMemo(() => createCoalescedRunner(loadOverviewOnce), [loadOverviewOnce]);
 
   const loadTeams = useCallback(async () => {
     try {

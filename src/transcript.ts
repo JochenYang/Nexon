@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import type { ChatMessage } from "./types.js";
+import { messageQuarters } from "./context-usage.js";
 
 const VALID_ROLES = new Set(["system", "user", "assistant", "tool"]);
 
@@ -184,8 +185,6 @@ export class Transcript {
   private lastWrittenHash = "";
   /** Stat of the file as we last wrote or loaded it; equal stamp means no external edit. */
   private lastFileStamp: FileStamp | null = null;
-  /** Quarter-token counts per message object; unchanged messages are counted once. */
-  private readonly messageQuarters = new WeakMap<ChatMessage, number>();
 
   constructor(file: string, initial: ChatMessage[] = []) {
     this.file = file;
@@ -364,32 +363,10 @@ export class Transcript {
    */
   estimateTokens(items: ChatMessage[] = this.items): number {
     // Counted in quarter-tokens (integers): ASCII is one quarter, any other code point four.
-    // Each message is counted once and kept by its object; a changed message is a new object.
-    const countMessage = (message: ChatMessage): number => {
-      let quarters = 0;
-      const walk = (v: unknown): void => {
-        if (typeof v === "string") {
-          for (const character of v) quarters += (character.codePointAt(0) ?? 0) < 0x80 ? 1 : 4;
-        } else if (Array.isArray(v)) v.forEach(walk);
-        else if (v && typeof v === "object") {
-          for (const [k, val] of Object.entries(v)) {
-            if (k === "image_url" || k === "image") continue;
-            walk(val);
-          }
-        }
-      };
-      walk(message);
-      return quarters;
-    };
+    // The per-message quarter cache is shared with the context-usage estimates, so a message
+    // counted here is not walked again when the context meter is built.
     let quarters = 0;
-    for (const message of items) {
-      let counted = this.messageQuarters.get(message);
-      if (counted === undefined) {
-        counted = countMessage(message);
-        this.messageQuarters.set(message, counted);
-      }
-      quarters += counted;
-    }
+    for (const message of items) quarters += messageQuarters(message);
     return Math.round(quarters / 4);
   }
 }

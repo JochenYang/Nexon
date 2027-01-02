@@ -1,7 +1,11 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { blockedNetworkHosts } from "./policy.js";
 import { resolveTrustedBinary } from "./trusted-bin.js";
 import { killTaskShell, spawnTaskShell } from "./win-job-runner.js";
+import { MAX_ARTIFACT_BYTES } from "./artifacts.js";
 
 export interface BashResult {
   output: string;
@@ -12,6 +16,14 @@ export interface BashResult {
   /** The command was killed because its AbortSignal fired (the person stopped the turn). */
   aborted: boolean;
   durationMs: number;
+  /** Output crossed the spill threshold; `output` is a bounded head/tail preview and the full text went to the file. */
+  spilled?: boolean;
+  /** Total stdout+stderr characters seen; present once spilling was engaged. */
+  totalChars?: number;
+  /** The spilled output exceeded MAX_ARTIFACT_BYTES; writing stopped and no artifact can be made from it. */
+  exceededArtifactLimit?: boolean;
+  /** Why the spill file could not be written; the result still carries a bounded preview. */
+  spillError?: string;
 }
 
 const CORE_ENV = new Set([
@@ -61,11 +73,9 @@ export function filterEnv(base: NodeJS.ProcessEnv = process.env, policy?: {
   return out;
 }
 
-/** Truncate the middle of long tool output; keep head and tail within `limit`. */
-export function truncateMiddle(text: string, limit: number, fullPath?: string): { text: string; truncated: boolean } {
-  if (limit <= 0 || text.length <= limit) return { text, truncated: false };
-  const digits = String(text.length).length;
-  // Choose the most informative marker that still leaves room for head+tail.
+/** Pick the most informative truncation marker that still leaves room for head+tail. */
+function truncationMarker(totalChars: number, limit: number, fullPath?: string): string {
+  const digits = String(totalChars).length;
   // Candidates from most to least verbose; pick the first that fits. The path alone is worth
   // keeping even when the advice that comes with it does not fit: the whole output is there.
   const candidates = [
@@ -81,6 +91,14 @@ export function truncateMiddle(text: string, limit: number, fullPath?: string): 
   for (const c of candidates) {
     if (c.length + 2 <= limit) { marker = c; break; }
   }
+  return marker;
+}
+
+/** Truncate the middle of long tool output; keep head and tail within `limit`. */
+export function truncateMiddle(text: string, limit: number, fullPath?: string): { text: string; truncated: boolean } {
+  if (limit <= 0 || text.length <= limit) return { text, truncated: false };
+  const digits = String(text.length).length;
+  const marker = truncationMarker(text.length, limit, fullPath);
   const budget = Math.max(0, limit - marker.length);
   const head = Math.floor(budget / 2);
   const tail = budget - head;
@@ -92,13 +110,49 @@ export function truncateMiddle(text: string, limit: number, fullPath?: string): 
 }
 
 /**
+ * Build a bounded head/tail preview from the pieces a spill kept in memory. The result never
+ * exceeds `limit`; the middle is represented by the same marker `truncateMiddle` uses.
+ */
+function spillPreview(head: string, tail: string, totalChars: number, limit: number, fullPath?: string): string {
+  const digits = String(totalChars).length;
+  const marker = truncationMarker(totalChars, limit, fullPath);
+  const budget = Math.max(0, limit - marker.length);
+  let headLen = Math.min(head.length, Math.ceil(budget / 2), Math.floor(totalChars / 2));
+  let tailLen = Math.min(tail.length, budget - headLen, totalChars - headLen);
+  if (tailLen < budget - headLen) headLen = Math.min(head.length, budget - tailLen, totalChars - tailLen);
+  tailLen = Math.min(tailLen, totalChars - headLen);
+  const removed = Math.max(0, totalChars - headLen - tailLen);
+  const realMarker = marker.includes("N".repeat(digits))
+    ? marker.replace("N".repeat(digits), String(removed))
+    : marker;
+  return `${head.slice(0, headLen)}${realMarker}${tailLen > 0 ? tail.slice(tail.length - tailLen) : ""}`;
+}
+
+/**
  * Run one bash command detached in its own process group, with a hard timeout.
  * `onOutput` receives each stdout/stderr chunk as it arrives, for a page that shows a long command
- * while it runs; the returned `output` is the whole text either way.
+ * while it runs; the returned `output` is the whole text either way, unless `spill` is set and the
+ * output crosses its threshold: then the full text is streamed to `spill.file` and only a bounded
+ * head/tail preview stays in memory.
  */
+export interface BashSpillOptions {
+  /** Total output characters after which the full output goes to `file`; the in-memory result stays bounded. */
+  maxOutputChars: number;
+  /**
+   * Optional UTF-8 byte threshold; spill also starts when the output crosses it. Matches the
+   * byte-based inline limits callers apply while keeping the in-memory preview bounded.
+   */
+  maxOutputBytes?: number;
+  /** In-memory budget for the preview marker; Agent passes the published legacy path separately. */
+  previewPath?: string;
+  /** Destination for the full output while spilling. */
+  file: string;
+}
+
 export interface RunBashOptions {
   /** Run without -l so bash skips /etc/profile and ~/.bash_profile (saves ~150ms per read on Windows). */
   nonLogin?: boolean;
+  spill?: BashSpillOptions;
 }
 
 export function runBash(
@@ -153,6 +207,7 @@ export function runBash(
       durationMs: 0,
     });
   }
+  const spillCfg = opts?.spill && opts.spill.maxOutputChars > 0 && opts.spill.file ? opts.spill : undefined;
   const t0 = Date.now();
   return new Promise((resolve) => {
     let child: ChildProcess;
@@ -170,23 +225,152 @@ export function runBash(
       return;
     }
     let out = "";
+    let totalChars = 0;
+    let totalBytes = 0;
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let spilled = false;
+    let spillStream: fs.WriteStream | null = null;
+    let spillClosed = false;
+    let spillFailed = false;
+    let spillBytes = 0;
+    let exceededArtifactLimit = false;
+    let spillError: string | undefined;
+    let head = "";
+    let tail = "";
+    let headBudget = 0;
+    let tailBudget = 0;
+    let pausedForSpill = false;
+    let spillNeedsUnlink = false;
+    let spillCreatedHere = false;
+    let spillFinalized: Promise<void> | null = null;
+    let stdoutEnded = child.stdout === null;
+    let stderrEnded = child.stderr === null;
+    let finishWaiter: (() => void) | null = null;
+    let pipeDrainTimedOut = false;
+
+    const pauseOutput = () => {
+      if (pausedForSpill) return;
+      pausedForSpill = true;
+      child.stdout?.pause();
+      child.stderr?.pause();
+    };
+    const resumeOutput = () => {
+      if (!pausedForSpill) return;
+      pausedForSpill = false;
+      child.stdout?.resume();
+      child.stderr?.resume();
+    };
+    const failSpill = (err: unknown): void => {
+      if (!spillFailed) {
+        spillFailed = true;
+        if (spillError === undefined) spillError = err instanceof Error ? err.message : String(err);
+        spillNeedsUnlink = true;
+      }
+      // Never keep the pipe paused after the spill stream is gone: the child would block on a
+      // full pipe until the timeout while its exit code and remaining output are lost.
+      resumeOutput();
+      try {
+        if (spillStream && !spillStream.destroyed) spillStream.destroy();
+      } catch {
+        // A stream already destroyed by its own error needs no further handling.
+      }
+    };
+    const writeToSpill = (text: string): void => {
+      if (!spillStream || spillFailed || spillClosed || exceededArtifactLimit || spillError !== undefined) return;
+      const bytes = Buffer.byteLength(text, "utf8");
+      if (spillBytes + bytes > MAX_ARTIFACT_BYTES) {
+        // The artifact cannot hold this much; stop writing, drop the partial file on finish, and
+        // keep only the bounded preview + total length for the caller to degrade with.
+        exceededArtifactLimit = true;
+        spillNeedsUnlink = true;
+        resumeOutput();
+        try { spillStream.end(); } catch { /* already closed */ }
+        return;
+      }
+      spillBytes += bytes;
+      try {
+        if (!spillStream.write(text)) pauseOutput();
+      } catch (err) {
+        failSpill(err);
+      }
+    };
+    const startSpill = (initial: string): void => {
+      spilled = true;
+      // Tracks whether this process actually opened/truncated the target file.
+      spillCreatedHere = false;
+      headBudget = Math.ceil(spillCfg!.maxOutputChars / 2);
+      tailBudget = Math.floor(spillCfg!.maxOutputChars / 2);
+      head = initial.slice(0, headBudget);
+      tail = tailBudget <= 0 ? "" : initial.length > tailBudget ? initial.slice(-tailBudget) : initial;
+      try {
+        fs.mkdirSync(path.dirname(spillCfg!.file), { recursive: true });
+        const stream = fs.createWriteStream(spillCfg!.file, { flags: "w" });
+        spillStream = stream;
+        stream.on("open", () => { spillCreatedHere = true; });
+        stream.on("error", failSpill);
+        stream.on("drain", resumeOutput);
+        stream.on("close", () => { spillClosed = true; });
+        writeToSpill(initial);
+      } catch (err) {
+        spillFailed = true;
+        spillError = err instanceof Error ? err.message : String(err);
+      }
+    };
+    const acceptChunk = (text: string): void => {
+      totalChars += text.length;
+      totalBytes += Buffer.byteLength(text, "utf8");
+      if (!spilled) {
+        const withinChars = !spillCfg || out.length + text.length <= spillCfg.maxOutputChars;
+        const withinBytes = !spillCfg || spillCfg.maxOutputBytes === undefined || totalBytes <= spillCfg.maxOutputBytes;
+        if (withinChars && withinBytes) {
+          out += text;
+          return;
+        }
+        const combined = out + text;
+        out = "";
+        startSpill(combined);
+        return;
+      }
+      if (head.length < headBudget) head += text.slice(0, headBudget - head.length);
+      if (tailBudget <= 0) tail = "";
+      else if (text.length >= tailBudget) tail = text.slice(-tailBudget);
+      else tail = (tail + text).slice(-tailBudget);
+      writeToSpill(text);
+    };
     const onStdout = (d: Buffer | string) => {
       if (settled) return;
-      const text = d.toString();
-      out += text;
+      const text = typeof d === "string" ? d : stdoutDecoder.write(d);
+      if (text === "") return;
+      acceptChunk(text);
       onOutput?.(text);
     };
     const onStderr = (d: Buffer | string) => {
       if (settled) return;
-      const text = d.toString();
-      out += text;
+      const text = typeof d === "string" ? d : stderrDecoder.write(d);
+      if (text === "") return;
+      acceptChunk(text);
       onOutput?.(text);
     };
+    const onStdoutEnd = () => {
+      stdoutEnded = true;
+      const rest = stdoutDecoder.end();
+      if (rest !== "") acceptChunk(rest);
+      if (stderrEnded) finishWaiter?.();
+    };
+    const onStderrEnd = () => {
+      stderrEnded = true;
+      const rest = stderrDecoder.end();
+      if (rest !== "") acceptChunk(rest);
+      if (stdoutEnded) finishWaiter?.();
+    };
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     child.stdout?.on("data", onStdout);
     child.stderr?.on("data", onStderr);
+    child.stdout?.on("end", onStdoutEnd);
+    child.stderr?.on("end", onStderrEnd);
 
     /**
      * End what this command started, not just its shell. On Windows, spawnTaskShell places the
@@ -220,26 +404,111 @@ export function runBash(
     const onAbort = () => { aborted = true; killGroup(); };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    const finish = (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      // Detach from local stdio pipes without killing surviving `nohup ... &` jobs: a background
-      // child that keeps stdout open must not keep appending to `out` or firing `onOutput` here.
-      child.stdout?.off("data", onStdout);
-      child.stderr?.off("data", onStderr);
-      child.stdout?.resume();
-      child.stderr?.resume();
-      // Do NOT kill the process group on a normal exit: a background job
-      // started with `nohup CMD > LOG 2>&1 &` must survive (the tool's own
-      // description advertises it). Only the timeout path kills the group.
-      resolve({
+    /** Wait for the spill stream to flush and close, so a finished run never resolves mid-write. */
+    const closeSpill = (): Promise<void> => {
+      if (spillFinalized) return spillFinalized;
+      spillFinalized = (async () => {
+        const stream = spillStream;
+        if (!stream || spillClosed || stream.closed) return;
+        if (spillFailed && !stream.destroyed) stream.destroy();
+        await new Promise<void>((done) => {
+          let settledStream = false;
+          const settle = () => {
+            if (settledStream) return;
+            settledStream = true;
+            done();
+          };
+          stream.once("close", settle);
+          stream.once("error", settle);
+          try {
+            if (!stream.writableEnded && !stream.destroyed) stream.end();
+          } catch {
+            settle();
+          }
+        });
+      })();
+      return spillFinalized;
+    };
+    const cleanupSpill = (): void => {
+      // Never delete a pre-existing file when createWriteStream failed before opening it.
+      if (spillNeedsUnlink && spillCreatedHere && spillCfg) {
+        try { fs.unlinkSync(spillCfg.file); } catch { /* the write never landed */ }
+      }
+    };
+    const buildResult = (code: number | null): BashResult => {
+      const result: BashResult = {
         output: out,
         exitCode: code ?? -1,
         truncated: false,
         timedOut,
         aborted,
         durationMs: Date.now() - t0,
-      });
+      };
+      if (spilled && spillCfg) {
+        const usable = !spillFailed && spillError === undefined && !exceededArtifactLimit && !pipeDrainTimedOut;
+        result.spilled = true;
+        result.totalChars = totalChars;
+        result.truncated = true;
+        if (exceededArtifactLimit) result.exceededArtifactLimit = true;
+        if (spillError !== undefined) result.spillError = spillError;
+        if (usable) result.fullPath = spillCfg.file;
+        result.output = spillPreview(head, tail, totalChars, spillCfg.maxOutputChars, usable ? (spillCfg.previewPath ?? spillCfg.file) : undefined);
+      }
+      return result;
+    };
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      const complete = (): void => {
+        if (settled) return;
+        settled = true;
+        finishWaiter = null;
+        // Detach from local stdio pipes without killing surviving `nohup ... &` jobs: a background
+        // child that keeps stdout open must not keep appending to `out` or firing `onOutput` here.
+        child.stdout?.off("data", onStdout);
+        child.stderr?.off("data", onStderr);
+        child.stdout?.off("end", onStdoutEnd);
+        child.stderr?.off("end", onStderrEnd);
+        resumeOutput();
+        child.stdout?.resume();
+        child.stderr?.resume();
+        // Do NOT kill the process group on a normal exit: a background job
+        // started with `nohup CMD > LOG 2>&1 &` must survive (the tool's own
+        // description advertises it). Only the timeout path kills the group.
+        void closeSpill().then(() => {
+          cleanupSpill();
+          resolve(buildResult(code));
+        });
+      };
+      // Only a pipe still paused at exit can hold unread bytes behind it. An earlier backpressure
+      // pause that already drained resumed reading normally, so keep the short 150ms grace then
+      // (background children inheriting stdout/stderr must not add a 1.5s delay).
+      if (spilled && pausedForSpill && !spillFailed && !exceededArtifactLimit && (!stdoutEnded || !stderrEnded)) {
+        // A spill paused by write backpressure can leave unread bytes in the pipes when the
+        // command exits. Keep the data listeners attached and resume until both pipes end (or a
+        // short grace for background children that inherited them), then close and resolve.
+        resumeOutput();
+        let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+          timer = undefined;
+          // Unread bytes may still sit in a pipe held open by a background child: do not advertise
+          // a partial spill file as a complete artifact.
+          pipeDrainTimedOut = true;
+          spillError = spillError ?? "管道在超时宽限内未排空，输出可能不完整";
+          complete();
+        }, 1_500);
+        timer.unref?.();
+        finishWaiter = () => {
+          if (!stdoutEnded || !stderrEnded) return;
+          if (timer) clearTimeout(timer);
+          complete();
+        };
+        if (stdoutEnded && stderrEnded) {
+          if (timer) clearTimeout(timer);
+          complete();
+        }
+        return;
+      }
+      complete();
     };
 
     // `exit` fires when the main bash process ends; `close` waits for all piped
@@ -256,13 +525,21 @@ export function runBash(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
-      resolve({
-        output: `bash spawn error: ${err.message}`,
-        exitCode: -1,
-        truncated: false,
-        timedOut: false,
-        aborted,
-        durationMs: Date.now() - t0,
+      child.stdout?.off("data", onStdout);
+      child.stderr?.off("data", onStderr);
+      child.stdout?.off("end", onStdoutEnd);
+      child.stderr?.off("end", onStderrEnd);
+      if (spilled) spillNeedsUnlink = true;
+      void closeSpill().then(() => {
+        cleanupSpill();
+        resolve({
+          output: `bash spawn error: ${err.message}`,
+          exitCode: -1,
+          truncated: false,
+          timedOut: false,
+          aborted,
+          durationMs: Date.now() - t0,
+        });
       });
     });
   });

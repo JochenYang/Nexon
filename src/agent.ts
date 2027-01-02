@@ -119,7 +119,7 @@ import { approvedPlanContextText, readPlanSnapshot } from "./plan-snapshot.js";
 import type { MemoryScope, } from "./memory.js";
 import { MemoryStore, redactSecrets } from "./memory.js";
 import { MemoryLedgerStore } from "./memory-ledger.js";
-import { artifactDir, artifactReceiptText, artifactFailureText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
+import { artifactDir, artifactReceiptText, artifactFailureText, writeArtifact, writeArtifactFromFile, MAX_ARTIFACT_BYTES, type ArtifactReceipt } from "./artifacts.js";
 import {
   appendTraceLine,
   newSubagentId,
@@ -8764,7 +8764,11 @@ export class Agent {
           // the conversation without bound. It stops at the size the result itself is cut to; the
           // full output is still in the log file the truncated result names.
           if (sentChars >= outputLimit) return;
-          pending += delta;
+          // Bound the buffer before appending: a command that dumps megabytes in its first second
+          // must never accumulate more than the remaining budget in memory. Even when `room` is 0,
+          // continue to the send check so already-buffered text is flushed after the delay.
+          const room = outputLimit - sentChars - pending.length;
+          if (room > 0) pending += delta.length > room ? delta.slice(0, room) : delta;
           const now = Date.now();
           if (now - startedAt < PROGRESS_START_DELAY_MS) return;
           if (pending.length < PROGRESS_MIN_BYTES && now - sentAt < PROGRESS_MIN_INTERVAL_MS) return;
@@ -8779,6 +8783,18 @@ export class Agent {
     // the bounded transport: no prompt, no host key trusted on the person's behalf, output
     // capped. The gate above has already judged the command text, exactly as it would locally.
     const sshTarget = this.sshTarget();
+    // Local bash spills to an execution-private file (concurrent tool calls can share a call id
+    // from some providers) and publishes to the legacy output path once it finishes.
+    const bashLegacyPath = path.join(this.sessionDir, "log", "outputs", outputFileName(tc.id));
+    const bashSpillPath = path.join(
+      this.sessionDir,
+      "log",
+      "outputs",
+      `.spill-${outputFileName(tc.id)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
+    );
+    const inlineLimit = this.inlineLimitFor("bash");
+    const wideLimit = this.subcallScope.getStore()?.wideLimit;
+    const spillLimit = wideLimit !== undefined ? Math.max(wideLimit, inlineLimit) : inlineLimit;
     const res: BashResult = sshTarget
       ? await (async (): Promise<BashResult> => {
           // No live progress while a remote command runs: the transport reports the whole answer
@@ -8807,12 +8823,33 @@ export class Agent {
             durationMs: remote.durationMs,
           };
         })()
-      : await runBash(cmd, this.cfg.workdir, timeout, env, signal, onOutput, inParallelBatch ? { nonLogin: true } : undefined);
+      : await runBash(cmd, this.cfg.workdir, timeout, env, signal, onOutput, {
+          ...(inParallelBatch ? { nonLogin: true } : {}),
+          spill: {
+            maxOutputChars: spillLimit,
+            maxOutputBytes: spillLimit,
+            file: bashSpillPath,
+            previewPath: bashLegacyPath,
+          },
+        });
     this.meta.bashCalls++;
     if (!inParallelBatch && bashTouchesGitRefs(cmd)) invalidateGitEnvironmentCache(this.cfg.workdir);
 
-    const cut = this.cutToolOutput(res.output, tc.id, "bash");
-    if (this.subcallScope.getStore() && (res.truncated || cut.artifact || cut.text !== res.output)) {
+    let publishedLegacy = false;
+    if (res.spilled && res.fullPath) {
+      try {
+        fs.mkdirSync(path.dirname(bashLegacyPath), { recursive: true });
+        fs.copyFileSync(bashSpillPath, bashLegacyPath);
+        publishedLegacy = true;
+      } catch {
+        // The private spill file still exists and can be used for the artifact; legacy is skipped.
+      }
+    }
+    const cut: { text: string; artifact?: ArtifactReceipt; wideInline?: boolean } = res.spilled
+      ? this.finishSpilledBash(res, publishedLegacy ? bashLegacyPath : undefined)
+      : this.cutToolOutput(res.output, tc.id, "bash");
+    try { fs.rmSync(bashSpillPath, { force: true }); } catch { /* already removed */ }
+    if (this.subcallScope.getStore() && cut.wideInline !== true && (res.truncated || cut.artifact || cut.text !== res.output)) {
       this.subcallScope.getStore()!.facts.truncated = true;
     }
     const body = cut.text;
@@ -8821,7 +8858,7 @@ export class Agent {
     const ok = res.exitCode === 0 && !res.timedOut && !res.aborted;
     // A command that printed a file shows the model what a `read` would; one whose output was cut
     // shows only part of it and is not counted.
-    if (ok && !res.truncated && !cut.artifact && !sshTarget) this.recordBashReads(cmd);
+    if (ok && (!res.truncated || cut.wideInline === true) && !cut.artifact && !sshTarget) this.recordBashReads(cmd);
     const replacedBody = await this.runPostTool(cmd, "bash", body, ok);
     const finalBody = replacedBody ?? body;
     const finalContent = `${finalBody}${suffix}\n[nexon] exit code: ${res.exitCode}`;
@@ -9190,6 +9227,48 @@ export class Agent {
       return {
         text: artifactFailureText(truncateMiddle(value, limit).text, err),
       };
+    }
+  }
+
+  /**
+   * Turn a spilled bash result into the artifact receipt the inline path would return. The full
+   * output is already in the legacy log/outputs file; copy it to an artifact in chunks so the
+   * transcript keeps only the receipt and a bounded preview. An over-limit or failed spill
+   * degrades to a bounded head/tail preview plus the usual notice.
+   */
+  private finishSpilledBash(res: BashResult, legacyPath?: string): { text: string; artifact?: ArtifactReceipt; wideInline?: boolean } {
+    const limit = this.inlineLimitFor("bash");
+    if (res.spillError || res.exceededArtifactLimit || !res.fullPath) {
+      const reason = res.spillError
+        ? new Error(res.spillError)
+        : res.exceededArtifactLimit
+          ? new Error(`the result is larger than the ${MAX_ARTIFACT_BYTES} byte artifact limit`)
+          : new Error("the spilled output file is unavailable");
+      return { text: artifactFailureText(truncateMiddle(res.output, limit).text, reason) };
+    }
+    // A code-mode subcall's wide limit keeps the whole result inline when it fits, matching the
+    // pre-spill cutToolOutput path instead of turning a readable result into a receipt.
+    const wideLimit = this.subcallScope.getStore()?.wideLimit;
+    if (wideLimit !== undefined) {
+      try {
+        if (fs.statSync(res.fullPath).size <= wideLimit) {
+          return { text: fs.readFileSync(res.fullPath, "utf8"), wideInline: true };
+        }
+      } catch {
+        // Fall through to the artifact path; the read failure is reported by the artifact copy.
+      }
+    }
+    try {
+      const receipt = writeArtifactFromFile(this.sessionDir, res.fullPath);
+      const preview = redactSecrets(truncateMiddle(res.output, Math.min(400, limit)).text);
+      return {
+        text: `${artifactReceiptText(receipt, legacyPath)}\n[nexon] bounded preview: ${preview}`,
+        artifact: receipt,
+      };
+    } catch (err) {
+      const failure = artifactFailureText(truncateMiddle(res.output, limit).text, err);
+      // The private spill file is removed after this call; only point at the published legacy file.
+      return { text: legacyPath ? `${failure}\nfull output: ${legacyPath}` : failure };
     }
   }
 

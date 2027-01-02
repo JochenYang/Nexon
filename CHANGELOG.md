@@ -7,6 +7,40 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 原生多智能体协作：主智能体在「智能协作」（默认）、「按需协作」「关闭」三档下按任务自主派发临时角色或已安装角色，支持运行中收发消息与转向、可靠交付与回执、报告验收与返工、预算预留结算、写锁与工作区差异核对；一次性临时角色默认只读，仅显式请求编辑权限时开放写/shell 工具，不写入本地角色目录。设置唯一开关在「设置 → 子智能体 → 多智能体协作」，模式下方附选择说明；子智能体面板改为横向可滚动标签页，只读展示运行详情，提供红色停止按钮。
+- 连接器新增 Gmail、Outlook 邮件项：IMAP/SMTP 预设、六语言名称/描述/提示、Outlook 587 强制 STARTTLS，并补齐官方品牌图标。
+- 连接器与 MCP 工具治理：连接器行与 MCP 服务器行提供结构化诊断与恢复动作（重试、重新授权）、工具明细展开、单工具开关与权限策略；MCP 行标明来源（用户、项目、插件、连接器）并提供单服务器重试。
+- MCP 新增 `enabledTools` 正向白名单：只有白名单内工具暴露给模型（空数组不暴露任何工具，服务新增工具默认关闭），且不放宽审批权限。
+
+#### Changed
+- 连接器页的「需要处理」分组只收纳已配置且连接异常、需要重新授权或缺少依赖的条目，单纯未连接的目录项回到原分组；主对话/子会话工具设置保存时保留未展示或离线工具的禁用记录。
+
+#### Fixed
+- MCP 配置解析错误只报告文件、字段与行列位置，不回显原文或凭据；修复同名项目插件被误判为用户级配置、绕过项目级 `$` 变量隔离的问题。
+- 加固 MCP 配置读取：拒绝符号链接与 junction（含中间目录）并复查文件大小与 inode；用户级请求头支持 `$VAR`（含 `Bearer $TOKEN`），项目级 env/headers 含 `$` 一律阻断；调整 `enabledTools` 不再改变其他工具的限定名或挪用其权限策略。
+- 自定义连接器卡片脱敏显示 URL 与参数，编辑保存时保留原有凭据；MCP 工具错误结果中的凭据在文本和结构化字段里一并脱敏。
+- 性能：Bash 大输出超过内联上限时流式写入临时文件并只保留有界预览，运行中进度缓冲同样受预算约束，降低峰值内存；上下文六组件统计复用消息与工具缓存；会话空闲后自动回收被替换的旧 MCP 与插件运行时；会话 SSE 增加慢消费者背压与溢出重连；侧边栏状态轮询合并并发请求。
+
+### English
+
+#### Added
+- Native multi-agent collaboration: the lead agent dispatches temporary or installed roles per task under Smart (default), On request or Off mode, with mid-turn messaging and steering, reliable delivery and receipts, report acceptance and rework, budget reservation and settlement, write locks and workspace diff checks. One-off temporary roles default to read-only and gain write/shell tools only on an explicit edit request without being written to disk. The single switch lives under Settings → Sub-agents → Multi-agent collaboration with a mode hint, and the sub-agent panel uses horizontally scrollable tabs with read-only run details and a red stop button.
+- New Gmail and Outlook mail connectors: IMAP/SMTP presets, six-language names, descriptions and hints, STARTTLS enforced on Outlook 587, and official brand icons.
+- Connector and MCP tool governance: connector rows and MCP server rows provide structured diagnostics and recovery actions (retry, re-authenticate), expandable per-tool details, per-tool switches and permission policies; MCP rows label their source (user, project, plugin, connector) and offer single-server retry.
+- New MCP `enabledTools` allowlist: only allowlisted tools are exposed to the model (an empty list exposes none, tools added by the server stay off by default) without widening approval.
+
+#### Changed
+- The Connectors page's "Needs attention" group only collects configured connectors with failures, re-authentication needs or missing dependencies; unconnected catalog entries stay in their original groups, and toggling a tool switch preserves disabled entries for hidden or offline tools.
+
+#### Fixed
+- MCP config parse errors report only file, field and line/column without echoing raw text or secrets; fixed same-name project plugins being treated as user scope and bypassing the project `$` variable block.
+- Hardened MCP config reads: symlinks/junctions (including intermediate directories) are refused, file size and inode are re-checked, user-level headers support `$VAR` (including `Bearer $TOKEN`), and project env/headers containing `$` stay blocked; changing `enabledTools` no longer shifts other tools' qualified names or transfers their policies.
+- Custom connectors mask URL and argument secrets while editing without overwriting stored values, and MCP error results scrub secrets from both text and structured fields.
+- Performance: large Bash outputs stream to a temp file with a bounded preview and bounded progress buffering to cut peak memory; context usage reuses message and tool caches; replaced MCP registries and plugin runtimes are reclaimed once sessions are idle; session SSE streams apply backpressure with bounded queues and reconnect on overflow; sidebar status refreshes coalesce overlapping requests.
+
 ## [3.3.0] - 2027-01-01
 
 ### 中文

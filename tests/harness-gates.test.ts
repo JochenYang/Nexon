@@ -114,7 +114,17 @@ test("perf gate lists paths, writes comparable JSON and uses independent child p
   const list = runNode([perfGatePath, "--list"]);
   assert.equal(list.status, 0, list.stderr);
   const names = list.stdout.trim().split(/\r?\n/).map((line) => line.split("\t")[0]);
-  assert.deepEqual(names, ["command-policy", "context-budget", "config-load"]);
+  assert.deepEqual(names, [
+    "command-policy",
+    "context-budget",
+    "config-load",
+    "session-open",
+    "stream-long-session",
+    "context-long",
+    "tool-output",
+    "overview-scale",
+    "worker-lifecycle",
+  ]);
 
   const dir = tempDir("nexon-perf-gate-");
   try {
@@ -124,7 +134,14 @@ test("perf gate lists paths, writes comparable JSON and uses independent child p
     const report = JSON.parse(all.stdout) as {
       seed: number;
       unit: string;
-      paths: Array<{ name: string; iterations: number; ms: number; checksum: string; pid: number }>;
+      paths: Array<{
+        name: string;
+        iterations: number;
+        ms: number;
+        checksum: string;
+        pid: number;
+        memoryAfter?: { rss: number; heapUsed: number; external: number };
+      }>;
     };
     assert.equal(report.seed, 123);
     assert.equal(report.unit, "ms");
@@ -135,6 +152,12 @@ test("perf gate lists paths, writes comparable JSON and uses independent child p
       assert.ok(Number.isFinite(entry.ms) && entry.ms >= 0, `${entry.name} ms=${entry.ms}`);
       assert.match(entry.checksum, /^[a-f0-9]{64}$/);
       assert.notEqual(entry.pid, process.pid, `${entry.name} must run in a child process`);
+      assert.ok(entry.memoryAfter && typeof entry.memoryAfter === "object", `${entry.name} memoryAfter`);
+      for (const key of ["rss", "heapUsed", "external"] as const) {
+        const value = entry.memoryAfter[key];
+        assert.equal(typeof value, "number", `${entry.name} memoryAfter.${key}`);
+        assert.ok(Number.isFinite(value) && value >= 0, `${entry.name} memoryAfter.${key}=${value}`);
+      }
     }
     assert.equal(
       new Set(report.paths.map((entry) => entry.pid)).size,
@@ -144,13 +167,17 @@ test("perf gate lists paths, writes comparable JSON and uses independent child p
     assert.deepEqual(JSON.parse(fs.readFileSync(out, "utf8")), report, "report is written to disk as JSON");
 
     const againOut = path.join(dir, "again.json");
-    const again = runNode([perfGatePath, "--only", "context-budget", "--seed", "123", "--out", againOut]);
+    const stableNames = ["context-budget", "context-long", "session-open", "overview-scale"];
+    const again = runNode([perfGatePath, "--only", stableNames.join(","), "--seed", "123", "--out", againOut]);
     assert.equal(again.status, 0, again.stderr);
     const againReport = JSON.parse(again.stdout) as typeof report;
-    assert.equal(againReport.paths.length, 1);
-    const first = report.paths.find((entry) => entry.name === "context-budget");
-    assert.equal(againReport.paths[0]?.checksum, first?.checksum, "fixed seed yields a stable checksum");
-    assert.notEqual(againReport.paths[0]?.pid, first?.pid);
+    assert.equal(againReport.paths.length, stableNames.length);
+    for (const name of stableNames) {
+      const first = report.paths.find((entry) => entry.name === name);
+      const repeated = againReport.paths.find((entry) => entry.name === name);
+      assert.equal(repeated?.checksum, first?.checksum, `fixed seed yields a stable checksum for ${name}`);
+      assert.notEqual(repeated?.pid, first?.pid);
+    }
     assert.deepEqual(JSON.parse(fs.readFileSync(againOut, "utf8")), againReport);
 
     const unknown = runNode([perfGatePath, "--only", "nope"]);

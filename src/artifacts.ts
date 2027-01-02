@@ -65,6 +65,57 @@ export function writeArtifact(sessionDir: string, content: string): ArtifactRece
   return { id, bytes: buffer.length, digest, path: file };
 }
 
+/**
+ * Write one result as an artifact from an existing file, hashing and copying it in chunks so the
+ * whole result is never held in memory. The write is atomic (temp file then rename). Throws when
+ * the source exceeds the artifact limit or the copy fails, so the caller can fall back to a
+ * bounded head/tail preview.
+ */
+export function writeArtifactFromFile(sessionDir: string, sourcePath: string): ArtifactReceipt {
+  const stats = fs.statSync(sourcePath);
+  if (!stats.isFile()) throw new Error("the result source is not a file");
+  if (stats.size > MAX_ARTIFACT_BYTES) {
+    throw new Error(`the result is larger than the ${MAX_ARTIFACT_BYTES} byte artifact limit`);
+  }
+  const id = `art_${crypto.randomBytes(10).toString("hex")}`;
+  const dir = artifactDir(sessionDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${id}.txt`);
+  const temp = path.join(dir, `.${id}.${process.pid}.${Date.now()}.tmp`);
+  const hash = crypto.createHash("sha256");
+  const chunk = Buffer.allocUnsafe(1024 * 1024);
+  let source: number | undefined;
+  let target: number | undefined;
+  let total = 0;
+  try {
+    source = fs.openSync(sourcePath, "r");
+    target = fs.openSync(temp, "w");
+    for (;;) {
+      const read = fs.readSync(source, chunk, 0, chunk.length, null);
+      if (read <= 0) break;
+      total += read;
+      if (total > MAX_ARTIFACT_BYTES) {
+        throw new Error(`the result is larger than the ${MAX_ARTIFACT_BYTES} byte artifact limit`);
+      }
+      const piece = chunk.subarray(0, read);
+      hash.update(piece);
+      let written = 0;
+      while (written < read) written += fs.writeSync(target, piece, written, read - written);
+    }
+    fs.closeSync(source);
+    source = undefined;
+    fs.closeSync(target);
+    target = undefined;
+    fs.renameSync(temp, file);
+  } catch (err) {
+    if (source !== undefined) { try { fs.closeSync(source); } catch { /* already closed */ } }
+    if (target !== undefined) { try { fs.closeSync(target); } catch { /* already closed */ } }
+    try { fs.unlinkSync(temp); } catch { /* the write never landed */ }
+    throw err;
+  }
+  return { id, bytes: total, digest: hash.digest("hex"), path: file };
+}
+
 /** Read one artifact by character offset and limit. Throws on an unknown id or unreadable file. */
 export function readArtifact(sessionDir: string, id: string, offset = 0, limit = 4000): ArtifactRead {
   const file = artifactPath(sessionDir, id);
