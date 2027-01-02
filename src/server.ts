@@ -2029,6 +2029,17 @@ export class WebHub {
         subagents: dirState.subagents,
         subagent_problems: dirState.problems,
         subagent_overrides: installedSubagentOverrides(this.store.home),
+        // Multi-agent collaboration: the dispatch mode in effect (auto when unset or unreadable;
+        // the resolver reports any diagnostic) and the conversation budget caps (0 = unlimited).
+        subagent_dispatch_mode: s.subagent_dispatch_mode === "on_request" || s.subagent_dispatch_mode === "off" || s.subagent_dispatch_mode === "auto"
+          ? s.subagent_dispatch_mode
+          : "auto",
+        subagent_budget_requests: typeof s.subagent_budget_requests === "number" && Number.isFinite(s.subagent_budget_requests) && s.subagent_budget_requests > 0
+          ? Math.floor(s.subagent_budget_requests)
+          : 0,
+        subagent_budget_tokens: typeof s.subagent_budget_tokens === "number" && Number.isFinite(s.subagent_budget_tokens) && s.subagent_budget_tokens > 0
+          ? Math.floor(s.subagent_budget_tokens)
+          : 0,
         subagent_builtins: BUILTIN_SUBAGENTS.map((row) => ({
           name: row.name,
           description: row.description,
@@ -4359,6 +4370,22 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 4) {
     return json(res, 200, { subagents: session(parts[2]).subagentSummaries() });
   }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 5 && parts[4] === "overview") {
+    return json(res, 200, { subagents: session(parts[2]).subagentOverview() });
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 6 && parts[5] === "report") {
+    const rawOffset = q.get("offset");
+    const rawLimit = q.get("limit");
+    const offset = rawOffset === null ? 0 : Number(rawOffset);
+    const limit = rawLimit === null ? 8_000 : Number(rawLimit);
+    if (!Number.isInteger(offset) || offset < 0) return json(res, 400, { error: "offset must be a non-negative integer." });
+    if (!Number.isInteger(limit) || limit < 1 || limit > 120_000) return json(res, 400, { error: "limit must be between 1 and 120000." });
+    const reportId = q.get("reportId");
+    if (reportId !== null && !/^rep_[0-9a-f]{12}$/.test(reportId)) return json(res, 400, { error: "Invalid reportId." });
+    const report = session(parts[2]).readSubagentReport({ agentId: parts[4], ...(reportId ? { reportId } : {}), offset, limit });
+    if (!report) return json(res, 404, { error: "No report recorded for this sub-agent." });
+    return json(res, 200, report);
+  }
   // Background commands this conversation started. Task IDs are checked before touching the manager.
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "tasks" && parts.length === 4) {
     return json(res, 200, { tasks: session(parts[2]).taskList() });
@@ -5022,6 +5049,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "working_ledger",
       "token_budget", "tool_policies", "close_action", "side_questions", "trash_auto_clean", "trash_retention_days",
       "mcp_npm_registry",
+      "subagent_budget_requests", "subagent_budget_tokens",
+      // `subagent_dispatch_mode` is handled above like the other enum choices; it is the single
+      // user switch (auto, on_request, off), and `off` is also the rollback switch.
     ]);
     if (key === "tool_policies") {
       try {
@@ -5449,6 +5479,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "work_mode_onboarding_version must be the current onboarding revision or null." });
       }
       saveSettings({ work_mode_onboarding_version: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "subagent_dispatch_mode") {
+      // Global-only: a folder may not grant itself autonomous delegation. Clearing (null) returns
+      // to the implicit default (auto); anything else must be one of the three modes.
+      if (value !== null && value !== "auto" && value !== "on_request" && value !== "off") {
+        return json(res, 400, { error: "subagent_dispatch_mode must be auto, on_request, off, or null." });
+      }
+      saveSettings({ subagent_dispatch_mode: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
@@ -5980,14 +6019,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return json(res, 404, { error: result.text });
   }
 
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 5 && parts[4] === "stop-all") {
+    return json(res, 200, session(parts[2]).stopAllSubagents());
+  }
   // Stop one sub-agent of this conversation. Only a run this service saw start is asked, and only
   // while it is still running; the run ends itself, and the answer says stopped only once it has.
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 6 && parts[5] === "stop") {
     const agentId = parts[4];
     if (!SUBAGENT_ID.test(agentId)) return json(res, 404, { error: "No such sub-agent." });
-    const result = await session(parts[2]).stopSubagent(agentId);
+    const expectedRunId = typeof data.runId === "string" && data.runId.trim() ? data.runId.trim() : undefined;
+    const result = await session(parts[2]).stopSubagent(agentId, expectedRunId);
     if (result.ok) return json(res, 200, { ok: true });
-    const reason = result.code === "ended" ? "This sub-agent has already ended."
+    const reason = result.code === "stale_run" ? "This sub-agent has already started a newer run; the old stop was ignored."
+      : result.code === "ended" ? "This sub-agent has already ended."
       : result.code === "not-stopped" ? "The sub-agent was asked to stop and has not said it has; it may still be running."
         : result.code === "retracted" ? "The message that started this sub-agent was taken back; the run is gone with it."
           : "No such sub-agent.";

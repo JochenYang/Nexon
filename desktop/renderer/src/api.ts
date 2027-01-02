@@ -461,6 +461,21 @@ export interface GoalState {
 
 export type UiEvent = { type: string; seq?: number; at?: number } & Record<string, unknown>;
 
+/** Live sub-agent row from `/api/sessions/:id/subagents/overview`. */
+export interface SubagentOverviewRow {
+  agentId: string;
+  name: string;
+  description: string;
+  status: string;
+  runId?: string | null;
+  taskKey?: string;
+  revision?: number;
+  queued?: number;
+  acceptance_status?: "pending" | "accepted" | "needs_work" | "stale" | null;
+  report_id?: string;
+  messages?: Array<{ messageId: string; mode: string; status: string; reason?: string }>;
+}
+
 /**
  * One file a retraction would touch: what it would do to it, and the change it would undo. The
  * diff is the checkpoint against the folder as it is now, bounded by the service; a file with no
@@ -2407,8 +2422,11 @@ export const api = {
       `/api/sessions/${id}/subagents/${agentId}/trace?after=${Math.max(0, Math.floor(after))}`,
     ),
   /** Ends one running sub-agent; the service refuses one it did not see start, or that has ended. */
-  stopSubagent: (id: string, agentId: string) =>
-    request<{ ok: true }>(`/api/sessions/${id}/subagents/${agentId}/stop`, {}),
+  stopSubagent: (id: string, agentId: string, runId?: string) =>
+    request<{ ok: true }>(`/api/sessions/${id}/subagents/${agentId}/stop`, runId ? { runId } : {}),
+  /** Live collaboration overview of this session's sub-agents: state, receipts and acceptance. */
+  subagentOverview: (id: string) =>
+    request<{ subagents: SubagentOverviewRow[] }>(`/api/sessions/${id}/subagents/overview`),
   /** The background commands this conversation started (bash run_in_background). */
   tasks: (id: string) => request<{ tasks: BackgroundTaskRow[] }>(`/api/sessions/${id}/tasks`),
   taskOutput: (id: string, taskId: string, maxChars = 16000) =>

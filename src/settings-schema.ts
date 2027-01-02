@@ -108,6 +108,14 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   search_url: { kind: "string" },
   subagents: { kind: "array" },
   subagent_overrides: { kind: "object" },
+  // Multi-agent collaboration: whether the main model may dispatch sub-agents on its own. Global
+  // only: a repository may not grant itself autonomous delegation. Missing means "auto"; `off` is
+  // also the single rollback switch (freezes new admission, keeps in-flight tasks visible).
+  subagent_dispatch_mode: { kind: "string", values: ["auto", "on_request", "off"], default: "auto" },
+  // Sub-agent collaboration budget across one conversation: 0 means no limit. A positive request
+  // cap keeps REVIEW_RESERVE_REQUESTS back for the main session's own review and final answer.
+  subagent_budget_requests: { kind: "number", integer: true, min: 0, max: 10_000_000, default: 0 },
+  subagent_budget_tokens: { kind: "number", integer: true, min: 0, max: 1_000_000_000, default: 0 },
 
   // Permissions (kept global only: a repository may not grant itself permissions)
   permission_rules: { kind: "array" },

@@ -208,6 +208,10 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["providersImport", ["import", "provider", "导入", "服务商"], undefined, "providers"],
   ]),
   ...page("subagents", "subagents.tsx", [
+    ["cardSubagentCollaboration", ["collaboration", "multi-agent", "dispatch", "mode", "budget", "协作", "多智能体", "派发", "预算"]],
+    ["subagentDispatchMode", ["collaboration", "dispatch", "mode", "auto", "on request", "off", "派发", "模式", "智能协作"]],
+    ["subagentBudgetRequests", ["budget", "requests", "limit", "预算", "请求"]],
+    ["subagentBudgetTokens", ["budget", "tokens", "limit", "预算", "Token"]],
     ["cardSubagentInstalled", ["sub-agent", "subagent", "子智能体", "installed", "已安装"]],
     ["cardSubagentProblems", ["sub-agent", "subagent", "problem", "broken", "子智能体", "问题", "未生效"]],
     ["subagentProvider", ["provider", "服务商"]],

@@ -72,6 +72,10 @@ import {
   SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
   type SubagentRun, type SubagentStatus, type SubagentSummary,
 } from "./subagent-runs.js";
+import {
+  SUBAGENT_REPORT_CAPACITY, SubagentReportStore, noticeTextFor, reportIdFor, reportIdsInText,
+  extractReportMarkersFromTranscript,
+} from "./subagent-reports.js";
 import { branchOriginOf, type BranchOrigin } from "./branch-tree.js";
 import type { TelemetryContext } from "./telemetry.js";
 import { isHarnessUserText } from "./harness-prefixes.js";
@@ -166,6 +170,8 @@ export interface RewindResult {
  */
 interface TrackedSubagent {
   id: string;
+  /** The current execution's runId; a continuation gets a new one. */
+  runId?: string;
   name: string;
   description: string;
   tools?: string[];
@@ -652,6 +658,12 @@ interface QueuedMessage {
   /** Present when the message came from a Lead or Worker rather than the person. */
   source?: TeamMessageSource;
   sender?: TeamMessageSender;
+  /** Host-verifiable delegation request carried by this queued message (applied when it starts). */
+  allowDelegate?: boolean;
+  /** "Resume collaboration" carried by this queued message (applied when it starts). */
+  unban?: boolean;
+  /** Current-task dispatch ban carried by this queued message (kept for when it starts). */
+  banThisTask?: boolean;
 }
 
 
@@ -844,6 +856,23 @@ export function formatScheduledRunContext(run: {
 const MID_TOKEN = /(^|\s)(\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|\$[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|@agent:[A-Za-z0-9-]+)(?=$|\s|[，。、；：！？,.;:!?)）】\]])/g;
 
 /**
+ * Host-verifiable collaboration intent read from the person's own message text (typed in the
+ * composer). A model can never set these flags through tool arguments:
+ * - allowDelegate: an explicit `@agent:role` mention, or an explicit request to parallelize or
+ *   delegate to sub-agents (Chinese or English).
+ * - banThisTask: an explicit request not to use sub-agents for this task.
+ * - newGoal: an explicit "resume collaboration / new task" that lifts the previous task's ban.
+ */
+export function collaborationIntentOf(rawText: string): { allowDelegate: boolean; banThisTask: boolean; newGoal: boolean } {
+  // Strip code fences and inline code spans so examples inside code never count as an instruction.
+  const text = rawText.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+  const mention = /(?:^|\s)@agent:[A-Za-z0-9-]+/.test(text);
+  const ban = /(不要|别开|禁用|禁止|先不|别用|不用)\s*(开\s*)?(子智能体|子代理|子任务|分身|多智能体)|\b(do not use sub-?agents?|don'?t use sub-?agents?|no sub-?agents?|without sub-?agents?|no delegation)\b/i.test(text);
+  const explicitDelegate = /(并行|并发)\s*(查|查一下|排查|处理|跑|执行|检查|分析|派|分给|做)|派\s*(几个|两个|几个|多个|子智能体|子代理|一个子)|让\s*子(智能体|代理)\s*(也|去|查|并行)|开\s*多智能体|\b(in parallel|parallelize|use sub-?agents?|spawn sub-?agents?|delegate to|assign .* to (?:a |two |multiple )?sub-?agents?)\b/i.test(text);
+  const resume = /(恢复|允许|重新开启)\s*(智能)?\s*(协作|子智能体)|\b(new goal|resume collaboration)\b/i.test(text);
+  return { allowDelegate: mention || (!ban && explicitDelegate), banThisTask: ban, newGoal: resume };
+}
+/**
  * The [start, end) ranges of fenced code blocks and inline code spans in the text. A fence opens
  * on a line of its own with three or more backticks (or tildes) and closes on a line of the same
  * character at least as long; a fence never closed runs to the end of the text, as `withoutCode`
@@ -1006,8 +1035,70 @@ export class SessionController {
   private queue: QueuedMessage[] = [];
   /** Automatic goal continuations since the person last spoke; bounded so a goal cannot run forever on its own. */
   private goalContinuations = 0;
-  /** Reports of background sub-agents that finished while a turn was running, waiting their turn. */
+  /** Report ids of background sub-agents that finished while a turn was running, oldest first. */
   private pendingAgentReports: string[] = [];
+  /** Report ids the parent already persisted into its record: re-delivery must not adopt them twice. */
+  private readonly adoptedReportIds = new Set<string>();
+  /** Durable report bodies, index records and the pending inbox, under the session folder. */
+  private readonly reportStore: SubagentReportStore;
+
+  /** Public reader for stored sub-agent reports (used by the HTTP report route, session-scoped). */
+  readSubagentReport(input: { agentId?: string; reportId?: string; offset?: number; limit?: number }): Record<string, unknown> | null {
+    let stored: { record: { reportId: string; agentId: string; runId?: string; status: string; createdAt: number; nonce?: string; acceptance?: string; taskKey?: string; revision?: number; acceptanceNote?: string }; text: string } | null = null;
+    if (input.reportId) {
+      if (!/^rep_[0-9a-f]{12}$/.test(input.reportId)) return null;
+      stored = this.reportStore.findByReportId(input.reportId);
+    } else if (input.agentId) {
+      if (!SUBAGENT_ID.test(input.agentId) || this.retractedSubagentIds.has(input.agentId)) return null;
+      stored = this.reportStore.latestForAgent(input.agentId);
+    } else {
+      return null;
+    }
+    if (!stored) return null;
+    const offset = Math.max(0, Math.floor(input.offset ?? 0));
+    const limit = Math.min(120_000, Math.max(1, Math.floor(input.limit ?? 8_000)));
+    const slice = stored.text.slice(offset, offset + limit);
+    return {
+      reportId: stored.record.reportId,
+      agentId: stored.record.agentId,
+      runId: stored.record.runId ?? null,
+      status: stored.record.status,
+      createdAt: stored.record.createdAt,
+      acceptance: stored.record.acceptance ?? "pending",
+      ...(stored.record.taskKey ? { taskKey: stored.record.taskKey } : {}),
+      ...(stored.record.revision !== undefined ? { revision: stored.record.revision } : {}),
+      offset,
+      total_chars: stored.text.length,
+      text: slice,
+      ...(offset + slice.length < stored.text.length ? { next_offset: offset + slice.length } : {}),
+    };
+  }
+
+  /** Live overview of sub-agents (in-flight, queued, message receipts and acceptance) for the UI. */
+  subagentOverview(): Array<Record<string, unknown>> {
+    const live = this.agent.subagentLiveOverview();
+    const known = new Map<string, Record<string, unknown>>();
+    for (const row of live) known.set(String(row.agentId), row);
+    const trackedIds = new Set<string>();
+    for (const tracked of this.subagents.values()) {
+      trackedIds.add(tracked.id);
+      if (known.has(tracked.id)) continue;
+      known.set(tracked.id, {
+        agentId: tracked.id,
+        name: tracked.name,
+        description: tracked.description,
+        status: tracked.stopping && tracked.status === "running" ? "stopping" : tracked.status,
+        runId: tracked.runId ?? null,
+        external: true,
+        messages: [],
+      });
+    }
+    return [...known.values()];
+  }
+  /** The queued-report limit; reaching it pauses dispatch and emits a visible hint without dropping. */
+  private reportCapacity = SUBAGENT_REPORT_CAPACITY;
+  /** True while the pending report queue is at or past its capacity. */
+  private reportPaused = false;
   /** Set once the conversation is closed or deleted: no report may start a turn for it after that. */
   private closed = false;
   /** The proactive advisor check in progress, for the page's status line; null when none runs. */
@@ -1178,6 +1269,7 @@ export class SessionController {
     const dir = opts.store.dir(opts.id);
     const home = opts.store.home;
     this.subagentFolder = path.join(dir, "log", "subagents");
+    this.reportStore = new SubagentReportStore(path.join(dir, "log", "subagent-reports"));
     this.taskNow = opts.taskDelivery?.now ?? Date.now;
     this.taskWindowMs = opts.taskDelivery?.windowMs ?? TASK_DELIVERY_WINDOW_MS;
     this.taskMaxPerWindow = opts.taskDelivery?.maxPerWindow ?? TASK_DELIVERY_MAX;
@@ -1262,6 +1354,8 @@ export class SessionController {
     this.teamCtx = opts.team ?? null;
     const branchSummary = readBranchSummaryMetadata(dir);
     this.agent = new Agent({
+      // A report inbox at capacity pauses new sub-agent admission until it drains.
+      subagentReportsPaused: () => this.reportPaused,
       team: this.teamCtx ? {
         definitions: this.teamCtx.definitions,
         call: this.teamCtx.call,
@@ -1303,7 +1397,7 @@ export class SessionController {
       },
       // A background sub-agent's report comes back when the conversation is free; a busy one takes
       // it on its next call, the way a steered message is read.
-      onBackgroundAgentDone: (text: string, meta?: { agentId: string; status: SubagentStatus }) => {
+      onBackgroundAgentDone: (text: string, meta?: { agentId: string; status: SubagentStatus; runId?: string }) => {
         this.refreshSubagents();
         if (!meta) return;
         // A run whose message was taken back has no conversation to report to.
@@ -1312,7 +1406,7 @@ export class SessionController {
           return;
         }
         if (meta.status === "stopped" || this.subagents.get(meta.agentId)?.stopping) return;
-        this.deliverSubagentReport(text);
+        this.deliverSubagentReport(text, meta);
       },
       tasks: this.backgroundTasks,
       // A long command's output while it runs, when the page asked for progress updates (on by default).
@@ -1437,6 +1531,9 @@ export class SessionController {
     this.agent.meta.turn = record?.turns ?? 0;
     this.adoptJournalUsage(openScan.usage);
     this.reconcileSubagentsOnOpen(openScan.subagents);
+    this.reconcileReportsOnOpen();
+    // A report that was still owed before a restart is delivered once this conversation opens.
+    queueMicrotask(() => { if (!this.closed) this.pumpSubagentReports(); });
     // A session on a trusted local project starts its index in the background when the code
     // index is on; the model is never asked to trigger the first build.
     queueMicrotask(() => { if (!this.closed) this.primeCodeIndex(); });
@@ -1468,6 +1565,7 @@ export class SessionController {
     };
     subagents: { starts: Set<string>; ends: Set<string> };
     unreadWork: Set<string>;
+    reportIds: Set<string>;
   } {
     const settled = new Set<string>();
     const open = new Set<string>();
@@ -1476,6 +1574,7 @@ export class SessionController {
     const starts = new Set<string>();
     const ends = new Set<string>();
     const unreadWork = new Set<string>();
+    const reportIds = new Set<string>();
     let seq = 0;
     let lines = 0;
     let inputTokens = 0;
@@ -1506,6 +1605,9 @@ export class SessionController {
         }
         if (lines - 1 >= startLineNo && HISTORY_TYPES.has(event.type)) {
           historyRows.push({ line: lines - 1, event: event.type === "approval_request" ? approvalForPage(event) : event });
+        }
+        if (lines - 1 >= startLineNo) {
+          for (const reportId of reportIdsInText(line)) reportIds.add(reportId);
         }
         if (typeof event.seq === "number") seq = Math.max(seq, event.seq);
         if (event.type === "approval_request" && typeof event.id === "string") open.add(event.id);
@@ -1554,6 +1656,7 @@ export class SessionController {
       usage: { inputTokens, cachedTokens, outputTokens, last },
       subagents: { starts, ends },
       unreadWork,
+      reportIds,
     };
   }
 
@@ -3344,6 +3447,8 @@ export class SessionController {
       skills: this.skills.length,
       undo_off: this.snapshots ? "" : "Nexon keeps no file checkpoints in this session",
       queued: this.queue.map((q) => q.text),
+      subagent_reports_pending: this.pendingAgentReports.length,
+      subagent_reports_paused: this.reportPaused,
       queued_messages: this.queue.map((q) => ({
         id: q.id, text: q.text, mode: q.mode,
         ...(q.source ? { source: q.source } : {}),
@@ -4103,6 +4208,28 @@ export class SessionController {
     // Refused before checking whether a turn is running, queuing or steering: nothing in this
     // folder may run, and the reason must reach the page without starting anything.
     if (this.overlapsHome()) return { result: "blocked", error: this.overlapReason() };
+    // Host-verifiable collaboration intent from the person's own message:
+    // - an explicit @agent:<role> mention or explicit words asking for parallel / sub-agent work
+    //   are recorded as an on_request authorization (never set by the model itself);
+    // - an explicit "no sub-agents for this task" bans new delegation until a new goal arrives.
+    const intent = collaborationIntentOf(clean);
+    // A ban is a safety constraint and takes effect immediately; lifting one waits for the queued
+    // message that asked for it to actually become the running turn.
+    const queuedBehindBusy = this.busy && mode !== "steer";
+    if (intent.banThisTask) this.agent.setGoalDispatchBan(true);
+    else if (intent.newGoal && !queuedBehindBusy) this.agent.setGoalDispatchBan(false);
+    const resumeGranted = intent.newGoal && !intent.banThisTask;
+    if (!queuedBehindBusy) {
+      if (intent.allowDelegate && !intent.banThisTask) {
+        this.agent.setOnRequestSignal(true);
+        this.onRequestGranted = true;
+      } else {
+        // A host delegation signal is per-turn: a new person message without a delegation request
+        // expires it, so an earlier "parallelize this" never authorizes later unrelated turns.
+        this.agent.setOnRequestSignal(false);
+        this.onRequestGranted = false;
+      }
+    }
     if (this.busy) {
       if (mode === "steer") {
         // A steered message carries its attachments too: the model reads the words and the pictures
@@ -4110,6 +4237,9 @@ export class SessionController {
         const attached = this.takePendingAttachments();
         this.agent.steer(this.expand(clean), this.asked + 1, {
           ...(attached.parts.length ? { parts: attached.parts, names: attached.names } : {}),
+          ...(intent.allowDelegate ? { allowDelegate: true } : {}),
+          ...(resumeGranted ? { unban: true } : {}),
+          ...(intent.banThisTask ? { banThisTask: true } : {}),
         });
         this.asked += 1;
         this.patch({ asked: this.asked });
@@ -4125,6 +4255,9 @@ export class SessionController {
       const entry: QueuedMessage = {
         id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
         text: clean, mode,
+        ...(intent.allowDelegate ? { allowDelegate: true } : {}),
+        ...(resumeGranted ? { unban: true } : {}),
+        ...(intent.banThisTask ? { banThisTask: true } : {}),
         ...(attached.parts.length ? { parts: attached.parts, names: attached.names } : {}),
       };
       this.queue.push(entry);
@@ -4137,6 +4270,22 @@ export class SessionController {
     return { result: "sent" };
   }
 
+  /** Whether the person authorized delegation for the current goal (read by subagent policy). */
+  private onRequestGranted = false;
+
+  /** Stop all sub-agents of this conversation and drop their handles (a "stop all sub-agents" action). */
+  stopAllSubagents(): { stopped: string[] } {
+    const stopped: string[] = [];
+    for (const id of [...this.subagents.keys()]) {
+      if (this.subagents.get(id)?.status === "running") {
+        this.agent.stopManagedSubagent(this.agent.currentManagedRun(id)?.runId ?? "");
+        stopped.push(id);
+      }
+    }
+    return { stopped };
+  }
+
+  /** Send a person-originated instruction straight to one sub-agent, sharing the model's entry. */
   /** Replace the team tools, prompt block and link for this session; null leaves the team. */
   setTeamContext(ctx: TeamContext | null): void {
     const nextSig = ctx ? this.teamSignature(ctx) : null;
@@ -5557,8 +5706,10 @@ export class SessionController {
       this.subagents.delete(id);
       this.detachedSubagents.delete(id);
       this.retractedSubagentIds.add(id);
+      this.agent.retractSubagent(id);
       this.removeSubagentFiles(id);
     }
+    this.retractReportsFor(retractedSubagents);
     // A run asked to stop that did not answer writes its registration again when it finally ends.
     // The folder is looked at a few more times until nothing of it is left, so that late file goes
     // too; a run that outlives the watch is caught by the completion callback instead.
@@ -5579,6 +5730,19 @@ export class SessionController {
       ...(takeFiles ? {} : { keptFiles: true }),
       ...(note ? { note } : {}),
     };
+  }
+
+  /**
+   * A retracted message takes its sub-agents' reports with it: their pending entries leave the
+   * inbox and the stored records are marked consumed, so they can never be adopted or read again.
+   */
+  private retractReportsFor(agentIds: ReadonlySet<string>): void {
+    if (agentIds.size === 0) return;
+    const ids = new Set(this.reportStore.listRecords().filter((r) => agentIds.has(r.agentId)).map((r) => r.reportId));
+    for (const reportId of ids) this.adoptedReportIds.add(reportId);
+    const remaining = this.reportStore.removeForAgents(agentIds);
+    this.pendingAgentReports = this.pendingAgentReports.filter((reportId) => remaining.includes(reportId));
+    this.reportPaused = this.pendingAgentReports.length >= this.reportCapacity;
   }
 
   /** The person trusts this folder: commands may run in it from now on, here and in later sessions. */
@@ -5845,6 +6009,11 @@ export class SessionController {
     if (at < 0) return { ok: false, code: "queue-not-found", error: "That message is not in the queue." };
     const entry = this.queue[at];
     this.queue.splice(at, 1);
+    if (entry.banThisTask === true) this.agent.setGoalDispatchBan(true);
+    else if (entry.unban === true) this.agent.setGoalDispatchBan(false);
+    const promotedGrant = entry.allowDelegate === true && entry.banThisTask !== true;
+    this.onRequestGranted = promotedGrant;
+    this.agent.setOnRequestSignal(promotedGrant);
     const external = entry.source !== undefined;
     if (!external) {
       this.asked += 1;
@@ -5859,6 +6028,9 @@ export class SessionController {
         : {
             ...(entry.parts?.length ? { parts: entry.parts } : {}),
             ...(entry.names?.length ? { names: entry.names } : {}),
+            ...(entry.allowDelegate === true ? { allowDelegate: true } : {}),
+            ...(entry.unban === true ? { unban: true } : {}),
+            ...(entry.banThisTask === true ? { banThisTask: true } : {}),
           },
     );
     this.emit({
@@ -6499,7 +6671,9 @@ export class SessionController {
     try { fs.rmSync(this.mediaDir, { recursive: true, force: true }); } catch { /* cleared */ }
     // A cleared conversation has no sub-agents either: their registrations are removed so a
     // reopened controller cannot reconcile old cards back into the empty conversation.
+    this.agent.clearSubagents();
     try { fs.rmSync(this.subagentFolder, { recursive: true, force: true }); } catch { /* cleared */ }
+    try { fs.rmSync(this.reportStore.folder, { recursive: true, force: true }); } catch { /* cleared */ }
     // Keep cleared ids in knownSubagents so old registration files on disk are not re-emitted.
     for (const id of this.subagents.keys()) this.knownSubagents.add(id);
     for (const id of this.detachedSubagents.keys()) this.knownSubagents.add(id);
@@ -6534,6 +6708,8 @@ export class SessionController {
     this.queue = [];
     this.goalContinuations = 0;
     this.pendingAgentReports = [];
+    this.adoptedReportIds.clear();
+    this.reportPaused = false;
     this.advisorCheck = null;
     this.skillWindow = null;
     this.pendingSkillBlock = "";
@@ -6677,18 +6853,144 @@ export class SessionController {
     }
   }
 
-  private deliverSubagentReport(text: string): void {
+  /**
+   * Store a background sub-agent's report and queue its id. The body and index record are written
+   * before the queue references the id, so a crash leaves a recoverable report rather than a lost
+   * one. A repeated callback for the same report id is not queued again, and the oldest queued
+   * report is never dropped: past capacity the queue pauses dispatch and announces itself.
+   */
+  private deliverSubagentReport(
+    text: string,
+    meta: { agentId: string; status: SubagentStatus; runId?: string },
+  ): void {
     // A conversation that is gone has no one to read a report: its runs end with it.
     if (this.closed || this.overlapsHome()) return;
-    // A turn that is running cannot take a notice mid-call: it is held, and starts a turn of its
-    // own when this one is over, before the next queued message.
-    if (this.busy) {
-      // Held reports are a few lines at most, and a turn cannot collect more than a handful.
-      this.pendingAgentReports.push(text);
-      if (this.pendingAgentReports.length > 20) this.pendingAgentReports.shift();
+    const reportId = reportIdFor({
+      agentId: meta.agentId,
+      ...(meta.runId !== undefined ? { runId: meta.runId } : {}),
+      text,
+    });
+    if (this.adoptedReportIds.has(reportId) || this.pendingAgentReports.includes(reportId)) return;
+    const existing = this.reportStore.readRecord(reportId);
+    if (existing && (!existing.pending || existing.consumedAt !== null)) {
+      this.adoptedReportIds.add(reportId);
       return;
     }
-    void this.runTurn(text, undefined, [], undefined, true, { noticeSource: "subagent" });
+    // Refresh an existing unconsumed report with the framed text (a background run persists a raw
+    // copy before its completion callback, so a crash in between still leaves a report); the
+    // report id, nonce, createdAt and consumed state are preserved.
+    const saved = this.reportStore.upsertReport({
+      reportId,
+      agentId: meta.agentId,
+      status: meta.status,
+      ...(meta.runId !== undefined ? { runId: meta.runId } : {}),
+      text,
+    });
+    if (!saved) {
+      this.emit({
+        type: "error",
+        message: `failed to persist sub-agent report ${reportId}`,
+        state: this.state(),
+      });
+      return;
+    }
+    const before = this.pendingAgentReports.length;
+    this.pendingAgentReports.push(reportId);
+    this.persistReportInbox();
+    this.noteReportQueueState(before);
+    if (!this.busy && !this.finishing) this.pumpSubagentReports();
+  }
+
+  private persistReportInbox(): void {
+    this.reportStore.writeInbox(this.pendingAgentReports);
+  }
+
+  /** Announce a queue that has reached its capacity once, without dropping any report. */
+  private noteReportQueueState(previousLength: number): void {
+    const paused = this.pendingAgentReports.length >= this.reportCapacity;
+    const wasPaused = this.reportPaused || previousLength >= this.reportCapacity;
+    this.reportPaused = paused;
+    if (paused && !wasPaused) {
+      this.emit({
+        type: "subagent_reports_paused",
+        pending: this.pendingAgentReports.length,
+        capacity: this.reportCapacity,
+        state: this.state(),
+      });
+    }
+  }
+
+  /** Start the queued reports as one grouped notice turn when the conversation is free. */
+  private pumpSubagentReports(): void {
+    if (this.closed || this.busy || this.finishing || this.overlapsHome()) return;
+    const batch = this.nextPendingReports();
+    if (batch.length === 0) return;
+    this.startReportTurn(batch);
+  }
+
+  /**
+   * Every queued report that is still pending and whose marker is not already in the record.
+   * Entries that are consumed, missing or adopted are cleaned out of the persistent queue first.
+   * All of them go into one notice turn, so a burst of finished tasks is one review step rather
+   * than one turn per report.
+   */
+  private nextPendingReports(): Array<{ reportId: string; text: string }> {
+    const batch: Array<{ reportId: string; text: string }> = [];
+    const keep: string[] = [];
+    let dirty = false;
+    for (const reportId of this.pendingAgentReports) {
+      if (this.adoptedReportIds.has(reportId)) {
+        dirty = true;
+        continue;
+      }
+      const stored = this.reportStore.readReport(reportId);
+      if (!stored) {
+        dirty = true;
+        continue;
+      }
+      if (!stored.record.pending || stored.record.consumedAt !== null) {
+        this.adoptedReportIds.add(reportId);
+        dirty = true;
+        continue;
+      }
+      keep.push(reportId);
+      batch.push({ reportId, text: stored.text });
+    }
+    if (dirty || keep.length !== this.pendingAgentReports.length) {
+      this.pendingAgentReports = keep;
+      this.persistReportInbox();
+      this.reportPaused = this.pendingAgentReports.length >= this.reportCapacity;
+    }
+    return batch;
+  }
+
+  private startReportTurn(batch: Array<{ reportId: string; text: string }>): void {
+    this.finishing = false;
+    const reportIds = batch.map((report) => report.reportId);
+    const text = batch.map((report) => {
+      const rec = this.reportStore.readRecord(report.reportId);
+      return noticeTextFor(report.reportId, report.text, rec?.nonce);
+    }).join("\n\n");
+    void this.runTurn(
+      text, undefined, [], undefined, true,
+      { noticeSource: "subagent", reportIds },
+    );
+  }
+
+  /**
+   * Mark a report consumed only after its notice turn has persisted the marker into the journal
+   * and transcript. A crash before this point leaves the marker on disk, so a reopened controller
+   * treats it as adopted instead of adopting it a second time.
+   */
+  private markReportConsumed(reportId: string): void {
+    this.adoptedReportIds.add(reportId);
+    this.reportStore.markConsumed(reportId);
+    const index = this.pendingAgentReports.indexOf(reportId);
+    if (index >= 0) {
+      this.pendingAgentReports.splice(index, 1);
+      this.persistReportInbox();
+    }
+    this.reportPaused = this.pendingAgentReports.length >= this.reportCapacity;
   }
 
   private async runTurn(
@@ -6701,6 +7003,10 @@ export class SessionController {
       noticeSource?: "subagent" | "task" | "goal";
       /** The background task a `task` notice is about. */
       taskId?: string;
+      /** The durable reports a sub-agent notice adopts; their markers go into the record. */
+      reportIds?: string[];
+      /** Single-report compatibility alias for `reportIds`. */
+      reportId?: string;
     } = {},
   ): Promise<void> {
     // Before `busy`, before the checkpoint and before SessionStart: a queued turn can reach this
@@ -6736,6 +7042,13 @@ export class SessionController {
     }
     this.busy = true;
     this.stopping = false;
+    // A host delegation signal lasts for the person's turn and any sub-agent reports it directly
+    // spawns (notices), and expires when a new user message arrives without one.
+    if (counted) {
+      this.agent.setOnRequestSignal(this.onRequestGranted);
+    } else if (notice) {
+      this.agent.setOnRequestSignal(this.onRequestGranted);
+    }
     this.currentTurnNotice = notice;
     this.lastTurnOutcome = null;
     this.since = Date.now() / 1000;
@@ -6763,7 +7076,17 @@ export class SessionController {
       } else if (source === "goal") {
         this.emit({ type: "goal_notice", at: this.since, state: this.state() });
       } else {
-        this.emit({ type: "subagent_notice", at: this.since, state: this.state() });
+        const ids = extra.reportIds ?? (extra.reportId ? [extra.reportId] : []);
+        for (const reportId of ids.length > 0 ? ids : [""]) {
+          this.emit({
+            type: "subagent_notice",
+            ...(reportId ? { reportId } : {}),
+            at: this.since, state: this.state(),
+          });
+        }
+        // The markers are on disk before the transcript is written; only the transcript copy
+        // counts as adoption when the session reopens (see reconcileReportsOnOpen).
+        if (ids.length > 0) this.flushJournal();
       }
     } else {
     // The line this message is about to take is its identity (the record counts lines from zero,
@@ -6824,13 +7147,26 @@ export class SessionController {
       // A sub-agent's report is not the person's words: it goes in as a tool result, so nothing in
       // it can be read as their consent or instruction. Mid-sentence picker tokens expand only for
       // a message the person typed; a report that mentions `/init` or `@agent:x` stays as written.
-      const result = await this.agent.send(this.expand(text, counted), {
-        parts,
-        ...(userLine !== undefined ? { line: userLine } : {}),
-        ...(notice ? { external: true } : {}),
-        ...(external ? { external: true, externalSource: external.source } : {}),
-        ...(extra.continuation ? { continuation: true } : {}),
-      });
+      let result: Awaited<ReturnType<Agent["send"]>>;
+      try {
+        result = await this.agent.send(this.expand(text, counted), {
+          parts,
+          ...(userLine !== undefined ? { line: userLine } : {}),
+          ...(notice ? { external: true } : {}),
+          ...(external ? { external: true, externalSource: external.source } : {}),
+          ...(extra.continuation ? { continuation: true } : {}),
+        });
+      } finally {
+        // The notice has been written into the transcript by now; only then are the reports
+        // marked received. Verify the transcript actually holds the tool message so a throw
+        // before persistence never consumes a report.
+        if (notice) {
+          const onDisk = this.transcriptReportIds();
+          for (const reportId of extra.reportIds ?? (extra.reportId ? [extra.reportId] : [])) {
+            if (onDisk.has(reportId)) this.markReportConsumed(reportId);
+          }
+        }
+      }
       // The service keeps running when a session's report cannot be written, but the failure must
       // not disappear: one line on the service's stderr names the record and why it is missing.
       if (this.agent.reportFailure !== null) {
@@ -6947,20 +7283,24 @@ export class SessionController {
             ...(item.names?.length ? { names: item.names } : {}),
             ...(item.source !== undefined ? { source: item.source } : {}),
             ...(item.sender !== undefined ? { sender: item.sender } : {}),
+            ...(item.allowDelegate === true ? { allowDelegate: true } : {}),
+            ...(item.unban === true ? { unban: true } : {}),
+            ...(item.banThisTask === true ? { banThisTask: true } : {}),
           });
         }
         this.emit({ type: "queue_changed", state: this.state() });
       }
-      // A background sub-agent finished while this turn was running: its report is the next
-      // thing the model sees, as a turn of its own.
-      const report = this.pendingAgentReports.shift();
-      if (report !== undefined) {
-        this.finishing = false;
-        void this.runTurn(report, undefined, [], undefined, true, { noticeSource: "subagent" });
-        return;
-      }
+      // What the person said takes precedence over pending sub-agent reports: a new constraint
+      // from them must be in the main model's context before it judges reports. Queued user
+      // messages run first, and reports then fold into one grouped notice turn.
       const next = this.queue.shift();
       if (next) {
+        // Re-apply this message's own collaboration intent in priority order: its ban wins over
+        // an earlier unban, and only an allowed delegation request keeps the host signal on.
+        if (next.banThisTask === true) this.agent.setGoalDispatchBan(true);
+        else if (next.unban === true) this.agent.setGoalDispatchBan(false);
+        this.onRequestGranted = next.allowDelegate === true && next.banThisTask !== true;
+        this.agent.setOnRequestSignal(this.onRequestGranted);
         this.emit({ type: "queue_changed", state: this.state() });
         this.finishing = false;
         void this.runTurn(
@@ -6969,6 +7309,12 @@ export class SessionController {
             ? { external: { source: next.source, ...(next.sender ? { sender: next.sender } : {}) } }
             : {},
         );
+        return;
+      }
+      const nextReports = !this.closed && !this.overlapsHome() ? this.nextPendingReports() : [];
+      if (nextReports.length > 0) {
+        this.finishing = false;
+        this.startReportTurn(nextReports);
         return;
       }
       // Nothing the person said is waiting, and no sub-agent reported in: an active goal carries
@@ -7076,6 +7422,92 @@ export class SessionController {
     this.ensureSubagentTimer();
   }
 
+  /**
+   * Rebuild the durable report inbox when the session opens. Only a marker in the stored
+   * transcript proves the report's content was persisted into the conversation: a notice event in
+   * the journal written before the transcript save (a crash in that window) does not consume the
+   * report, so it is delivered again and can never be lost. A report that is only in its index
+   * record (the crash landed between the body/record and the inbox write) is put back in the
+   * inbox; a report whose body is missing is not a committed report.
+   */
+  private reconcileReportsOnOpen(): void {
+    const adopted = this.transcriptReportIds();
+    const inbox = this.reportStore.readInbox();
+    const records = new Map(this.reportStore.listRecords().map((record) => [record.reportId, record]));
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const reportId of inbox) {
+      if (seen.has(reportId)) continue;
+      seen.add(reportId);
+      candidates.push(reportId);
+    }
+    for (const record of records.values()) {
+      if (seen.has(record.reportId)) continue;
+      if (!record.pending || record.consumedAt !== null) continue;
+      if (record.status === "stopped") continue;
+      seen.add(record.reportId);
+      candidates.push(record.reportId);
+    }
+    const pending: string[] = [];
+    let changed = false;
+    for (const reportId of candidates) {
+      if (adopted.has(reportId)) {
+        this.adoptedReportIds.add(reportId);
+        const record = records.get(reportId);
+        if (!record || record.pending || record.consumedAt === null) this.reportStore.markConsumed(reportId);
+        changed = true;
+        continue;
+      }
+      const record = records.get(reportId);
+      if (!record) {
+        changed = true;
+        continue;
+      }
+      if (!record.pending || record.consumedAt !== null) {
+        this.adoptedReportIds.add(reportId);
+        changed = true;
+        continue;
+      }
+      if (record.status === "stopped") {
+        // A stopped background run's report is kept as history but never auto-delivered.
+        this.reportStore.markConsumed(reportId);
+        changed = true;
+        continue;
+      }
+      if (!this.reportStore.readReport(reportId)) {
+        changed = true;
+        continue;
+      }
+      pending.push(reportId);
+    }
+    this.pendingAgentReports = pending;
+    this.reportPaused = pending.length >= this.reportCapacity;
+    const sameOrder = pending.length === inbox.length && pending.every((id, index) => id === inbox[index]);
+    if (changed || !sameOrder) this.reportStore.writeInbox(pending);
+  }
+
+  /** Report ids already written into the stored transcript, if it is readable within bounds. */
+  private transcriptReportIds(): Set<string> {
+    const file = path.join(this.store.dir(this.id), "transcript.json");
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 64 * 1024 * 1024) return new Set();
+      const raw = fs.readFileSync(file, "utf8");
+      const markers = extractReportMarkersFromTranscript(raw);
+      const adopted = new Set<string>();
+      for (const marker of markers) {
+        const record = this.reportStore.readRecord(marker.reportId);
+        if (!record) continue;
+        if (record.nonce !== undefined ? marker.nonce === record.nonce : marker.nonce === undefined) {
+          adopted.add(marker.reportId);
+        }
+      }
+      return adopted;
+    } catch {
+      return new Set();
+    }
+  }
+
   /** Which runs the record says were started and, of those, which it says have ended. */
   private recordedSubagents(): { starts: Set<string>; ends: Set<string> } {
     this.flushJournal();
@@ -7115,6 +7547,7 @@ export class SessionController {
       if (!starts.has(run.id)) {
         this.emit({
           type: "subagent_start", id: run.id, name: run.name, description: run.description,
+          ...(run.runId !== undefined ? { runId: run.runId } : {}),
           ...(run.tools && run.tools.length ? { tools: run.tools } : {}),
           startedAt: run.startedAt, at: run.startedAt,
         });
@@ -7160,6 +7593,7 @@ export class SessionController {
       this.knownSubagents.add(run.id);
       const tracked: TrackedSubagent = {
         id: run.id, name: run.name,
+        ...(run.runId !== undefined ? { runId: run.runId } : {}),
         ...(run.tools && run.tools.length ? { tools: run.tools } : {}),
         // What the card says the run was asked to do, in the model's own words for the person
         // (see `askedOf`); the run's own first line stands in when no call is known for it.
@@ -7181,6 +7615,7 @@ export class SessionController {
         }
         continue;
       }
+      if (run.runId !== undefined) tracked.runId = run.runId;
       if (run.status !== "running") {
         // A run that ended as interrupted just after the person stopped the turn was stopped by
         // them, whichever way it ran: a sub-agent in this process writes interrupted itself, where
@@ -7204,8 +7639,10 @@ export class SessionController {
         tracked.endedAt = null;
         tracked.pid = run.pid;
         tracked.startedAt = run.startedAt;
+        if (run.runId !== undefined) tracked.runId = run.runId;
         this.emitSubagentStart({
           type: "subagent_start", id: tracked.id, name: tracked.name, description: tracked.description,
+          ...(tracked.runId !== undefined ? { runId: tracked.runId } : {}),
           ...(tracked.tools && tracked.tools.length ? { tools: tracked.tools } : {}),
           startedAt: run.startedAt, at: Date.now() / 1000, resumed: true,
         });
@@ -7248,6 +7685,7 @@ export class SessionController {
     tracked.startEmitted = true;
     this.emitSubagentStart({
       type: "subagent_start", id: tracked.id, name: tracked.name, description: tracked.description,
+      ...(tracked.runId !== undefined ? { runId: tracked.runId } : {}),
       ...(tracked.tools && tracked.tools.length ? { tools: tracked.tools } : {}),
       startedAt: tracked.startedAt, at: Date.now() / 1000,
     });
@@ -7262,6 +7700,7 @@ export class SessionController {
     tracked.endedAt = run?.endedAt ?? at;
     this.emitSubagentEnd({
       type: "subagent_end", id: tracked.id, status: tracked.status,
+      ...(tracked.runId !== undefined ? { runId: tracked.runId } : {}),
       durationMs: run?.durationMs ?? Math.max(0, Math.round((at - tracked.startedAt) * 1000)),
       toolCalls: run?.toolCalls ?? 0, at,
     });
@@ -7534,22 +7973,34 @@ export class SessionController {
     this.retractedCleanupTimer.unref?.();
   }
 
-  async stopSubagent(runId: string): Promise<{ ok: true } | { ok: false; code: "not-found" | "ended" | "not-stopped" | "retracted" }> {
-    if (!SUBAGENT_ID.test(runId)) return { ok: false, code: "not-found" };
+  async stopSubagent(agentId: string, expectedRunId?: string): Promise<{ ok: true } | { ok: false; code: "not-found" | "ended" | "not-stopped" | "retracted" | "stale_run" }> {
+    if (!SUBAGENT_ID.test(agentId)) return { ok: false, code: "not-found" };
     // A run whose message was taken back is gone from this conversation; there is nothing to stop.
-    if (this.retractedSubagentIds.has(runId)) return { ok: false, code: "retracted" };
-    const tracked = this.subagents.get(runId);
+    if (this.retractedSubagentIds.has(agentId)) return { ok: false, code: "retracted" };
+    const tracked = this.subagents.get(agentId);
     if (!tracked || !tracked.startEmitted) return { ok: false, code: "not-found" };
     if (tracked.endEmitted || tracked.status !== "running" || tracked.stopping) {
       return { ok: false, code: "ended" };
     }
+    if (expectedRunId) {
+      const currentExecution = this.agent.currentManagedRun(agentId)?.runId ?? tracked.runId;
+      if (currentExecution && currentExecution !== expectedRunId) return { ok: false, code: "stale_run" };
+    }
+    const runId = agentId;
     // While this is set the timer does not finish the run on its own: the ending is written here,
     // as the person's.
     tracked.stopping = true;
     try {
-      if (!requestStop(this.subagentFolder, runId)) return { ok: false, code: "not-stopped" };
       const registration = (): SubagentRun | null =>
         readRuns(this.subagentFolder).find((run) => run.id === runId) ?? null;
+      // A run this process owns is interrupted directly through its scheduler; its executor writes
+      // the terminal state, so the controller never relabels it. A run started by another process
+      // (a CLI command) is still asked through the stop request file beside its registration.
+      const managed = this.agent.currentManagedRun(runId);
+      const asked = managed !== null
+        ? this.agent.stopManagedSubagent(managed.runId)
+        : requestStop(this.subagentFolder, runId);
+      if (!asked) return { ok: false, code: "not-stopped" };
       const deadline = Date.now() + STOP_WAIT_MS;
       let current = registration();
       while ((current === null || current.status === "running") && Date.now() < deadline) {
@@ -7558,11 +8009,15 @@ export class SessionController {
       }
       // A registration that vanished, or still says running, has not said the run is over.
       if (!current || current.status === "running") return { ok: false, code: "not-stopped" };
-      // What the run wrote of its ending stays — when, how long, how many calls; only the way it
-      // ended is the person's to name.
-      const updated: SubagentRun = { ...current, status: "stopped" };
-      writeRun(this.subagentFolder, updated);
+      // Natural completion wins: a run that finished on its own before the stop landed keeps its
+      // real result; only an interruption caused by this stop is named "stopped". A managed run
+      // writes that name itself.
+      const updated: SubagentRun = managed === null && current.status === "interrupted"
+        ? { ...current, status: "stopped" }
+        : current;
+      if (updated !== current) writeRun(this.subagentFolder, updated);
       this.finishSubagent(tracked, updated);
+      if (updated.status !== "stopped") return { ok: false, code: "ended" };
       this.markWorkUnread([runId]);
       return { ok: true };
     } finally {

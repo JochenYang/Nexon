@@ -17,10 +17,8 @@ import { useNowSeconds } from "@/lib/clock";
 import { cn } from "@/lib/utils";
 import { useI18n } from "../i18n";
 import {
-  subagentFlavours,
   subagentFlavour,
   subagentSeconds,
-  subagentsInListOrder,
   subagentStatusKey,
   useSubagents,
   type SubagentRow,
@@ -109,21 +107,25 @@ function statusColour(status: SubagentStatus): string {
   return "text-tertiary";
 }
 
-/**
- * The sub-agents as a list: those still running first. A row leads with what the sub-agent was
- * asked to do — the model's own description of the call that started it — and says underneath
- * which one ran and, while it goes, for how long. A running one is ended by a button with its name
- * on it, at the end of its row.
- */
-export function SubagentList({ rows, selectedId, onPick }: {
-  rows: SubagentRow[];
-  /** The sub-agent whose work is showing, marked in the list. */
-  selectedId?: string | null;
-  onPick: (agentId: string) => void;
-}) {
+/** One sub-agent's compact header above its trace: what ran, how it stands and how to end it. */
+export function SubagentDetailHeader({ row }: { row: SubagentRow }) {
   const { t, locale } = useI18n();
-  const { stop } = useSubagents();
-  const now = useNowSeconds(rows.some((row) => row.status === "running"));
+  const { stop, overview } = useSubagents();
+  const now = useNowSeconds(row.status === "running");
+  const live = overview?.find((item) => item.agentId === row.agentId);
+  const status = live && (live.status === "queued" || live.status === "stopping") ? "running" : row.status;
+  const running = status === "running" || row.status === "running";
+  const lastMessage = live?.messages?.[live.messages.length - 1];
+  const acceptance = live?.acceptance_status ?? null;
+  const receiptWord = (state: string): string => {
+    switch (state) {
+      case "queued": return t("subagentReceiptQueued");
+      case "delivered": return t("subagentReceiptDelivered");
+      case "undelivered": return t("subagentReceiptUndelivered");
+      case "superseded": return t("subagentReceiptSuperseded");
+      default: return t("subagentReceiptRejected");
+    }
+  };
   /** When a run ended, in the words the language uses: "3 分钟前", "yesterday". */
   const ago = (at: number | undefined): string => {
     if (at === undefined) return "";
@@ -134,96 +136,69 @@ export function SubagentList({ rows, selectedId, onPick }: {
     if (Math.abs(seconds) < 86_400) return format.format(Math.round(seconds / 3600), "hour");
     return format.format(Math.round(seconds / 86_400), "day");
   };
-  // Track stopping state per row so stopping one sub-agent never locks the others, and clear any
-  // refusal note when switching selection or retrying.
-  const [endingIds, setEndingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [refused, setRefused] = useState<{ agentId: string; message: string } | null>(null);
-  useEffect(() => { setRefused(null); }, [selectedId]);
-  const end = async (agentId: string) => {
-    setRefused((current) => (current?.agentId === agentId ? null : current));
-    setEndingIds((current) => new Set(current).add(agentId));
+  const [ending, setEnding] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
+  useEffect(() => { setRefused(null); }, [row.agentId]);
+  const end = async () => {
+    setRefused(null);
+    setEnding(true);
     try {
-      const error = await stop(agentId);
-      if (error) setRefused({ agentId, message: error });
+      const error = await stop(row.agentId, (row.runId ?? live?.runId) ?? undefined);
+      if (error) setRefused(error);
     } finally {
-      setEndingIds((current) => {
-        if (!current.has(agentId)) return current;
-        const next = new Set(current);
-        next.delete(agentId);
-        return next;
-      });
+      setEnding(false);
     }
   };
-  const ordered = subagentsInListOrder(rows);
-  const flavours = subagentFlavours(rows, SUBAGENT_FLAVOURS);
-  const sections = [
-    { key: "running", rows: ordered.filter((row) => row.status === "running") },
-    { key: "ended", rows: ordered.filter((row) => row.status !== "running") },
-  ].filter((section) => section.rows.length > 0);
-  const detail = (row: SubagentRow) => row.status === "running"
+  const detail = row.status === "running"
     ? t("subagentElapsed", { duration: durationText(subagentSeconds(row, now), t) })
     : `${t(subagentStatusKey(row.status))}${row.endedAt !== undefined ? ` · ${ago(row.endedAt)}` : ""}`;
   return (
-    <div data-testid="subagent-list" className="flex min-w-0 flex-col gap-2">
-      {sections.map((section) => (
-        <div key={section.key} data-testid={`subagent-group-${section.key}`} className="flex min-w-0 flex-col gap-0.5">
-          <p className="px-2 pt-0.5 text-caption text-tertiary">
-            {t(section.key === "running" ? "subagentGroupRunning" : "subagentGroupEnded", { count: section.rows.length })}
-          </p>
-          <ul className="flex min-w-0 flex-col gap-0.5">
-      {section.rows.map((row) => {
-        const running = row.status === "running";
-        const picked = selectedId === row.agentId;
-        return (
-          <li
-            key={row.agentId}
-            data-testid="subagent-item"
-            data-agent-id={row.agentId}
-            data-status={row.status}
-            className={cn("flex min-w-0 items-center rounded-lg pr-1.5 transition-colors", picked ? "bg-muted" : "hover:bg-hover")}
+    <div data-testid="subagent-detail" className="flex min-w-0 shrink-0 flex-col gap-1 border-b border-border px-2.5 py-2">
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="grid size-icon-l shrink-0 place-items-center"><SubagentMark status={row.status} seed={row.agentId} /></span>
+        <span className="min-w-0 flex-1">
+          <span data-testid="subagent-task" className="block truncate text-caption text-foreground">{row.description || row.name}</span>
+          <span data-testid="subagent-who" className="mt-0.5 flex min-w-0 items-center gap-1.5 text-caption text-tertiary">
+            {row.description ? <span className="truncate">{row.name}</span> : null}
+            <span data-testid="subagent-state" className={cn("shrink-0 tabular-nums", statusColour(status))}>
+              {live?.status === "queued" ? t("subagentReceiptQueued") : detail}
+            </span>
+          </span>
+        </span>
+        {running ? (
+          <Button
+            variant="outline"
+            size="sm"
+            data-testid="subagent-stop"
+            disabled={ending}
+            onClick={() => void end()}
+            className="h-7 shrink-0 px-2.5 text-caption"
           >
-            <button
-              type="button"
-              aria-current={picked ? "true" : undefined}
-              onClick={() => onPick(row.agentId)}
-              className="flex min-w-0 flex-1 items-center gap-2.5 py-1.5 pl-2 text-left outline-none  "
-            >
-              <span className="grid size-icon-l shrink-0 place-items-center"><SubagentMark status={row.status} seed={row.agentId} tone={flavours.get(row.agentId)} /></span>
-              <span className="min-w-0 flex-1">
-                <span data-testid="subagent-task" className="block truncate text-caption text-foreground">{row.description || row.name}</span>
-                <span data-testid="subagent-who" className="mt-0.5 flex min-w-0 items-center gap-1.5 text-caption text-tertiary">
-                  {row.description ? <span className="truncate">{row.name}</span> : null}
-                  <span
-                    data-testid="subagent-state"
-                    className={cn("shrink-0 tabular-nums", statusColour(row.status))}
-                  >
-                    {detail(row)}
-                  </span>
-                </span>
-              </span>
-            </button>
-            {running ? (
-              <Button
-                variant="outline"
-                size="sm"
-                data-testid="subagent-stop"
-                disabled={endingIds.has(row.agentId)}
-                onClick={() => void end(row.agentId)}
-                className="h-7 shrink-0 px-2.5 text-caption"
-              >
-                <Square className="size-icon-xs" aria-hidden="true" />
-                {t(endingIds.has(row.agentId) ? "stopping" : "stop")}
-              </Button>
-            ) : null}
-          </li>
-        );
-      })}
-          </ul>
-        </div>
-      ))}
+            <Square className="size-icon-xs text-pen-pink" aria-hidden="true" />
+            {t(ending ? "stopping" : "stop")}
+          </Button>
+        ) : null}
+      </div>
+      {lastMessage || acceptance || (live?.queued ?? 0) > 0 ? (
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-caption text-tertiary" data-testid="subagent-meta">
+          {lastMessage ? (
+            <span data-testid="subagent-last-receipt" data-status={lastMessage.status}>
+              {t("subagentLatestReceipt")}: {receiptWord(lastMessage.status)}
+            </span>
+          ) : null}
+          {acceptance ? (
+            <span data-testid="subagent-acceptance" data-acceptance={acceptance}>
+              {t("subagentAcceptanceLabel")}: {acceptance === "accepted" ? t("subagentAcceptanceAccepted")
+                : acceptance === "needs_work" ? t("subagentAcceptanceNeedsWork")
+                  : acceptance === "stale" ? t("subagentAcceptanceStale") : t("subagentAcceptancePending")}
+            </span>
+          ) : null}
+          {(live?.queued ?? 0) > 0 ? <span>{t("subagentQueuedCount", { count: live?.queued ?? 0 })}</span> : null}
+        </span>
+      ) : null}
       {refused ? (
-        <p data-testid="subagent-stop-refused" className="px-2 py-1 text-caption text-pen-pink">
-          {t("subagentStopRefused", { error: refused.message })}
+        <p data-testid="subagent-stop-refused" className="text-caption text-pen-pink">
+          {t("subagentStopRefused", { error: refused })}
         </p>
       ) : null}
     </div>

@@ -151,7 +151,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { updateSurfaceVisible } from "@/lib/update-surface";
 import { cn } from "@/lib/utils";
-import { api, eventSource, globalEvents, type Attachment, type CodeReviewBinding, type Overview, type ProviderRow, type ReviewSource, type ReviewTarget, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
+import { api, eventSource, globalEvents, type Attachment, type CodeReviewBinding, type Overview, type ProviderRow, type ReviewSource, type ReviewTarget, type SessionRow, type SessionState, type SubagentOverviewRow, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -899,15 +899,31 @@ function Workbench({ settings, changeSetting, setSettings, reloadExternal, setti
     setSubagentSelected(agentId);
     openPanel("subagents");
   }, [openPanel]);
-  const stopSubagent = useCallback(async (agentId: string): Promise<string | null> => {
+  const stopSubagent = useCallback(async (agentId: string, runId?: string): Promise<string | null> => {
     if (!sessionId) return "No conversation is open.";
     try {
-      await api.stopSubagent(sessionId, agentId);
+      await api.stopSubagent(sessionId, agentId, runId);
       return null;
     } catch (failure) {
       return failure instanceof Error ? failure.message : String(failure);
     }
   }, [sessionId]);
+  // Live collaboration overview for the sub-agents panel: message receipts, acceptance and queue
+  // counts. Polled every 2s while the session is open so receipts never go stale between runs.
+  const [subagentOverview, setSubagentOverview] = useState<SubagentOverviewRow[]>([]);
+  useEffect(() => {
+    setSubagentOverview([]);
+    if (!sessionId) return;
+    let alive = true;
+    const load = () => {
+      void api.subagentOverview(sessionId)
+        .then((data) => { if (alive) setSubagentOverview(data.subagents); })
+        .catch(() => { /* overview is best effort; thread rows still show */ });
+    };
+    load();
+    const timer = setInterval(load, 2_000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [sessionId, subagentRows.length]);
   const subagentTrace = useCallback(
     (agentId: string) => <SubagentTrace key={agentId} sessionId={sessionId} agentId={agentId} />,
     [sessionId],
@@ -918,7 +934,8 @@ function Workbench({ settings, changeSetting, setSettings, reloadExternal, setti
     open: openSubagent,
     stop: stopSubagent,
     trace: subagentTrace,
-  }), [subagentRows, subagentSelected, openSubagent, stopSubagent, subagentTrace]);
+    overview: subagentOverview,
+  }), [subagentRows, subagentSelected, openSubagent, stopSubagent, subagentTrace, subagentOverview]);
   /** Close one tab: its neighbour takes over, and the column folds once the last one is gone. */
   const closeTab = useCallback((id: PanelId) => {
     if (id === "browser") {

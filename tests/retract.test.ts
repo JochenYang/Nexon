@@ -790,6 +790,10 @@ test("retract: a sub-agent still running for the taken-back message is stopped, 
     const runId = (start as { id: string }).id;
     const folder = path.join(store.dir(record.id), "log", "subagents");
     assert.equal(fs.existsSync(path.join(folder, `${runId}.json`)), true, "its registration is on disk");
+    // Wait for the child's first model request so the counts below are exact, not a race with a
+    // run stopped before its first request.
+    for (let i = 0; i < 200 && childAsked === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(childAsked, 1, "the child started exactly one model request before the retraction");
 
     // The child has not answered when the wait for a stop runs out, so the retraction does not
     // hang on it: the message is taken back at once and the run is dropped when it ends.

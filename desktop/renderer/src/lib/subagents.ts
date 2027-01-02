@@ -10,7 +10,7 @@
  */
 
 import { createContext, useContext, type ReactNode } from "react";
-import type { UiEvent } from "../api";
+import type { SubagentOverviewRow, UiEvent } from "../api";
 
 /** How a sub-agent's run stands: still going, or how it ended. */
 export type SubagentStatus = "running" | "done" | "failed" | "interrupted" | "stopped";
@@ -20,6 +20,8 @@ export interface SubagentRow {
   id: string;
   kind: "subagent";
   agentId: string;
+  /** The execution this row shows; a continuation gets a new runId and reopens the same row. */
+  runId?: string;
   /** The sub-agent that ran: `explore`, an installed one, or `general-purpose`. */
   name: string;
   /** What it was asked to do: the start of its task, on one line. */
@@ -44,9 +46,11 @@ export interface SubagentsApi {
    * Ends a running sub-agent. It resolves to the service's refusal when it would not end it, and
    * to null once it has: how the run then ended arrives as its own event.
    */
-  stop: (agentId: string) => Promise<string | null>;
+  stop: (agentId: string, runId?: string) => Promise<string | null>;
   /** The work of one sub-agent, drawn the way the conversation draws a turn. */
   trace: (agentId: string) => ReactNode;
+  /** Live overview rows (message receipts, acceptance, queued counts); optional for older callers. */
+  overview?: SubagentOverviewRow[];
 }
 
 export const SubagentsContext = createContext<SubagentsApi | null>(null);
@@ -80,6 +84,7 @@ export function subagentStarted(id: string, ev: UiEvent, at: number): SubagentRo
     id,
     kind: "subagent",
     agentId,
+    ...(typeof ev.runId === "string" && /^run_[0-9a-f]{8,32}$/.test(ev.runId) ? { runId: ev.runId } : {}),
     // A delegation that names no sub-agent runs the built-in general one.
     name: line(ev.name) || "general-purpose",
     description: line(ev.description),
@@ -111,8 +116,10 @@ export function foldSubagentStart<T extends { kind: string; agentId?: string }>(
       name: line(ev.name) || prev.name,
       description: line(ev.description) || prev.description,
       status: "running" as const,
-      startedAt: prev.startedAt ?? row.startedAt,
+      // A new run (a resumed continuation or a later runId) times its own duration from its start.
+      startedAt: row.runId && prev.runId !== row.runId ? row.startedAt : prev.startedAt ?? row.startedAt,
       endedAt: undefined,
+      ...(row.runId ? { runId: row.runId } : prev.runId ? { runId: prev.runId } : {}),
       ...(row.tools ? { tools: row.tools } : {}),
     } as unknown as T;
   });
@@ -127,9 +134,13 @@ export function subagentEnded<T extends { kind: string; agentId?: string }>(item
   const agentId = typeof ev.id === "string" ? ev.id : "";
   const status = typeof ev.status === "string" && ENDED.has(ev.status) ? ev.status as SubagentStatus : null;
   if (ev.type !== "subagent_end" || !AGENT_ID.test(agentId) || status === null) return items;
+  const evRunId = typeof ev.runId === "string" && /^run_[0-9a-f]{8,32}$/.test(ev.runId) ? ev.runId : undefined;
   let changed = false;
   const next = items.map((item) => {
     if (item.kind !== "subagent" || item.agentId !== agentId) return item;
+    const row = item as unknown as SubagentRow;
+    // A late ending of an earlier run must not relabel a newer run on the same context.
+    if (evRunId !== undefined && row.runId !== undefined && row.runId !== evRunId) return item;
     changed = true;
     return { ...item, status, endedAt: at };
   });

@@ -62,6 +62,9 @@ const TOOL_ALIASES: Readonly<Record<string, string>> = {
   shell: "bash",
 };
 
+/** Explicit capability tier for a sub-agent, independent of the name-based role fallback. */
+export type SubagentAccess = "inspect" | "verify" | "edit";
+
 /** One sub-agent as it reaches a run: everything except where it sends to. */
 export interface SubagentDefinition {
   name: string;
@@ -71,6 +74,11 @@ export interface SubagentDefinition {
   instructions: string;
   /** Whether the project's instruction files (AGENTS.md / CLAUDE.md) are listed in its prompt too. */
   inheritInstructions?: boolean;
+  /**
+   * Explicit capability tier. Absent keeps the old name-based role ceiling; when present, the
+   * effective tool set is this tier's ceiling intersected with `tools`.
+   */
+  access?: SubagentAccess;
 }
 
 /**
@@ -124,6 +132,8 @@ export interface SubagentSetting {
   instructions?: string;
   /** False stops the project's AGENTS.md / CLAUDE.md list from reaching this sub-agent. */
   inherit_instructions?: boolean;
+  /** Explicit capability tier; absent keeps the old name-based role ceiling. */
+  access?: SubagentAccess;
 }
 
 /** Where a built-in sub-agent sends to; every other field is fixed by the built-in. */
@@ -168,6 +178,30 @@ export const SUBAGENT_ROLE_CEILINGS: Readonly<Record<SubagentRole, readonly stri
   verify: SUBAGENT_READ_ONLY_CEILING,
 };
 
+/**
+ * The read-only surface of the strict `inspect` tier: reading and searching only. No shell,
+ * script execution, writes or side-effecting external tools, directly or through another tool.
+ */
+const SUBAGENT_INSPECT_TOOLS: readonly string[] = [
+  "read", "grep", "find", "code_index_status", "code_index_lookup", "code_index_map", "tool_search",
+];
+
+/**
+ * Role ceilings for the explicit capability tiers. `verify` has no isolation capability yet, so
+ * running repository code must be handed back to the parent session; until then it shares the
+ * read-only `inspect` surface rather than claiming to be read-only while executing code.
+ */
+export const SUBAGENT_ACCESS_CEILINGS: Readonly<Record<SubagentAccess, readonly string[]>> = {
+  inspect: SUBAGENT_INSPECT_TOOLS,
+  verify: SUBAGENT_INSPECT_TOOLS,
+  edit: SUBAGENT_EXECUTE_CEILING,
+};
+
+/** The tool ceiling of one explicit access tier, as a fresh array a caller may hand to an Agent. */
+export function accessToolsFor(access: SubagentAccess): string[] {
+  return [...SUBAGENT_ACCESS_CEILINGS[access]];
+}
+
 /** The ceiling for one role, as a fresh array a caller may hand to an Agent. */
 export function subagentToolCeiling(role: SubagentRole): string[] {
   return [...SUBAGENT_ROLE_CEILINGS[role]];
@@ -186,8 +220,15 @@ export function subagentRoleFor(profile: { name?: string } | string): SubagentRo
   return "execute";
 }
 
-/** The effective tool list for one profile, capped by its role. Null means every non-delegating tool. */
+/** The effective tool list for one profile, capped by its role or explicit access tier. Null means every non-delegating tool. */
 export function effectiveSubagentTools(profile: SubagentProfile | SubagentDefinition): string[] | null {
+  if (profile.access !== undefined) {
+    // The declared tier and the profile's own list intersect. An empty result stays an empty
+    // list: falling back to null would mean every tool, the opposite of a restricted role.
+    const ceiling = new Set(accessToolsFor(profile.access));
+    if (profile.tools === null || profile.tools === undefined) return [...ceiling];
+    return profile.tools.filter((name) => ceiling.has(name));
+  }
   const role = subagentRoleFor(profile);
   const ceiling = subagentToolCeiling(role);
   if (profile.tools === null) return role === "execute" ? null : ceiling;
@@ -268,6 +309,16 @@ function effortOf(value: unknown): ReasoningChoice | undefined {
   return value;
 }
 
+const SUBAGENT_ACCESS: readonly SubagentAccess[] = ["inspect", "verify", "edit"];
+
+function accessOf(value: unknown): SubagentAccess | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || !SUBAGENT_ACCESS.includes(value as SubagentAccess)) {
+    throw new Error(`A sub-agent's access must be one of ${SUBAGENT_ACCESS.join(", ")}.`);
+  }
+  return value as SubagentAccess;
+}
+
 function toolsOf(value: unknown): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_TOOLS) {
@@ -333,6 +384,7 @@ function parseSetting(row: unknown, home: string, requireProvider: boolean): Sub
   const effort = effortOf(record.effort);
   const tools = toolsOf(record.tools);
   const instructions = instructionsOf(record.instructions);
+  const access = accessOf(record.access);
   const inheritRaw = record.inherit_instructions;
   if (inheritRaw !== undefined && typeof inheritRaw !== "boolean") {
     throw new Error("A sub-agent's inherit_instructions must be a boolean.");
@@ -347,6 +399,7 @@ function parseSetting(row: unknown, home: string, requireProvider: boolean): Sub
     ...(tools !== undefined ? { tools } : {}),
     ...(instructions !== undefined ? { instructions } : {}),
     ...(inheritInstructions ? {} : { inherit_instructions: false }),
+    ...(access !== undefined ? { access } : {}),
   };
 }
 
@@ -519,6 +572,7 @@ function readAgentFileText(
   let provider: string | undefined;
   let effort: ReasoningChoice | undefined;
   let inheritInstructions = true;
+  let access: SubagentAccess | undefined;
   if (opts.routing) {
     try {
       model = modelOfSetting(frontmatter.data.model);
@@ -532,6 +586,9 @@ function readAgentFileText(
         throw new Error("A sub-agent's inherit_instructions must be a boolean.");
       }
       inheritInstructions = inheritRaw !== false;
+      // The capability tier is this host's own concept; a plugin's host-neutral file keeps
+      // expressing restrictions through `tools` only.
+      access = accessOf(frontmatter.data.access);
     } catch (err) {
       return refuse(err instanceof Error ? err.message : String(err));
     }
@@ -550,6 +607,7 @@ function readAgentFileText(
       ...(model !== undefined ? { model } : {}),
       ...(provider !== undefined ? { provider } : {}),
       ...(effort !== undefined ? { effort } : {}),
+      ...(access !== undefined ? { access } : {}),
     },
   };
 }
@@ -749,6 +807,7 @@ function settingOf(profile: SubagentProfile): SubagentSetting {
     ...(profile.tools !== null ? { tools: [...profile.tools] } : {}),
     ...(profile.instructions ? { instructions: profile.instructions } : {}),
     ...(profile.inheritInstructions ? {} : { inherit_instructions: false }),
+    ...(profile.access !== undefined ? { access: profile.access } : {}),
   };
 }
 
@@ -783,6 +842,7 @@ function serializeUserAgent(setting: SubagentSetting): string {
   if (setting.effort !== undefined) data.effort = setting.effort;
   if (setting.tools !== undefined) data.tools = [...setting.tools];
   if (setting.inherit_instructions === false) data.inherit_instructions = false;
+  if (setting.access !== undefined) data.access = setting.access;
   const body = setting.instructions ? normalizeInstructions(setting.instructions) : "";
   return `---\n${stringifyYaml(data)}---\n${body}`;
 }
@@ -829,7 +889,8 @@ function sameUserAgent(profile: SubagentProfile, entry: SubagentSetting): boolea
     && profile.effort === entry.effort
     && sameTools
     && profile.instructions.replace(/\s+$/, "") === (entry.instructions ?? "").replace(/\s+$/, "")
-    && profile.inheritInstructions === (entry.inherit_instructions !== false);
+    && profile.inheritInstructions === (entry.inherit_instructions !== false)
+    && profile.access === entry.access;
 }
 
 /**

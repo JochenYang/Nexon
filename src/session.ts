@@ -1663,6 +1663,14 @@ export interface Settings {
   subagents?: SubagentSetting[] | null;
   /** Where a built-in sub-agent sends to instead of the default; only model, provider and effort. */
   subagent_overrides?: Record<string, SubagentOverride> | null;
+  /**
+   * Whether the main model may dispatch sub-agents on its own: auto | on_request | off. Absent
+   * means no preference and resolves to auto; read through `resolveDispatchMode`.
+   */
+  subagent_dispatch_mode?: string | null;
+  /** Sub-agent collaboration budget across one conversation: 0 or absent means no limit. */
+  subagent_budget_requests?: number | null;
+  subagent_budget_tokens?: number | null;
   /** `system` or a BCP 47 tag the page knows. */
   language?: string | null;
   /** minimal | low | medium | high; absent means the request carries no reasoning parameter. */
@@ -1949,7 +1957,57 @@ export function settingsFileProblem(home = nexonHome()): string | null {
   return result.error ?? "settings.json could not be read";
 }
 
+/** The dispatch modes a person may store; any other stored value fails closed to `off`. */
+export const SUBAGENT_DISPATCH_MODES = ["auto", "on_request", "off"] as const;
+export type SubagentDispatchMode = (typeof SUBAGENT_DISPATCH_MODES)[number];
+
+export interface ResolvedDispatchMode {
+  mode: SubagentDispatchMode;
+  /** True only when the person stored an explicit legal value. */
+  configured: boolean;
+  /** Why an unusable stored value or file could not be honored; null when there is none. */
+  diagnostic: string | null;
+}
+
+/** One bounded line of an unusable stored value, for the diagnostic shown back to the person. */
+function echoSettingValue(value: unknown): string {
+  const raw = typeof value === "string" ? JSON.stringify(value) : String(value);
+  const line = oneLine(raw);
+  return line.length > 80 ? `${line.slice(0, 77)}...` : line;
+}
+
+/**
+ * The dispatch mode that takes effect for a new run, read from `<home>/settings.json`.
+ *
+ * A missing key is "no preference" and resolves to `auto`. An explicit legal value is kept. An
+ * illegal value, and a settings file that cannot be read at all, both resolve to `off` with a
+ * diagnostic: a damaged file must not be mistaken for "unconfigured" and silently grant
+ * autonomous delegation.
+ */
+export function resolveDispatchMode(home = nexonHome()): ResolvedDispatchMode {
+  const problem = settingsFileProblem(home);
+  if (problem !== null) {
+    return { mode: "off", configured: false, diagnostic: problem };
+  }
+  const raw = loadSettings(home).subagent_dispatch_mode;
+  if (raw === undefined || raw === null) {
+    return { mode: "auto", configured: false, diagnostic: null };
+  }
+  if (typeof raw === "string" && (SUBAGENT_DISPATCH_MODES as readonly string[]).includes(raw)) {
+    return { mode: raw as SubagentDispatchMode, configured: true, diagnostic: null };
+  }
+  return {
+    mode: "off",
+    configured: false,
+    diagnostic: `subagent_dispatch_mode is ${echoSettingValue(raw)}; expected auto, on_request or off. Autonomous dispatch is off until it is fixed.`,
+  };
+}
+
 export function saveSettings(changes: Record<string, unknown>, home = nexonHome()): Settings {
+  if (Object.prototype.hasOwnProperty.call(changes, "subagent_dispatch_mode")) {
+    const key = path.resolve(home);
+    dispatchEpochs.set(key, (dispatchEpochs.get(key) ?? 0) + 1);
+  }
   const file = settingsPath(home);
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   return withFileLock(file, () => {
@@ -1977,6 +2035,14 @@ export function saveSettings(changes: Record<string, unknown>, home = nexonHome(
     writeVersionedJson(file, SETTINGS_STORAGE, next as unknown as Settings);
     return next as Settings;
   });
+}
+
+/** Monotonic epoch bumped whenever the dispatch mode setting is written (even off then back on). */
+const dispatchEpochs = new Map<string, number>();
+
+/** The dispatch admission epoch for a home: a queued request from an older epoch is stale. */
+export function dispatchAdmissionEpoch(home = nexonHome()): number {
+  return dispatchEpochs.get(path.resolve(home)) ?? 0;
 }
 
 /** Path of the per-folder settings file; only read in a trusted folder. */

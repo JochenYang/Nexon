@@ -185,7 +185,7 @@ test("switch loading off and on between messages: the full list returns, loaded 
 
     const agent = agentFor(root, work, provider, { lazyTools: false });
     await agent.run();
-    assert.deepEqual(snapshots[0], ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "computer", "plugin", "update_steps", "office", "mail", "connector_cli", TOOL_SEARCH_NAME],
+    assert.deepEqual(snapshots[0], ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "computer", "plugin", "update_steps", "office", "mail", "connector_cli", "list_agents", "wait_agents", "stop_agent", "read_report", "accept_report", TOOL_SEARCH_NAME],
       "loading off: every built-in the session has is offered, beside the loader");
 
     agent.setLazyTools(true);

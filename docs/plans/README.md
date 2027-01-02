@@ -61,6 +61,7 @@
 | [mcp-and-plugins.md](mcp-and-plugins.md) | MCP 管理、工具级禁用与插件扩展 | active |
 | [model-picker-and-workbench.md](model-picker-and-workbench.md) | 启动修复、模型选择、命令面板与侧栏操作 | in-review |
 | [model-settings-redesign.md](model-settings-redesign.md) | 模型设置页重做、模型选择框改成弹出面板、供应商页三处缺陷 | done |
+| [multi-agent-collaboration.md](multi-agent-collaboration.md) | 原生多智能体协作（默认智能协作、运行中消息、可靠交付与验收） | active |
 | [next-features.md](next-features.md) | 下一批功能（内置工具 / 跨会话记忆 / 定时任务 / 子智能体界面） | done |
 | [plugin-marketplace.md](plugin-marketplace.md) | 插件市场：agents 字段、上游适配、更新检测与卡片页 | done |
 | [plugin-runtime.md](plugin-runtime.md) | 插件运行时演进草案（模板 → 隔离 RPC → 受控 UI） | done |

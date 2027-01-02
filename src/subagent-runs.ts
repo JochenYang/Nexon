@@ -60,6 +60,10 @@ export type SubagentStatus = "running" | "done" | "failed" | "interrupted" | "st
 
 export interface SubagentRun {
   id: string;
+  /** The execution this record describes; a continuation of the same agentId has a new runId. */
+  runId?: string;
+  /** The host process that started the run; absent on records written before run identity existed. */
+  hostId?: string;
   name: string;
   description: string;
   parent: string | null;
@@ -77,6 +81,7 @@ export interface SubagentRun {
 /** What the page needs to list a run: the registration without the process number. */
 export interface SubagentSummary {
   id: string;
+  runId?: string;
   name: string;
   description: string;
   tools?: string[];
@@ -154,8 +159,12 @@ function runOf(raw: unknown, id: string): SubagentRun | null {
   const tools = Array.isArray(row.tools)
     ? row.tools.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").slice(0, 64)
     : undefined;
+  const runId = typeof row.runId === "string" && /^run_[0-9a-f]{8,32}$/.test(row.runId) ? row.runId : undefined;
+  const hostId = typeof row.hostId === "string" && /^[0-9a-f]{8,32}$/.test(row.hostId) ? row.hostId : undefined;
   return {
     id,
+    ...(runId !== undefined ? { runId } : {}),
+    ...(hostId !== undefined ? { hostId } : {}),
     name: boundedText(row.name, 120),
     description: boundedText(row.description, 200),
     ...(tools && tools.length > 0 ? { tools } : {}),
@@ -172,7 +181,9 @@ function runOf(raw: unknown, id: string): SubagentRun | null {
 
 export function summaryOf(run: SubagentRun): SubagentSummary {
   return {
-    id: run.id, name: run.name, description: run.description,
+    id: run.id,
+    ...(run.runId !== undefined ? { runId: run.runId } : {}),
+    name: run.name, description: run.description,
     ...(run.tools && run.tools.length > 0 ? { tools: [...run.tools] } : {}),
     parent: run.parent,
     startedAt: run.startedAt, status: run.status, endedAt: run.endedAt,

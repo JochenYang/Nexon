@@ -91,6 +91,17 @@ npx tsx --test tests/<name>.test.ts   # one file
   adapters/fallback, CLI commands, TUI, permissions, teams and browser guard.
 - **Server tests** cover the page protocol, approvals, permission modes, per-folder trust, the
   provider API (a key never appears in a response) and the theme script.
+- **Multi-agent collaboration tests** live in `tests/multi-agent-*.test.ts` (run explicitly with
+  `npx tsx --import ./tests/fixtures/test-isolation.ts --test --test-concurrency=1 tests/multi-agent-*.test.ts`;
+  `test:unit` and `test:server` only run their single entry file). They use scripted providers and
+  controllable gates (no network, no paid model calls) to cover run identity and stop races,
+  message steering/queueing and receipts, report persistence and crash recovery windows,
+  dispatch modes and role access tiers, routing and budgets, admission/concurrency/dedupe and the
+  shared workspace write lock, control tools, dependencies and acceptance verdicts, settings and
+  fork isolation. Real-model and real-window checks are recorded separately under
+  `.devflow/multi-agent-collaboration/`. The single dispatch switch is `subagent_dispatch_mode`
+  (`auto` by default; `off` freezes new admission and queued continuations while keeping in-flight
+  runs viewable, stoppable and steerable).
 - **Integration test** runs the real loop against the configured model.
 - **Isolation**: `npm test`, `test:unit` and `test:server` load `tests/fixtures/test-isolation.ts`,
   which creates a temporary `NEXON_HOME`, clears proxy variables, points git at empty global

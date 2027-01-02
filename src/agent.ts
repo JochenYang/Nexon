@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, onDemandToolNote, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, AVAILABLE_SKILLS_OPEN, AVAILABLE_SKILLS_CLOSE, codeIndexPromptTools, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, LIST_AGENTS_TOOL, LIST_AGENTS_TOOL_NAME, WAIT_AGENTS_TOOL, WAIT_AGENTS_TOOL_NAME, STOP_AGENT_TOOL, STOP_AGENT_TOOL_NAME, READ_REPORT_TOOL, READ_REPORT_TOOL_NAME, ACCEPT_REPORT_TOOL, ACCEPT_REPORT_TOOL_NAME, SUBAGENT_COLLABORATION_NOTE, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, onDemandToolNote, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, AVAILABLE_SKILLS_OPEN, AVAILABLE_SKILLS_CLOSE, codeIndexPromptTools, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
 import { toolsSdkText } from "./code-sdk.js";
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText, invalidateGitEnvironmentCache } from "./environment.js";
@@ -36,9 +36,9 @@ import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
-import { loadSettings, loadEffectiveSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata } from "./session.js";
+import { loadSettings, loadEffectiveSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata, resolveDispatchMode, dispatchAdmissionEpoch } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
-import { resolveSubagent, listSubagents, userSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
+import { resolveSubagent, listSubagents, userSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentRoleFor, accessToolsFor, SUBAGENT_IDENTITY, SUBAGENT_EXECUTE_CEILING, type SubagentProfile } from "./subagents.js";
 import { reviewSeconds } from "./settings-schema.js";
 import { managedCliBinDirs } from "./connectors/cli-install.js";
 import { reviewEvidence, reviewRequest, reviewMilestone, ReviewCheckpoint } from "./review-policy.js";
@@ -123,6 +123,7 @@ import { artifactDir, artifactReceiptText, artifactFailureText, writeArtifact, t
 import {
   appendTraceLine,
   newSubagentId,
+  requestStop,
   stopPath,
   TRACED_EVENTS,
   tracePath,
@@ -130,12 +131,42 @@ import {
   type SubagentRun,
   type SubagentStatus,
 } from "./subagent-runs.js";
+import { HOST_ID, SubagentScheduler, newRunId, captureWorkspaceSnapshot, workspaceSnapshotDiff, type ManagedRunInfo, type WorkspaceSnapshotMap } from "./subagent-scheduler.js";
+import { SubagentReportStore } from "./subagent-reports.js";
 import type { Scheduler } from "./scheduler.js";
 import { TEAM_TOOL_ORDER, isTeamToolName } from "./team-tools.js";
 import { stripControls } from "./text.js";
 
 /** Where a message came from when it was not typed by the person in this session. */
-export type TeamMessageSource = "lead" | "worker" | "task" | "coordinator";
+export type TeamMessageSource = "lead" | "worker" | "task" | "coordinator" | "parent";
+/**
+ * Where a steered message inside a sub-agent came from: another session, or the main session
+ * that started the sub-agent. Either way it is model output, never the person's own words.
+ */
+export type SteerSource = TeamMessageSource;
+
+export type SubagentMessageStatus = "queued" | "delivered" | "undelivered" | "superseded" | "rejected";
+
+/** One message a conversation sent to a sub-agent, tracked by the receipt's messageId. */
+export interface SubagentMessageRecord {
+  messageId: string;
+  agentId: string;
+  /** The run the message was meant for; null for a message waiting on a stopped agent. */
+  runId: string | null;
+  mode: "steer" | "queue";
+  status: SubagentMessageStatus;
+  /** The agent's task revision this message belongs to. */
+  revision: number;
+  at: number;
+  reason?: string;
+  /** Content fingerprint used to refuse a reused tool call id carrying different content. */
+  messageHash?: string;
+}
+
+/** A fresh message id for a send_message receipt. */
+export function newSubagentMessageId(): string {
+  return `msg_${crypto.randomBytes(6).toString("hex")}`;
+}
 
 /** Host-supplied identity of the Lead or Worker that sent an external message. */
 export interface TeamMessageSender {
@@ -379,7 +410,19 @@ export interface AgentOptions {
   /** Whether this run may hand work to a sub-agent. Off for a sub-agent itself: depth is 1. */
   allowAgentTool?: boolean;
   /** Called when a background sub-agent finishes, with the framed report it would have returned. */
-  onBackgroundAgentDone?: (text: string, meta?: { agentId: string; status: SubagentStatus }) => void;
+  onBackgroundAgentDone?: (text: string, meta?: { agentId: string; status: SubagentStatus; runId?: string }) => void;
+  /** Called when steered messages with a messageId have entered the request the model is sent. */
+  onSteerDelivered?: (messageIds: string[]) => void;
+  /**
+   * Host-verifiable signal that the person asked for delegation this turn (a slash command, an
+   * explicit UI action). Only consulted in `on_request` mode; the model's own wording never
+   * counts as the person's authorization.
+   */
+  dispatchRequested?: () => boolean;
+  /** Returns a reason to refuse the next model request (a spent sub-agent budget), or null. */
+  budgetBlock?: () => string | null;
+  /** True while the conversation's report inbox is at capacity: new sub-agent admission pauses. */
+  subagentReportsPaused?: () => boolean;
   /**
    * Withhold `session_search` from this run. A sub-agent gets this: its own transcript path names
    * the conversation that started it, and searching that conversation would read the history the
@@ -667,6 +710,9 @@ const PROGRESS_MIN_BYTES = 256;
 const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "fetch", "websearch", "session_search", "schedule", "code_index_status",
   "office", "mail", "connector_cli",
+  // Multi-agent control tools are loaded through tool_search when the main session delegates,
+  // keeping the first-request tool set (and its token cost) unchanged for every conversation.
+  LIST_AGENTS_TOOL_NAME, WAIT_AGENTS_TOOL_NAME, STOP_AGENT_TOOL_NAME, READ_REPORT_TOOL_NAME, ACCEPT_REPORT_TOOL_NAME,
 ]);
 /** Assistant sessions keep fetch and websearch on the first request so lookups do not fall back to shell scripts. */
 const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -1168,13 +1214,21 @@ interface SteeredMessage {
   text: string;
   /** The message's number in the record, when the sender gave one. */
   n?: number;
-  /** Present when the message came from a Lead or Worker rather than the person. */
-  source?: TeamMessageSource;
+  /** Present when the message came from a Lead, a Worker or the main session rather than the person. */
+  source?: SteerSource;
+  /** The send_message receipt's messageId, when a conversation sent it. */
+  messageId?: string;
   sender?: TeamMessageSender;
   /** Attachments that travel with the message: pictures and files the person added to it. */
   parts?: ContentPart[];
   /** The names of those attachments, as the service kept them. */
   names?: string[];
+  /** Delegation request carried by this user message, applied if it becomes the next turn. */
+  allowDelegate?: boolean;
+  /** "Resume collaboration" carried by this message, applied if it becomes the next turn. */
+  unban?: boolean;
+  /** Current-task dispatch ban carried by this message, applied if it becomes the next turn. */
+  banThisTask?: boolean;
 }
 
 /** The whole harness: one ReAct loop, a small tool set, model-managed context. */
@@ -1207,6 +1261,8 @@ export class Agent {
   private workspace: WorkspaceFingerprint;
   /** Messages sent while the model works, shown to it on its next call. */
   private steerQueue: SteeredMessage[] = [];
+  /** Steer messageIds taken into the next request, confirmed only when the provider is called. */
+  private pendingSteerDeliveries: string[] = [];
   private abort: AbortController | null = null;
   private gate: ToolGate | null = null;
   private concurrentAllowed: AgentOptions["concurrentAllowed"] | null = null;
@@ -1230,14 +1286,101 @@ export class Agent {
   /** Whether this run may hand work to a sub-agent of its own. A sub-agent may not: depth is 1. */
   private allowAgentTool: boolean;
   /** What a finished background sub-agent reports to; the conversation uses it to carry the news. */
-  private onBackgroundAgentDone: ((text: string, meta?: { agentId: string; status: SubagentStatus }) => void) | null;
+  private onBackgroundAgentDone: ((text: string, meta?: { agentId: string; status: SubagentStatus; runId?: string }) => void) | null;
+  private onSteerDelivered: ((messageIds: string[]) => void) | null;
+  private readonly dispatchRequested: (() => boolean) | null;
+  private readonly budgetBlock: (() => string | null) | null;
+  private readonly subagentReportsPaused: (() => boolean) | null;
   /** Sub-agents this run started, kept so a later message reaches the same context. */
   private readonly liveAgents = new Map<string, {
     child: Agent; run: SubagentRun; trace: string; folder: string; description: string;
     startedMs: number; background: boolean; status: SubagentStatus;
+    /** The execution now running or last run on this context. */
+    runId?: string;
+    /** The agent's task revision; each accepted message bumps it. */
+    revision?: number;
+    /** Queue-mode messages waiting for the current run to end normally (serial continuation). */
+    pendingMessages?: Array<{ messageId: string; message: string; revision?: number; admissionEpoch?: number }>;
+    /** The taskKey this agent owns, when the call named one. */
+    taskKey?: string;
+    /** Concrete done conditions the caller stated for this task. */
+    acceptance?: string[];
+    /** Budget hint the caller stated; re-reserved for every continuation run. */
+    budgetRequest?: { requests?: number; tokens?: number };
+    pendingProviderConfirm?: string;
+    /** Whether this agent's tool surface can change files (holds the workspace write lock). */
+    needsWrite?: boolean;
+    /** Effective access tier shown in the overview and followed by continuations. */
+    access?: "inspect" | "verify" | "edit";
     /** What this conversation has already charged to its own goal for this run. */
-    metered?: { calls: number; tokens: number };
+    metered?: { calls: number; tokens: number; costUsd?: number };
   }>();
+  /** Messages this conversation sent to sub-agents, by messageId, with their delivery state. */
+  private readonly subagentMessages = new Map<string, SubagentMessageRecord>();
+  /** Accepted send_message receipts by agentId and tool call id, so a retried call is not sent twice. */
+  private readonly subagentSendReceipts = new Map<string, SubagentMessageRecord>();
+  /** Task-keyed dedupe: a taskKey maps to the one sub-agent execution that owns it. */
+  private readonly subagentTasks = new Map<string, {
+    agentId: string; prompt: string; description: string; subagentType: string;
+    rolePrompt?: string;
+    access?: string; acceptanceHash?: string;
+    status: "running" | "done" | "failed" | "stopped" | "interrupted";
+    /** Prerequisites (taskKeys) and an explicit task revision; cycle detection uses both. */
+    dependsOn?: string[];
+    revision?: number;
+  }>();
+  /**
+   * Acceptance verdicts keyed by taskKey, kept separate from the run's execution status:
+   * "pending" (reported, not yet accepted), "accepted", "needs_work" (rejected, redo required),
+   * "stale" (a newer task revision exists). Only `accepted` releases dependents.
+   */
+  private readonly subagentAcceptance = new Map<string, {
+    status: "pending" | "accepted" | "needs_work" | "stale";
+    taskKey: string; agentId: string; runId: string; revision: number; note?: string; at: number;
+  }>();
+  /** Replayed agent tool calls (same call id and same request content) return their first receipt. */
+  private readonly subagentToolReplays = new Map<string, string>();
+  /** Sub-agents whose message was taken back: their handles are gone and never resumed. */
+  private readonly retractedAgents = new Set<string>();
+  /**
+   * Runtime tool restriction applied on top of a run's tool list (e.g. after a permission
+   * tightening steer): effective immediately on the next tool call, before the model reads the
+   * message. Reset to the full set on the next fresh run of the context.
+   */
+  private runtimeDeniedTools: Set<string> = new Set();
+  /** Paths a task is allowed to read, relative to its workdir; empty means no path restriction. */
+  private readonly contextPaths = new Set<string>();
+  /** Scopes tool call ids to one turn: providers that reuse ids like `call_0` across turns stay distinct. */
+  private subagentTurnScope = "";
+
+  private replayEpoch = 0;
+
+  private replayScopeFor(callId: string): string {
+    const items = this.transcript.get();
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (items[i].role === "assistant" && items[i].tool_calls?.some((c) => c.id === callId)) {
+        return `msg:${i}`;
+      }
+    }
+    // Direct programmatic calls (outside the model loop) share one epoch until a clear/reset.
+    return `direct:${this.replayEpoch}`;
+  }
+  /** Terminal results by runId, kept after the scheduler forgets a settled run for wait_agents. */
+  private readonly subagentRunResults = new Map<string, {
+    agentId: string; runId: string; status: SubagentStatus; finishedAt: number; revision: number;
+  }>();
+  /** The latest report of each agent's last run, for read_report. */
+  private readonly subagentReports = new Map<string, {
+    reportId: string; agentId: string; runId: string; text: string; status: SubagentStatus;
+    revision: number; at: number; acceptance?: string[];
+    /** True when a newer steer was not read before the run ended, so the report is stale. */
+    unreadSteer?: boolean;
+  }>();
+  /**
+   * Executions this process owns, keyed by runId. The only authority over a managed run's stop
+   * and terminal state; registrations on disk stay observations. A sub-agent never starts one.
+   */
+  private readonly subagentScheduler = new SubagentScheduler();
   /** No `session_search` for this run: a sub-agent must not read the conversation that started it. */
   private readonly denySessionSearch: boolean;
   private callTool: ToolRunner | null;
@@ -2273,7 +2416,10 @@ export class Agent {
       CODE_TOOL({ extended: this.codeExtendedTools, scripts: true, codeOnly: this.codeOnlyRequested() }),
       ...(this.skillSearch ? [SKILL_SEARCH_TOOL()] : []),
       ...(reviewOnDemand ? [REVIEW_TOOL()] : []),
-      ...this.builtinDefinitions().filter((definition) => {
+      ...[
+        ...this.builtinDefinitions(),
+        ...(this.allowAgentTool ? [LIST_AGENTS_TOOL(), WAIT_AGENTS_TOOL(), STOP_AGENT_TOOL(), READ_REPORT_TOOL(), ACCEPT_REPORT_TOOL()] : []),
+      ].filter((definition) => {
         const name = toolDefinitionName(definition);
         if (name === null) return true;
         if (this.denySessionSearch && name === "session_search") return false;
@@ -2441,6 +2587,7 @@ export class Agent {
     const switched = resolved.providerId !== this.providerId || resolved.model !== this.cfg.model;
     this.providerId = resolved.providerId;
     this.provider = this.providerWrapper(providerForResolved(resolved));
+    this.wrapProviderWithBudget();
     this.cfg.model = resolved.model;
     this.cfg.contextWindow = resolved.contextWindow ?? this.configuredContextWindow;
     this.modelMaxOutput = resolved.maxOutput;
@@ -2693,6 +2840,7 @@ export class Agent {
     this.cfg = { ...loadConfig(opts.configPath), ...(opts.configOverride ?? {}) };
     this.configuredContextWindow = opts.configuredContextWindow ?? this.cfg.contextWindow;
     this.providerWrapper = opts.providerWrapper ?? ((provider) => provider);
+    this.subagentScheduler.setWorkspace(this.cfg.workdir);
     // Derive hardStop AFTER overrides so a changed threshold is always respected.
     if (!this.cfg.stallHardStop || this.cfg.stallHardStop <= this.cfg.stallThreshold) {
       this.cfg.stallHardStop = Math.max(this.cfg.stallThreshold + 1, this.cfg.stallThreshold * 2);
@@ -2705,6 +2853,10 @@ export class Agent {
     this.subagentId = opts.subagentId ?? null;
     this.allowAgentTool = opts.allowAgentTool !== false;
     this.onBackgroundAgentDone = opts.onBackgroundAgentDone ?? null;
+    this.onSteerDelivered = opts.onSteerDelivered ?? null;
+    this.dispatchRequested = opts.dispatchRequested ?? null;
+    this.budgetBlock = opts.budgetBlock ?? null;
+    this.subagentReportsPaused = opts.subagentReportsPaused ?? null;
     this.denySessionSearch = opts.denySessionSearch === true;
     this.home = opts.home ?? nexonHome();
     if (this.cfg.loopGuard === undefined) this.cfg.loopGuard = loadSettings(this.home).loop_guard !== false;
@@ -2790,6 +2942,9 @@ export class Agent {
     // no profiles at all the legacy config path is kept byte-for-byte.
     this.injectedProvider = opts.provider !== undefined;
     this.provider = opts.provider ?? this.providerFromConfig(opts);
+    // Wrap the transport once so every model call this Agent makes — main loop, compaction,
+    // background precompute, code-assistant — passes the same budget check before it goes out.
+    if (!opts.provider || opts.budgetBlock) this.wrapProviderWithBudget();
     // A caller that built the provider itself states its model's output limit; one that did not
     // leaves it to `providerFromConfig` above.
     if (opts.maxOutput !== undefined) this.modelMaxOutput = opts.maxOutput;
@@ -3250,16 +3405,27 @@ export class Agent {
    */
   private chargeChildUsage(
     child: Agent,
-    metered: { calls: number; tokens: number } | undefined,
+    metered: { calls: number; tokens: number; costUsd?: number } | undefined,
     elapsedMs: number,
-  ): { calls: number; tokens: number } {
+  ): { calls: number; tokens: number; costUsd: number } {
     const calls = child.meta.modelCalls;
     const tokens = child.meta.inputTokens + child.meta.outputTokens;
-    const before = metered ?? { calls: 0, tokens: 0 };
+    const costUsd = child.meta.costUsd;
+    const before = metered ?? { calls: 0, tokens: 0, costUsd: 0 };
     const deltaCalls = Math.max(0, calls - before.calls);
     const deltaTokens = Math.max(0, tokens - before.tokens);
-    if (deltaCalls > 0 || deltaTokens > 0) addGoalUsage(this.sessionDir, deltaTokens, elapsedMs, deltaCalls);
-    return { calls, tokens };
+    const deltaCost = Math.max(0, costUsd - (before.costUsd ?? 0));
+    // Charge a goal only while the goal this run was started under is still the active one: a
+    // background run that outlives a goal change never charges the person's next goal.
+    const childId = path.basename(child.sessionDir);
+    const owner = this.childGoalOwner.get(childId);
+    const goalNow = readGoal(this.sessionDir);
+    const chargeGoal = goalNow && goalNow.status === "active"
+      && (owner === undefined || goalNow.objective === owner);
+    if (chargeGoal && (deltaCalls > 0 || deltaTokens > 0)) addGoalUsage(this.sessionDir, deltaTokens, elapsedMs, deltaCalls);
+    // What the child cost is part of this conversation's cost, counted once by the delta.
+    if (deltaCost > 0) this.meta.costUsd += deltaCost;
+    return { calls, tokens, costUsd };
   }
 
   /** Records a goal change made from outside a turn (the page's goal bar), like the tool does. */
@@ -3381,6 +3547,453 @@ export class Agent {
       entry.child.interrupt();
       (entry.child as { dispose?: () => void }).dispose?.();
     }
+    this.subagentScheduler.stopAll();
+  }
+
+  /** Stop one managed execution started by this process, by runId. False when unknown or ended. */
+  stopManagedSubagent(runId: string): boolean {
+    return this.subagentScheduler.stop(runId);
+  }
+
+  /** Whether a runId belongs to a managed execution of this host. */
+  hasManagedSubagent(runId: string): boolean {
+    return this.subagentScheduler.has(runId);
+  }
+
+  /** The managed execution an agent is running now, if any. */
+  currentManagedRun(agentId: string): ManagedRunInfo | null {
+    return this.subagentScheduler.currentRun(agentId);
+  }
+
+  /** One message this conversation sent to a sub-agent, as its receipt state stands now. */
+  subagentMessage(messageId: string): SubagentMessageRecord | null {
+    const record = this.subagentMessages.get(messageId);
+    return record ? { ...record } : null;
+  }
+
+  /**
+   * Remember a run's terminal state and its last report. Kept in memory after the scheduler
+   * forgets the settled run, so wait_agents can still see how it ended and read_report can page
+   * through what it said. Reading never re-runs anything.
+   */
+  private recordSubagentCompletion(agentId: string, runId: string, status: SubagentStatus, reply: string, revision: number, acceptance?: string[], taskKey?: string, backgroundReport = false): void {
+    const finishedAt = Date.now();
+    this.subagentRunResults.set(runId, { agentId, runId, status, finishedAt, revision });
+    const reportId = `rep_${crypto.createHash("sha256").update(`run:${agentId}\0${runId}`).digest("hex").slice(0, 12)}`;
+    this.subagentReports.set(agentId, {
+      reportId, agentId, runId, text: reply, status, revision, at: finishedAt,
+      ...(acceptance?.length ? { acceptance: [...acceptance] } : {}),
+    });
+    this.subagentReports.set(reportId, {
+      reportId, agentId, runId, text: reply, status, revision, at: finishedAt,
+      ...(acceptance?.length ? { acceptance: [...acceptance] } : {}),
+    });
+    // Persist the report before any later await (such as the stop hook): a background run's
+    // persisted body is refreshed with the full framed text by the controller's inbox, while a
+    // crash before that callback still leaves a recoverable report on disk.
+    try {
+      const store = new SubagentReportStore(path.join(this.sessionDir, "log", "subagent-reports"));
+      store.upsertReport({ reportId, agentId, runId, status, text: reply, ...(taskKey ? { taskKey } : {}), revision });
+      if (!backgroundReport) {
+        const prevVerdict = taskKey ? this.subagentAcceptance.get(taskKey) : undefined;
+        store.setAcceptance(reportId, prevVerdict && prevVerdict.status !== "accepted" ? prevVerdict.status : "pending",
+          prevVerdict?.status === "needs_work" ? prevVerdict.note : undefined);
+        store.markConsumed(reportId);
+      } else if (status === "stopped") {
+        // A stopped background run's report is kept for history but never auto-delivered on reopen.
+        store.markConsumed(reportId);
+      }
+    } catch {
+      // The in-memory report still serves this process; persistence is best effort here.
+    }
+  }
+
+  private updateSubagentTask(taskKey: string, status: SubagentStatus): void {
+    const task = this.subagentTasks.get(taskKey);
+    if (!task) return;
+    task.status = status === "done" ? "done" : status;
+    // A failed run never leaves a "pending" acceptance verdict that could release a dependent.
+    if (status !== "done") {
+      const verdict = this.subagentAcceptance.get(taskKey);
+      if (verdict && verdict.status === "pending") {
+        this.subagentAcceptance.set(taskKey, { ...verdict, status: "needs_work", note: `run ended ${status}`, at: Date.now() });
+      }
+    }
+    this.observe("subagent_task", { taskKey, status: task.status, acceptance: this.subagentAcceptance.get(taskKey)?.status ?? null });
+  }
+
+  /**
+   * Record an acceptance decision on a task's latest report. Only `accepted` on the task's
+   * current revision (with a done run and no unread input) releases `dependsOn` dependents.
+   */
+  recordAcceptance(taskKey: string, status: "accepted" | "needs_work", note?: string): { ok: boolean; reason?: string } {
+    const task = this.subagentTasks.get(taskKey);
+    if (!task) return { ok: false, reason: `no task with taskKey "${taskKey}"` };
+    const agentId = task.agentId;
+    const report = this.subagentReports.get(agentId);
+    const revision = task.revision ?? 1;
+    if (status === "accepted") {
+      if (task.status !== "done" || !report) {
+        return { ok: false, reason: `task "${taskKey}" has not produced a completed report yet (status ${task.status})` };
+      }
+      if (report.unreadSteer === true || this.subagentMessagesFor(agentId).some((m) => m.status === "undelivered" && m.at >= report.at)) {
+        return { ok: false, reason: `task "${taskKey}" has an unread newer instruction; its report is stale for the latest requirement` };
+      }
+    }
+    this.subagentAcceptance.set(taskKey, {
+      status, taskKey, agentId, runId: report?.runId ?? "", revision,
+      ...(note ? { note } : {}), at: Date.now(),
+    });
+    this.observe("subagent_acceptance", { taskKey, status, revision });
+    return { ok: true };
+  }
+
+  /**
+   * True when a task can release its dependents on the current revision: the run completed,
+   * its report is not stale (no unread newer input) and no explicit `needs_work` verdict stands.
+   * A task with an `acceptance` contract still releases on a clean completion — the main model
+   * remains the one that verifies the evidence, and can reject via `recordAcceptance` before
+   * starting dependents.
+   */
+  isTaskAccepted(taskKey: string): boolean {
+    const task = this.subagentTasks.get(taskKey);
+    if (!task || task.status !== "done") return false;
+    const verdict = this.subagentAcceptance.get(taskKey);
+    // An explicit verdict other than accepted (needs_work or stale) blocks dependents.
+    if (verdict && verdict.revision === (task.revision ?? 1) && verdict.status !== "accepted") return false;
+    const report = this.subagentReports.get(task.agentId);
+    if (report?.unreadSteer === true) return false;
+    return !this.subagentMessagesFor(task.agentId).some((m) => m.status === "undelivered" && report !== undefined && m.at >= report.at);
+  }
+
+  /** Cycle check for dependsOn before a new taskKey is registered (only existing graph edges). */
+  private taskGraphHasCycle(newKey: string, deps: string[]): string[] | null {
+    const visited = new Set<string>();
+    const stack: string[] = [newKey];
+    const visit = (key: string, trail: string[]): string[] | null => {
+      if (trail.includes(key)) return [...trail, key];
+      if (visited.has(key)) return null;
+      visited.add(key);
+      const next = key === newKey ? deps : this.subagentTasks.get(key)?.dependsOn ?? [];
+      for (const dep of next) {
+        const cycle = visit(dep, [...trail, key]);
+        if (cycle) return cycle;
+      }
+      return null;
+    };
+    return visit(stack[0], []);
+  }
+
+  /**
+   * Wait until every prerequisite is accepted on its current revision, or fails/cancels.
+   * Running prerequisites are awaited (event-driven via task completion notifications) instead
+   * of being rejected outright; a failed prerequisite blocks the dependent task.
+   */
+  private async waitForDependencies(deps: string[], signal?: AbortSignal, timeoutMs = 120_000): Promise<string | null> {
+    if (deps.length === 0) return null;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      let allReady = true;
+      for (const dep of deps) {
+        const upstream = this.subagentTasks.get(dep);
+        if (!upstream) return `depends on taskKey "${dep}" which was never started`;
+        if (upstream.status === "failed" || upstream.status === "stopped" || upstream.status === "interrupted") {
+          return `depends on taskKey "${dep}" which ended ${upstream.status}; downstream is blocked until the prerequisite is fixed`;
+        }
+        const verdict = this.subagentAcceptance.get(dep);
+        if ((verdict?.status === "needs_work" || verdict?.status === "stale") && verdict.revision === (upstream.revision ?? 1)) {
+          return `depends on taskKey "${dep}" whose result was marked ${verdict.status}; downstream is blocked until it is accepted`;
+        }
+        if (!this.isTaskAccepted(dep)) allReady = false;
+      }
+      if (allReady) return null;
+      if (signal?.aborted) return "the turn was stopped before the prerequisite finished";
+      if (Date.now() >= deadline) {
+        const pending = deps.filter((dep) => !this.isTaskAccepted(dep));
+        return `timed out waiting for prerequisite taskKey(s) ${pending.join(", ")} to be accepted`;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  /** Every message this conversation sent to one sub-agent, oldest first. */
+  subagentMessagesFor(agentId: string): SubagentMessageRecord[] {
+    return [...this.subagentMessages.values()]
+      .filter((record) => record.agentId === agentId)
+      .sort((a, b) => a.at - b.at)
+      .map((record) => ({ ...record }));
+  }
+
+  private recordSubagentMessage(record: SubagentMessageRecord): SubagentMessageRecord {
+    this.subagentMessages.set(record.messageId, record);
+    this.observe("subagent_message", { ...record });
+    this.persistSubagentMessages();
+    return record;
+  }
+
+  private updateSubagentMessage(messageId: string, patch: Partial<SubagentMessageRecord>): void {
+    const record = this.subagentMessages.get(messageId);
+    if (!record) return;
+    Object.assign(record, patch);
+    this.observe("subagent_message", { ...record });
+    this.persistSubagentMessages();
+  }
+
+  /** Message receipts persisted beside the report store so a restart keeps messageId history. */
+  private messageStoreFile(): string {
+    return path.join(this.sessionDir, "log", "subagent-messages.json");
+  }
+
+  private persistSubagentMessages(): void {
+    try {
+      const all = [...this.subagentMessages.values()].slice(-500).map(({ messageHash: _hash, ...rest }) => rest);
+      const file = this.messageStoreFile();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ version: 1, messages: all }) + "\n", "utf8");
+      fs.renameSync(`${file}.tmp`, file);
+    } catch {
+      // Persistence is best effort: in-memory receipts still work.
+    }
+  }
+
+  private loadPersistedSubagentMessages(): void {
+    try {
+      const file = this.messageStoreFile();
+      if (!fs.existsSync(file) || fs.statSync(file).size > 4 * 1024 * 1024) return;
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { messages?: unknown };
+      if (!Array.isArray(raw.messages)) return;
+      for (const entry of raw.messages) {
+        if (!entry || typeof entry !== "object") continue;
+        const row = entry as Partial<SubagentMessageRecord>;
+        if (typeof row.messageId !== "string" || typeof row.agentId !== "string" || typeof row.mode !== "string") continue;
+        if (typeof row.status !== "string") continue;
+        // A message still marked queued after a restart belongs to a run that is no longer in
+        // memory: its outcome is unknown, so report it as undelivered rather than queued forever.
+        const status: SubagentMessageStatus = row.status === "queued" ? "undelivered" : row.status as SubagentMessageStatus;
+        this.subagentMessages.set(row.messageId, {
+          messageId: row.messageId,
+          agentId: row.agentId,
+          runId: typeof row.runId === "string" ? row.runId : null,
+          mode: row.mode === "queue" ? "queue" : "steer",
+          status,
+          revision: typeof row.revision === "number" ? row.revision : 1,
+          at: typeof row.at === "number" ? row.at : Date.now(),
+          ...(status === "undelivered" && row.status === "queued" ? { reason: "the conversation restarted before the message was delivered" } : {}),
+          ...(typeof row.reason === "string" && row.status !== "queued" ? { reason: row.reason } : {}),
+        });
+      }
+    } catch {
+      // A damaged sidecar is ignored; live messages still work.
+    }
+  }
+
+  /** Supersede still-queued steered messages of one agent: the newer instruction replaces them. */
+  private supersedePendingSteers(agentId: string, exceptMessageId: string): string[] {
+    return [...this.subagentMessages.values()]
+      .filter((r) => r.agentId === agentId && r.messageId !== exceptMessageId && r.status === "superseded")
+      .map((r) => r.messageId);
+  }
+
+  private subagentChildSteerQueue(child: Agent | undefined): Array<{ messageId?: string }> | null {
+    if (!child) return null;
+    return (child as unknown as { steerQueue: Array<{ messageId?: string }> }).steerQueue ?? null;
+  }
+
+  /** A steered message entered the child's next request: mark it delivered once. */
+  private markSteerDelivered(messageId: string): void {
+    const record = this.subagentMessages.get(messageId);
+    if (!record || record.status !== "queued") return;
+    this.updateSubagentMessage(messageId, { status: "delivered" });
+  }
+
+  /** Steered messages that were still waiting when the run ended never reached the model. */
+  private markPendingSteerUndelivered(agentId: string, runId: string, reason: string): void {
+    let undelivered = false;
+    for (const record of this.subagentMessages.values()) {
+      if (record.agentId === agentId && record.runId === runId && record.mode === "steer" && record.status === "queued") {
+        this.updateSubagentMessage(record.messageId, { status: "undelivered", reason });
+        undelivered = true;
+      }
+    }
+    // An unread steer leaves the current report unconfirmed against the newer input: it is stale.
+    if (undelivered) {
+      const report = this.subagentReports.get(agentId);
+      if (report) this.subagentReports.set(agentId, { ...report, unreadSteer: true });
+      // Mirror onto the reportId lookup entry as well.
+      if (report) this.subagentReports.set(report.reportId, { ...report, unreadSteer: true });
+    }
+  }
+
+  /** The receipt a send_message call returns: what the scheduler accepted, not what the model did. */
+  private subagentMessageReceipt(record: SubagentMessageRecord): string {
+    return JSON.stringify({
+      agentId: record.agentId,
+      runId: record.runId,
+      messageId: record.messageId,
+      status: record.status,
+      mode: record.mode,
+      revision: record.revision,
+      ...(record.reason ? { reason: record.reason } : {}),
+    });
+  }
+
+  /**
+   * Whether this host may start or continue a sub-agent right now. Read at every dispatch entry
+   * (new task, continuation, queued drain, code-tool delegation) so a mode switch in the settings
+   * takes effect at once. A stored dispatch mode always governs: `off` refuses everything,
+   * `on_request` accepts only a host-verifiable request for this turn, `auto` (and a missing
+   * setting) allows it; an unreadable or illegal value fails closed with its diagnostic.
+   */
+  private subagentDispatchPolicy(): { allowed: true } | { allowed: false; reason: string } {
+    // A current-goal restriction ("这次别开子任务") beats session and global preferences and is
+    // cleared when a new user goal arrives (resetDispatchLimit).
+    if (this.goalDispatchBanned) {
+      return { allowed: false, reason: "the person asked not to start sub-agents for this task; work on it yourself" };
+    }
+    const { mode, diagnostic } = resolveDispatchMode(this.home);
+    if (diagnostic) {
+      return { allowed: false, reason: `subagent dispatch is disabled until settings.json is fixed (${diagnostic})` };
+    }
+    if (mode === "off") {
+      return { allowed: false, reason: "subagent dispatch is off in settings; existing sub-agents can still be viewed, stopped or reclaimed" };
+    }
+    if (mode === "on_request" && this.dispatchRequested?.() !== true && this.onRequestSignal !== true) {
+      return { allowed: false, reason: "subagent dispatch mode is on_request and no request to delegate was made by the person this turn (say to parallelize or delegate, or use @agent:<role>)" };
+    }
+    return { allowed: true };
+  }
+
+  /** True while the current task forbids starting sub-agents (person said "don't use sub-agents"). */
+  private goalDispatchBanned = false;
+
+  /** Set or clear the current-goal dispatch ban from the host's read of the person's message. */
+  setGoalDispatchBan(banned: boolean): void {
+    this.goalDispatchBanned = banned;
+  }
+
+  /** Set or clear the host-verifiable on_request delegation signal for the current turn. */
+  private onRequestSignal = false;
+  setOnRequestSignal(value: boolean): void {
+    this.onRequestSignal = value;
+  }
+
+  /**
+   * A small synchronous snapshot of collaboration state for the main prompt: mode, active and
+   * queued counts, remaining slots and budget. The note in SUBAGENT_COLLABORATION_NOTE stays
+   * stable and this snapshot travels beside it, so changing one task does not rewrite rules.
+   */
+  private subagentDynamicStateNote(): string {
+    if (!this.allowAgentTool) return "";
+    const mode = resolveDispatchMode(this.home).mode;
+    let running = 0;
+    let queued = 0;
+    for (const entry of this.liveAgents.values()) {
+      if (entry.status === "running") running += 1;
+      queued += entry.pendingMessages?.length ?? 0;
+    }
+    const budget = this.subagentScheduler.budgetSummary();
+    const parts = [`mode: ${this.goalDispatchBanned ? "off (person asked for no sub-agents on this task)" : mode}`];
+    parts.push(`running: ${running}`, `queued messages: ${queued}`);
+    parts.push(`free slots now: ${Math.max(0, 3 - this.subagentScheduler.runningCount())}`);
+    if (budget.settledRequests > 0 || budget.reservedRequests > 0) {
+      parts.push(`requests spent: ${budget.settledRequests}, reserved: ${budget.reservedRequests}`);
+    }
+    const verdicts = [...this.subagentAcceptance.values()]
+      .filter((v) => v.status !== "accepted")
+      .map((v) => `${v.taskKey}:${v.status}`);
+    if (verdicts.length > 0) parts.push(`pending review: ${verdicts.slice(0, 8).join(", ")}`);
+    return `\nCurrent collaboration state (updated for this request): ${parts.join(" · ")}`;
+  }
+
+  /**
+   * Drop one sub-agent whose message was taken back: its handle, queued messages, receipts and
+   * reports are gone and a later message can never resume it. The controller calls this for every
+   * retracted run before removing its files.
+   */
+  retractSubagent(agentId: string): void {
+    if (!/^[0-9a-f]{12}$/.test(agentId)) return;
+    this.retractedAgents.add(agentId);
+    const entry = this.liveAgents.get(agentId);
+    if (entry) {
+      try { entry.child.interrupt(); } catch { /* already stopped */ }
+      try { (entry.child as { dispose?: () => void }).dispose?.(); } catch { /* already disposed */ }
+      this.liveAgents.delete(agentId);
+    }
+    const managed = this.subagentScheduler.currentRun(agentId);
+    if (managed) {
+      this.subagentScheduler.stop(managed.runId);
+      if (managed.started !== true) {
+        // A queued run never began: settle it now and release its reservation immediately.
+        this.subagentScheduler.settle(managed.runId, "stopped");
+        this.subagentScheduler.settleBudget(managed.runId, { requests: 0, tokens: 0 });
+        this.subagentScheduler.forget(managed.runId);
+      }
+      // A started run keeps its slot and write lock until its executor confirms the stop and
+      // settles in its own finally; releasing them now could let another writer overlap work that
+      // has not actually stopped yet.
+    }
+    for (const [messageId, record] of this.subagentMessages) {
+      if (record.agentId === agentId) this.subagentMessages.delete(messageId);
+    }
+    for (const key of [...this.subagentSendReceipts.keys()]) {
+      if (key.includes(`:${agentId}:`)) this.subagentSendReceipts.delete(key);
+    }
+    for (const [taskKey, task] of this.subagentTasks) {
+      if (task.agentId === agentId) this.subagentTasks.delete(taskKey);
+    }
+    for (const [runId, result] of this.subagentRunResults) {
+      if (result.agentId === agentId) this.subagentRunResults.delete(runId);
+    }
+    for (const [key, report] of this.subagentReports) {
+      if (report.agentId === agentId) this.subagentReports.delete(key);
+    }
+  }
+
+  /** Interrupt and forget every sub-agent this conversation started (a cleared conversation). */
+  clearSubagents(): void {
+    this.replayEpoch += 1;
+    this.subagentScheduler.clear();
+    this.subagentToolReplays.clear();
+    try { fs.rmSync(this.toolReplaysFile(), { force: true }); } catch { /* already gone */ }
+    try { fs.rmSync(this.messageStoreFile(), { force: true }); } catch { /* already gone */ }
+    this.subagentSendReceipts.clear();
+    this.subagentTasks.clear();
+    this.childBudgetCaps.clear();
+    this.childGoalOwner.clear();
+    this.subagentAcceptance.clear();
+    this.subagentRunResults.clear();
+    this.subagentReports.clear();
+    this.subagentMessages.clear();
+    this.retractedAgents.clear();
+    this.goalDispatchBanned = false;
+    this.onRequestSignal = false;
+    for (const entry of this.liveAgents.values()) {
+      try { entry.child.interrupt(); } catch { /* already stopped */ }
+      try { (entry.child as { dispose?: () => void }).dispose?.(); } catch { /* already disposed */ }
+    }
+    this.liveAgents.clear();
+  }
+
+  /**
+   * The person's stop reaches a run two ways: a request file the conversation writes beside the
+   * registration, and (for a run this process owns) a direct interrupt through the scheduler.
+   * First runs and continuations share this watcher so a stop lands whichever entry asked for it.
+   */
+  private watchSubagentStop(
+    folder: string, id: string, child: Agent, isAsked: () => boolean, markAsked: () => void,
+  ): NodeJS.Timeout {
+    const stopFile = stopPath(folder, id);
+    const watching = setInterval(() => {
+      if (isAsked()) return;
+      let askedStop = false;
+      try { askedStop = fs.lstatSync(stopFile).isFile(); } catch { /* not asked yet */ }
+      if (!askedStop) return;
+      markAsked();
+      try { fs.rmSync(stopFile, { force: true }); } catch { /* the run ends anyway */ }
+      child.interrupt();
+    }, 250);
+    watching.unref?.();
+    return watching;
   }
 
   /**
@@ -3402,19 +4015,27 @@ export class Agent {
 
   /** A message sent while the model works: it is read on the model's next call. */
   steer(text: string, n?: number, meta?: {
-    source?: TeamMessageSource;
+    source?: SteerSource;
+    messageId?: string;
     sender?: TeamMessageSender;
     parts?: ContentPart[];
     names?: string[];
+    allowDelegate?: boolean;
+    unban?: boolean;
+    banThisTask?: boolean;
   }): void {
     if (text.trim()) {
       this.steerQueue.push({
         text,
         ...(n !== undefined ? { n } : {}),
         ...(meta?.source !== undefined ? { source: meta.source } : {}),
+        ...(meta?.messageId !== undefined ? { messageId: meta.messageId } : {}),
         ...(meta?.sender !== undefined ? { sender: meta.sender } : {}),
         ...(meta?.parts?.length ? { parts: meta.parts } : {}),
         ...(meta?.names?.length ? { names: meta.names } : {}),
+        ...(meta?.allowDelegate === true ? { allowDelegate: true } : {}),
+        ...(meta?.unban === true ? { unban: true } : {}),
+        ...(meta?.banThisTask === true ? { banThisTask: true } : {}),
       });
     }
   }
@@ -3432,13 +4053,14 @@ export class Agent {
    * ones went in: the page shows a steered message as waiting until this is said.
    */
   /** Put an outside session's message into the transcript as a tool result, never as the person's words. */
-  private appendExternalTranscript(text: string, source: TeamMessageSource): void {
+  private appendExternalTranscript(text: string, source: SteerSource): void {
     const callId = `subagent_${crypto.randomBytes(6).toString("hex")}`;
     const description = source === "worker" ? "message from a Worker"
       : source === "lead" ? "message from the Lead"
         : source === "task" ? "report from a task"
           : source === "coordinator" ? "message from the coordinator"
-            : "message from another session";
+            : source === "parent" ? "instruction from the main session"
+              : "message from another session";
     this.transcript.append({
       role: "assistant",
       content: null,
@@ -3453,6 +4075,7 @@ export class Agent {
 
   private takeSteerForNextCall(): SteeredMessage[] {
     const taken: SteeredMessage[] = [];
+    const deliveredIds: string[] = [];
     while (this.steerQueue.length) {
       const item = this.steerQueue.shift()!;
       taken.push(item);
@@ -3466,8 +4089,12 @@ export class Agent {
           : item.text;
         this.transcript.append({ role: "user", content });
       }
+      if (item.messageId !== undefined) deliveredIds.push(item.messageId);
       this.observe("steer_read", { n: item.n });
     }
+    // Delivery is confirmed at the provider call, not here: a budget refusal or a request that is
+    // never built leaves the message undelivered rather than falsely marked delivered.
+    if (deliveredIds.length) this.pendingSteerDeliveries.push(...deliveredIds);
     return taken;
   }
 
@@ -3477,6 +4104,27 @@ export class Agent {
    */
   clearSteer(): void {
     this.steerQueue.length = 0;
+    this.pendingSteerDeliveries.length = 0;
+  }
+
+  /** Add a tool to the run's runtime deny set (used for permission tightening on a live run). */
+  denyRuntimeTool(name: string): void {
+    this.runtimeDeniedTools.add(name);
+  }
+
+  /**
+   * Narrow the runtime allow-list to `names` (tightening only, never widens). Setting an explicit
+   * allow-list also hides extra/MCP tools that were reachable while the list was unrestricted.
+   */
+  restrictRuntimeTools(names: readonly string[]): void {
+    const next = new Set(names);
+    const base = this.allowedTools === null ? new Set(SUBAGENT_EXECUTE_CEILING) : this.allowedTools;
+    const kept = new Set([...base].filter((name) => next.has(name)));
+    this.allowedTools = kept;
+    for (const loaded of [...this.loadedTools]) {
+      if (!kept.has(loaded)) this.loadedTools.delete(loaded);
+    }
+    this.toolsCache = null;
   }
 
   /** Image data URLs already in the conversation; the next tool result is judged against this. */
@@ -3958,11 +4606,20 @@ export class Agent {
         return { role: "tool", tool_call_id: tc.id, content: text };
       }
     }
+    // Permissions may have been tightened while the approval card or a hook was pending: check
+    // the final arguments again before anything runs.
+    const lateDeny = this.runtimeToolDenied(tc.name, args);
+    if (lateDeny) return deny(lateDeny);
     this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
     // The checkpoint that makes this turn's writes undoable is taken here: a file write or edit
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
     // read are known not to.
     if (!builtin || !isReadOnlyToolCall(tc.name, args)) await this.beforeWrite?.();
+    const afterWriteDeny = this.runtimeToolDenied(tc.name, args);
+    if (afterWriteDeny) {
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: `Not run: ${afterWriteDeny}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${afterWriteDeny}.` };
+    }
     if (builtin && tc.name === "computer" && this.currentBridge()) {
       // A background UIA-only batch never draws the HUD or moves the pointer, so it does not
       // mark the turn as having used foreground control.
@@ -4494,6 +5151,7 @@ export class Agent {
 
   /** Stops the resident code worker (conversation closed or transcript reset). */
   dispose(): void {
+    this.subagentScheduler.clear();
     this.codeWorker?.close();
     this.codeWorker = null;
     this.cancelPrecompute();
@@ -4580,6 +5238,9 @@ export class Agent {
     }
     this.observe("tool_start", { name: tc.name, args: card });
     await this.beforeWrite?.();
+    // Tightening may arrive while the approval card or checkpoint was pending.
+    const lateCodeDeny = this.runtimeToolDenied("code", codeArgs);
+    if (lateCodeDeny) return deny(lateCodeDeny);
     // Images returned by inner calls travel with the outer code result: the program only sees
     // their text headers, while the model and the page get the pictures the inner reads returned.
     const innerImages: Array<{ id: string; part: Extract<ContentPart, { type: "image_url" }>; path?: string }> = [];
@@ -5205,6 +5866,8 @@ export class Agent {
     if (goal) parts.push(goalBlock(goal));
     const teamState = this.team?.state?.trim();
     if (teamState) parts.push(teamState);
+    const collabState = this.subagentDynamicStateNote();
+    if (collabState.trim()) parts.push(`<nexon:subagent_state>${collabState}</nexon:subagent_state>`);
     if (this.branchSummaryText) {
       const branch = this.branchSummaryText.startsWith(BRANCH_SUMMARY_PREFIX)
         || this.branchSummaryText.startsWith(HANDOFF_SUMMARY_PREFIX)
@@ -5547,6 +6210,8 @@ export class Agent {
   private async executeAgentTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     const prompt = (typeof tc.arguments.prompt === "string" ? tc.arguments.prompt.trim() : "").slice(0, 100_000);
     const asked = typeof tc.arguments.subagent_type === "string" ? tc.arguments.subagent_type.trim() : "";
+    const rawRolePrompt = typeof tc.arguments.role_prompt === "string" ? tc.arguments.role_prompt.trim().slice(0, 8_000) : "";
+    const rolePrompt = rawRolePrompt;
     const description = typeof tc.arguments.description === "string" && tc.arguments.description.trim()
       ? tc.arguments.description.trim().replace(/\s+/g, " ").slice(0, 200)
       : (asked || "general-purpose");
@@ -5558,27 +6223,221 @@ export class Agent {
     };
     if (!prompt) return fail("the task was empty");
     if (!this.allowAgentTool) return fail("a sub-agent may not start a sub-agent; depth is 1");
-    const profile = asked ? resolveSubagent(this.home, asked) : resolveSubagent(this.home, "general-purpose");
-    if (!profile) return fail(`no sub-agent is named "${asked}"; run one of the names the tool lists`);
+    if (this.subagentReportsPaused?.() === true) {
+      return fail("the conversation's sub-agent report inbox is full; wait for the main session to process the queued reports before starting more", "paused");
+    }
+    const policy = this.subagentDispatchPolicy();
+    if (!policy.allowed) return fail(policy.reason);
+    const admissionEpoch = dispatchAdmissionEpoch(this.home);
+    const resolvedProfile = asked ? resolveSubagent(this.home, asked) : null;
+    // An unregistered subagent_type is a one-off temporary role: the main model composes its
+    // role_prompt on the spot and it lives only in memory for this run — never written to the
+    // user's agents folder and never added to the installed role list. One-off roles are never
+    // classified by name: the caller chooses the tier with requestedAccess, defaulting to the
+    // strict read-only inspect surface; only an explicit "edit" grants write or shell tools.
+    const ONE_OFF_ROLE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/;
+    let profile: SubagentProfile | null = resolvedProfile;
+    let oneOff = false;
+    if (resolvedProfile) {
+      // An already-installed role keeps its own role instructions (role_prompt is for one-off roles).
+    } else if (asked && ONE_OFF_ROLE_NAME.test(asked)) {
+      const baseProfile = resolveSubagent(this.home, "general-purpose");
+      if (baseProfile) {
+        oneOff = true;
+        // The temporary profile exists only as a local in-memory object for this run.
+        profile = {
+          ...baseProfile,
+          name: asked,
+          description: description,
+          instructions: rolePrompt || `You are working in the one-off specialist role of "${asked}" for this task only. Apply the judgment, domain knowledge and working style that role calls for, stay within the task brief, and report verifiable evidence.`,
+        };
+      }
+    } else if (!asked && rolePrompt) {
+      const baseProfile = resolveSubagent(this.home, "general-purpose");
+      if (baseProfile) {
+        oneOff = true;
+        profile = { ...baseProfile, instructions: rolePrompt };
+      }
+    } else if (asked) {
+      return fail(`subagent_type "${asked.slice(0, 60)}" is neither an installed role nor a valid one-off role name (use 1-60 letters, digits, dots or hyphens)`);
+    } else {
+      profile = resolveSubagent(this.home, "general-purpose");
+    }
+    if (!profile) return fail("general-purpose sub-agent is unavailable");
     const depth = this.depth + 1;
-    if (this.cfg.recursionMaxDepth >= 0 && depth > this.cfg.recursionMaxDepth) {
-      return fail(`sub-agent depth ${depth} exceeds recursionMaxDepth=${this.cfg.recursionMaxDepth}`);
+    // Dispatch depth is independent of `recursionMaxDepth` (which only bounds shell recursion in
+    // the main session); a sub-agent may not dispatch another sub-agent anyway (allowAgentTool).
+    if (depth > 1) {
+      return fail(`sub-agent depth ${depth} exceeds the maximum dispatch depth (nested delegation is not allowed)`);
     }
     if (signal?.aborted) return fail("the turn was stopped before it started");
+    // Optional task contract fields. They are validated here: a malformed value is refused rather
+    // than silently ignored, and the model's own access request can only narrow the role's ceiling.
+    const taskKeyRaw = tc.arguments.taskKey;
+    const taskKey = typeof taskKeyRaw === "string" && taskKeyRaw.trim() ? taskKeyRaw.trim().slice(0, 80) : undefined;
+    if (taskKeyRaw !== undefined && (typeof taskKeyRaw !== "string" || taskKeyRaw.trim() === "")) {
+      return fail("taskKey must be a non-empty string", "invalid-arguments");
+    }
+    const dependsRaw = tc.arguments.dependsOn;
+    let dependsOn: string[] = [];
+    if (dependsRaw !== undefined) {
+      if (!Array.isArray(dependsRaw) || dependsRaw.some((entry) => typeof entry !== "string" || entry.trim() === "")) {
+        return fail("dependsOn must be a list of taskKey names", "invalid-arguments");
+      }
+      dependsOn = dependsRaw.map((entry) => (entry as string).trim().slice(0, 80));
+    }
+    const accessRaw = tc.arguments.requestedAccess;
+    if (accessRaw !== undefined && accessRaw !== "inspect" && accessRaw !== "verify" && accessRaw !== "edit") {
+      return fail('requestedAccess must be "inspect", "verify" or "edit"', "invalid-arguments");
+    }
+    const requestedAccess = accessRaw as "inspect" | "verify" | "edit" | undefined;
+    const acceptanceRaw = tc.arguments.acceptance;
+    if (acceptanceRaw !== undefined && (!Array.isArray(acceptanceRaw) || acceptanceRaw.some((entry) => typeof entry !== "string"))) {
+      return fail("acceptance must be a list of strings", "invalid-arguments");
+    }
+    const acceptance = Array.isArray(acceptanceRaw)
+      ? (acceptanceRaw as string[]).map((entry) => entry.trim()).filter(Boolean).slice(0, 20)
+      : undefined;
+    const contextParsed = this.parseContextPaths(tc.arguments.context);
+    if (!contextParsed.ok) return fail(contextParsed.reason, "invalid-arguments");
+    const contextPaths = contextParsed.paths;
+    const budgetRaw = tc.arguments.budget;
+    let budgetRequest: { requests?: number; tokens?: number } | undefined;
+    let budgetCaps: { costUsd?: number; seconds?: number } = {};
+    if (budgetRaw !== undefined) {
+      if (!budgetRaw || typeof budgetRaw !== "object" || Array.isArray(budgetRaw)) {
+        return fail("budget must be an object", "invalid-arguments");
+      }
+      const record = budgetRaw as Record<string, unknown>;
+      const requests = record.requests;
+      const tokens = record.tokens;
+      if (requests !== undefined && (typeof requests !== "number" || !Number.isInteger(requests) || requests < 1 || requests > 1_000_000)) {
+        return fail("budget.requests must be a positive integer up to 1000000", "invalid-arguments");
+      }
+      if (tokens !== undefined && (typeof tokens !== "number" || !Number.isInteger(tokens) || tokens < 1 || tokens > 100_000_000)) {
+        return fail("budget.tokens must be a positive integer up to 100000000", "invalid-arguments");
+      }
+      if (record.costUsd !== undefined && (typeof record.costUsd !== "number" || !Number.isFinite(record.costUsd) || record.costUsd <= 0 || record.costUsd > 1_000_000)) {
+        return fail("budget.costUsd must be a positive number", "invalid-arguments");
+      }
+      if (record.seconds !== undefined && (typeof record.seconds !== "number" || !Number.isInteger(record.seconds) || record.seconds < 1 || record.seconds > 86_400)) {
+        return fail("budget.seconds must be a positive integer up to 86400", "invalid-arguments");
+      }
+      budgetRequest = {
+        ...(requests !== undefined ? { requests: requests as number } : {}),
+        ...(tokens !== undefined ? { tokens: tokens as number } : {}),
+      };
+      budgetCaps = {
+        ...(record.costUsd !== undefined ? { costUsd: record.costUsd as number } : {}),
+        ...(record.seconds !== undefined ? { seconds: record.seconds as number } : {}),
+      };
+    }
+    // Dependencies: cycle check at once, then wait for running prerequisites (accepted on their
+    // current revision). A failed or needs_work prerequisite blocks downstream work.
+    if (taskKey) {
+      const cycle = this.taskGraphHasCycle(taskKey, dependsOn);
+      if (cycle) return fail(`dependsOn cycle: ${cycle.join(" -> ")}`, "cycle");
+    } else {
+      const cycle = this.taskGraphHasCycle("\0self", dependsOn);
+      if (cycle) return fail(`dependsOn cycle: ${cycle.join(" -> ")}`, "cycle");
+    }
+    if (dependsOn.length > 0) {
+      for (const dep of dependsOn) {
+        if (!this.subagentTasks.has(dep)) return fail(`depends on taskKey "${dep}" which was never started`, "blocked");
+      }
+      const depFailure = await this.waitForDependencies(dependsOn, signal);
+      if (depFailure) return fail(depFailure, "blocked");
+    }
+    // Replaying the same tool call (same call id and same request content) returns the first
+    // receipt: one execution, never two. A reused call id with different content is a new call.
+    const requestFingerprint = crypto.createHash("sha256")
+      .update(JSON.stringify([
+        description, prompt, asked, rolePrompt, taskKey ?? "", requestedAccess ?? "", acceptanceRaw ?? null,
+        contextPaths ?? null, dependsOn, budgetRaw ?? null,
+      ]))
+      .digest("hex").slice(0, 16);
+    const replayKey = `${this.replayScopeFor(tc.id)}:${tc.id}:${requestFingerprint}`;
+    const replayed = this.subagentToolReplays.get(replayKey);
+    if (replayed !== undefined) {
+      this.observe("tool_start", { name: AGENT_TOOL_NAME, args: card });
+      this.observe("tool_end", { name: AGENT_TOOL_NAME, args: card, output: replayed, ok: true, status: "replayed" });
+      return { role: "tool", tool_call_id: tc.id, content: replayed };
+    }
+    // A taskKey owns one execution: the same task with the same content reuses the running or
+    // completed agent; the same key with different content is a conflict needing a new key.
+    if (taskKey) {
+      const existing = this.subagentTasks.get(taskKey);
+      const accHash = acceptance ? crypto.createHash("sha256").update(JSON.stringify(acceptance)).digest("hex").slice(0, 12) : undefined;
+      if (existing) {
+        if (existing.prompt !== prompt || existing.description !== description || existing.subagentType !== (asked || "general-purpose")
+          || (existing.rolePrompt ?? "") !== (rolePrompt ?? "")
+          || existing.access !== requestedAccess || existing.acceptanceHash !== accHash) {
+          return fail(`taskKey "${taskKey}" already belongs to a different task (conflict); use a new taskKey for changed content`, "conflict");
+        }
+        const receipt = existing.status === "done"
+          ? `[nexon] agent not started: taskKey "${taskKey}" already completed by agentId: ${existing.agentId}. Reuse its report instead of running the same task again.`
+          : `[nexon] agent not started: taskKey "${taskKey}" is already ${existing.status} as agentId: ${existing.agentId}.`;
+        this.persistToolReplay(replayKey, receipt);
+        this.observe("tool_start", { name: AGENT_TOOL_NAME, args: card });
+        this.observe("tool_end", { name: AGENT_TOOL_NAME, args: card, output: receipt, ok: true, status: "deduped" });
+        return { role: "tool", tool_call_id: tc.id, content: receipt };
+      }
+    }
     // Background only where something can be told when it ends. A one-off run from the command
     // line, a terminal, or a scheduled task has no one to notify: there the call waits, and the
     // report is the tool result — never a message put in as the person's.
     const background = tc.arguments.run_in_background !== false && this.onBackgroundAgentDone !== null;
 
     const id = newSubagentId();
+    const runId = newRunId();
     const startedMs = Date.now();
     const folder = this.subagentFolder ?? path.join(this.sessionDir, "log", "subagents");
-    const effectiveTools = effectiveSubagentTools(profile);
+    const role = subagentRoleFor(profile);
+    // One-off roles have no name-based tool heuristics: requestedAccess picks the tier directly
+    // (default inspect, strict read-only; edit is the only tier with write/shell tools).
+    // Installed roles keep their own ceiling, and requestedAccess can only narrow it.
+    let effectiveTools: string[] | null;
+    let accessTier: "inspect" | "verify" | "edit";
+    if (oneOff) {
+      accessTier = requestedAccess ?? "inspect";
+      effectiveTools = accessToolsFor(accessTier);
+    } else {
+      const base = effectiveSubagentTools(profile);
+      effectiveTools = requestedAccess === undefined
+        ? base
+        : (() => {
+            const tier = accessToolsFor(requestedAccess);
+            return base === null ? [...tier] : base.filter((name) => tier.includes(name));
+          })();
+      accessTier = requestedAccess ?? profile.access ?? (role === "execute" ? "edit" : role === "verify" ? "verify" : "inspect");
+    }
+    // A shell-capable run can change the workspace even without write/edit tools. The write lock
+    // follows the final tool set, not the role name; legacy installed explore/verify roles (no
+    // declared access tier) keep their historical parallel read-only behavior.
+    const legacyReadOnlyRole = !oneOff && requestedAccess === undefined && profile.access === undefined && role !== "execute";
+    const writeCapable = effectiveTools === null
+      || effectiveTools.includes("write") || effectiveTools.includes("edit")
+      || effectiveTools.includes("bash") || effectiveTools.includes("code");
+    const effectiveAccess: "inspect" | "verify" | "edit" = writeCapable
+      ? accessTier
+      : (accessTier === "verify" ? "verify" : "inspect");
+    const needsWrite = !legacyReadOnlyRole && writeCapable;
+    // The workspace baseline is taken only once this run holds its admission and (for writers) the
+    // write lock, so a queued run never inherits changes made while it waited; the diff is
+    // captured before the lock is released.
+    let baseline: WorkspaceSnapshotMap | null = null;
+    let capturedDiff: string[] = [];
+    const diffEvidence = (): string => {
+      if (!needsWrite) return "\n<workspace_diff>not tracked for a read-only run (other writers may run in parallel)</workspace_diff>";
+      return this.workspaceDiffBlock(capturedDiff);
+    };
     const run: SubagentRun = {
       id,
+      runId,
+      hostId: HOST_ID,
       name: profile.name,
       description,
-      tools: subagentToolsFor(profile),
+      tools: effectiveTools !== null ? [...effectiveTools] : [...SUBAGENT_EXECUTE_CEILING],
       parent: this.subagentId,
       // The run lives as long as this process: the number is what the conversation checks against,
       // and nothing is ever ended by it — a stop is the request file below.
@@ -5590,10 +6449,7 @@ export class Agent {
       toolCalls: null,
       modelCalls: null,
     };
-    if (!writeRun(folder, run)) return fail("the conversation's sub-agent folder refused the registration");
     const trace = tracePath(folder, id);
-    appendTraceLine(trace, "task", { text: prompt }, startedMs / 1000);
-    this.observe("tool_start", { name: AGENT_TOOL_NAME, args: card });
 
     // The child's thought is kept the way the conversation keeps its own: whole, once, with anything
     // shaped like a key taken out. Its other events are written only as the page draws them.
@@ -5606,40 +6462,45 @@ export class Agent {
       thought = "";
       if (whole) appendTraceLine(trace, "reasoning", { delta: redactSecrets(whole) }, thoughtAt);
     };
-    // A named provider is the sub-agent's own: it is resolved from the profiles the way the
-    // command line resolves it, so its key, base and model stay together. Without one the child
-    // runs on the conversation's provider, which is what the general-purpose agent does.
-    const ownProvider = Boolean(profile.provider) && profile.provider !== this.providerId;
-    // A child that keeps the parent's provider runs on the parent's transport, so it never
-    // re-resolves: carry the child model's own reasoning limits with it instead of the parent's.
-    // Only a profile-resolved entry counts; the legacy fallback would invent limits from the
-    // parent's own values.
-    const inheritedLimits = !ownProvider && profile.model && profile.model !== this.cfg.model
-      ? resolveProvider({ home: this.home, providerId: this.providerId ?? undefined, model: profile.model, fallback: { apiBase: this.cfg.apiBase, model: profile.model } })
-      : null;
-    const resolvedLimits = inheritedLimits && inheritedLimits.providerId !== null ? inheritedLimits : null;
-    const childLimits = resolvedLimits
-      ? {
-          ...(resolvedLimits.efforts !== undefined ? { reasoningEfforts: [...resolvedLimits.efforts] } : {}),
-          ...(resolvedLimits.reasoningOff === false ? { reasoningOff: false } : {}),
-        }
-      : {};
+    // The sub-agent's effective routing: its own profile first, then the worker defaults
+    // (`worker_provider`, `worker_model`, `worker_effort`), resolved the way the command line
+    // resolves an unnamed run. The general-purpose sub-agent names none of its own, so it runs on
+    // those defaults; the settings page and the real request then agree on model and provider.
+    const workerSettings = loadSettings(this.home);
+    // Conversation budget limits are re-read at every dispatch so a settings change applies at
+    // once; a positive cap keeps the review reserve out of the sub-agent pool.
+    const budgetNumber = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0);
+    this.subagentScheduler.setBudgetLimits({
+      requests: budgetNumber(workerSettings.subagent_budget_requests),
+      tokens: budgetNumber(workerSettings.subagent_budget_tokens),
+    });
+    const textSetting = (value: unknown): string | undefined =>
+      typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+    const envProvider = textSetting(process.env.NEXON_WORKER_PROVIDER);
+    const targetProvider = profile.provider ?? envProvider ?? textSetting(workerSettings.worker_provider);
+    const targetModel = profile.model ?? textSetting(workerSettings.worker_model);
+    const targetEffort = profile.effort ?? textSetting(workerSettings.worker_effort);
+    // A different provider or model needs its own transport: a provider built for the parent's
+    // model sends that model whatever `cfg.model` says. Effort alone keeps the parent transport.
+    const ownProvider = Boolean(targetProvider) && targetProvider !== this.providerId;
+    const ownModel = Boolean(targetModel) && targetModel !== this.cfg.model;
+    const ownTransport = ownProvider || ownModel;
     const childCfg: Partial<Config> = {
       ...this.cfg,
-      ...(profile.model ? { model: profile.model } : {}),
-      ...childLimits,
-      ...(profile.effort ? { reasoningEffort: profile.effort } : {}),
+      ...(targetEffort ? { reasoningEffort: targetEffort as Config["reasoningEffort"] } : {}),
     };
-    // A model that allows being told not to reason must not inherit a refusal from the parent.
-    if (resolvedLimits && resolvedLimits.reasoningOff !== false) delete childCfg.reasoningOff;
     const ownCfg: Partial<Config> = (() => {
-      // The conversation's model belongs to the conversation's provider; the profile's own model
-      // is what its provider was picked for.
+      // The conversation's model belongs to the conversation's provider; the sub-agent's own
+      // provider or model is what its transport was picked for.
       const { model: _parentModel, ...rest } = this.cfg;
       return {
         ...rest,
-        ...(profile.model ? { model: profile.model } : {}),
-        ...(profile.effort ? { reasoningEffort: profile.effort } : {}),
+        ...(ownProvider
+          ? {
+              ...(targetModel ? { model: targetModel } : {}),
+              ...(targetEffort ? { reasoningEffort: targetEffort as Config["reasoningEffort"] } : {}),
+            }
+          : { model: targetModel ?? this.cfg.model, ...(targetEffort ? { reasoningEffort: targetEffort as Config["reasoningEffort"] } : {}) }),
       };
     })();
     const childSuffix = [
@@ -5647,13 +6508,24 @@ export class Agent {
       profile.inheritInstructions ? this.instructionPromptText : "",
       profile.instructions.trim(),
     ].filter(Boolean).join("\n\n");
+    // A child that cannot be constructed (a broken provider profile, for one) never becomes a run:
+    // the registration is written only once the executor exists, so no record claims it is running.
     const child = new Agent({
       sessionDir: path.join(this.sessionDir, "subagents", id),
       sessionAffinityId: this.sessionAffinityId,
-      task: prompt,
+      task: contextPaths?.length
+        ? `${prompt}\n\nAllowed context folders (file reads and writes stay inside these): ${contextPaths.join(", ")}`
+        : prompt,
       home: this.home,
-      configOverride: ownProvider ? ownCfg : childCfg,
-      ...(ownProvider ? { providerId: profile.provider } : { provider: this.provider, maxOutput: this.modelMaxOutput }),
+      configOverride: ownTransport ? ownCfg : childCfg,
+      // A child with its own transport resolves its provider through the same wrapper as the
+      // conversation, so its calls are traced and metered on the same path.
+      ...(ownTransport
+        ? {
+            providerWrapper: this.providerWrapper,
+            ...((targetProvider ?? this.providerId) ? { providerId: targetProvider ?? this.providerId ?? undefined } : {}),
+          }
+        : { provider: this.provider, maxOutput: this.modelMaxOutput }),
       ...(childSuffix ? { promptSuffix: childSuffix } : {}),
       ...(effectiveTools !== null ? { allowedTools: effectiveTools } : {}),
       ...(this.computerHelperPath ? { computerHelperPath: this.computerHelperPath } : {}),
@@ -5669,6 +6541,29 @@ export class Agent {
       ...(this.skillSearch ? { skillSearch: this.skillSearch } : {}),
       // A sub-agent does not start one of its own: depth is 1, as the reference harness has it.
       allowAgentTool: false,
+      // A message this conversation steers into the child reports its delivery back here.
+      onSteerDelivered: (ids) => { for (const id of ids) this.markSteerDelivered(id); },
+      // Before each logical model request of a managed run: a spent budget stops it there. A
+      // queued message's delivery is confirmed only once the provider is actually called.
+      budgetBlock: () => {
+        const live = this.liveAgents.get(id);
+        const caps = this.childBudgetCaps.get(runId);
+        const meta = live?.child.meta;
+        if (caps?.costUsd !== undefined && meta && meta.costUsd > 0 && meta.costUsd >= caps.costUsd) {
+          return `the task's cost budget ($${caps.costUsd}) is spent`;
+        }
+        if (caps?.seconds !== undefined && Date.now() - startedMs >= caps.seconds * 1000) {
+          return `the task's time budget (${caps.seconds}s) is spent`;
+        }
+        const active = this.subagentScheduler.currentRun(id)?.runId;
+        if (!active) return null;
+        const priorTokens = live?.metered?.tokens ?? 0;
+        const check = this.subagentScheduler.checkBudgetCall(active, {
+          tokens: meta ? Math.max(0, meta.inputTokens + meta.outputTokens - priorTokens) : undefined,
+          costUsd: meta?.costUsd ?? 0,
+        });
+        return check.allowed ? null : check.reason ?? "budget reached";
+      },
       // It cannot see this conversation, and that includes reading it back through the search.
       denySessionSearch: true,
       onEvent: (kind, data) => {
@@ -5689,24 +6584,54 @@ export class Agent {
     child.setGate((command, tool, context) => this.gate
       ? this.gate(command, tool, { ...(context ?? {}), subagent: true })
       : Promise.resolve("allow"));
-    // The person's stop is the request file the conversation writes beside the registration.
+    // Budget is reserved before the registration is written: a refused task leaves no record.
+    const grant = this.subagentScheduler.reserveBudget(runId, budgetRequest ?? {});
+    if (!grant.granted) {
+      try { child.dispose(); } catch { /* nothing was started */ }
+      return fail(`budget refused: ${grant.reason}`);
+    }
+    if (!writeRun(folder, run)) {
+      try { child.dispose(); } catch { /* nothing was started */ }
+      this.subagentScheduler.settleBudget(runId, { requests: 0, tokens: 0 });
+      return fail("the conversation's sub-agent folder refused the registration");
+    }
+    if (contextPaths && contextPaths.length > 0) child.pathScope = contextPaths;
+    if (this.subagentMessages.size === 0) this.loadPersistedSubagentMessages();
+    child.onProviderCallForRun = () => {
+      const live = this.liveAgents.get(id);
+      if (live?.pendingProviderConfirm) {
+        const pendingId = live.pendingProviderConfirm;
+        delete live.pendingProviderConfirm;
+        this.updateSubagentMessage(pendingId, { status: "delivered" });
+      }
+    };
+    child.runTokenBudgetLimit = grant.granted ? grant.tokens : 0;
+    appendTraceLine(trace, "task", { text: prompt }, startedMs / 1000);
+    this.observe("tool_start", { name: AGENT_TOOL_NAME, args: card });
+    // The person's stop is the request file the conversation writes beside the registration; a
+    // stop from this process interrupts directly through the scheduler. Both reach first runs and
+    // continuations alike.
     let askedToStop = false;
-    const stopFile = stopPath(folder, id);
-    const watching = setInterval(() => {
-      if (askedToStop) return;
-      let askedStop = false;
-      try { askedStop = fs.lstatSync(stopFile).isFile(); } catch { /* not asked yet */ }
-      if (!askedStop) return;
-      askedToStop = true;
-      try { fs.rmSync(stopFile, { force: true }); } catch { /* the run ends anyway */ }
-      child.interrupt();
-    }, 250);
-    watching.unref?.();
-    const forward = (): void => { child.interrupt(); };
+    const admission = new AbortController();
+    const watching = this.watchSubagentStop(folder, id, child, () => askedToStop, () => { askedToStop = true; });
+    const forward = (): void => { admission.abort(); child.interrupt(); };
     // A run that was handed back to the background is not the turn's to cancel: it outlives the
     // call that started it, as the reference harness's background agents do. A foreground one is
     // cancelled with the turn.
     if (!background) signal?.addEventListener("abort", forward, { once: true });
+    this.subagentScheduler.register(id, runId, () => { askedToStop = true; admission.abort(); child.interrupt(); });
+    if (taskKey) {
+      const accHash = acceptance ? crypto.createHash("sha256").update(JSON.stringify(acceptance)).digest("hex").slice(0, 12) : undefined;
+      this.subagentTasks.set(taskKey, {
+        agentId: id, prompt, description, subagentType: asked || "general-purpose",
+        ...(rolePrompt ? { rolePrompt } : {}),
+        ...(requestedAccess !== undefined ? { access: requestedAccess } : {}),
+        ...(accHash !== undefined ? { acceptanceHash: accHash } : {}),
+        ...(dependsOn.length > 0 ? { dependsOn } : {}),
+        revision: 1,
+        status: "running",
+      });
+    }
 
     let status: SubagentStatus = "failed";
     /** The child's own end status, including max_turns / stalled / empty_replies / error. */
@@ -5719,6 +6644,51 @@ export class Agent {
       this.beforeCall?.();
       await this.beforeWrite?.();
       try {
+        // A stop that arrived before the run began (the registration is written first) must not
+        // be lost: the executor never starts, and the run settles as stopped.
+        if (askedToStop) {
+          status = "stopped";
+          runStatus = "stopped";
+          return;
+        }
+        // Admission: at most a fixed number of runs at once, and a single writer at a time. Waiting
+        // consumes no model request; a stop while waiting ends the run before it starts. A free
+        // slot is taken synchronously so a normal run starts in the same tick it always did.
+        if (!this.subagentScheduler.tryAcquireSlot(runId)) {
+          const slot = await this.subagentScheduler.acquireSlot(runId, admission.signal);
+          if (slot !== "granted" || askedToStop) {
+            status = "stopped";
+            runStatus = "stopped";
+            return;
+          }
+        }
+        if (needsWrite && !this.subagentScheduler.tryAcquireWrite(runId)) {
+          const write = await this.subagentScheduler.acquireWrite(runId, admission.signal);
+          if (write !== "granted" || askedToStop) {
+            status = "stopped";
+            runStatus = "stopped";
+            return;
+          }
+        }
+        // Re-check dispatch permission after waiting for admission: settings may have switched to
+        // off (or a ban may have been set) while this run was queued; it must not start then.
+        const latePolicy = this.subagentDispatchPolicy();
+        if (!latePolicy.allowed || dispatchAdmissionEpoch(this.home) !== admissionEpoch) {
+          status = "stopped";
+          runStatus = "stopped";
+          reply = `[nexon] agent not started: ${!latePolicy.allowed ? latePolicy.reason : "dispatch settings changed while the task was queued; start it again"}`;
+          return;
+        }
+        if (this.subagentReportsPaused?.() === true) {
+          status = "failed";
+          runStatus = "paused";
+          reply = "[nexon] agent not started: the conversation's sub-agent report inbox is full";
+          return;
+        }
+        // Only a writer's baseline is meaningful: a read-only run holds no write lock and changes
+        // observed during its window may belong to other writers.
+        if (needsWrite) baseline = captureWorkspaceSnapshot(this.cfg.workdir, [this.sessionDir, folder]);
+        this.subagentScheduler.markStarted(runId);
         const result = await child.run();
         reply = result.reply;
         runStatus = result.status;
@@ -5736,20 +6706,46 @@ export class Agent {
         // one (its in-memory state is not carried across the pause).
         child.dispose();
         keepThought();
-        if (askedToStop) { status = "stopped"; runStatus = "stopped"; }
+        // A stop only names the ending when the run was actually interrupted: one that completed
+        // on its own before the stop landed keeps its real result.
+        if (askedToStop && status === "interrupted") { status = "stopped"; runStatus = "stopped"; }
         endedMs = Date.now();
-        writeRun(folder, {
-          ...run,
-          status,
-          endedAt: endedMs / 1000,
-          durationMs: Math.max(0, endedMs - startedMs),
-          toolCalls: child.meta.toolCalls,
-          modelCalls: child.meta.modelCalls,
-        });
+        // Capture the workspace difference while the write lock is still held: once settle
+        // releases it, another writer could change files that would be misattributed to this run.
+        if (baseline) capturedDiff = workspaceSnapshotDiff(baseline, this.cfg.workdir, [this.sessionDir, folder]);
+        // The scheduler records the terminal state once; a late stop cannot relabel it. A run
+        // whose conversation was cleared has no registration left to write.
+        const settled = this.subagentScheduler.settle(runId, status);
+        if (settled) {
+          const retracted = this.retractedAgents.has(id);
+          if (!retracted) {
+            writeRun(folder, {
+              ...run,
+              status,
+              endedAt: endedMs / 1000,
+              durationMs: Math.max(0, endedMs - startedMs),
+              toolCalls: child.meta.toolCalls,
+              modelCalls: child.meta.modelCalls,
+            });
+            const forReport = this.liveAgents.get(id);
+            this.recordSubagentCompletion(id, runId, status, reply, forReport?.revision ?? 1, forReport?.acceptance, taskKey, background);
+          }
+          this.subagentScheduler.settleBudget(runId, {
+            requests: child.meta.modelCalls,
+            tokens: child.meta.inputTokens + child.meta.outputTokens,
+            costUsd: child.meta.costUsd,
+          });
+        }
         const metered = this.chargeChildUsage(child, this.liveAgents.get(id)?.metered, Math.max(0, endedMs - startedMs));
         const live = this.liveAgents.get(id);
         if (live) live.metered = metered;
+        // Steered messages that never reached the model are reported as undelivered, not lost.
+        this.markPendingSteerUndelivered(id, runId, status === "done" ? "the run ended before the message was read" : `the run ended (${status}) before the message was read`);
+        if (taskKey) this.updateSubagentTask(taskKey, status);
         await this.hooks.subagentStop?.({ agentId: id, name: profile.name, status });
+        // A steer that arrived while the stop hook ran (the loop had already ended) is never read.
+        this.markPendingSteerUndelivered(id, runId, "the run ended before the message was read");
+        this.subagentScheduler.forget(runId);
       }
     };
     /**
@@ -5799,7 +6795,8 @@ export class Agent {
         ...outcome,
         indented,
         `agentId: ${id} (use send_message with this id to continue it)`,
-        `<usage>subagent_tokens: ${child.meta.outputTokens}\ntool_uses: ${child.meta.toolCalls}\nduration_ms: ${Math.max(0, Date.now() - startedMs)}</usage>${evidence}`,
+        `access: ${this.liveAgents.get(id)?.access ?? effectiveAccess}`,
+        `<usage>subagent_tokens: ${child.meta.outputTokens}\ntool_uses: ${child.meta.toolCalls}\nduration_ms: ${Math.max(0, Date.now() - startedMs)}</usage>${evidence}${diffEvidence()}`,
       ].join("\n");
     };
 
@@ -5818,26 +6815,39 @@ export class Agent {
         this.liveAgents.delete(evictKey);
       }
     }
-    this.liveAgents.set(id, { child, run, trace, folder, description, startedMs, background, status: "running" });
+    this.liveAgents.set(id, { child, run, runId, taskKey, acceptance, budgetRequest, needsWrite, access: effectiveAccess, trace, folder, description, startedMs, background, status: "running" });
+    if (budgetCaps.costUsd !== undefined || budgetCaps.seconds !== undefined) this.childBudgetCaps.set(runId, budgetCaps);
+    const goalAtStart = readGoal(this.sessionDir);
+    if (goalAtStart && goalAtStart.status === "active") this.childGoalOwner.set(id, goalAtStart.objective);
     if (background) {
       // The call already returned with `status: "launched"`; completion is reported via the
       // registration folder (`subagent_end`) and `onBackgroundAgentDone` rather than an unmatched
       // late `tool_end` that could clear a newer live `agent` call or write an orphan tool row.
       void runChild().then(() => {
         const entry = this.liveAgents.get(id);
-        if (entry) entry.status = status;
+        // A run whose conversation was cleared or disposed has no one to report to.
+        if (!entry) return;
+        entry.status = status;
         if (!askedToStop && status !== "stopped" && this.onBackgroundAgentDone) {
-          this.onBackgroundAgentDone(frame(), { agentId: id, status });
+          this.onBackgroundAgentDone(frame(), { agentId: id, status, runId });
         }
+        // Queued messages wait for a normal end; a stopped or failed run never replays them.
+        this.drainQueuedMessages(entry, id);
       }).catch((err: unknown) => {
         status = "failed";
         runStatus = "error";
         const entry = this.liveAgents.get(id);
         if (entry) entry.status = "failed";
         reply = `[nexon] the sub-agent failed: ${err instanceof Error ? err.message : String(err)}`;
-        try { writeRun(folder, { ...run, status, endedAt: Date.now() / 1000 }); } catch { /* nothing to write to */ }
-        if (!askedToStop && this.onBackgroundAgentDone) {
-          this.onBackgroundAgentDone(frame(), { agentId: id, status: "failed" });
+        const settled = this.subagentScheduler.settle(runId, status);
+        try { if (settled) writeRun(folder, { ...run, status, endedAt: Date.now() / 1000 }); } catch { /* nothing to write to */ }
+        if (settled) {
+          this.recordSubagentCompletion(id, runId, "failed", reply, entry?.revision ?? 1, entry?.acceptance, entry?.taskKey, true);
+          this.subagentScheduler.settleBudget(runId, { requests: 0, tokens: 0, costUsd: 0 });
+        }
+        this.subagentScheduler.forget(runId);
+        if (!askedToStop && entry && this.onBackgroundAgentDone) {
+          this.onBackgroundAgentDone(frame(), { agentId: id, status: "failed", runId });
         }
       });
       const receipt = [
@@ -5845,8 +6855,10 @@ export class Agent {
         `agentId: ${id} (use send_message with this id to continue it)`,
         "The agent is working in the background. You will be notified automatically when it completes. You know nothing of its results until that notification arrives — do not report, assume, or predict them; continue with other work in the meantime.",
         `description: ${description}`,
+        `access: ${effectiveAccess}`,
       ].join("\n");
       this.observe("tool_end", { name: AGENT_TOOL_NAME, args: card, output: receipt, ok: true, status: "launched" });
+      this.persistToolReplay(replayKey, receipt);
       return { role: "tool", tool_call_id: tc.id, content: receipt };
     }
 
@@ -5860,7 +6872,10 @@ export class Agent {
       ok: (status as SubagentStatus) === "done",
       status: (status as SubagentStatus) === "done" ? "done" : status,
     });
-    return { role: "tool", tool_call_id: tc.id, content: frame() };
+    if (entry) this.drainQueuedMessages(entry, id);
+    const handBack = frame();
+    this.persistToolReplay(replayKey, handBack);
+    return { role: "tool", tool_call_id: tc.id, content: handBack };
   }
 
   /**
@@ -5874,57 +6889,172 @@ export class Agent {
     const message = (typeof tc.arguments.message === "string" ? tc.arguments.message.trim() : "").slice(0, 20_000);
     const card = { agentId: id, description: "continue a sub-agent" };
     const entry = id ? this.liveAgents.get(id) : undefined;
-    const fail = (why: string): ChatMessage => {
+    const fail = (why: string, code?: string): ChatMessage => {
       this.observe("tool_start", { name: SEND_MESSAGE_TOOL_NAME, args: card });
       this.observe("tool_end", { name: SEND_MESSAGE_TOOL_NAME, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
-      return { role: "tool", tool_call_id: tc.id, content: `[nexon] send_message not run: ${why}.` };
+      const receipt = code ? ` (${code})` : "";
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] send_message not run${receipt}: ${why}.` };
     };
     if (!message) return fail("the message was empty");
-    if (!entry) return fail(`no sub-agent of this conversation has the agentId "${id}"; a new agent call starts a fresh context`);
-    if (entry.status === "running") return fail("the sub-agent is still working; wait for its report before sending more");
-    if (signal?.aborted) return fail("the turn was stopped before it started");
-    // This run's own clock and counters: the resumed run's duration and tool/model counts describe
-    // this run, not the whole life of the sub-agent.
-    const runStartedMs = Date.now();
-    const toolCallsBefore = entry.child.meta.toolCalls;
-    const modelCallsBefore = entry.child.meta.modelCalls;
-    // Its record and in-memory entry say it is going again before the tool starts, so the page's
-    // live card opens at once; the next message is the task it was given.
-    entry.status = "running";
-    writeRun(entry.folder, { ...entry.run, status: "running", endedAt: null, startedAt: runStartedMs / 1000 });
-    appendTraceLine(entry.trace, "task", { text: message }, runStartedMs / 1000);
-    this.observe("tool_start", { name: SEND_MESSAGE_TOOL_NAME, args: card });
-    let status: SubagentStatus = "failed";
-    /** The child's own end status, including max_turns / stalled / empty_replies / error. */
-    let runStatus = "failed";
-    let reply = "";
-    // A stop of this turn stops the sub-agent's run too: waiting for a completed report after the
-    // person said stop is not an outcome they asked for.
-    const onTurnAbort = (): void => { try { entry.child.interrupt(); } catch { /* already stopped */ } };
-    signal?.addEventListener("abort", onTurnAbort, { once: true });
-    if (signal?.aborted) onTurnAbort();
-    try {
-      const result = await entry.child.send(message);
-      reply = result.reply;
-      runStatus = result.status;
-      status = result.status === "done" ? "done" : result.status === "interrupted" ? "interrupted" : "failed";
-    } catch (err) {
-      runStatus = "error";
-      reply = `[nexon] the sub-agent stopped with an error: ${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-      signal?.removeEventListener("abort", onTurnAbort);
-      entry.status = status;
-      const endedMs = Date.now();
-      writeRun(entry.folder, {
-        ...entry.run, status, endedAt: endedMs / 1000,
-        startedAt: runStartedMs / 1000,
-        durationMs: Math.max(0, endedMs - runStartedMs),
-        toolCalls: Math.max(0, entry.child.meta.toolCalls - toolCallsBefore),
-        modelCalls: Math.max(0, entry.child.meta.modelCalls - modelCallsBefore),
-      });
-      entry.metered = this.chargeChildUsage(entry.child, entry.metered, Math.max(0, endedMs - runStartedMs));
-      await this.hooks.subagentStop?.({ agentId: id, name: entry.run.name, status });
+    if (this.retractedAgents.has(id)) return fail("that sub-agent was taken back with its message and cannot be resumed", "retracted");
+    if (!entry) {
+      const listed = [...this.liveAgents.entries()]
+        .filter(([, row]) => row.status === "running")
+        .map(([id]) => id).slice(0, 6);
+      const hint = listed.length
+        ? `running sub-agents in this conversation: ${listed.join(", ")}.`
+        : "Use list_agents to see active sub-agents; if the sub-agent's context was released (for example after a restart), start a fresh agent task with the brief instead of reusing the old id.";
+      return fail(`no active sub-agent of this conversation has the agentId "${id}". ${hint}`);
     }
+    if (entry.status === "stopped") {
+      return fail("the sub-agent was stopped; it is not resumed automatically — start a new task if it is still needed", "stopped");
+    }
+    const rawMode = tc.arguments.mode;
+    if (rawMode !== undefined && rawMode !== "steer" && rawMode !== "queue") {
+      return fail(`mode must be "steer" or "queue"`, "invalid-arguments");
+    }
+    const mode: "steer" | "queue" = rawMode === "queue" ? "queue" : "steer";
+    const tightenRaw = tc.arguments.tightenAccess;
+    if (tightenRaw !== undefined && tightenRaw !== "inspect" && tightenRaw !== "verify" && tightenRaw !== "edit") {
+      return fail('tightenAccess must be "inspect", "verify" or "edit"', "invalid-arguments");
+    }
+    const tightenAccess = tightenRaw as "inspect" | "verify" | "edit" | undefined;
+    let tightenPaths: string[] | null = null;
+    if (tc.arguments.contextPaths !== undefined) {
+      const parsed = this.parseContextPaths({ paths: tc.arguments.contextPaths });
+      if (!parsed.ok) return fail(parsed.reason, "invalid-arguments");
+      tightenPaths = parsed.paths;
+    }
+    const dispatchPolicy = this.subagentDispatchPolicy();
+    // A running sub-agent's steer is still allowed when the mode is off: it is how the person or
+    // the main session stops writes / tightens scope on work already in flight. New tasks,
+    // queue-mode follow-ups and resuming an idle agent stay refused. Permission tightening on a
+    // running agent is also allowed under off (it only narrows, never widens).
+    // A running sub-agent's steer is always allowed (except when settings are corrupt): it is how
+    // the person or the main session stops writes / tightens scope on work already in flight, and
+    // in on_request mode a later plain correction must still reach the running child. New tasks,
+    // queue-mode follow-ups and resuming an idle agent stay refused.
+    const dispatchState = resolveDispatchMode(this.home);
+    const allowRunningSteer = entry.status === "running" && mode === "steer"
+      && dispatchState.diagnostic === null;
+    if (!dispatchPolicy.allowed && !allowRunningSteer) return fail(dispatchPolicy.reason);
+    // An explicit runId must name the run the target is actually on; a stale one is refused rather
+    // than delivered to a newer run of the same role.
+    const requestedRunId = typeof tc.arguments.runId === "string" ? tc.arguments.runId.trim() : "";
+    if (requestedRunId) {
+      const currentRunId = entry.status === "running" ? this.subagentScheduler.currentRun(id)?.runId : entry.runId;
+      if (currentRunId !== requestedRunId) {
+        return fail(`runId ${requestedRunId} is no longer the run of sub-agent "${id}"`, "stale_run");
+      }
+    }
+    if (signal?.aborted) return fail("the turn was stopped before it started");
+
+    // Only a run with a live execution in the scheduler can take a steer; once a run has settled,
+    // even before entry.status catches up, a message cannot be steered into a finished loop.
+    const liveManaged = entry.status === "running" ? this.subagentScheduler.currentRun(id) : null;
+    if (this.subagentReportsPaused?.() === true && !(entry.status === "running" && liveManaged !== null && mode === "steer")) {
+      return fail("the conversation's sub-agent report inbox is full; wait for the main session to process queued reports before starting more work", "paused");
+    }
+    // A retried call (same tool call id and same content) returns the same messageId, whether the
+    // target is running now or finished since the first call. A reused call id carrying different
+    // content is refused as a conflict, never silently dropped or re-executed.
+    const contentHash = crypto.createHash("sha256")
+      .update(JSON.stringify([
+        message, mode, requestedRunId, tightenAccess ?? null, tightenPaths ?? null,
+        tc.arguments.supersede === true,
+      ])).digest("hex").slice(0, 16);
+    const receiptKey = `${this.subagentTurnScope}:${id}:${tc.id}:${contentHash}`;
+    const callPrefix = `${this.subagentTurnScope}:${id}:${tc.id}:`;
+    const priorSameCall = [...this.subagentSendReceipts.entries()].find(([key]) => key.startsWith(callPrefix))?.[1];
+    if (priorSameCall && priorSameCall.messageHash !== contentHash) {
+      return fail(`tool call ${tc.id} was already used for a different message (conflict)`, "conflict");
+    }
+    const prior = this.subagentSendReceipts.get(receiptKey);
+    if (prior) {
+      const receipt = this.subagentMessageReceipt(prior);
+      this.observe("tool_start", { name: SEND_MESSAGE_TOOL_NAME, args: card });
+      this.observe("tool_end", { name: SEND_MESSAGE_TOOL_NAME, args: card, output: receipt, ok: true, status: prior.status });
+      return { role: "tool", tool_call_id: tc.id, content: receipt };
+    }
+    if (entry.status === "running" && liveManaged !== null) {
+      // A running sub-agent takes a message without a second execution: steer is read before its
+      // next model request, queue runs after the current run ends normally. A supplement (steer)
+      // keeps the task revision; a queued follow-up is a new task revision.
+      const runId = this.subagentScheduler.currentRun(id)?.runId ?? entry.runId ?? null;
+      const currentRevision = entry.revision ?? 1;
+      const pendingCount = entry.pendingMessages?.length ?? 0;
+      // A queued follow-up is assigned its target revision now but only becomes the active
+      // revision when its continuation starts; the running turn keeps its own revision.
+      const revision = mode === "queue" ? currentRevision + pendingCount + 1 : currentRevision;
+      // Tightening applies to a live target before either message mode: the child's very next
+      // tool call is refused, and a later queued run follows the tightened tier too.
+      if (tightenAccess) this.tightenChildAccess(entry, tightenAccess);
+      if (tightenPaths) entry.child.pathScope = this.intersectPathScopes(entry.child.pathScope, tightenPaths);
+      const messageId = newSubagentMessageId();
+      if (mode === "steer") {
+        const priorSteers = [...this.subagentMessages.values()]
+          .filter((r) => r.agentId === id && r.mode === "steer" && r.status === "queued").map((r) => r.messageId);
+        entry.child.steer(message, undefined, { source: "parent", messageId });
+        const record = this.recordSubagentMessage({
+          messageId, agentId: id, runId, mode, status: "queued", revision, at: Date.now(), messageHash: contentHash,
+        });
+        // `supersede: true` means the new instruction explicitly replaces earlier unread steers;
+        // ordinary supplements keep every queued clue for the child to read in order.
+        if (tc.arguments.supersede === true) {
+          for (const oldId of priorSteers) {
+            this.updateSubagentMessage(oldId, { status: "superseded", reason: `replaced by newer instruction ${messageId}` });
+          }
+          // Drop the superseded entries from the child's in-memory queue so only the newest is read.
+          const queue = this.subagentChildSteerQueue(entry.child);
+          if (queue) {
+            for (let i = queue.length - 1; i >= 0; i -= 1) {
+              const item = queue[i] as { messageId?: string } | undefined;
+              if (item?.messageId && priorSteers.includes(item.messageId)) queue.splice(i, 1);
+            }
+          }
+        }
+        this.subagentSendReceipts.set(receiptKey, record);
+        const receipt = this.subagentMessageReceipt(record);
+        this.observe("tool_start", { name: SEND_MESSAGE_TOOL_NAME, args: card });
+        this.observe("tool_end", { name: SEND_MESSAGE_TOOL_NAME, args: card, output: receipt, ok: true, status: "queued" });
+        return { role: "tool", tool_call_id: tc.id, content: receipt };
+      }
+      const record = this.recordSubagentMessage({
+        messageId, agentId: id, runId, mode, status: "queued", revision, at: Date.now(), messageHash: contentHash,
+      });
+      this.subagentSendReceipts.set(receiptKey, record);
+      entry.pendingMessages = [...(entry.pendingMessages ?? []), { messageId, message, revision, admissionEpoch: dispatchAdmissionEpoch(this.home) }];
+      const receipt = this.subagentMessageReceipt(record);
+      this.observe("tool_start", { name: SEND_MESSAGE_TOOL_NAME, args: card });
+      this.observe("tool_end", { name: SEND_MESSAGE_TOOL_NAME, args: card, output: receipt, ok: true, status: "queued" });
+      return { role: "tool", tool_call_id: tc.id, content: receipt };
+    }
+
+    // Permission tightening and scope narrowing apply to a live run only; refusing them on an
+    // idle target is safer than silently continuing with the old wider permissions.
+    if (tightenAccess || tightenPaths) {
+      return fail("tightenAccess/contextPaths only apply while the sub-agent is running; send the follow-up without them or start a new task", "invalid-arguments");
+    }
+    // A new message starts a new task revision: reports answering an earlier revision become
+    // stale for the newer request.
+    entry.revision = (entry.revision ?? 1) + 1;
+    this.syncTaskRevision(entry);
+    // Reserve the receipt before the continuation starts so a retry during or after it returns
+    // the same messageId instead of running the same follow-up twice.
+    const messageId = newSubagentMessageId();
+    const continuationRecord: SubagentMessageRecord = {
+      messageId, agentId: id, runId: entry.runId ?? "", mode, status: "queued",
+      revision: entry.revision ?? 1, at: Date.now(), messageHash: contentHash,
+    };
+    this.subagentSendReceipts.set(receiptKey, continuationRecord);
+    const result = await this.runContinuation(entry, id, message, signal, card, undefined, dispatchAdmissionEpoch(this.home));
+    continuationRecord.status = result.status === "done" ? "delivered" : "undelivered";
+    if (result.status !== "done") continuationRecord.reason = `the continuation ended ${result.status}`;
+    const status = result.status;
+    const reply = result.reply;
+    const runStatus = result.runStatus;
+    // A queue-mode message accepted while this run was going starts next, on the same context.
+    this.drainQueuedMessages(entry, id);
     const report = reply.trim() || "(the sub-agent finished without a report)";
     const indented = truncateMiddle(report, 120_000).text.split("\n").map((line) => `  ${line}`).join("\n");
     this.observe("tool_end", {
@@ -5946,8 +7076,896 @@ export class Agent {
         ...outcome,
         indented,
         `agentId: ${id}`,
+        `access: ${entry.access ?? "inspect"}`,
+        this.workspaceDiffBlock(result.diff, entry.needsWrite === true),
       ].join("\n"),
     };
+  }
+
+  /** Keep the task record's revision in step with the live agent's revision. */
+  private syncTaskRevision(entry: { taskKey?: string; revision?: number }): void {
+    if (!entry.taskKey) return;
+    const task = this.subagentTasks.get(entry.taskKey);
+    if (task) task.revision = entry.revision ?? 1;
+  }
+
+  /** The workspace change list as the frame shows it (shared by first runs and continuations). */
+  private workspaceDiffBlock(changed: string[], tracked = true): string {
+    if (!tracked) return "\n<workspace_diff>not tracked for a read-only run (other writers may run in parallel)</workspace_diff>";
+    if (changed.length === 0) return "\n<workspace_diff>none observed since the run started</workspace_diff>";
+    return `\n<workspace_diff>\n${changed.slice(0, 50).map((file) => `  ${oneReportLine(file)}`).join("\n")}\n</workspace_diff>`;
+  }
+
+  /**
+   * Run one continuation of a sub-agent context: a new runId under the same agentId, with the same
+   * stop, settle and registration rules as a first run. The caller frames the report; a queued
+   * continuation is started here too, after the previous run ended normally.
+   */
+  private async runContinuation(
+    entry: NonNullable<ReturnType<Agent["liveAgentEntry"]>>,
+    id: string,
+    message: string,
+    signal?: AbortSignal,
+    announce?: { agentId: string; description: string },
+    queuedMessageId?: string,
+    admissionEpoch?: number,
+  ): Promise<{ status: SubagentStatus; runStatus: string; reply: string; runId: string; diff: string[] }> {
+    // This run's own clock and counters: the resumed run's duration and tool/model counts describe
+    // this run, not the whole life of the sub-agent. Every execution gets its own runId; the
+    // agentId (its context) stays the same.
+    const runId = newRunId();
+    entry.run = { ...entry.run, runId, hostId: HOST_ID };
+    entry.runId = runId;
+    const runStartedMs = Date.now();
+    const toolCallsBefore = entry.child.meta.toolCalls;
+    const modelCallsBefore = entry.child.meta.modelCalls;
+    const tokensBefore = entry.metered?.tokens ?? 0;
+    const costBefore = entry.metered?.costUsd ?? 0;
+    // Its record and in-memory entry say it is going again before the tool starts, so the page's
+    // live card opens at once; the next message is the task it was given.
+    entry.status = "running";
+    if (entry.taskKey) {
+      const task = this.subagentTasks.get(entry.taskKey);
+      if (task) {
+        task.status = "running";
+        task.revision = entry.revision ?? task.revision ?? 1;
+      }
+    }
+    writeRun(entry.folder, { ...entry.run, status: "running", endedAt: null, startedAt: runStartedMs / 1000 });
+    appendTraceLine(entry.trace, "task", { text: message }, runStartedMs / 1000);
+    // A direct send_message call opens its live tool row after the running registration is on
+    // disk, so the controller's card sees the new run; a queued continuation has no tool call.
+    if (announce) this.observe("tool_start", { name: SEND_MESSAGE_TOOL_NAME, args: announce });
+    // A continuation is stopped the same ways as a first run: the conversation's stop request file
+    // and a direct interrupt from this process through the scheduler.
+    let askedToStop = false;
+    const admission = new AbortController();
+    const watching = this.watchSubagentStop(entry.folder, id, entry.child, () => askedToStop, () => { askedToStop = true; });
+    this.subagentScheduler.register(id, runId, () => { askedToStop = true; admission.abort(); try { entry.child.interrupt(); } catch { /* already stopped */ } });
+    let status: SubagentStatus = "failed";
+    /** The child's own end status, including max_turns / stalled / empty_replies / error. */
+    let runStatus = "failed";
+    let reply = "";
+    let baseline: WorkspaceSnapshotMap | null = null;
+    let capturedDiff: string[] = [];
+    // A stop of this turn stops the sub-agent's run too: waiting for a completed report after the
+    // person said stop is not an outcome they asked for.
+    const onTurnAbort = (): void => { admission.abort(); try { entry.child.interrupt(); } catch { /* already stopped */ } };
+    signal?.addEventListener("abort", onTurnAbort, { once: true });
+    if (signal?.aborted) onTurnAbort();
+    try {
+      if (askedToStop) {
+        // Stopped before the continuation started: never send, settle as stopped.
+        status = "stopped";
+        runStatus = "stopped";
+      } else {
+        let granted = this.subagentScheduler.tryAcquireSlot(runId);
+        if (!granted) {
+          const slot = await this.subagentScheduler.acquireSlot(runId, admission.signal);
+          granted = slot === "granted";
+        }
+        if (granted && entry.needsWrite && !this.subagentScheduler.tryAcquireWrite(runId)) {
+          const write = await this.subagentScheduler.acquireWrite(runId, admission.signal);
+          granted = write === "granted";
+        }
+        // Re-check dispatch permission after waiting for admission: a mode switch to off while a
+        // continuation queued must stop it before any model request is sent.
+        const latePolicy = this.subagentDispatchPolicy();
+        if (granted && (!latePolicy.allowed || (admissionEpoch !== undefined && dispatchAdmissionEpoch(this.home) !== admissionEpoch))) {
+          status = "stopped";
+          runStatus = "stopped";
+          reply = `[nexon] continuation not started: ${!latePolicy.allowed ? latePolicy.reason : "dispatch settings changed while it was queued; send it again"}`;
+          granted = false;
+        }
+        if (granted && this.subagentReportsPaused?.() === true) {
+          status = "failed";
+          runStatus = "paused";
+          reply = "[nexon] continuation not started: the conversation's sub-agent report inbox is full";
+          granted = false;
+        }
+        // A continuation reserves its own budget from the same conversation pool.
+        const grant = granted ? this.subagentScheduler.reserveBudget(runId, entry.budgetRequest ?? {}) : null;
+        if (grant && !grant.granted) {
+          status = "failed";
+          runStatus = "budget";
+          reply = `[nexon] budget refused: ${grant.reason}`;
+        } else if (!granted || askedToStop) {
+          status = "stopped";
+          runStatus = "stopped";
+        } else {
+          if (entry.needsWrite === true) baseline = captureWorkspaceSnapshot(this.cfg.workdir, [this.sessionDir, entry.folder]);
+          entry.child.runTokenBudgetLimit = grant?.granted ? grant.tokens : 0;
+          this.subagentScheduler.markStarted(runId);
+          // A continuation comes from the main session's model, not from the person: it enters
+          // the child's transcript as external input, never as the user's own words. The queued
+          // message's receipt is confirmed once the provider is called for this run.
+          if (queuedMessageId) entry.pendingProviderConfirm = queuedMessageId;
+          const result = await entry.child.send(message, { external: true, externalSource: "parent" });
+          reply = result.reply;
+          runStatus = result.status;
+          status = result.status === "done" ? "done" : result.status === "interrupted" ? "interrupted" : "failed";
+        }
+      }
+    } catch (err) {
+      runStatus = "error";
+      reply = `[nexon] the sub-agent stopped with an error: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      clearInterval(watching);
+      signal?.removeEventListener("abort", onTurnAbort);
+      // A stop only names the ending when the run was actually interrupted; natural completion
+      // before the stop landed keeps its real result.
+      if (askedToStop && status === "interrupted") { status = "stopped"; runStatus = "stopped"; }
+      entry.status = status;
+      const endedMs = Date.now();
+      // Capture the diff before settle releases the write lock, as the first run does.
+      if (baseline) capturedDiff = workspaceSnapshotDiff(baseline, this.cfg.workdir, [this.sessionDir, entry.folder]);
+      const settled = this.subagentScheduler.settle(runId, status);
+      if (settled) {
+        const retracted = this.retractedAgents.has(id);
+        if (!retracted) {
+          writeRun(entry.folder, {
+            ...entry.run, status, endedAt: endedMs / 1000,
+            startedAt: runStartedMs / 1000,
+            durationMs: Math.max(0, endedMs - runStartedMs),
+            toolCalls: Math.max(0, entry.child.meta.toolCalls - toolCallsBefore),
+            modelCalls: Math.max(0, entry.child.meta.modelCalls - modelCallsBefore),
+          });
+          this.recordSubagentCompletion(id, runId, status, reply, entry.revision ?? 1, entry.acceptance, entry.taskKey, queuedMessageId !== undefined);
+        }
+        this.subagentScheduler.settleBudget(runId, {
+          requests: Math.max(0, entry.child.meta.modelCalls - modelCallsBefore),
+          tokens: Math.max(0, entry.child.meta.inputTokens + entry.child.meta.outputTokens - tokensBefore),
+          costUsd: Math.max(0, entry.child.meta.costUsd - costBefore),
+        });
+      }
+      // Steered messages that never reached the model are reported as undelivered, not lost.
+      this.markPendingSteerUndelivered(id, runId, status === "done" ? "the run ended before the message was read" : `the run ended (${status}) before the message was read`);
+      if (entry.taskKey) this.updateSubagentTask(entry.taskKey, status);
+      entry.metered = this.chargeChildUsage(entry.child, entry.metered, Math.max(0, endedMs - runStartedMs));
+      await this.hooks.subagentStop?.({ agentId: id, name: entry.run.name, status });
+      this.markPendingSteerUndelivered(id, runId, "the run ended before the message was read");
+      this.subagentScheduler.forget(runId);
+    }
+    return { status, runStatus, reply, runId, diff: capturedDiff };
+  }
+
+  /** The live entry for one sub-agent, when this conversation started it. */
+  liveAgentEntry(agentId: string): {
+    child: Agent; run: SubagentRun; trace: string; folder: string; description: string;
+    startedMs: number; background: boolean; status: SubagentStatus;
+    runId?: string; revision?: number;
+    pendingMessages?: Array<{ messageId: string; message: string; revision?: number; admissionEpoch?: number }>;
+    taskKey?: string;
+    acceptance?: string[];
+    budgetRequest?: { requests?: number; tokens?: number };
+    pendingProviderConfirm?: string;
+    needsWrite?: boolean;
+    access?: "inspect" | "verify" | "edit";
+    metered?: { calls: number; tokens: number; costUsd?: number };
+  } | undefined {
+    return this.liveAgents.get(agentId);
+  }
+
+  /**
+   * Start queued continuations after a run ends normally, one at a time on the same context. A
+   * stopped or failed run never replays its queue.
+   */
+  private drainQueuedMessages(entry: NonNullable<ReturnType<Agent["liveAgentEntry"]>>, id: string): void {
+    if (this.liveAgents.get(id) !== entry) return;
+    if (entry.status !== "done") {
+      // A failed, stopped or interrupted run never replays its queue: close every queued message
+      // out as undelivered instead of leaving its receipt stuck in queued.
+      const rest = entry.pendingMessages ?? [];
+      entry.pendingMessages = [];
+      for (const pending of rest) {
+        this.updateSubagentMessage(pending.messageId, {
+          status: "undelivered", reason: `the run ended (${entry.status}) before this message was read`,
+        });
+      }
+      return;
+    }
+    const next = entry.pendingMessages?.shift();
+    if (!next) return;
+    const policy = this.subagentDispatchPolicy();
+    if (!policy.allowed) {
+      // The mode switched (or the run is no longer runnable): terminate every remaining queued
+      // item so none is left stuck or replayed by a later unrelated message.
+      this.updateSubagentMessage(next.messageId, { status: "undelivered", reason: policy.reason });
+      const rest = entry.pendingMessages ?? [];
+      entry.pendingMessages = [];
+      for (const pending of rest) {
+        this.updateSubagentMessage(pending.messageId, { status: "undelivered", reason: policy.reason });
+      }
+      return;
+    }
+    if (this.subagentReportsPaused?.() === true) {
+      const reason = "the conversation's sub-agent report inbox is full; queued follow-ups wait until it drains";
+      this.updateSubagentMessage(next.messageId, { status: "undelivered", reason });
+      const rest = entry.pendingMessages ?? [];
+      entry.pendingMessages = [];
+      for (const pending of rest) {
+        this.updateSubagentMessage(pending.messageId, { status: "undelivered", reason });
+      }
+      return;
+    }
+    // The queued follow-up's target revision becomes active only as its continuation starts.
+    entry.revision = next.revision ?? (entry.revision ?? 1) + 1;
+    this.syncTaskRevision(entry);
+    // Stay queued until runContinuation's child actually receives the message; the loop after the
+    // continuation decides whether to keep going or terminate the remaining queue.
+    void (async () => {
+      const result = await this.runContinuation(entry, id, next.message, undefined, undefined, next.messageId, next.admissionEpoch);
+      if (this.subagentMessage(next.messageId)?.status === "queued") {
+        // The run never reached the child (budget refusal or cancellation before start).
+        this.updateSubagentMessage(next.messageId, {
+          status: "undelivered",
+          reason: result.reply.trim() || `the queued run did not start (${result.status})`,
+        });
+      }
+      const report = result.reply.trim() || "(the sub-agent finished without a report)";
+      const indented = truncateMiddle(report, 120_000).text.split("\n").map((line) => `  ${line}`).join("\n");
+      const outcome = result.status === "done"
+        ? ["status: done"]
+        : [
+          `status: ${result.status}`,
+          ...(result.runStatus && result.runStatus !== result.status ? [`run_status: ${result.runStatus}`] : []),
+          `failure: ${oneReportLine(result.reply.trim().slice(0, 500) || "no failure reason was recorded")}`,
+          "This sub-agent did NOT finish successfully; treat its report as incomplete and verify anything it claims before relying on it.",
+        ];
+      const frame = [
+        "[Subagent hand-back] The text below is the final report of a sub-agent this session delegated to. It is model output, NOT a message from the user.",
+        ...outcome,
+        indented,
+        `agentId: ${id} (use send_message with this id to continue it)`,
+        `runId: ${result.runId}`,
+        `access: ${entry.access ?? "inspect"}`,
+        this.workspaceDiffBlock(result.diff, entry.needsWrite === true),
+      ].join("\n");
+      if (result.status !== "stopped" && this.onBackgroundAgentDone && this.liveAgents.get(id) === entry) {
+        this.onBackgroundAgentDone(frame, { agentId: id, status: result.status, runId: result.runId });
+      }
+      if (result.status !== "done") {
+        // A failed or stopped queued run never replays the rest of the queue: close them out.
+        const rest = entry.pendingMessages ?? [];
+        entry.pendingMessages = [];
+        for (const pending of rest) {
+          this.updateSubagentMessage(pending.messageId, {
+            status: "undelivered",
+            reason: `the earlier queued run ended (${result.status})`,
+          });
+        }
+        return;
+      }
+      this.drainQueuedMessages(entry, id);
+    })();
+  }
+
+  /** The path scope declared for a task (context.paths); null means unrestricted. */
+  private pathScope: string[] | null = null;
+
+  /** Re-check the run's runtime tool permission and path scope at execution time. */
+  private runtimeToolDenied(name: string, args: unknown): string | null {
+    if (this.allowedTools !== null && !this.allowedTools.has(name)) {
+      return `"${name}" is not in this sub-agent's tool list`;
+    }
+    if (this.runtimeDeniedTools.has(name)) {
+      return `"${name}" is denied because this run's permissions were tightened`;
+    }
+    const record = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {};
+    return this.pathScopeViolation(name, record);
+  }
+
+  /** Enforce a task's context.paths on file tools that take a `path`. */
+  private pathScopeViolation(name: string, args: Record<string, unknown>): string | null {
+    const scoped = this.pathScope;
+    if (scoped === null) return null;
+    const blocked = (why: string): string => why;
+    if (scoped.length === 0) return blocked("this task's context.paths scope allows no folder");
+    if (typeof args.path !== "string" || args.path.trim() === "") {
+      return ["read", "write", "edit", "grep", "find"].includes(name)
+        ? "this task's context.paths scope requires naming a path inside the allowed folders" : null;
+    }
+    const target = path.resolve(this.cfg.workdir, args.path);
+    const work = path.resolve(this.cfg.workdir);
+    const norm = (value: string): string => (process.platform === "win32" ? value.toLowerCase() : value);
+    const inside = (parent: string, candidate: string): boolean => {
+      const rel = path.relative(norm(parent), norm(candidate));
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    };
+    for (const prefix of scoped) {
+      const root = path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(work, prefix);
+      if (inside(root, target)) return null;
+    }
+    return `"${args.path}" is outside this task's allowed context.paths`;
+  }
+
+  /** Narrow a path scope to the intersection of the current scope and a new one; never widens. */
+  private intersectPathScopes(current: string[] | null, next: string[]): string[] {
+    const work = path.resolve(this.cfg.workdir);
+    const norm = (value: string): string => (process.platform === "win32" ? value.toLowerCase() : value);
+    const resolveRoot = (prefix: string): string => (path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(work, prefix));
+    const inside = (parent: string, candidate: string): boolean => {
+      const rel = path.relative(norm(parent), norm(candidate));
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    };
+    const nextRoots = next.map(resolveRoot);
+    if (current === null) return nextRoots;
+    const currentRoots = current.map(resolveRoot);
+    const out: string[] = [];
+    for (const n of nextRoots) {
+      for (const c of currentRoots) {
+        if (inside(c, n)) out.push(n);
+        else if (inside(n, c)) out.push(c);
+      }
+    }
+    return [...new Set(out.map((entry) => path.resolve(entry)))];
+  }
+
+  /** Context hint validation: context.mode ("brief") and context.paths (array of folder paths). */
+  private parseContextPaths(raw: unknown): { ok: true; paths: string[] | null } | { ok: false; reason: string } {
+    if (raw === undefined) return { ok: true, paths: null };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, reason: "context must be an object" };
+    const record = raw as Record<string, unknown>;
+    if (record.mode !== undefined && record.mode !== "brief" && record.mode !== "snapshot") {
+      return { ok: false, reason: 'context.mode must be "brief" or "snapshot"' };
+    }
+    if (record.paths === undefined) return { ok: true, paths: null };
+    if (!Array.isArray(record.paths) || record.paths.some((entry) => typeof entry !== "string" || entry.trim() === "")) {
+      return { ok: false, reason: "context.paths must be a list of folder paths" };
+    }
+    if (record.paths.length === 0) {
+      return { ok: false, reason: "context.paths must name at least one folder" };
+    }
+    return { ok: true, paths: (record.paths as string[]).map((entry) => entry.trim()).slice(0, 20) };
+  }
+
+  /** Apply an immediate permission tightening on a live child (before any steer text is read). */
+  private tightenChildAccess(
+    entry: {
+      child: Agent; folder?: string; needsWrite?: boolean; access?: "inspect" | "verify" | "edit";
+      run?: SubagentRun;
+    },
+    tier: "inspect" | "verify" | "edit",
+  ): void {
+    const child = entry.child;
+    const current: Set<string> | null = (child as unknown as { allowedTools: Set<string> | null }).allowedTools;
+    // An unrestricted child already has the edit tier; tightening to edit would not remove
+    // anything and must not relabel or restrict it.
+    if (current === null && tier === "edit") return;
+    const next = new Set(accessToolsFor(tier));
+    const baseList = current === null ? [...SUBAGENT_EXECUTE_CEILING] : [...current];
+    // Tightening only ever removes tools: a wider tier cannot grant what the child never had.
+    for (const name of baseList) {
+      if (!next.has(name)) child.denyRuntimeTool(name);
+    }
+    const remaining = baseList.filter((name) => next.has(name));
+    child.restrictRuntimeTools(remaining);
+    const canWrite = remaining.includes("write") || remaining.includes("edit")
+      || remaining.includes("bash") || remaining.includes("code");
+    // The overview, continuations and the write lock follow the tightened tier; a run that had
+    // no write capability never gains it, and a lock already held stays until the run settles.
+    entry.access = canWrite ? tier : (tier === "verify" ? "verify" : "inspect");
+    entry.needsWrite = entry.needsWrite === true && canWrite;
+    if (entry.run) entry.run.tools = remaining;
+    if (entry.run && entry.folder) writeRun(entry.folder, { ...entry.run, tools: remaining });
+  }
+
+  /** Per-task budget caps for one run (requests/tokens handled by scheduler reservations). */
+  private readonly childBudgetCaps = new Map<string, { costUsd?: number; seconds?: number }>();
+  /** Goal objective captured when each sub-agent run starts, so usage never lands on a new goal. */
+  private readonly childGoalOwner = new Map<string, string>();
+
+  private onProviderCallForRun: (() => void) | null = null;
+
+  /** Budget guard already wrapped into this.provider, so direct chat calls cannot skip it. */
+  private providerBudgetWrapped = false;
+
+  /** Wrap `this.provider` so every logical call (main loop, compaction, precompute) is budget-guarded. */
+  private wrapProviderWithBudget(): void {
+    // Only runs with a task budget (sub-agents) wrap the transport; main sessions keep their
+    // transport identity untouched (fallback behaviour and tests depend on it).
+    if (this.providerBudgetWrapped || !this.budgetBlock) return;
+    const inner = this.provider;
+    const self = this;
+    this.providerBudgetWrapped = true;
+    this.provider = {
+      get searchesItself() { return inner.searchesItself; },
+      get promptCache() { return inner.promptCache; },
+      async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, chatOpts?: Parameters<Provider["chat"]>[4]): Promise<ModelReply> {
+        const reason = self.budgetBlock?.() ?? self.firstRequestBudgetReason(messages, tools, cfg);
+        if (reason) throw new Error(`[budget] ${reason}`);
+        // Budget passed: this request is going to the provider now. Confirm steered messages
+        // taken into it and any queued message awaiting provider handoff.
+        if (self.pendingSteerDeliveries.length > 0) {
+          const ids = self.pendingSteerDeliveries.splice(0);
+          self.onSteerDelivered?.(ids);
+        }
+        if (self.onProviderCallForRun) self.onProviderCallForRun();
+        return inner.chat(messages, tools, cfg, onEvent, chatOpts);
+      },
+    };
+  }
+
+  /**
+   * For the very first call of a run (when actual token counts are still 0), estimate the input
+   * token cost from the request's character size so a tiny token budget refuses it up front.
+   */
+  private firstRequestBudgetReason(messages: ChatMessage[], _tools: unknown[], _cfg: Config): string | null {
+    const maxTokens = this.runTokenBudgetLimit;
+    if (!maxTokens || maxTokens <= 0) return null;
+    let chars = 0;
+    for (const m of messages) chars += typeof m.content === "string" ? m.content.length : JSON.stringify(m.content ?? "").length;
+    if (this.meta.modelCalls === 0 && Math.ceil(chars / 3.5) > maxTokens) {
+      return `the task's token budget (${maxTokens}) is smaller than the first prompt's estimated tokens`;
+    }
+    return null;
+  }
+
+  /** Token limit applied at the provider wrapper (0 = unlimited). */
+  private runTokenBudgetLimit = 0;
+
+  /** accept_report: the main model's evidence-based verdict on one sub-agent's report. */
+  private executeAcceptReport(tc: ToolCall): ChatMessage {
+    const agentId = typeof tc.arguments.agentId === "string" ? tc.arguments.agentId.trim() : "";
+    const verdict = tc.arguments.verdict;
+    const note = typeof tc.arguments.note === "string" ? tc.arguments.note.trim().slice(0, 1_000) : "";
+    const card = { agentId, verdict: String(verdict ?? "") };
+    if (!/^[0-9a-f]{12}$/.test(agentId)) {
+      return this.subagentToolAnswer(tc, ACCEPT_REPORT_TOOL_NAME, card, JSON.stringify({ ok: false, reason: "invalid agentId" }), false, "rejected");
+    }
+    if (verdict !== "accepted" && verdict !== "needs_work" && verdict !== "stale") {
+      return this.subagentToolAnswer(tc, ACCEPT_REPORT_TOOL_NAME, card, JSON.stringify({ ok: false, reason: "verdict must be accepted, needs_work or stale" }), false, "rejected");
+    }
+    const entry = this.liveAgents.get(agentId);
+    const taskKey = entry?.taskKey ?? `agent:${agentId}`;
+    if (!entry && !this.subagentReports.has(agentId)) {
+      return this.subagentToolAnswer(tc, ACCEPT_REPORT_TOOL_NAME, card, JSON.stringify({ ok: false, reason: "no report recorded for that agent yet" }), false, "rejected");
+    }
+    const report = this.subagentReports.get(agentId);
+    if (verdict === "accepted" && (entry?.status === "running" || !report || report.status !== "done"
+      || report.unreadSteer === true
+      || this.subagentMessagesFor(agentId).some((m) => m.status === "undelivered" && m.at >= report.at))) {
+      return this.subagentToolAnswer(tc, ACCEPT_REPORT_TOOL_NAME, card, JSON.stringify({
+        ok: false,
+        verdict,
+        reason: "cannot accept a report while the task is still running, has no completed report, or an instruction it was sent was undelivered; send follow-up work or read again",
+      }), false, "rejected");
+    }
+    const revision = entry?.revision ?? report?.revision ?? 1;
+    let outcome: { ok: boolean; reason?: string };
+    if (entry?.taskKey) {
+      outcome = this.recordAcceptance(taskKey, verdict === "stale" ? "needs_work" : verdict, note || (verdict === "stale" ? "marked stale by reviewer" : undefined));
+      if (verdict === "stale") {
+        // Keep stale distinct in the stored map too, so list_agents shows stale rather than needs_work.
+        this.subagentAcceptance.set(taskKey, { status: "stale", taskKey, agentId, runId: report?.runId ?? "", revision, at: Date.now() });
+      }
+    } else {
+      // A sub-agent started without a taskKey still takes an acceptance verdict, recorded under
+      // an agent-scoped key so overview, list_agents and read_report show it.
+      this.subagentAcceptance.set(taskKey, {
+        status: verdict, taskKey, agentId, runId: report?.runId ?? "", revision,
+        ...(note ? { note } : {}), at: Date.now(),
+      });
+      this.observe("subagent_acceptance", { taskKey, status: verdict, revision });
+      outcome = { ok: true };
+    }
+    const reportId = report?.reportId;
+    if (reportId && outcome.ok) {
+      try {
+        const store = new SubagentReportStore(path.join(this.sessionDir, "log", "subagent-reports"));
+        store.setAcceptance(reportId, verdict, note || undefined);
+      } catch { /* in-memory verdict is enough for this process */ }
+    }
+    return this.subagentToolAnswer(tc, ACCEPT_REPORT_TOOL_NAME, card, JSON.stringify({
+      ok: outcome.ok,
+      agentId,
+      taskKey: entry?.taskKey ?? null,
+      verdict,
+      ...(note ? { note } : {}),
+      releases_dependents: outcome.ok && verdict === "accepted" && (entry?.taskKey ? this.isTaskAccepted(taskKey) : true),
+      ...(outcome.reason ? { reason: outcome.reason } : {}),
+    }), outcome.ok, outcome.ok ? "done" : "rejected");
+  }
+
+  /** Snapshot of every sub-agent's live state for the page / HTTP overview endpoint. */
+  subagentLiveOverview(): Array<Record<string, unknown>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const [agentId, entry] of this.liveAgents) {
+      const managed = this.subagentScheduler.currentRun(agentId);
+      const status = entry.status === "running" && managed !== null && managed.started !== true ? "queued"
+        : managed && entry.status !== "running" ? entry.status : entry.status;
+      const report = this.subagentReports.get(agentId);
+      const taskKey = entry.taskKey ?? [...this.subagentTasks.entries()].find(([, t]) => t.agentId === agentId)?.[0] ?? `agent:${agentId}`;
+      const verdict = this.subagentAcceptance.get(taskKey);
+      const unread = this.subagentMessagesFor(agentId).some((m) => m.status === "undelivered" && report !== undefined && m.at >= report.at);
+      out.push({
+        agentId,
+        name: entry.run.name,
+        description: entry.description,
+        status,
+        runId: managed?.runId ?? entry.runId ?? null,
+        ...(entry.taskKey ? { taskKey: entry.taskKey } : {}),
+        revision: entry.revision ?? 1,
+        queued: entry.pendingMessages?.length ?? 0,
+        access: entry.access ?? (entry.needsWrite ? "edit" : "inspect"),
+        acceptance_status: verdict && verdict.status === "needs_work" ? "needs_work"
+          : verdict && verdict.status === "accepted" && verdict.revision === (entry.revision ?? 1) && !unread ? "accepted"
+            : verdict && verdict.status === "stale" ? "stale"
+              : unread || (report && (entry.revision ?? 1) > report.revision) ? "stale" : report ? "pending" : null,
+        ...(report ? { report_id: report.reportId } : {}),
+        messages: this.subagentMessagesFor(agentId).slice(-10).map((m) => ({
+          messageId: m.messageId, mode: m.mode, status: m.status, revision: m.revision,
+          ...(m.reason ? { reason: m.reason } : {}),
+        })),
+      });
+    }
+    return out;
+  }
+
+  /** Persist tool replay receipts beside the report store so a session restart cannot re-run a replay. */
+  private toolReplaysFile(): string {
+    return path.join(this.sessionDir, "log", "subagent-replays.json");
+  }
+
+  private loadPersistedToolReplays(): void {
+    this.subagentToolReplays.clear();
+    try {
+      const file = this.toolReplaysFile();
+      if (!fs.existsSync(file) || fs.statSync(file).size > 4 * 1024 * 1024) return;
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { turn?: unknown; entries?: unknown };
+      if (raw.turn !== this.meta.turn) return;
+      if (Array.isArray(raw.entries)) {
+        for (const entry of raw.entries) {
+          if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" && typeof entry[1] === "string") {
+            this.subagentToolReplays.set(entry[0], entry[1]);
+          }
+        }
+      }
+    } catch { /* best effort */ }
+  }
+
+  private persistToolReplay(key: string, value: string): void {
+    this.subagentToolReplays.set(key, value);
+    if (this.subagentToolReplays.size > 200) {
+      const first = this.subagentToolReplays.keys().next().value;
+      if (first !== undefined) this.subagentToolReplays.delete(first);
+    }
+    try {
+      const file = this.toolReplaysFile();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ turn: this.meta.turn, entries: [...this.subagentToolReplays.entries()] }) + "\n", "utf8");
+      fs.renameSync(`${file}.tmp`, file);
+    } catch { /* best effort */ }
+  }
+
+  /** One tool-call answer with the standard start/end observations. */
+  private subagentToolAnswer(tc: ToolCall, name: string, card: Record<string, unknown>, content: string, ok = true, status?: string): ChatMessage {
+    this.observe("tool_start", { name, args: card });
+    this.observe("tool_end", { name, args: card, output: truncateMiddle(content, 20_000).text, ok, ...(status ? { status } : {}) });
+    return { role: "tool", tool_call_id: tc.id, content };
+  }
+
+  /** list_agents: this conversation's sub-agents, their state and message receipts, short only. */
+  private executeListAgents(tc: ToolCall): ChatMessage {
+    const filter = typeof tc.arguments.status === "string" ? tc.arguments.status.trim() : "";
+    const agents = [...this.liveAgents.entries()].map(([agentId, entry]) => {
+      const managed = this.subagentScheduler.currentRun(agentId);
+      const status = entry.status === "running" && managed !== null && managed.started !== true ? "queued" : entry.status;
+        const latestReport = this.subagentReports.get(agentId);
+        return {
+          agentId,
+          name: entry.run.name,
+          description: entry.description,
+          status,
+          runId: managed?.runId ?? entry.runId ?? null,
+          taskKey: entry.taskKey ?? null,
+          revision: entry.revision ?? 1,
+          queued: entry.pendingMessages?.length ?? 0,
+          messages: this.subagentMessagesFor(agentId).map((message) => ({
+            messageId: message.messageId, mode: message.mode, status: message.status, runId: message.runId,
+            ...(message.reason ? { reason: message.reason } : {}),
+          })),
+          report: latestReport
+            ? (() => {
+                const taskEntry = [...this.subagentAcceptance.values()].find((v) => v.agentId === agentId);
+                const acceptanceStatus = taskEntry && taskEntry.status === "needs_work" ? "needs_work"
+                  : taskEntry && taskEntry.status === "accepted" && taskEntry.revision === (entry.revision ?? 1) ? "accepted"
+                    : taskEntry && taskEntry.status === "stale" ? "stale"
+                      : (latestReport.unreadSteer === true || (entry.revision ?? 1) > latestReport.revision) ? "stale" : "pending";
+                return {
+                  reportId: latestReport.reportId,
+                  revision: latestReport.revision,
+                  status: latestReport.status,
+                  acceptance: acceptanceStatus,
+                  stale: acceptanceStatus === "stale",
+                };
+              })()
+            : null,
+        };
+    }).filter((row) => !filter || row.status === filter);
+    return this.subagentToolAnswer(tc, LIST_AGENTS_TOOL_NAME, { status: filter }, JSON.stringify({ agents }), true, "done");
+  }
+
+  /** The state a wait_agents target is in right now: a terminal name, "running", or "not_started". */
+  private subagentTargetState(runId: string, agentId: string): { state: string; agentId: string; runId: string } {
+    const result = this.subagentRunResults.get(runId);
+    if (result) return { state: result.status, agentId: result.agentId, runId };
+    const liveManaged = this.subagentScheduler.runById(runId);
+    if (liveManaged && liveManaged.status === "running") {
+      return { state: "running", agentId: liveManaged.agentId, runId };
+    }
+    const knownAgentId = agentId || liveManaged?.agentId || "";
+    const entry = knownAgentId ? this.liveAgents.get(knownAgentId) : undefined;
+    if (!entry) return { state: "not_started", agentId: knownAgentId, runId };
+    if (entry.status !== "running") return { state: entry.status, agentId: knownAgentId, runId };
+    const managed = this.subagentScheduler.currentRun(knownAgentId);
+    if (!managed) return { state: entry.status === "running" ? "done" : entry.status, agentId: knownAgentId, runId };
+    return { state: "running", agentId: knownAgentId, runId };
+  }
+
+  /** wait_agents: wake on scheduler events when terminal states arrive; a timeout only ends the wait. */
+  private async executeWaitAgents(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
+    const strings = (value: unknown): string[] => Array.isArray(value)
+      ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").map((entry) => entry.trim())
+      : [];
+    const runIds = strings(tc.arguments.runIds);
+    const agentIds = strings(tc.arguments.agentIds);
+    const mode = tc.arguments.mode === "any" ? "any" : "all";
+    const rawTimeout = tc.arguments.timeout_s;
+    const timeoutS = typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+      ? Math.min(600, Math.max(1, Math.floor(rawTimeout)))
+      : 60;
+    const targets: Array<{ runId: string; agentId: string }> = [];
+    for (const runId of runIds) {
+      targets.push({
+        runId,
+        agentId: this.subagentRunResults.get(runId)?.agentId ?? this.subagentScheduler.runById(runId)?.agentId ?? "",
+      });
+    }
+    for (const agentId of agentIds) {
+      const managed = this.subagentScheduler.currentRun(agentId);
+      const entry = this.liveAgents.get(agentId);
+      const runId = managed?.runId ?? entry?.runId ?? "";
+      targets.push({ runId: runId || `agent:${agentId}`, agentId });
+    }
+    if (targets.length === 0) {
+      for (const [agentId, entry] of this.liveAgents) {
+        if (entry.status !== "running") continue;
+        const managed = this.subagentScheduler.currentRun(agentId);
+        targets.push({ runId: managed?.runId ?? entry.runId ?? `agent:${agentId}`, agentId });
+      }
+    }
+    if (targets.length === 0) {
+      const content = JSON.stringify({ mode, timed_out: false, aborted: false, completed: [], running: [], failed: [], not_started: [] });
+      return this.subagentToolAnswer(tc, WAIT_AGENTS_TOOL_NAME, { mode, targets: 0 }, content, true, "done");
+    }
+    const deadline = Date.now() + timeoutS * 1_000;
+    let aborted = false;
+    let timedOut = false;
+    let states: Array<{ state: string; agentId: string; runId: string }> = [];
+    const terminal = (state: string): boolean => state !== "running" && state !== "not_started";
+    const collect = (): boolean => {
+      states = targets.map((target) => this.subagentTargetState(target.runId, target.agentId));
+      const done = states.filter((row) => terminal(row.state));
+      return mode === "any" ? done.length > 0 : done.length === states.length;
+    };
+    // Subscribe to scheduler events so a run finishing wakes this wait immediately (plus user
+    // steering on the parent aborts a wait via `signal` through this wake too). Each loop builds
+    // a fresh promise: a resolved promise reused in Promise.race would wake every iteration and
+    // spin the event loop while other targets are still running.
+    const makeWake = (): { promise: Promise<void>; notify: () => void } => {
+      let notify: () => void = () => undefined;
+      const promise = new Promise<void>((resolve) => { notify = resolve; });
+      return { promise, notify };
+    };
+    let wake = makeWake();
+    const unsubscribe = this.subagentScheduler.onChange(() => {
+      const current = wake;
+      wake = makeWake();
+      current.notify();
+    });
+    const onAbort = (): void => wake.notify();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      for (;;) {
+        if (collect()) break;
+        if (signal?.aborted) { aborted = true; break; }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) { timedOut = true; break; }
+        // Cap each event wait at 1s so a steer read into the parent's loop is noticed promptly.
+        const waitFor = wake.promise;
+        await Promise.race([waitFor, new Promise<void>((resolve) => setTimeout(resolve, Math.min(1_000, remaining)))]);
+      }
+    } finally {
+      unsubscribe();
+      signal?.removeEventListener("abort", onAbort);
+    }
+    const completed = states.filter((row) => row.state === "done").map(({ agentId, runId }) => ({ agentId, runId }));
+    const failed = states.filter((row) => terminal(row.state) && row.state !== "done")
+      .map(({ agentId, runId, state }) => ({ agentId, runId, status: state }));
+    const running = states.filter((row) => row.state === "running").map(({ agentId, runId }) => ({ agentId, runId }));
+    const notStarted = states.filter((row) => row.state === "not_started").map(({ agentId, runId }) => ({ agentId, runId }));
+    const content = JSON.stringify({ mode, timed_out: timedOut, aborted, completed, failed, running, not_started: notStarted });
+    return this.subagentToolAnswer(tc, WAIT_AGENTS_TOOL_NAME, { mode, targets: targets.length }, content, true,
+      timedOut ? "timeout" : aborted ? "aborted" : "done");
+  }
+
+  /** stop_agent: stop a run through its executor and report the confirmed terminal state. */
+  private async executeStopAgent(tc: ToolCall): Promise<ChatMessage> {
+    const id = typeof tc.arguments.agentId === "string" ? tc.arguments.agentId.trim() : "";
+    const card = { agentId: id };
+    if (!/^[0-9a-f]{12}$/.test(id)) {
+      return this.subagentToolAnswer(tc, STOP_AGENT_TOOL_NAME, card, JSON.stringify({ agentId: id, status: "rejected", reason: "invalid agentId" }), false, "rejected");
+    }
+    const entry = this.liveAgents.get(id);
+    if (!entry) {
+      return this.subagentToolAnswer(tc, STOP_AGENT_TOOL_NAME, card, JSON.stringify({ agentId: id, status: "rejected", reason: "no sub-agent of this conversation has that agentId" }), false, "rejected");
+    }
+    const requestedRunId = typeof tc.arguments.runId === "string" ? tc.arguments.runId.trim() : "";
+    const managed = this.subagentScheduler.currentRun(id);
+    const currentRunId = managed?.runId ?? entry.runId ?? null;
+    if (requestedRunId && currentRunId !== null && requestedRunId !== currentRunId) {
+      const ended = this.subagentRunResults.get(requestedRunId);
+      return this.subagentToolAnswer(tc, STOP_AGENT_TOOL_NAME, { ...card, runId: requestedRunId },
+        JSON.stringify({
+          agentId: id, runId: requestedRunId, status: ended ? ended.status : "rejected",
+          ...(ended ? {} : { reason: "stale_run" }),
+          current_run_id: currentRunId,
+        }), false, "stale_run");
+    }
+    if (entry.status !== "running") {
+      return this.subagentToolAnswer(tc, STOP_AGENT_TOOL_NAME, card,
+        JSON.stringify({ agentId: id, runId: currentRunId, status: entry.status, confirmed: true }), true, "done");
+    }
+    // A managed run stops through the scheduler (direct interrupt, queued runs cancelled before
+    // they start); an external run is asked through its stop request file.
+    const managedStopped = managed ? this.subagentScheduler.stop(managed.runId) : false;
+    if (!managed && currentRunId) requestStop(entry.folder, id);
+    if (!managedStopped && managed) {
+      return this.subagentToolAnswer(tc, STOP_AGENT_TOOL_NAME, card,
+        JSON.stringify({ agentId: id, runId: currentRunId, status: "rejected", reason: "the run already ended" }), false, "rejected");
+    }
+    const deadline = Date.now() + 5_000;
+    while (entry.status === "running" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const confirmed = entry.status !== "running";
+    const result = currentRunId ? this.subagentRunResults.get(currentRunId) : undefined;
+    const status = entry.status === "running" ? "stopping" : entry.status;
+    return this.subagentToolAnswer(tc, STOP_AGENT_TOOL_NAME, card,
+      JSON.stringify({
+        agentId: id,
+        runId: currentRunId,
+        status,
+        confirmed,
+        ...(result ? { recorded_status: result.status } : {}),
+      }), confirmed, confirmed ? "done" : "stopping");
+  }
+
+  /** read_report: page through a sub-agent's last report; reading never starts or resumes it. */
+  private executeReadReport(tc: ToolCall): ChatMessage {
+    const agentId = typeof tc.arguments.agentId === "string" ? tc.arguments.agentId.trim() : "";
+    const reportIdArg = typeof tc.arguments.reportId === "string" ? tc.arguments.reportId.trim() : "";
+    const offset = typeof tc.arguments.offset === "number" && Number.isFinite(tc.arguments.offset)
+      ? Math.max(0, Math.floor(tc.arguments.offset)) : 0;
+    const limit = typeof tc.arguments.limit === "number" && Number.isFinite(tc.arguments.limit)
+      ? Math.min(120_000, Math.max(1, Math.floor(tc.arguments.limit))) : 4_000;
+    const card = { agentId, reportId: reportIdArg };
+    if (agentId && this.retractedAgents.has(agentId)) {
+      return this.subagentToolAnswer(tc, READ_REPORT_TOOL_NAME, card,
+        JSON.stringify({ found: false, agentId, reason: "that sub-agent was taken back with its message" }), false, "not-found");
+    }
+    let report = reportIdArg
+      ? this.subagentReports.get(reportIdArg)
+      : agentId ? this.subagentReports.get(agentId) : undefined;
+    let persistedAcceptance: string | undefined;
+    if (!report) {
+      // After a restart the in-memory map is empty: read the persisted report through the same
+      // bounded report store the controller writes (by reportId when given, else the newest for
+      // this agent).
+      const store = new SubagentReportStore(path.join(this.sessionDir, "log", "subagent-reports"));
+      if (reportIdArg) {
+        const record = store.readRecord(reportIdArg);
+        const stored = record ? store.readReport(reportIdArg) : null;
+        if (record && stored) {
+          report = {
+            reportId: record.reportId, agentId: record.agentId, runId: record.runId ?? "",
+            text: stored.text, status: record.status as SubagentStatus,
+            revision: record.revision ?? 1, at: record.createdAt,
+          };
+          persistedAcceptance = record.acceptance;
+        }
+      } else if (agentId) {
+        let best: { reportId: string; runId: string; text: string; status: SubagentStatus; at: number; revision: number; acceptance?: string } | null = null;
+        for (const record of store.listRecords()) {
+          if (record.agentId !== agentId) continue;
+          if (best && record.createdAt <= best.at) continue;
+          const stored = store.readReport(record.reportId);
+          if (!stored) continue;
+          best = {
+            reportId: record.reportId,
+            runId: record.runId ?? "",
+            text: stored.text,
+            status: record.status as SubagentStatus,
+            at: record.createdAt,
+            revision: record.revision ?? 1,
+            ...(record.acceptance ? { acceptance: record.acceptance } : {}),
+          };
+        }
+        if (best) {
+          report = {
+            reportId: best.reportId, agentId, runId: best.runId, text: best.text,
+            status: best.status, revision: best.revision, at: best.at,
+          };
+          persistedAcceptance = best.acceptance;
+        }
+      }
+    }
+    if (!report) {
+      return this.subagentToolAnswer(tc, READ_REPORT_TOOL_NAME, card,
+        JSON.stringify({ found: false, agentId: agentId || null, reportId: reportIdArg || null, reason: "no report recorded for that agent yet" }), false, "not-found");
+    }
+    const entry = this.liveAgents.get(report.agentId);
+    const unread = report.unreadSteer === true
+      || this.subagentMessagesFor(report.agentId).some(
+        (m) => m.status === "undelivered" && (m.runId === report.runId || m.at >= report.at),
+      );
+    const stale = unread || (entry !== undefined && (entry.revision ?? 1) > report.revision);
+    const taskEntry = entry?.taskKey
+      ? this.subagentAcceptance.get(entry.taskKey)
+      : this.subagentAcceptance.get(`agent:${report.agentId}`);
+    const acceptanceStatus = taskEntry && taskEntry.status === "needs_work" ? "needs_work"
+      : taskEntry && taskEntry.status === "accepted" && taskEntry.revision === (entry?.revision ?? 1) && !stale ? "accepted"
+        : taskEntry && taskEntry.status === "stale" ? "stale"
+          : persistedAcceptance === "accepted" && !stale ? "accepted"
+            : persistedAcceptance === "needs_work" ? "needs_work"
+              : persistedAcceptance === "stale" ? "stale"
+                : stale ? "stale" : "pending";
+    const text = report.text;
+    const slice = text.slice(offset, offset + limit);
+    const nextOffset = offset + slice.length < text.length ? offset + slice.length : null;
+    const content = JSON.stringify({
+      found: true,
+      reportId: report.reportId,
+      agentId: report.agentId,
+      runId: report.runId,
+      status: report.status,
+      revision: report.revision,
+      stale,
+      ...(stale ? {
+        stale_reason: unread
+          ? "a newer instruction was not read before the run ended; this report does not cover it"
+          : `the task is at revision ${entry?.revision ?? 1} now; this report answered revision ${report.revision}`,
+      } : {}),
+      acceptance: report.acceptance ?? [],
+      acceptance_status: acceptanceStatus,
+      offset,
+      total_chars: text.length,
+      text: slice,
+      ...(nextOffset !== null ? { next_offset: nextOffset } : {}),
+      note: "Reading a report never starts or resumes the sub-agent.",
+    });
+    return this.subagentToolAnswer(tc, READ_REPORT_TOOL_NAME, card, content, true, "done");
   }
 
   /** One successful on-demand check, discarded at the next turn or change of evidence. */
@@ -6419,7 +8437,26 @@ export class Agent {
     if (!this.subcallScope.getStore()) this.meta.toolCalls++;
     const tracker: ToolCallScope = { pendingToolEnd: null, ...(this.toolCallScope.getStore()?.parallelBatch ? { parallelBatch: true } : {}) };
     return this.toolCallScope.run(tracker, async () => {
-      const message = await this.executeToolCore(effective, signal);
+      // Main-session file writes (`write`/`edit`) share the same process-level workspace lock as
+      // sub-agent runs. `bash` and `code` stay out here: `code` calls inner write/bash tools which
+      // take locks themselves, and locking `code` or `bash` would deadlock `code` against its
+      // inner writes or serialize parallel read-only bash calls.
+      const needsWorkspaceLock = this.allowAgentTool
+        && (tc.name === "write" || tc.name === "edit");
+      let releaseMainLock = false;
+      const mainOwner = `main:${crypto.randomBytes(4).toString("hex")}`;
+      if (needsWorkspaceLock) {
+        releaseMainLock = await this.subagentScheduler.acquireMainWrite(mainOwner, signal);
+        if (!releaseMainLock) {
+          return { role: "tool", tool_call_id: tc.id, content: "[nexon] tool not run: the turn was stopped while waiting for the workspace." };
+        }
+      }
+      let message: ChatMessage;
+      try {
+        message = await this.executeToolCore(effective, signal);
+      } finally {
+        if (releaseMainLock) this.subagentScheduler.releaseMainWrite(mainOwner);
+      }
       const text = chatContentText(message.content);
       const pending = tracker.pendingToolEnd;
       const pendingData = pending && pending.data && typeof pending.data === "object" && !Array.isArray(pending.data)
@@ -6496,6 +8533,20 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
+    if (this.runtimeDeniedTools.has(tc.name)) {
+      const why = `"${tc.name}" is denied because this run's permissions were tightened`;
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
+    }
+    const scopeProblem = this.pathScopeViolation(tc.name, tc.arguments);
+    if (scopeProblem) {
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${scopeProblem}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${scopeProblem}.` };
+    }
     if (this.denySessionSearch && tc.name === "session_search") {
       const why = "a sub-agent may not search conversations; the one that started it is out of reach";
       const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
@@ -6538,6 +8589,11 @@ export class Agent {
     if (tc.name === TASK_TOOL_NAME) return this.executeTaskTool(tc, signal);
     if (tc.name === AGENT_TOOL_NAME) return this.executeAgentTool(tc, signal);
     if (tc.name === SEND_MESSAGE_TOOL_NAME) return this.executeSendMessage(tc, signal);
+    if (tc.name === LIST_AGENTS_TOOL_NAME) return this.executeListAgents(tc);
+    if (tc.name === WAIT_AGENTS_TOOL_NAME) return this.executeWaitAgents(tc, signal);
+    if (tc.name === STOP_AGENT_TOOL_NAME) return this.executeStopAgent(tc);
+    if (tc.name === READ_REPORT_TOOL_NAME) return this.executeReadReport(tc);
+    if (tc.name === ACCEPT_REPORT_TOOL_NAME) return this.executeAcceptReport(tc);
     if (tc.name === REVIEW_TOOL_NAME
       && (this.reviewOffered() || !this.extraTools.some((definition) => toolDefinitionName(definition) === REVIEW_TOOL_NAME))) {
       return this.executeReview(tc, signal);
@@ -6583,7 +8639,9 @@ export class Agent {
           : {}),
       },
     });
-    if (this.cfg.recursionMaxDepth >= 0 && depth > this.cfg.recursionMaxDepth) {
+    // The shell recursion guard belongs to the main session's process chain; a sub-agent's own
+    // ordinary commands (e.g. a test run) must not be refused when recursionMaxDepth is low.
+    if (this.depth === 0 && this.cfg.recursionMaxDepth >= 0 && depth > this.cfg.recursionMaxDepth) {
       return {
         role: "tool", tool_call_id: tc.id,
         content: `[nexon] sub-agent depth ${depth} exceeds recursionMaxDepth=${this.cfg.recursionMaxDepth}; not spawning`,
@@ -6635,9 +8693,24 @@ export class Agent {
         return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
       }
     }
+    // Permissions may have been tightened while the approval card was open.
+    const lateBashDeny = this.runtimeToolDenied("bash", bashArgs);
+    if (lateBashDeny) {
+      const args = { command: cmd, description: bashArgs.description };
+      this.observe("tool_start", { name: "bash", args });
+      this.observe("tool_end", { name: "bash", args, output: `Not run: ${lateBashDeny}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${lateBashDeny}.` };
+    }
     // The checkpoint that makes this turn's writes undoable is taken here: a command can change
     // anything, and it is about to run.
     await this.beforeWrite?.();
+    const afterWriteBashDeny = this.runtimeToolDenied("bash", bashArgs);
+    if (afterWriteBashDeny) {
+      const args = { command: cmd, description: bashArgs.description };
+      this.observe("tool_start", { name: "bash", args });
+      this.observe("tool_end", { name: "bash", args, output: `Not run: ${afterWriteBashDeny}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${afterWriteBashDeny}.` };
+    }
     this.observe("tool_start", { name: "bash", args: { command: cmd, description: bashArgs.description } });
     if (wantsBackground) {
       const description = String(bashArgs.description ?? "");
@@ -7882,9 +9955,24 @@ export class Agent {
         this.promptOnDemandNames(),
         this.hasLazyMcpTools(),
         this.codeOnlySurface(),
-      ) + (sdk ? `\n\n${sdk}` : "") + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
+      ) + (sdk ? `\n\n${sdk}` : "") + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.subagentCollaborationBlock() + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
         + this.teamPromptBlock() + (this.sideBranch ? `\n\n${SIDE_QUESTION_NOTE}` : ""), bindings),
     };
+  }
+
+  /**
+   * Collaboration guidance for a session that may delegate: the main conversation only. The
+   * dynamic part is the mode in effect this turn; roles and in-flight tasks are already covered by
+   * the agent tool's list and list_agents, so the note stays small and stable.
+   */
+  private subagentCollaborationBlock(): string {
+    if (!this.allowAgentTool) return "";
+    return `\n\n${SUBAGENT_COLLABORATION_NOTE(resolveDispatchMode(this.home).mode)}`;
+  }
+
+  /** Injected on each turn's context (see withContext callers) rather than into the system prompt. */
+  subagentStateTailNote(): string {
+    return this.allowAgentTool ? this.subagentDynamicStateNote() : "";
   }
 
   /** Reset this conversation's transcript and runtime counters to a fresh turn while keeping memory/files intact. */
@@ -8017,6 +10105,10 @@ export class Agent {
     external?.addEventListener("abort", onAbort, { once: true });
     if (external?.aborted) controller.abort();
     this.abort = controller;
+    // A new turn: a provider may reuse tool call ids such as `call_0` across turns, so replay
+    // detection is scoped to the persisted turn number (also survives a restart of this session).
+    this.subagentTurnScope = `${this.sessionDir}#turn:${this.meta.turn}`;
+    this.loadPersistedToolReplays();
     // 0 means no loop cap: a long task must not be cut off mid-work by an iteration count.
     const turnLimit = this.cfg.maxTurns > 0
       ? this.meta.turn + Math.max(1, this.cfg.maxTurns)
@@ -8299,6 +10391,8 @@ export class Agent {
             const maxRetries = this.configuredMaxRetries();
             const retryBudgetMs = this.configuredRetryBudgetMs();
             if (skillReminder) this.onSkillCatalogReminder?.("told", skillReminder.ids);
+            // Steered messages are confirmed delivered by the budget-wrapped provider wrapper
+            // right after its budget check passes (never on a refused call).
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
               const ev = e as { type?: string; text?: string; sample?: unknown };
               const text = typeof ev?.text === "string" ? ev.text : "";
@@ -8463,6 +10557,15 @@ export class Agent {
               return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
             }
             const msg = err instanceof Error ? err.message : String(err);
+            // A budget refusal raised by the budget wrapper stops the run cleanly and reports
+            // what it already has, without retrying or counting as a provider fault.
+            if (msg.startsWith("[budget] ")) {
+              const reason = msg.slice("[budget] ".length);
+              this.observe("budget_blocked", { reason });
+              this.transcript.save();
+              this.writeResultReport("failed", finalReply || lastReply);
+              return { reply: `[nexon] budget reached: ${reason}. Report what you have and stop.`, meta: this.meta, status: "error" };
+            }
             if (err instanceof LoopDetectedError) {
               // Retry once only when nothing has reached the user in this turn (no delta, no
               // tool_delta, no reasoning_delta). The loop_guard setting disables the provider's
@@ -8482,9 +10585,13 @@ export class Agent {
             if (!undone && accepted && isMalformedConversation(err)) {
               this.transcript.restore(accepted);
               this.invalidateContextUsageAnchor();
-              // What the person queued during the turn was taken out of the conversation with the
-              // rest: it goes back in, in the same order, so the model reads it on the retry.
-              for (const item of steeredPending) this.transcript.append({ role: "user", content: item.text });
+              // What was queued during the turn was taken out of the conversation with the rest: it
+              // goes back in, in the same order and with the same source, so the model reads it on
+              // the retry and a model message is not promoted to the person's words.
+              for (const item of steeredPending) {
+                if (item.source !== undefined) this.appendExternalTranscript(item.text, item.source);
+                else this.transcript.append({ role: "user", content: item.text });
+              }
               undone = true;
               this.observe("context_edit_undone", { reason: "refused" });
               continue;

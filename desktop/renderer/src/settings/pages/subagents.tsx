@@ -35,6 +35,8 @@ interface Profile {
   tools?: string[];
   instructions?: string;
   inheritInstructions?: boolean;
+  /** Explicit access tier; kept through edits so saving another role never widens this one. */
+  access?: "inspect" | "verify" | "edit";
   /** The stored spelling of `inheritInstructions`, for the save request. */
   inherit_instructions?: boolean;
 }
@@ -81,6 +83,8 @@ function readProfiles(value: unknown): Profile[] {
     const tools = Array.isArray(record.tools)
       ? record.tools.map(text).map((entry) => entry.trim()).filter(Boolean)
       : [];
+    const access = record.access === "inspect" || record.access === "verify" || record.access === "edit"
+      ? record.access : undefined;
     out.push({
       name,
       description: text(record.description),
@@ -90,6 +94,7 @@ function readProfiles(value: unknown): Profile[] {
       ...(tools.length ? { tools } : {}),
       ...(text(record.instructions) ? { instructions: text(record.instructions) } : {}),
       inheritInstructions: record.inherit_instructions !== false,
+      ...(access ? { access } : {}),
     });
   }
   return out;
@@ -158,6 +163,50 @@ function toolsModeOf(tools: string[] | undefined): ToolsMode {
     return "readonly";
   }
   return "custom";
+}
+
+/** One whole-number budget field: commits on blur or Enter, refuses out-of-range text. */
+function BudgetRow({ label, hint, value, min, max, onCommit, testId, t }: {
+  label: string;
+  hint: string;
+  value: number;
+  min: number;
+  max: number;
+  onCommit: (next: number) => void;
+  testId: string;
+  t: (key: string, vars?: Record<string, string | number>) => string;
+}) {
+  const [text, setText] = useState(String(value));
+  const [error, setError] = useState(false);
+  useEffect(() => { setText(String(value)); setError(false); }, [value]);
+  const commit = () => {
+    const trimmed = text.trim();
+    const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+      setError(true);
+      return;
+    }
+    setError(false);
+    if (parsed !== value) onCommit(parsed);
+  };
+  return (
+    <Row label={label} hint={hint} error={error ? t("subagentNumberInvalid", { min, max }) : undefined}>
+      <Input
+        value={text}
+        onChange={(next) => { setText(next); if (error) setError(false); }}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") commit();
+          else if (event.key === "Escape") { setText(String(value)); setError(false); }
+        }}
+        className="w-32"
+        inputMode="numeric"
+        aria-label={label}
+        aria-invalid={error || undefined}
+        data-testid={testId}
+      />
+    </Row>
+  );
 }
 
 export function SubagentsPage({ settings, change, reloadSettings }: {
@@ -270,6 +319,7 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
       ...(draft.effort ? { effort: draft.effort } : {}),
       ...(draft.tools?.length ? { tools: draft.tools } : {}),
       ...(draft.instructions?.trim() ? { instructions: draft.instructions.trim() } : {}),
+      ...(draft.access ? { access: draft.access } : {}),
       inherit_instructions: draft.inheritInstructions !== false,
     };
     // A list the service refuses stays open with its reason beside the button: closing here would
@@ -343,6 +393,55 @@ export function SubagentsPage({ settings, change, reloadSettings }: {
           </AlertAction>
         </Alert>
       ) : null}
+
+      {/* Multi-agent collaboration: how the main model may delegate, and the conversation budget. */}
+      <Card title={t("cardSubagentCollaboration")}>
+        <Row
+          label={t("subagentDispatchMode")}
+          hint={(() => {
+            const mode = settings.subagent_dispatch_mode === "on_request" || settings.subagent_dispatch_mode === "off"
+              ? settings.subagent_dispatch_mode : "auto";
+            return mode === "auto" ? t("subagentModeAutoHint") : mode === "on_request" ? t("subagentModeOnRequestHint") : t("subagentModeOffHint");
+          })()}
+        >
+          <Select
+            value={typeof settings.subagent_dispatch_mode === "string" ? settings.subagent_dispatch_mode : "auto"}
+            onValueChange={(value) => { void change("subagent_dispatch_mode", value); }}
+          >
+            <SelectTrigger compact className="w-56" aria-label={t("subagentDispatchMode")} data-testid="subagent-dispatch-mode"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">{t("subagentModeAuto")}</SelectItem>
+              <SelectItem value="on_request">{t("subagentModeOnRequest")}</SelectItem>
+              <SelectItem value="off">{t("subagentModeOff")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+        <div className="px-4 pb-3 text-caption text-tertiary" data-testid="subagent-dispatch-mode-guide">
+          <p>{t("subagentModeAuto")}：{t("subagentModeAutoHint")}</p>
+          <p className="mt-0.5">{t("subagentModeOnRequest")}：{t("subagentModeOnRequestHint")}</p>
+          <p className="mt-0.5">{t("subagentModeOff")}：{t("subagentModeOffHint")}</p>
+        </div>
+        <BudgetRow
+          label={t("subagentBudgetRequests")}
+          hint={t("subagentBudgetHint")}
+          value={typeof settings.subagent_budget_requests === "number" ? settings.subagent_budget_requests : 0}
+          min={0}
+          max={10_000_000}
+          testId="subagent-budget-requests"
+          onCommit={(next) => { void change("subagent_budget_requests", next === 0 ? null : next); }}
+          t={t}
+        />
+        <BudgetRow
+          label={t("subagentBudgetTokens")}
+          hint={t("subagentBudgetHint")}
+          value={typeof settings.subagent_budget_tokens === "number" ? settings.subagent_budget_tokens : 0}
+          min={0}
+          max={1_000_000_000}
+          testId="subagent-budget-tokens"
+          onCommit={(next) => { void change("subagent_budget_tokens", next === 0 ? null : next); }}
+          t={t}
+        />
+      </Card>
 
       {/* Top card: built-in defaults first so inherited routing is obvious at a glance. */}
       <Card title={t("cardSubagentDefaults")}>

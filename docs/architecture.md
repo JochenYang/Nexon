@@ -1215,6 +1215,124 @@ request the run itself acts on: the card says stopped only once the run has said
 no process is ever ended by a number taken from a registration, which is a file a command can
 write.
 
+### Multi-agent collaboration
+
+The main conversation may delegate to short-lived sub-agents; the model decides what to split, the
+kernel decides whether a run may start. The mode comes from `subagent_dispatch_mode`
+(`auto` by default, `on_request`, or `off`) and is read at every dispatch entry — new task,
+continuation, queued drain, code-tool delegation. A stored mode always governs: `off` refuses new
+tasks and continuations while existing runs can still be listed, stopped and read (`steer` and
+permission tightening are still allowed on running tasks); `on_request` accepts delegation only
+when the host recorded a request to delegate from the person's own message (an `@agent:<role>`
+mention or explicit Chinese/English parallel/delegation wording, with code spans stripped); that
+grant is per-turn and expires when a later person message arrives without a delegation request.
+An
+invalid or corrupt value fails closed with a diagnostic. There is no second internal switch:
+`off` is itself the rollback switch, and switching back to `auto` resumes collaboration at once.
+An explicit "no sub-agents for this task" in a message sets a current-goal ban that overrides `auto`
+until a new goal or "resume collaboration" arrives. A user role may declare an explicit access tier
+(`inspect` / `verify` / `edit`) and the model may request a narrower tier: the effective tool set
+is the intersection of the role ceiling and the requested tier, and an empty intersection stays
+empty rather than falling back to every tool. The settings page keeps a role's access tier when
+another role is edited and shows small-text explanations of all three modes under the picker.
+
+When no installed role fits — including when the user has installed no custom roles at all — the
+main model composes a one-off temporary role on the spot: it passes an unregistered `subagent_type`
+(kebab-case name) and `role_prompt` (the role's persona, expertise and rules) to the `agent` tool.
+A one-off role exists only in memory for that run (nothing is written to `<home>/agents/` and the
+installed role list is unchanged); if `role_prompt` is omitted the kernel composes a basic role
+instruction from its name. One-off roles have no name-based tool heuristics: `requestedAccess`
+selects the tier directly, defaulting to strict read-only `inspect` (read, grep, find, code index);
+only an explicit `edit` grants write/shell tools (`write`/`edit`/`bash`/`code`), and `verify`
+currently shares `inspect` until isolated verification exists. The same rule applies when only
+`role_prompt` is given (omitting both keeps the general-purpose fallback). The effective tier
+travels with the launch receipt and hand-back frame. Installed role names still win over a
+same-named temporary role, and malformed names are refused.
+
+`src/subagent-scheduler.ts` is the per-conversation registry of managed runs and the only terminal
+authority: every execution (first run or continuation) gets its own `runId` under the same
+`agentId`, the first terminal state recorded wins, and a late stop or report cannot relabel it. The
+registration file stays an observation; runs started by a command line process never enter the
+scheduler and cannot be sent to or budgeted. Admission allows three runs at once (`MAX_CONCURRENT_SUBAGENTS`)
+and one workspace writer at a time: the workspace write lock is process-level, keyed by the
+workspace's real path, and shared by sub-agent runs whose final tool set can change files
+(`write`/`edit`/`bash`/`code` or an unrestricted set) and the main session's `write`/`edit` tools.
+Legacy installed explore/verify roles without a declared access tier keep their historical
+read-only parallel behavior. A queued run consumes no model request and a stop
+cancels it before it starts; dispatch permission is checked again after waiting for admission, so
+a mode switch to `off` while a run waits stops it before the first model request. Sub-agent dispatch
+depth is independent of `recursionMaxDepth` (which bounds only the main session's shell recursion),
+and a running writer's permission tightening installs an explicit allow-list so extra/MCP tools are
+removed too; tightening or path-scope changes sent to an idle sub-agent are refused instead of
+silently ignored. A steer can also tighten a running sub-agent's permissions first
+(`tightenAccess`, applied to the runtime tool filter before the message is queued; the overview
+tier, registration tools and later continuations follow the tightened tier, while a lock already
+held stays until that run settles) and set
+`context.paths` (narrowed to the intersection with the existing scope; file tools outside those
+folders are refused); tightening works even in `off` mode because it only narrows.
+Duplicate requests are refused or reused: a replayed tool call (same turn, same call id, same
+content) returns its first receipt, a repeated `taskKey` with the same content reuses the running
+or completed agent, and the same key with different content is a conflict. `dependsOn` blocks a
+task until its prerequisite completed; a failed prerequisite blocks it. Budget caps
+(`subagent_budget_requests` / `subagent_budget_tokens`, 0 = unlimited) are reserved per run before
+it starts with three requests kept back for the main session (an unbudgeted task reserves at most
+`DEFAULT_TASK_REQUESTS` = 8 requests so it cannot starve parallel tasks); every model call through
+the Agent's provider wrapper (main loop, compaction, precompute) is checked before the request goes
+out, with a first-request token estimate, plus optional per-task `costUsd` and `seconds` caps and
+goal-usage binding to the goal active at start. Settlement counts once. Tasks may depend on
+`taskKeys` (`dependsOn`): running prerequisites are awaited (cycles are refused immediately) and a
+failed or `needs_work` prerequisite blocks downstream work. The `accept_report` tool records the
+main model's evidence-based verdict (`accepted` / `needs_work` / `stale`), kept separate from the
+run's execution status and persisted on the report record; ordinary clean completions also release
+dependents unless rejected, while an explicit `needs_work` or `stale` verdict blocks them. A
+sub-agent started without a `taskKey` still takes a verdict under an agent-scoped key shown by the
+overview and `read_report`. Retracting a running sub-agent settles it before forgetting, releasing
+its concurrency slot, workspace write lock and budget reservation.
+
+`send_message` reaches a running agent without a second execution: `mode: "steer"` (the default)
+adds the message before the next model request, `mode: "queue"` runs it as a new turn on the same
+context after the current run ends normally. The call returns a receipt (`queued` with `messageId`
+and `revision`); a steered message is marked delivered when the provider is called for the request
+that carries it, and a message still waiting when the run ends is marked `undelivered`; an explicit
+stale `runId` is refused, and a stopped sub-agent is never resumed automatically by `send_message`.
+A supplement (steer) keeps the task revision; a queued follow-up starts a new one. A message from
+the main session enters the child as external input, never as the person's words.
+The control tools `list_agents`, `wait_agents` (event-woken from the scheduler, plus a timeout
+ceiling), `stop_agent` and `read_report` inspect and control runs without starting them; they are
+lazy tools loaded via `tool_search` when on-demand loading is on, keeping the first-request tool
+set unchanged. `read_report` pages the last report and marks it stale when a newer task revision
+exists or an instruction was left undelivered. Messages support `tightenAccess` (runtime tool filter
+updated before delivery), `contextPaths`, `supersede: true` (earlier unread steers become
+`superseded`), and tool-call replay dedupe keyed by the assistant message position and request hash
+(persisted across restarts, invalidated on clear). Reports are stored per `reportId` under
+`<session>/log/subagent-reports` (body first, then the index record with a random `nonce`), the
+pending inbox survives restarts, and only a `role: "tool"` notice message in the stored transcript
+whose nonce matches its index record counts as adopted — ordinary chat text or journal events never
+mark a report consumed. Reports arriving while the conversation is busy are kept (no oldest-first
+drop) and delivered together in one grouped notice turn after any user-queued messages (the user's
+latest constraint is read first); reaching the capacity limit announces a paused state and refuses
+new sub-agent admission until the inbox drains. Workspace baselines are captured once a run holds
+its admission and (for writers) the write lock and diffed before the lock is released, so a queued
+writer never inherits changes made while it waited; the diff is reported as `workspace_diff` so
+shell writes are reported alongside tool writes. Only write-capable runs (those holding the write
+lock) are baselined and get a `workspace_diff`; a read-only run reports that changes are not
+tracked for it because other writers may run in parallel. Continuations also report their
+`workspace_diff` and effective `access` tier. The
+settings page's Sub-agents tab opens with a "Multi-agent collaboration" card for the mode (with
+small-text explanations) and the budget fields.
+
+The desktop Sub-agents panel is read-only (no composer or direct messaging input, matching the
+product boundary that sub-agents receive instructions only from the main agent via `send_message`).
+Each sub-agent is a tab in a horizontally scrolling strip (running first; the strip scrolls with
+arrow controls when there are more than fit), and the selected tab's compact header (status, message
+receipt, acceptance, queued count, red-icon stop button) sits above its trace, which fills the rest
+of the panel and scrolls on its own. It polls `/api/sessions/:id/subagents/overview` every 2s to
+show queued state, message receipts (`queued` / `delivered` / `undelivered` / `superseded` /
+`rejected`), queued counts and acceptance status alongside the trace, with no bottom hint banner.
+`stop` takes an optional `runId` (a stale `runId` is refused with 409 instead of stopping a newer
+run). The system prompt tells the main agent that it alone can message sub-agents and that it must
+relay any correction or context the person gives it.
+
 ### Agent Teams
 
 The Lead's team prompt plans Workers from the roles the task actually needs (for example product,

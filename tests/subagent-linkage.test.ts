@@ -322,16 +322,18 @@ test("agent: liveAgents eviction skips running entries and background completion
   }
 });
 
-test("ui: Checkbox matches upstream rounded square (6px) with align-top and SubagentList isolates stop state", () => {
+test("ui: Checkbox matches upstream rounded square (6px) with align-top and SubagentDetailHeader isolates stop state", () => {
   const checkbox = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/components/motion/checkbox.tsx"), "utf8");
   assert.match(checkbox, /"inline-flex align-top gap-3"/, "Checkbox root label uses align-top to eliminate baseline height shift");
   assert.match(checkbox, /relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm border-2/, "Checkbox uses 6px rounded-sm and relative positioning");
   assert.match(checkbox, /className="absolute inset-0 m-auto"/, "Checkbox SVG mark is stacked absolutely");
 
   const subagentsUi = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/components/subagents.tsx"), "utf8");
-  assert.match(subagentsUi, /endingIds\.has\(row\.agentId\)/, "stop button disabled state is scoped per row");
-  assert.match(subagentsUi, /t\(endingIds\.has\(row\.agentId\) \? "stopping" : "stop"\)/, "stopping row shows stopping feedback");
-  assert.match(subagentsUi, /useEffect\(\(\) => \{ setRefused\(null\); \}, \[selectedId\]\)/, "refusal note clears when selection changes");
+  assert.match(subagentsUi, /disabled=\{ending\}/, "stop button disabled state is scoped to the selected sub-agent header");
+  assert.match(subagentsUi, /t\(ending \? "stopping" : "stop"\)/, "stopping row shows stopping feedback");
+  assert.match(subagentsUi, /useEffect\(\(\) => \{ setRefused\(null\); \}, \[row\.agentId\]\)/, "refusal note clears when selection changes");
+  const subagentsPanel = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/panels/subagents-panel.tsx"), "utf8");
+  assert.match(subagentsPanel, /<SubagentDetailHeader key=\{shown\.agentId\} row=\{shown\} \/>/, "the header resets its stop state when the selected tab changes");
 
   const app = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/lib/thread-items.ts"), "utf8");
   assert.match(app, /return foldSubagentStart\(items, nextId\("sa"\), ev, at\)/, "the thread reducer folds resumed subagent_start events in place");
